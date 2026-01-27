@@ -52,11 +52,18 @@ void IRVariable::print(int indent) const {
 
 void IRAssignment::print(int indent) const {
     std::cout << indent_str(indent) << "Assignment: " << target
-              << (blocking ? " = " : " <= ") << value << std::endl;
+              << (blocking ? " = " : " <= ") << std::endl;
+    if (value) {
+        value->print(indent + 1);
+    }
 }
 
 void IRIf::print(int indent) const {
-    std::cout << indent_str(indent) << "If (" << condition << ")" << std::endl;
+    std::cout << indent_str(indent) << "If (" << std::endl;
+    if (condition) {
+        condition->print(indent + 1);
+    }
+    std::cout << indent_str(indent) << ")" << std::endl;
     if (thenBranch) {
         std::cout << indent_str(indent + 1) << "Then:" << std::endl;
         thenBranch->print(indent + 2);

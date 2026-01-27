@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.h"
+#include "ir_expression.h"
 #include <memory>
 #include <vector>
 
@@ -45,7 +46,7 @@ struct IRVariable : IRNode {
 // Assignment statement
 struct IRAssignment : IRNode {
     std::string target;
-    std::string value;  // Simplified for now
+    std::unique_ptr<IRExpression> value;  // Expression tree for the value
     bool blocking;      // true for =, false for <=
 
     void print(int indent = 0) const override;
@@ -53,7 +54,7 @@ struct IRAssignment : IRNode {
 
 // If statement
 struct IRIf : IRNode {
-    std::string condition;
+    std::unique_ptr<IRExpression> condition;  // Expression tree for the condition
     std::unique_ptr<IRNode> thenBranch;
     std::unique_ptr<IRNode> elseBranch;
 

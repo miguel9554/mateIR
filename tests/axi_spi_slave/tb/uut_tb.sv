@@ -11,7 +11,11 @@ module uut_tb(
     initial _if.axi_aclk = 0;
     initial begin
         #1ns;
-        forever #5ns _if.axi_aclk = ~_if.axi_aclk;
+        $display("[%0t][AXI_CLK] Starting AXI clock generation", $realtime);
+        forever begin
+            #5ns _if.axi_aclk = ~_if.axi_aclk;
+            $display("[%0t][AXI_CLK] Toggled axi_aclk to %b", $realtime, _if.axi_aclk);
+        end
     end
 
     // -----------------------------------------------------------------------
@@ -31,7 +35,7 @@ module uut_tb(
     end
 
     // SPI CS starts deasserted (positive-polarity reset = 1 means in reset/idle)
-    initial _if.spi_cs = 1;
+    initial force _if.spi_cs = 1;
 
     // test_mode: async domain, held at 0
     initial _if.test_mode = 0;

@@ -29,11 +29,8 @@ public:
 
     explicit FlopFinderVisitor(const slang::SourceManager& sm) : sm(sm) {}
 
-    // Stop traversal into generate blocks — their flops are discovered during elaboration
-    void handle(const LoopGenerateSyntax&) {}
-    void handle(const IfGenerateSyntax&) {}
-    void handle(const GenerateRegionSyntax&) {}
-    void handle(const GenerateBlockSyntax&) {}
+    // Traverse generate blocks to find module-level signals assigned inside them.
+    // Generate-local signals (declared inside the block) are filtered out in the extractor.
     // Stop traversal into function/task bodies — their assignments are NOT module-level flops
     void handle(const FunctionDeclarationSyntax&) {}
 
@@ -42,6 +39,28 @@ public:
             extractLhsName(node.left);
         }
         visitDefault(node);
+    }
+
+    // For if-generate: only register flops that appear in ALL branches.
+    // A signal that is a flop in one branch but combinational in another should not
+    // be pre-registered as a flop (the elaboration will handle the selected branch).
+    void handle(const IfGenerateSyntax& node) {
+        FlopFinderVisitor ifVisitor(sm);
+        node.block->visit(ifVisitor);
+
+        if (node.elseClause) {
+            FlopFinderVisitor elseVisitor(sm);
+            node.elseClause->clause->visit(elseVisitor);
+            // Intersection: only signals present in BOTH branches
+            for (const auto& name : ifVisitor.flopNames) {
+                if (elseVisitor.flopNames.count(name))
+                    flopNames.insert(name);
+            }
+        } else {
+            // No else branch: signals from the if-block are conditional flops;
+            // conservatively include them (always_ff without else is unusual but valid)
+            flopNames.insert(ifVisitor.flopNames.begin(), ifVisitor.flopNames.end());
+        }
     }
 
 private:
@@ -107,6 +126,9 @@ public:
         SyntaxKind::ParameterDeclarationStatement,
         SyntaxKind::GenvarDeclaration,
         SyntaxKind::EmptyMember,
+        SyntaxKind::PackageImportDeclaration,
+        SyntaxKind::InitialBlock,
+        SyntaxKind::FinalBlock,
         // SyntaxKind::ProceduralBlock,
         // SyntaxKind::InitialBlock,
         // SyntaxKind::FinalBlock,
@@ -145,6 +167,7 @@ public:
                     member->kind == SyntaxKind::FunctionDeclaration ||
                     member->kind == SyntaxKind::TaskDeclaration ||
                     member->kind == SyntaxKind::PackageImportDeclaration ||
+                    member->kind == SyntaxKind::ParameterDeclarationStatement ||
                     member->kind == SyntaxKind::EmptyMember)
                     member->visit(*this);
                 else
@@ -166,7 +189,7 @@ public:
         module->outputs = std::move(headerInfo.outputs);
         module->imports = std::move(headerInfo.imports);
 
-        if (node.blockName) throw CompilerError("Can't parse blockName", resolveSourceLoc(node, sm));
+        // node.blockName is the optional `: name` label after endmodule — safe to ignore
 
         // Set current module context
         currentModule = module.get();
@@ -199,8 +222,8 @@ public:
                                        [&](const auto& o) { return o.name == flopName; });
 
             if (sigIt == currentModule->signals.end() && outIt == currentModule->outputs.end()) {
-                throw CompilerError("Flop '" + flopName + "' not found in signals or outputs",
-                                    resolveSourceLoc(node, sm));
+                // Signal declared inside a generate block — handled during elaboration
+                continue;
             }
 
             // Get the flop's type info from whichever list it was found in
@@ -254,7 +277,10 @@ public:
     }
 
     void handle(const ParameterDeclarationStatementSyntax& node) {
-        currentModule->localparams = extractParameter(node.parameter, currentModule->localparams);
+        if (currentPackage)
+            currentPackage->localparams = extractParameter(node.parameter, currentPackage->localparams);
+        else
+            currentModule->localparams = extractParameter(node.parameter, currentModule->localparams);
     }
 
     void handle(const DataDeclarationSyntax& node) {
@@ -296,19 +322,22 @@ public:
     }
 
     void handle(const PackageImportDeclarationSyntax& node) {
-        // Compilation-unit-scope import (outside any module or package)
-        if (currentModule == nullptr && currentPackage == nullptr) {
+        auto extractItems = [&](std::vector<ImportSpec>& dest) {
             for (const auto* item : node.items) {
                 ImportSpec spec;
                 spec.package_name = std::string(item->package.valueText());
                 bool isWildcard = (item->item.kind == slang::parsing::TokenKind::Star);
                 spec.item = isWildcard ? std::nullopt
                                        : std::optional<std::string>(item->item.valueText());
-                globalImports.push_back(spec);
+                dest.push_back(spec);
             }
-        }
-        // Body-level imports inside a module body are not yet supported (deferred)
-        // Package body imports are handled via the package member loop in handlePackage
+        };
+        if (currentModule)
+            extractItems(currentModule->imports);
+        else if (currentPackage)
+            ; // Package body imports handled via the package member loop
+        else
+            extractItems(globalImports);
     }
 
     void handle(const TypedefDeclarationSyntax& node) {
@@ -338,10 +367,16 @@ public:
                 "union types are not supported",
                 resolveSourceLoc(node, sm));
         }
-        throw CompilerError(
-            "Only enum and struct typedefs are supported (got " +
-            std::string(toString(node.type->kind)) + ")",
-            resolveSourceLoc(node, sm));
+        // Plain type alias: typedef logic [N:0] name_t; etc.
+        {
+            UnresolvedTypedef td{.name = typeName, .syntax = node.type};
+            if (currentPackage) {
+                currentPackage->plainTypedefs.push_back(td);
+            } else {
+                currentModule->plainTypedefs.push_back(td);
+            }
+            return;
+        }
     }
 
     void handle(const GenerateRegionSyntax& node) {
@@ -407,7 +442,8 @@ public:
             case SyntaxKind::AlwaysLatchBlock:
                 throw CompilerError("Latch not allowed.", resolveSourceLoc(node, sm));
             case SyntaxKind::InitialBlock:
-                throw CompilerError("Initial block not synthesizable", resolveSourceLoc(node, sm));
+            case SyntaxKind::FinalBlock:
+                return; // simulation-only; ignore for synthesis
             default:
                 throw CompilerError("Unknown procedural block kind", resolveSourceLoc(node, sm));
         }

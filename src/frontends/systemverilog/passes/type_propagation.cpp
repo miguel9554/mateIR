@@ -86,18 +86,22 @@ static Type widenTypes(const Type& a, const Type& b) {
 }
 
 // Validate that two enum types are compatible for a MUX branch.
-// Returns the enum type if both match, or the widened integer type if neither is enum.
-// Throws on mismatch.
+// Returns the enum type if both match, the widened integer if neither is enum,
+// or the integer type if one is enum and the other is integer (enum is treated as bits).
+// Throws only when both are enums of different types.
 static Type mergeDataTypes(const Type& a, const Type& b,
                                    std::optional<SourceLoc> loc = {}) {
-    if (a.isEnum() || b.isEnum()) {
-        if (!a.isEnum() || !b.isEnum() ||
-            a.enumInfo().type_name != b.enumInfo().type_name)
+    if (a.isEnum() && b.isEnum()) {
+        if (a.enumInfo().type_name != b.enumInfo().type_name)
             throw CompilerError(
-                std::format("Type error: MUX branches have incompatible types '{}' and '{}'",
-                    a.isEnum() ? a.enumInfo().type_name : "integer",
-                    b.isEnum() ? b.enumInfo().type_name : "integer"), loc);
+                std::format("Type error: MUX branches have incompatible enum types '{}' and '{}'",
+                    a.enumInfo().type_name, b.enumInfo().type_name), loc);
         return a;  // same enum type
+    }
+    if (a.isEnum() || b.isEnum()) {
+        // Enum vs integer: treat enum as its underlying integer width
+        int width = std::max(a.width, b.width);
+        return Type::makeInteger(width, false);
     }
     return widenTypes(a, b);
 }
@@ -149,20 +153,19 @@ bool inferNodeType(DFGNode* node) {
             return true;
         }
 
-        // EQ: allow enum == enum of same type; reject mixed enum/integer
+        // EQ: allow enum == enum of same type or enum vs integer (common in SV)
         case DFGOp::EQ: {
             auto [lhs, rhs] = binaryNodes(node);
             if (!lhs->hasType() || !rhs->hasType()) return false;
             rejectStructType(lhs, "EQ"); rejectStructType(rhs, "EQ");
             rejectUnpacked(lhs, "EQ"); rejectUnpacked(rhs, "EQ");
             bool lhsEnum = lhs->type->isEnum(), rhsEnum = rhs->type->isEnum();
-            if (lhsEnum || rhsEnum) {
-                if (!lhsEnum || !rhsEnum ||
-                    lhs->type->enumInfo().type_name != rhs->type->enumInfo().type_name)
-                    throw CompilerError(std::format(
-                        "Type error: cannot compare '{}' and '{}' with ==",
-                        lhsEnum ? lhs->type->enumInfo().type_name : "integer",
-                        rhsEnum ? rhs->type->enumInfo().type_name : "integer"), node->loc);
+            if (lhsEnum && rhsEnum &&
+                lhs->type->enumInfo().type_name != rhs->type->enumInfo().type_name) {
+                throw CompilerError(std::format(
+                    "Type error: cannot compare enum '{}' and enum '{}' with ==",
+                    lhs->type->enumInfo().type_name,
+                    rhs->type->enumInfo().type_name), node->loc);
             }
             node->type = makeOneBitUnsigned();
             return true;

@@ -4,10 +4,12 @@
 #include "util/source_loc.h"
 
 #include <cstring>
+#include <execinfo.h>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -281,6 +283,14 @@ int main(int argc, char** argv) {
         std::cout << "Found " << mateir.frontend_module_count << " module(s).\n";
     } catch (const CompilerError& e) {
         std::cerr << "ERROR: " << e.what() << "\n";
+        return 1;
+    } catch (const std::length_error& e) {
+        std::cerr << "ERROR (length_error): " << e.what() << "\n";
+        void* buf[50];
+        int n = backtrace(buf, 50);
+        char** syms = backtrace_symbols(buf, n);
+        for (int i = 0; i < n; i++) std::cerr << "  " << syms[i] << "\n";
+        free(syms);
         return 1;
     } catch (const std::exception& e) {
         std::cerr << "ERROR: " << e.what() << "\n";

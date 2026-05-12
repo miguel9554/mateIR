@@ -50,9 +50,12 @@ using PartialDriverMap = std::unordered_map<std::string, PartialTargetState>;
 
 // Package registry: package name → its resolved enum types and members
 struct PackageEntry {
+    ParameterContext params;
     NamedTypeRegistry  namedTypes;
     EnumMemberMap enumMembers;
     std::map<std::string, const FunctionDeclarationSyntax*> functions;
+    // Maps struct-typed localparam name -> type name (for whole-struct constant references)
+    std::map<std::string, std::string> struct_const_type_names;
 };
 using PackageRegistry = std::map<std::string, PackageEntry>;
 
@@ -61,7 +64,7 @@ struct ResolutionContext {
     DFG& graph;
     Module* thisModule;
     const std::set<std::string>& flopNames;
-    const ParameterContext& params;
+    ParameterContext& params;
     const slang::SourceManager& sm;
     bool is_sequential;
     std::vector<EventTriggerFact> triggers;
@@ -93,8 +96,9 @@ struct ResolutionContext {
     std::set<std::string> local_flop_names;
 
     // Enum type registry and member map (populated in resolveModule before elaboration)
-    const NamedTypeRegistry&   namedTypeRegistry;
-    const EnumMemberMap&  enumMemberValues;
+    // Mutable so generate-block typedef declarations can be registered at elaboration time.
+    NamedTypeRegistry&   namedTypeRegistry;
+    EnumMemberMap&  enumMemberValues;
     // Package registry (for pkg::type and pkg::MEMBER references)
     const PackageRegistry& pkgRegistry;
     // Module lookup and global imports (needed for hierarchy instantiation in generate)
@@ -141,6 +145,12 @@ static Module resolveModule(const UnresolvedModule& unresolved,
                                     const std::vector<ImportSpec>& globalImports,
                                     const InstancePath& occurrencePath,
                                     FrontendDomainFacts* domainFacts);
+
+static Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
+                                 const ParameterContext& ctx,
+                                 const NamedTypeRegistry& namedTypeRegistry,
+                                 const std::string& typeIdentity,
+                                 const PackageRegistry* pkgRegistry);
 
 namespace {
 
@@ -245,7 +255,27 @@ IntegerVectorLiteral parseIntegerVectorExpression(const IntegerVectorExpressionS
         base = 10;
     }
 
-    int64_t value = std::stoll(valueText, nullptr, base);
+    // Parse value, handling the case where it may exceed 64 bits (e.g. 76-bit literals).
+    // For such cases we take the lower 64 bits (sufficient for static analysis).
+    int64_t value;
+    try {
+        value = static_cast<int64_t>(std::stoull(valueText, nullptr, base));
+    } catch (const std::out_of_range&) {
+        // Value exceeds 64 bits — keep only the lower 64 bits
+        // Parse the last 16 hex digits (or last 64 binary/decimal digits)
+        uint64_t acc = 0;
+        for (char c : valueText) {
+            int digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') digit = 10 + (c - 'A');
+            else digit = 0;
+            acc = acc * static_cast<uint64_t>(base) + static_cast<uint64_t>(digit);
+        }
+        value = static_cast<int64_t>(acc);
+    } catch (const std::exception& e) {
+        throw CompilerError("Failed to parse integer literal value '" + valueText + "' (base=" + std::to_string(base) + ")");
+    }
 
     int width;
     if (!sizeText.empty()) {
@@ -393,6 +423,8 @@ static DFGNode* lookupDrivenNodeInModule(const ResolutionContext& ctx,
     for (const auto& flop : ctx.thisModule->flops) {
         for (const auto& leaf : flopDLeafRefs(flop)) {
             if (leaf.leaf_name == name) return leaf.node;
+            // Also match bare flop name → .d leaf (for assign-to-flop-base-name patterns)
+            if (leaf.leaf_name == name + ".d") return leaf.node;
         }
     }
     return nullptr;
@@ -917,7 +949,14 @@ static int64_t selectorCodeCountOrThrow(DFGNode* selectorNode,
             "Case selector width " + std::to_string(width) + " is unsupported for mux lowering",
             loc);
     }
-    return int64_t(1) << width;
+    int64_t numValues = int64_t(1) << width;
+    if (numValues > 65536) {
+        throw CompilerError(
+            "Case selector width " + std::to_string(width) + " produces too many selector codes (" +
+            std::to_string(numValues) + ") for MUX lowering — use a narrower selector type",
+            loc);
+    }
+    return numValues;
 }
 
 static DFGNode* lowerTruth(DFGNode* value,
@@ -1174,11 +1213,37 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
     switch (expr->kind) {
         case SyntaxKind::IntegerLiteralExpression: {
             auto& literal = expr->as<LiteralExpressionSyntax>();
-            // Parse the integer literal token
-            auto text = literal.literal.rawText();
-            // Handle simple decimal integers for now
-            // TODO: handle other bases (hex, octal, binary) and sized literals
-            return std::stoll(std::string(text));
+            std::string text(literal.literal.rawText());
+            // Remove underscores (SV allows them as separators)
+            text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
+            // Sized literal: [size]'[s][base][digits]
+            auto apostrophe = text.find('\'');
+            if (apostrophe != std::string::npos) {
+                std::string after = text.substr(apostrophe + 1);
+                // Optional 's' for signed
+                if (!after.empty() && std::tolower(after[0]) == 's')
+                    after = after.substr(1);
+                char base = after.empty() ? 'd' : std::tolower(after[0]);
+                std::string val = after.size() > 1 ? after.substr(1) : "0";
+                try {
+                    switch (base) {
+                        case 'h': return static_cast<int64_t>(std::stoull(val, nullptr, 16));
+                        case 'b': return static_cast<int64_t>(std::stoull(val, nullptr, 2));
+                        case 'o': return static_cast<int64_t>(std::stoull(val, nullptr, 8));
+                        case 'd': return std::stoll(val);
+                        default:  throw CompilerError("Unknown base in literal: " + text);
+                    }
+                } catch (const std::invalid_argument&) {
+                    throw CompilerError("Invalid integer literal: " + text);
+                } catch (const std::out_of_range&) {
+                    throw CompilerError("Integer literal out of range: " + text);
+                }
+            }
+            try {
+                return std::stoll(text);
+            } catch (const std::invalid_argument&) {
+                throw CompilerError("Invalid integer literal: " + text);
+            }
         }
 
         case SyntaxKind::IdentifierName: {
@@ -1205,6 +1270,16 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         case SyntaxKind::UnaryMinusExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             return -evaluateConstantExpr(unary.operand, ctx, pkgRegistry);
+        }
+
+        case SyntaxKind::UnaryLogicalNotExpression: {
+            auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
+            return evaluateConstantExpr(unary.operand, ctx, pkgRegistry) ? 0 : 1;
+        }
+
+        case SyntaxKind::UnaryBitwiseNotExpression: {
+            auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
+            return ~evaluateConstantExpr(unary.operand, ctx, pkgRegistry);
         }
 
         case SyntaxKind::AddExpression: {
@@ -1259,11 +1334,14 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             if (pkgIt == pkgRegistry->end()) {
                 throw CompilerError("Unknown package: " + pkgName);
             }
+            // Check enum members first, then integer params
             auto memberIt = pkgIt->second.enumMembers.find(itemName);
-            if (memberIt == pkgIt->second.enumMembers.end()) {
-                throw CompilerError("Unknown package member: " + pkgName + "::" + itemName);
-            }
-            return memberIt->second.first;
+            if (memberIt != pkgIt->second.enumMembers.end())
+                return memberIt->second.first;
+            auto paramIt = pkgIt->second.params.values.find(itemName);
+            if (paramIt != pkgIt->second.params.values.end())
+                return paramIt->second;
+            throw CompilerError("Unknown package member: " + pkgName + "::" + itemName);
         }
 
         case SyntaxKind::EqualityExpression: {
@@ -1299,10 +1377,170 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             return (evaluateConstantExpr(binary.left, ctx, pkgRegistry) || evaluateConstantExpr(binary.right, ctx, pkgRegistry)) ? 1 : 0;
         }
 
+        case SyntaxKind::BinaryOrExpression: {
+            auto& binary = expr->as<BinaryExpressionSyntax>();
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry) | evaluateConstantExpr(binary.right, ctx, pkgRegistry);
+        }
+        case SyntaxKind::BinaryAndExpression: {
+            auto& binary = expr->as<BinaryExpressionSyntax>();
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry) & evaluateConstantExpr(binary.right, ctx, pkgRegistry);
+        }
+        case SyntaxKind::BinaryXorExpression: {
+            auto& binary = expr->as<BinaryExpressionSyntax>();
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry) ^ evaluateConstantExpr(binary.right, ctx, pkgRegistry);
+        }
+        case SyntaxKind::LogicalShiftLeftExpression: {
+            auto& binary = expr->as<BinaryExpressionSyntax>();
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry) << evaluateConstantExpr(binary.right, ctx, pkgRegistry);
+        }
+        case SyntaxKind::LogicalShiftRightExpression: {
+            auto& binary = expr->as<BinaryExpressionSyntax>();
+            return static_cast<int64_t>(static_cast<uint64_t>(evaluateConstantExpr(binary.left, ctx, pkgRegistry))
+                   >> evaluateConstantExpr(binary.right, ctx, pkgRegistry));
+        }
+        case SyntaxKind::ArithmeticShiftLeftExpression: {
+            auto& binary = expr->as<BinaryExpressionSyntax>();
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry) << evaluateConstantExpr(binary.right, ctx, pkgRegistry);
+        }
+        case SyntaxKind::ArithmeticShiftRightExpression: {
+            auto& binary = expr->as<BinaryExpressionSyntax>();
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry) >> evaluateConstantExpr(binary.right, ctx, pkgRegistry);
+        }
+
         case SyntaxKind::PowerExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
             return intPowConst(evaluateConstantExpr(binary.left, ctx, pkgRegistry),
                                evaluateConstantExpr(binary.right, ctx, pkgRegistry));
+        }
+
+        case SyntaxKind::ConditionalExpression: {
+            auto& cond = expr->as<ConditionalExpressionSyntax>();
+            // Evaluate the first condition in the predicate
+            const ExpressionSyntax* condExpr = cond.predicate->conditions[0]->expr;
+            int64_t condVal = evaluateConstantExpr(condExpr, ctx, pkgRegistry);
+            return condVal ? evaluateConstantExpr(cond.left, ctx, pkgRegistry)
+                           : evaluateConstantExpr(cond.right, ctx, pkgRegistry);
+        }
+
+        case SyntaxKind::UnbasedUnsizedLiteralExpression: {
+            auto& literal = expr->as<LiteralExpressionSyntax>();
+            auto text = literal.literal.rawText();
+            // '0 = 0, '1 = all-ones (treat as 1 for constant eval)
+            if (text == "'0") return 0;
+            if (text == "'1") return 1;
+            throw CompilerError("Unsupported unbased unsized literal: " + std::string(text));
+        }
+
+        case SyntaxKind::StringLiteralExpression: {
+            // Pack string characters into an integer (MSB-first, like SV string literals)
+            auto& literal = expr->as<LiteralExpressionSyntax>();
+            std::string_view raw = literal.literal.rawText();
+            // Strip surrounding quotes
+            if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"')
+                raw = raw.substr(1, raw.size() - 2);
+            int64_t val = 0;
+            for (char c : raw) val = (val << 8) | static_cast<uint8_t>(c);
+            return val;
+        }
+
+        case SyntaxKind::InvocationExpression: {
+            auto& invoc = expr->as<InvocationExpressionSyntax>();
+            // Extract the function name — must be a system function like $clog2
+            std::string funcName;
+            if (invoc.left->kind == SyntaxKind::IdentifierName)
+                funcName = std::string(invoc.left->as<IdentifierNameSyntax>().identifier.valueText());
+            else if (invoc.left->kind == SyntaxKind::SystemName)
+                funcName = std::string(invoc.left->as<SystemNameSyntax>().systemIdentifier.valueText());
+            else
+                throw CompilerError("Unsupported function call in constant expression");
+
+            auto getArg = [&](int i) -> int64_t {
+                if (!invoc.arguments)
+                    throw CompilerError("Missing arguments in " + funcName);
+                int idx = 0;
+                for (const auto* arg : invoc.arguments->parameters) {
+                    if (arg->kind != SyntaxKind::OrderedArgument) continue;
+                    if (idx == i) {
+                        const ExpressionSyntax* argExpr =
+                            extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr);
+                        return evaluateConstantExpr(argExpr, ctx, pkgRegistry);
+                    }
+                    ++idx;
+                }
+                throw CompilerError("Not enough arguments in " + funcName);
+            };
+
+            if (funcName == "$clog2") {
+                int64_t v = getArg(0);
+                if (v <= 1) return 0;
+                int64_t bits = 0;
+                while ((int64_t(1) << bits) < v) ++bits;
+                return bits;
+            }
+            if (funcName == "$bits") {
+                // Try to resolve $bits from type registry (stored under "$bits:<typename>" in ctx.values)
+                if (invoc.arguments && !invoc.arguments->parameters.empty()) {
+                    const auto* argSyn = *invoc.arguments->parameters.begin();
+                    if (argSyn->kind == SyntaxKind::OrderedArgument) {
+                        const ExpressionSyntax* argExpr =
+                            extractPortExpr(*argSyn->as<OrderedArgumentSyntax>().expr);
+                        if (argExpr && argExpr->kind == SyntaxKind::IdentifierName) {
+                            std::string typeName(
+                                argExpr->as<IdentifierNameSyntax>().identifier.valueText());
+                            auto it = ctx.values.find("$bits:" + typeName);
+                            if (it != ctx.values.end()) return it->second;
+                        }
+                    }
+                }
+                return 32;  // fallback if type width not registered
+            }
+            throw CompilerError("Unsupported system function in constant evaluation: " + funcName);
+        }
+
+        case SyntaxKind::SignedCastExpression: {
+            // signed'(expr) / unsigned'(expr) — value bits unchanged for constant eval
+            auto& castExpr = expr->as<SignedCastExpressionSyntax>();
+            return evaluateConstantExpr(castExpr.inner->expression, ctx, pkgRegistry);
+        }
+
+        case SyntaxKind::CastExpression: {
+            // type'(expr) — value bits unchanged for constant eval
+            auto& castExpr = expr->as<CastExpressionSyntax>();
+            return evaluateConstantExpr(castExpr.right->expression, ctx, pkgRegistry);
+        }
+
+        case SyntaxKind::ConcatenationExpression: {
+            // {a, b, c} — evaluate each part, concatenate bits MSB-first
+            auto& concat = expr->as<ConcatenationExpressionSyntax>();
+            int64_t result = 0;
+            for (const auto* part : concat.expressions) {
+                int64_t partVal = evaluateConstantExpr(part, ctx, pkgRegistry);
+                // Determine the bit width of this part from literal prefix (e.g. 7'b... → 7)
+                int partWidth = 0;
+                if (part->kind == SyntaxKind::IntegerLiteralExpression) {
+                    std::string text(part->as<LiteralExpressionSyntax>().literal.rawText());
+                    text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
+                    auto ap = text.find('\'');
+                    if (ap != std::string::npos && ap > 0) {
+                        try { partWidth = std::stoi(text.substr(0, ap)); } catch (...) {}
+                    }
+                }
+                // For non-literal parts (named constants, etc.), infer width from value
+                if (partWidth == 0) {
+                    // Count bits needed for the value
+                    if (partVal == 0) {
+                        partWidth = 1;
+                    } else {
+                        int64_t v = partVal < 0 ? -partVal : partVal;
+                        partWidth = 1;
+                        while ((int64_t(1) << partWidth) <= v) ++partWidth;
+                        if (partVal < 0) ++partWidth; // sign bit
+                    }
+                }
+                int64_t mask = (partWidth < 63) ? ((int64_t(1) << partWidth) - 1) : INT64_MAX;
+                result = (result << partWidth) | (partVal & mask);
+            }
+            return result;
         }
 
         default:
@@ -1333,30 +1571,65 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
 // VirtualInterfaceType
 // ImplicitType
 
+Type resolveType(const DataTypeSyntax& syntax, const ParameterContext& ctx,
+                 const NamedTypeRegistry& namedTypeRegistry,
+                 const PackageRegistry* pkgRegistry);
+
 // Resolve an UnresolvedParam to Param
 // TODO: Actually evaluate the type syntax and dimension expressions
 Param resolveParameter(const UnresolvedParam& param, const ParameterContext& topCtx,
                                ParameterContext& localCtx, bool isLocal = false,
-                               const NamedTypeRegistry* namedTypeRegistry = nullptr) {
+                               const NamedTypeRegistry* namedTypeRegistry = nullptr,
+                               const PackageRegistry* pkgRegistry = nullptr) {
     Param resolved;
     resolved.name = param.name;
 
     if (param.type.syntax->kind == SyntaxKind::ImplicitType) {
         resolved.type = Type::makeInteger(32, false);
-    } else if (param.type.syntax->kind == SyntaxKind::NamedType && namedTypeRegistry) {
-        auto& named = param.type.syntax->as<NamedTypeSyntax>();
-        std::string typeName(named.name->as<IdentifierNameSyntax>().identifier.valueText());
-        auto it = namedTypeRegistry->find(typeName);
-        if (it == namedTypeRegistry->end())
-            throw CompilerError("Unknown type for localparam: " + typeName);
-        resolved.type = it->second;
+    } else if (param.type.syntax->kind == SyntaxKind::IntType) {
+        resolved.type = Type::makeInteger(32, true);
+    } else if (param.type.syntax->kind == SyntaxKind::ShortIntType) {
+        resolved.type = Type::makeInteger(16, true);
+    } else if (param.type.syntax->kind == SyntaxKind::LongIntType) {
+        resolved.type = Type::makeInteger(64, true);
+    } else if (param.type.syntax->kind == SyntaxKind::ByteType) {
+        resolved.type = Type::makeInteger(8, true);
+    } else if (param.type.syntax->kind == SyntaxKind::BitType ||
+               param.type.syntax->kind == SyntaxKind::LogicType ||
+               param.type.syntax->kind == SyntaxKind::RegType) {
+        NamedTypeRegistry empty;
+        // Merge topCtx + localCtx so dimension expressions can use package-imported constants
+        ParameterContext mergedForType = topCtx;
+        for (const auto& [k, v] : localCtx.values) mergedForType.values[k] = v;
+        try {
+            resolved.type = resolveType(*param.type.syntax, mergedForType, empty, nullptr);
+        } catch (const CompilerError&) {
+            // Complex type we can't resolve — skip
+            return resolved;
+        }
+    } else if (param.type.syntax->kind == SyntaxKind::NamedType) {
+        // Resolve via resolveType which handles both simple and scoped names
+        NamedTypeRegistry emptyReg;
+        const NamedTypeRegistry& reg = namedTypeRegistry ? *namedTypeRegistry : emptyReg;
+        try {
+            resolved.type = resolveType(*param.type.syntax, topCtx, reg, nullptr);
+        } catch (const CompilerError&) {
+            // Unknown named type — return with no value
+            return resolved;
+        }
     } else {
-        throw CompilerError("Only implicit param type supported");
+        throw CompilerError("Only implicit param type supported, got: " +
+            std::string(toString(param.type.syntax->kind)));
     }
 
-    // TODO only support for scalar params
-    if (param.dimensions.syntax) {
-        throw CompilerError("Param with dimensions not supported.");
+    // For non-scalar types (structs, arrays, >64-bit integers) we cannot evaluate the default
+    // value as an integer. Leave the value as 0 and skip evaluation.
+    bool isScalar = (resolved.type.kind == TypeKind::Integer || resolved.type.kind == TypeKind::Enum)
+                    && resolved.type.width <= 64;
+
+    // Array params: skip value evaluation — not usable as integer constants
+    if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
+        isScalar = false;
     }
 
     // Localparams cannot be overridden by instantiation context
@@ -1365,12 +1638,14 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
             throw CompilerError(
                 "Localparam '" + param.name + "' must have a default value");
         }
-        ParameterContext mergedCtx = topCtx;
-        for (const auto& [k, v] : localCtx.values) {
-            mergedCtx.values[k] = v;
+        if (isScalar) {
+            ParameterContext mergedCtx = topCtx;
+            for (const auto& [k, v] : localCtx.values) {
+                mergedCtx.values[k] = v;
+            }
+            resolved.value = evaluateConstantExpr(param.defaultValue, mergedCtx, pkgRegistry);
+            localCtx.values[param.name] = resolved.value;
         }
-        resolved.value = evaluateConstantExpr(param.defaultValue, mergedCtx);
-        localCtx.values[param.name] = resolved.value;
         return resolved;
     }
 
@@ -1381,6 +1656,8 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
         resolved.value = itTop->second;
     } else if (itLocal != localCtx.values.end()) {
         resolved.value = itLocal->second;
+    } else if (!isScalar) {
+        // Non-scalar param (struct/array) — leave value as 0, no evaluation needed
     } else if (param.defaultValue) {
         // Evaluate the default value expression
         // First merge contexts
@@ -1389,7 +1666,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
             mergedCtx.values[k] = v;
         }
 
-        resolved.value = evaluateConstantExpr(param.defaultValue, mergedCtx);
+        resolved.value = evaluateConstantExpr(param.defaultValue, mergedCtx, pkgRegistry);
         localCtx.values[param.name] = resolved.value;
     } else {
         std::ostringstream oss;
@@ -1546,16 +1823,23 @@ Type resolveType(
             is_signed = syntax.as<ImplicitTypeSyntax>().signing.valueText() == "signed";
             break;
         }
-        case SyntaxKind::LogicType: {
-            packedDimensionsSyntax = (syntax.as<IntegerTypeSyntax>()).dimensions;
-            is_signed = (syntax.as<IntegerTypeSyntax>()).signing.rawText() == "signed";
-            break;
-        }
+        case SyntaxKind::LogicType:
+        case SyntaxKind::BitType:
         case SyntaxKind::RegType: {
             packedDimensionsSyntax = (syntax.as<IntegerTypeSyntax>()).dimensions;
             is_signed = (syntax.as<IntegerTypeSyntax>()).signing.rawText() == "signed";
             break;
         }
+        case SyntaxKind::IntType:
+            return Type::makeInteger(32, true);
+        case SyntaxKind::ShortIntType:
+            return Type::makeInteger(16, true);
+        case SyntaxKind::LongIntType:
+            return Type::makeInteger(64, true);
+        case SyntaxKind::ByteType:
+            return Type::makeInteger(8, true);
+        case SyntaxKind::IntegerType:
+            return Type::makeInteger(32, false);
         default:
             throw CompilerError(
                 "Unsupported type: " +
@@ -1607,6 +1891,11 @@ const Type* lookupDeclaredType(const std::string& baseName,
         if (flop.name == baseName) {
             return &flop.type;
         }
+    }
+
+    // For array-element names like "arr[3]", look up the DFG node type
+    if (auto* dfgNode = lookupNamedNodeInModule(ctx, baseName); dfgNode && dfgNode->hasType()) {
+        return &(*dfgNode->type);
     }
 
     return nullptr;
@@ -1785,6 +2074,33 @@ static ExprValue exprValueFromIdentifier(const std::string& baseName,
             auto* n = ctx.graph.constant(paramIt->second);
             if (loc) n->loc = *loc;
             return ExprValue{.type = *n->type, .scalar = n, .leaves = {}, .leaf_paths = {}};
+        }
+        // Check for struct-typed package constant (e.g. localparam exc_cause_t ExcCauseIrqNm = ...)
+        for (const auto& [pkgName, pkgEntry] : ctx.pkgRegistry) {
+            auto tnIt = pkgEntry.struct_const_type_names.find(baseName);
+            if (tnIt == pkgEntry.struct_const_type_names.end()) continue;
+            // Find the type in current module's registry (imported) or package's own registry
+            const Type* structType = nullptr;
+            if (auto it = ctx.namedTypeRegistry.find(tnIt->second); it != ctx.namedTypeRegistry.end())
+                structType = &it->second;
+            else if (auto it2 = pkgEntry.namedTypes.find(tnIt->second); it2 != pkgEntry.namedTypes.end())
+                structType = &it2->second;
+            if (!structType || !structType->isStruct()) continue;
+            // Build leaf plan to get field names in declaration order
+            std::vector<AggregateLeafBinding> plan;
+            collectAggregateLeafPlan(*structType, baseName, {}, plan);
+            std::vector<DFGNode*> leaves;
+            std::vector<AggregatePath> paths;
+            for (const auto& leaf : plan) {
+                auto valIt = ctx.params.values.find(leaf.name);
+                int64_t val = (valIt != ctx.params.values.end()) ? valIt->second : 0;
+                auto* n = ctx.graph.constant(val);
+                n->type = leaf.leaf_type;
+                if (loc) n->loc = *loc;
+                leaves.push_back(n);
+                paths.push_back(leaf.path);
+            }
+            return ExprValue{.type = *structType, .scalar = nullptr, .leaves = leaves, .leaf_paths = paths};
         }
     }
     if (!node || !node->hasType()) {
@@ -1985,7 +2301,30 @@ static ExprValue applySelector(const ExprValue& input,
                 return ExprValue{.type = narrowed, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
             }
         } catch (const std::runtime_error&) {
-            throw CompilerError("Dynamic bit-select on packed vector is not yet supported", loc);
+            // Dynamic index: implement as SLICE(vec, idx, idx) → elem-width bits
+            int64_t elemWidth = value.type.packed_dims.empty()
+                ? 1
+                : packedSuffixWidth(value.type, 1);
+            if (elemWidth != 1 && value.type.packed_dims.size() > 1) {
+                throw CompilerError("Dynamic bit-select on multi-dim packed array is not yet supported", loc);
+            }
+            auto* idxNode = buildExprDFG(bitSelect.expr, ctx);
+            DFGNode* hiNode = idxNode;
+            DFGNode* loNode = idxNode;
+            if (elemWidth > 1) {
+                // Scale index: hi = idx*elemWidth + elemWidth-1, lo = idx*elemWidth
+                auto* scale = ctx.graph.constant(elemWidth);
+                auto* base  = ctx.graph.mul(idxNode, scale);
+                loNode = base;
+                hiNode = ctx.graph.add(base, ctx.graph.constant(elemWidth - 1));
+            }
+            auto* sliceNode = ctx.graph.slice(value.scalar, hiNode, loNode);
+            sliceNode->loc = loc;
+            Type elemType = value.type;
+            elemType.width = static_cast<int>(elemWidth);
+            elemType.packed_dims.clear();
+            sliceNode->type = elemType;
+            return ExprValue{.type = elemType, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
         }
     } else if (selector.kind == SyntaxKind::SimpleRangeSelect) {
         if (!value.scalar || !value.type.unpacked_dims.empty() || value.type.isStruct()) {
@@ -1996,6 +2335,16 @@ static ExprValue applySelector(const ExprValue& input,
         auto* rightNode = buildExprDFG(rangeSelect.right, ctx);
         auto* sliceNode = ctx.graph.slice(value.scalar, leftNode, rightNode);
         sliceNode->loc = loc;
+        // Set type if bounds are constants
+        try {
+            int64_t high = evaluateConstantExpr(rangeSelect.left, ctx.params, ctx.sm, *rangeSelect.left);
+            int64_t low  = evaluateConstantExpr(rangeSelect.right, ctx.params, ctx.sm, *rangeSelect.right);
+            int width = static_cast<int>(std::abs(high - low) + 1);
+            Type sliceType = value.type;
+            sliceType.width = width;
+            sliceType.packed_dims.clear();
+            sliceNode->type = sliceType;
+        } catch (const CompilerError&) {}
         return ExprValue{.type = sliceNode->type.value_or(Type{}), .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
     } else if (selector.kind == SyntaxKind::AscendingRangeSelect ||
                selector.kind == SyntaxKind::DescendingRangeSelect) {
@@ -2248,15 +2597,16 @@ static void validateEnumEquality(const ExprValue& lhs,
                                  const std::optional<SourceLoc>& loc) {
     bool lhsEnum = lhs.type.isEnum();
     bool rhsEnum = rhs.type.isEnum();
-    if (lhsEnum || rhsEnum) {
-        if (!lhsEnum || !rhsEnum ||
-            lhs.type.enumInfo().type_name != rhs.type.enumInfo().type_name) {
+    if (lhsEnum && rhsEnum) {
+        // Both enums must be the same type
+        if (lhs.type.enumInfo().type_name != rhs.type.enumInfo().type_name) {
             throw CompilerError(std::format(
-                "Type error: cannot compare '{}' and '{}' with ==",
-                lhsEnum ? lhs.type.enumInfo().type_name : "integer",
-                rhsEnum ? rhs.type.enumInfo().type_name : "integer"), loc);
+                "Type error: cannot compare enum '{}' and enum '{}' with ==",
+                lhs.type.enumInfo().type_name,
+                rhs.type.enumInfo().type_name), loc);
         }
     }
+    // Allow integer vs enum (common in SV: logic vector compared to enum constant)
 }
 
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
@@ -2327,7 +2677,14 @@ static DFGNode* buildBooleanConditionNode(const ExpressionSyntax* expr,
     if (!value.type.unpacked_dims.empty() || !value.scalar) {
         throw CompilerError("Array-valued expression used where scalar expression is required", loc);
     }
-    return value.scalar;
+    // Reduce wide conditions to 1 bit (e.g. parameter used as boolean)
+    DFGNode* node = value.scalar;
+    if (node->hasType() && node->type->width > 1) {
+        node = ctx.graph.reductionOr(node);
+        node->type = Type::makeInteger(1, false);
+        if (loc) node->loc = *loc;
+    }
+    return node;
 }
 
 static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
@@ -2341,8 +2698,37 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
     }
 
     DFGNode* condNode = buildBooleanConditionNode(cond.predicate->conditions[0]->expr, ctx, loc);
-    ExprValue trueValue = buildExprValue(cond.left, ctx);
-    ExprValue falseValue = buildExprValue(cond.right, ctx);
+
+    // Helper to detect untyped struct literals
+    auto isUntypedPattern = [](const ExpressionSyntax* e) {
+        if (e->kind != SyntaxKind::AssignmentPatternExpression) return false;
+        return e->as<AssignmentPatternExpressionSyntax>().type == nullptr;
+    };
+
+    ExprValue trueValue, falseValue;
+    if (isUntypedPattern(cond.right) && !isUntypedPattern(cond.left)) {
+        // Build the typed branch first, use its type for the untyped literal
+        trueValue = buildExprValue(cond.left, ctx);
+        if (trueValue.type.isStruct()) {
+            falseValue = buildAssignmentPatternExprValueForTarget(
+                cond.right->as<AssignmentPatternExpressionSyntax>(),
+                trueValue.type, ctx, loc);
+        } else {
+            falseValue = buildExprValue(cond.right, ctx);
+        }
+    } else if (isUntypedPattern(cond.left) && !isUntypedPattern(cond.right)) {
+        falseValue = buildExprValue(cond.right, ctx);
+        if (falseValue.type.isStruct()) {
+            trueValue = buildAssignmentPatternExprValueForTarget(
+                cond.left->as<AssignmentPatternExpressionSyntax>(),
+                falseValue.type, ctx, loc);
+        } else {
+            trueValue = buildExprValue(cond.left, ctx);
+        }
+    } else {
+        trueValue = buildExprValue(cond.left, ctx);
+        falseValue = buildExprValue(cond.right, ctx);
+    }
 
     bool trueHasStruct = typeContainsStructValue(trueValue.type);
     bool falseHasStruct = typeContainsStructValue(falseValue.type);
@@ -2381,10 +2767,17 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
         mux->loc = loc;
         if (trueValue.leaves[i] && falseValue.leaves[i] &&
             trueValue.leaves[i]->hasType() && falseValue.leaves[i]->hasType()) {
-            ExprValue lhsLeaf{.type = *trueValue.leaves[i]->type, .scalar = trueValue.leaves[i]};
-            ExprValue rhsLeaf{.type = *falseValue.leaves[i]->type, .scalar = falseValue.leaves[i]};
-            Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
-            if (mergedType.isEnum()) mux->type = mergedType;
+            const Type& lt = *trueValue.leaves[i]->type;
+            const Type& rt = *falseValue.leaves[i]->type;
+            // If both are the same enum type, preserve it; otherwise use integer width
+            if (lt.isEnum() && rt.isEnum() &&
+                lt.enumInfo().type_name == rt.enumInfo().type_name) {
+                mux->type = lt;
+            } else {
+                // Strip enum tags for mixed-type struct fields (e.g. enum vs integer)
+                int w = std::max(lt.width, rt.width);
+                mux->type = Type::makeInteger(w, lt.isSigned() && rt.isSigned());
+            }
         }
         leaves.push_back(mux);
     }
@@ -2512,10 +2905,70 @@ static ExprValue buildExprValue(
     if (expr->kind == SyntaxKind::CastExpression) {
         auto loc = resolveSourceLoc(*expr, ctx.sm);
         auto& castExpr = expr->as<CastExpressionSyntax>();
-        Type castType = resolveEnumCastType(castExpr, ctx, loc);
+
+        // Try to resolve as enum cast first; for struct casts fall through to struct unpacking
+        const Type* structCastTarget = nullptr;
+        Type castType;
+        bool isStructCast = false;
+        // Detect struct cast by looking up the type name
+        auto tryLookupStructType = [&]() -> const Type* {
+            if (castExpr.left->kind == SyntaxKind::NamedType) {
+                auto& nt = castExpr.left->as<NamedTypeSyntax>();
+                if (nt.name->kind == SyntaxKind::IdentifierName) {
+                    std::string typeName(nt.name->as<IdentifierNameSyntax>().identifier.valueText());
+                    auto it = ctx.namedTypeRegistry.find(typeName);
+                    if (it != ctx.namedTypeRegistry.end() && it->second.isStruct()) return &it->second;
+                }
+            } else if (castExpr.left->kind == SyntaxKind::IdentifierName) {
+                std::string typeName(castExpr.left->as<IdentifierNameSyntax>().identifier.valueText());
+                auto it = ctx.namedTypeRegistry.find(typeName);
+                if (it != ctx.namedTypeRegistry.end() && it->second.isStruct()) return &it->second;
+            }
+            return nullptr;
+        };
+        structCastTarget = tryLookupStructType();
+
+        if (structCastTarget) {
+            // Struct cast: unpack scalar bits into struct leaves
+            ExprValue inner = buildScalarExprValue(castExpr.right->expression, ctx);
+            DFGNode* scalarNode = inner.scalar;
+            const Type& stype = *structCastTarget;
+            std::vector<AggregateLeafBinding> plan;
+            collectAggregateLeafPlan(stype, "", {}, plan);
+            std::vector<DFGNode*> leaves;
+            std::vector<AggregatePath> paths;
+            int bitOffset = stype.width;
+            for (const auto& leaf : plan) {
+                int leafWidth = leaf.leaf_type.width;
+                bitOffset -= leafWidth;
+                auto* hi = ctx.graph.constant(bitOffset + leafWidth - 1);
+                auto* lo = ctx.graph.constant(bitOffset);
+                auto* sliceNode = ctx.graph.slice(scalarNode, hi, lo);
+                sliceNode->type = leaf.leaf_type;
+                sliceNode->loc = loc;
+                leaves.push_back(sliceNode);
+                paths.push_back(leaf.path);
+            }
+            return ExprValue{.type = stype, .scalar = nullptr, .leaves = std::move(leaves), .leaf_paths = std::move(paths)};
+        }
+
+        castType = resolveEnumCastType(castExpr, ctx, loc);
         ExprValue inner = buildScalarExprValue(castExpr.right->expression, ctx);
         validateEnumCastWidth(inner, castType, loc);
         return retagConstOrReturnValue(inner, castType, loc);
+    }
+
+    if (expr->kind == SyntaxKind::SignedCastExpression) {
+        auto& castExpr = expr->as<SignedCastExpressionSyntax>();
+        bool makeSigned = (castExpr.signing.kind == slang::parsing::TokenKind::SignedKeyword);
+        ExprValue inner = buildScalarExprValue(castExpr.inner->expression, ctx);
+        if (inner.type.kind == TypeKind::Integer) {
+            std::get<IntegerInfo>(inner.type.metadata).is_signed = makeSigned;
+        }
+        if (inner.scalar && inner.scalar->hasType() && inner.scalar->type->kind == TypeKind::Integer) {
+            std::get<IntegerInfo>(inner.scalar->type->metadata).is_signed = makeSigned;
+        }
+        return inner;
     }
 
     if (expr->kind == SyntaxKind::ConditionalExpression) {
@@ -2625,9 +3078,29 @@ static ExprValue buildScalarExprValue(
         ResolutionContext& ctx
 ) {
     ExprValue value = buildExprValue(expr, ctx);
-    if (!value.type.unpacked_dims.empty() || value.type.isStruct()) {
+    if (!value.type.unpacked_dims.empty()) {
         throw CompilerError("Array-valued expression used where scalar expression is required",
                             resolveSourceLoc(*expr, ctx.sm));
+    }
+    // Packed struct used as scalar (bit-vector reinterpretation)
+    if (value.type.isStruct() && !value.scalar && !value.leaves.empty()) {
+        auto loc = resolveSourceLoc(*expr, ctx.sm);
+        std::vector<DFGNode*> parts;
+        parts.reserve(value.leaves.size());
+        for (auto* leaf : value.leaves) {
+            if (!leaf) throw CompilerError(
+                "Null leaf when packing struct to scalar", loc);
+            parts.push_back(leaf);
+        }
+        DFGNode* packed = parts.size() == 1 ? parts[0] : ctx.graph.concat(parts);
+        packed->loc = loc;
+        // Build a packed-integer type with the total width
+        Type scalarType = Type::makeInteger(value.type.width, false);
+        packed->type = scalarType;
+        value.scalar = packed;
+        value.type = scalarType;
+        value.leaves.clear();
+        value.leaf_paths.clear();
     }
     if (!value.scalar) {
         throw CompilerError("Expression did not produce a scalar DFG node",
@@ -2868,7 +3341,12 @@ static DFGNode* buildExprScalarImpl(
         case SyntaxKind::IntegerLiteralExpression: {
             auto& literal = expr->as<LiteralExpressionSyntax>();
             auto text = literal.literal.rawText();
-            int64_t value = std::stoll(std::string(text));
+            int64_t value;
+            try {
+                value = std::stoll(std::string(text));
+            } catch (const std::exception& e) {
+                throw CompilerError("Failed to parse integer literal: " + std::string(text));
+            }
             auto* node = ctx.graph.constant(value);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
             return node;
@@ -2945,6 +3423,17 @@ static DFGNode* buildExprScalarImpl(
                 std::string baseName = std::string(
                     scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
                 treatAsFieldAccess = lookupDeclaredType(baseName, ctx) != nullptr;
+                // Also treat as field access if base is a known struct constant (dotted key)
+                if (!treatAsFieldAccess && scoped.right->kind == SyntaxKind::IdentifierName) {
+                    std::string fieldName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+                    std::string dottedKey = baseName + "." + fieldName;
+                    auto dotIt = ctx.params.values.find(dottedKey);
+                    if (dotIt != ctx.params.values.end()) {
+                        auto* n = ctx.graph.constant(dotIt->second);
+                        n->loc = resolveSourceLoc(*expr, ctx.sm);
+                        return n;
+                    }
+                }
             }
             if (treatAsFieldAccess) {
                 return buildScalarExprValue(expr, ctx).scalar;
@@ -2953,15 +3442,32 @@ static DFGNode* buildExprScalarImpl(
             std::string pkgName  = std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
             std::string itemName = std::string(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
             auto pkgIt = ctx.pkgRegistry.find(pkgName);
-            if (pkgIt == ctx.pkgRegistry.end())
+            if (pkgIt == ctx.pkgRegistry.end()) {
+                // Last chance: check for a dotted struct-field constant in params
+                std::string dottedKey = pkgName + "." + itemName;
+                auto dotIt = ctx.params.values.find(dottedKey);
+                if (dotIt != ctx.params.values.end()) {
+                    auto* n = ctx.graph.constant(dotIt->second);
+                    n->loc = resolveSourceLoc(*expr, ctx.sm);
+                    return n;
+                }
                 throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*expr, ctx.sm));
+            }
             auto mit = pkgIt->second.enumMembers.find(itemName);
-            if (mit == pkgIt->second.enumMembers.end())
-                throw CompilerError("Unknown package member: " + pkgName + "::" + itemName, resolveSourceLoc(*expr, ctx.sm));
-            auto* n = ctx.graph.constant(mit->second.first);
-            n->type = mit->second.second;
-            n->loc  = resolveSourceLoc(*expr, ctx.sm);
-            return n;
+            if (mit != pkgIt->second.enumMembers.end()) {
+                auto* n = ctx.graph.constant(mit->second.first);
+                n->type = mit->second.second;
+                n->loc  = resolveSourceLoc(*expr, ctx.sm);
+                return n;
+            }
+            // Also check integer params for pkg::CONST
+            auto paramIt = pkgIt->second.params.values.find(itemName);
+            if (paramIt != pkgIt->second.params.values.end()) {
+                auto* n = ctx.graph.constant(paramIt->second);
+                n->loc = resolveSourceLoc(*expr, ctx.sm);
+                return n;
+            }
+            throw CompilerError("Unknown package member: " + pkgName + "::" + itemName, resolveSourceLoc(*expr, ctx.sm));
         }
 
         case SyntaxKind::IdentifierSelectName: {
@@ -3285,6 +3791,15 @@ static DFGNode* buildExprScalarImpl(
             }
             auto* node = ctx.graph.concat(parts);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
+            // Set type as sum of parts widths if all parts have a known type
+            int totalWidth = 0;
+            bool allKnown = true;
+            for (auto* p : parts) {
+                if (!p || !p->hasType()) { allKnown = false; break; }
+                totalWidth += p->type->width;
+            }
+            if (allKnown && totalWidth > 0)
+                node->type = Type::makeInteger(totalWidth, false);
             return node;
         }
 
@@ -3292,6 +3807,11 @@ static DFGNode* buildExprScalarImpl(
             // {N{expr}} — repeat expr N times, concatenated MSB-first
             auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             int64_t N = evaluateConstantExpr(multiConcat.expression, ctx.params, ctx.sm, *expr);
+            if (N < 0 || N > 65536) {
+                throw CompilerError(
+                    "Multiple concatenation repeat count " + std::to_string(N) + " is out of range",
+                    resolveSourceLoc(*expr, ctx.sm));
+            }
             std::vector<DFGNode*> parts;
             parts.reserve(static_cast<size_t>(N) * multiConcat.concatenation->expressions.size());
             for (int64_t i = 0; i < N; i++) {
@@ -3610,12 +4130,120 @@ static DFGNode* buildExprScalarImpl(
             return buildScalarExprValue(expr, ctx).scalar;
         }
 
+        case SyntaxKind::InsideExpression: {
+            // expr inside {v1, v2, ...} → (expr == v1) | (expr == v2) | ...
+            // Also supports range items [lo:hi] → lo <= expr && expr <= hi
+            auto& insideExpr = expr->as<InsideExpressionSyntax>();
+            DFGNode* lhs = buildExprDFG(insideExpr.expr, ctx);
+            auto loc = resolveSourceLoc(*expr, ctx.sm);
+            DFGNode* result = nullptr;
+            for (const auto* rangeExpr : insideExpr.ranges->valueRanges) {
+                DFGNode* matchNode = nullptr;
+                if (rangeExpr->kind == SyntaxKind::ValueRangeExpression) {
+                    auto& range = rangeExpr->as<ValueRangeExpressionSyntax>();
+                    DFGNode* lo = buildExprDFG(range.left, ctx);
+                    DFGNode* hi = buildExprDFG(range.right, ctx);
+                    DFGNode* geNode = ctx.graph.ge(lhs, lo);
+                    DFGNode* leNode = ctx.graph.le(lhs, hi);
+                    geNode->loc = loc; leNode->loc = loc;
+                    matchNode = ctx.graph.bitwiseAnd(geNode, leNode);
+                } else {
+                    DFGNode* rhs = buildExprDFG(rangeExpr, ctx);
+                    matchNode = ctx.graph.eq(lhs, rhs);
+                }
+                matchNode->loc = loc;
+                result = result ? ctx.graph.bitwiseOr(result, matchNode) : matchNode;
+            }
+            if (!result) { result = ctx.graph.constant(0); }
+            result->loc = loc;
+            result->type = Type::makeInteger(1, false);
+            return result;
+        }
+
         case SyntaxKind::CastExpression: {
             return buildScalarExprValue(expr, ctx).scalar;
         }
 
+        case SyntaxKind::SignedCastExpression: {
+            // signed'(expr) / unsigned'(expr) — pass through bits, update signedness
+            auto& castExpr = expr->as<SignedCastExpressionSyntax>();
+            bool makeSigned = (castExpr.signing.kind == slang::parsing::TokenKind::SignedKeyword);
+            auto* inner = buildExprScalarImpl(castExpr.inner->expression, ctx);
+            if (inner && inner->hasType() && inner->type->kind == TypeKind::Integer) {
+                std::get<IntegerInfo>(inner->type->metadata).is_signed = makeSigned;
+            }
+            return inner;
+        }
+
         case SyntaxKind::InvocationExpression: {
-            return inlineSubroutineCall(expr->as<InvocationExpressionSyntax>(), ctx);
+            auto& invoc = expr->as<InvocationExpressionSyntax>();
+            // System functions ($bits, $clog2, etc.) are constant-folded, not inlined
+            if (invoc.left->kind == SyntaxKind::SystemName) {
+                std::string funcName = std::string(
+                    invoc.left->as<SystemNameSyntax>().systemIdentifier.valueText());
+                // $signed(x) / $unsigned(x) — pass through bits, update signedness
+                if (funcName == "$signed" || funcName == "$unsigned") {
+                    bool makeSigned = (funcName == "$signed");
+                    if (invoc.arguments && !invoc.arguments->parameters.empty()) {
+                        const auto* arg = *invoc.arguments->parameters.begin();
+                        if (arg->kind == SyntaxKind::OrderedArgument) {
+                            const ExpressionSyntax* argExpr =
+                                extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr);
+                            auto* inner = buildExprScalarImpl(argExpr, ctx);
+                            if (inner && inner->hasType() && inner->type->kind == TypeKind::Integer)
+                                std::get<IntegerInfo>(inner->type->metadata).is_signed = makeSigned;
+                            return inner;
+                        }
+                    }
+                    throw CompilerError("$signed/$unsigned requires exactly one argument",
+                                        resolveSourceLoc(*expr, ctx.sm));
+                }
+                if (funcName == "$bits") {
+                    // $bits(type_or_expr) — try to resolve the argument as a type first
+                    int64_t width = 0;
+                    bool resolved = false;
+                    if (invoc.arguments && !invoc.arguments->parameters.empty()) {
+                        const auto* arg = *invoc.arguments->parameters.begin();
+                        if (arg->kind == SyntaxKind::OrderedArgument) {
+                            const ExpressionSyntax* argExpr =
+                                extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr);
+                            // Try as a named type in registry
+                            if (argExpr->kind == SyntaxKind::IdentifierName) {
+                                std::string typeName(argExpr->as<IdentifierNameSyntax>().identifier.valueText());
+                                auto it = ctx.namedTypeRegistry.find(typeName);
+                                if (it != ctx.namedTypeRegistry.end()) {
+                                    width = it->second.width;
+                                    resolved = true;
+                                }
+                            }
+                            if (!resolved) {
+                                try {
+                                    width = evaluateConstantExpr(argExpr, ctx.params, &ctx.pkgRegistry);
+                                    resolved = true;
+                                } catch (const CompilerError&) {}
+                            }
+                        }
+                    }
+                    if (!resolved)
+                        throw CompilerError("Cannot evaluate $bits() argument",
+                                            resolveSourceLoc(*expr, ctx.sm));
+                    auto* n = ctx.graph.constant(width);
+                    n->loc = resolveSourceLoc(*expr, ctx.sm);
+                    return n;
+                }
+                // Other system functions: try constant evaluation
+                try {
+                    int64_t val = evaluateConstantExpr(expr, ctx.params, &ctx.pkgRegistry);
+                    auto* n = ctx.graph.constant(val);
+                    n->loc = resolveSourceLoc(*expr, ctx.sm);
+                    return n;
+                } catch (const CompilerError&) {
+                    throw CompilerError(
+                        "Unsupported system function in DFG context: " + funcName,
+                        resolveSourceLoc(*expr, ctx.sm));
+                }
+            }
+            return inlineSubroutineCall(invoc, ctx);
         }
 
         default:
@@ -3627,10 +4255,12 @@ static DFGNode* buildExprScalarImpl(
 }
 
 void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
-        ResolutionContext& ctx){
+        ResolutionContext& ctx,
+        DFGNode* prebuiltRHS = nullptr){
     const auto& left = assignExpr.left;
     const auto& right = assignExpr.right;
     const auto assignLoc = resolveSourceLoc(assignExpr, ctx.sm);
+
 
     // Helper: is this name a flop (module-level or generate-scope)?
     auto isFlopName = [&](const std::string& name) -> bool {
@@ -3639,6 +4269,9 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
     // Helper: key used in frontend-private trigger facts for a flop
     auto flopTriggersKey = [&](const std::string& base) -> std::string {
+        // Module-level flops always use the bare name (no instance path prefix)
+        if (ctx.flopNames.contains(base)) return base;
+        // Generate-scope flops use instance path prefix
         if (ctx.local_flop_names.count(base))
             return ctx.instance_path.empty() ? base : ctx.instance_path + "." + base;
         return base;
@@ -3796,9 +4429,11 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
     // Build the expression value of the RHS. Whole-array assignments consume the
     // array-valued form; scalar paths below use RHSexprNode.
-    ExprValue RHSvalue = (right->kind == SyntaxKind::AssignmentPatternExpression)
-        ? ExprValue{.type = Type{}, .scalar = nullptr, .leaves = {}, .leaf_paths = {}}
-        : buildExprValue(right, ctx);
+    ExprValue RHSvalue = prebuiltRHS
+        ? ExprValue{.type = prebuiltRHS->type.value_or(Type{}), .scalar = prebuiltRHS}
+        : ((right->kind == SyntaxKind::AssignmentPatternExpression)
+            ? ExprValue{.type = Type{}, .scalar = nullptr, .leaves = {}, .leaf_paths = {}}
+            : buildExprValue(right, ctx));
     DFGNode* RHSexprNode = RHSvalue.scalar;
 
     // LHS concatenation: {elem_n, ..., elem_0} = RHS
@@ -4006,6 +4641,67 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                         }
                     }
                 } catch (const std::runtime_error&) {
+                    // Dynamic LHS bit-select: A[dynamic_idx] = rhs
+                    // Transform to read-modify-write: A = (A & ~(1 << idx)) | ((rhs & 1) << idx)
+                    if (currentSelectedType && currentSelectedType->unpacked_dims.empty() &&
+                        currentSelectedType->packed_dims.size() <= 1) {
+                        // Only handle simple cases: packed scalar or 1-D packed dim
+                        auto targetLoc = resolveSourceLoc(assignExpr, ctx.sm);
+                        // Evaluate the dynamic index
+                        DFGNode* idxNode = buildExprDFG(selectorExpr, ctx);
+                        // Build RHS value (must be scalar 1-bit)
+                        DFGNode* rhsNode = buildExprDFG(right, ctx);
+                        // Look up current driver for the target
+                        std::string targetFullName = baseName + indexSuffix;
+                        DFGNode* oldVal = nullptr;
+                        if (ctx.combDrivers.count(targetFullName))
+                            oldVal = ctx.combDrivers[targetFullName];
+                        else if (auto* n = lookupTargetNode(ctx, targetFullName))
+                            oldVal = n;
+                        if (!oldVal) throw CompilerError(
+                            "Dynamic LHS bit-select: cannot find current driver for " + targetFullName,
+                            targetLoc);
+                        int totalWidth = currentSelectedType->width;
+                        // Build: one_hot = 1 << idx
+                        auto* one = ctx.graph.constant(1);
+                        Type wType = Type::makeInteger(totalWidth, false);
+                        one->type = wType;
+                        auto* oneHot = ctx.graph.shl(one, idxNode);
+                        oneHot->type = wType;
+                        // mask = ~one_hot
+                        auto* mask = ctx.graph.bitwiseNot(oneHot);
+                        mask->type = wType;
+                        // cleared = oldVal & mask
+                        auto* cleared = ctx.graph.bitwiseAnd(oldVal, mask);
+                        cleared->type = wType;
+                        // rhs_bit = (rhs & 1) << idx
+                        auto* rhsBit = ctx.graph.bitwiseAnd(rhsNode, one);
+                        rhsBit->type = Type::makeInteger(1, false);
+                        auto* shifted = ctx.graph.shl(rhsBit, idxNode);
+                        shifted->type = wType;
+                        // new_val = cleared | shifted
+                        auto* newVal = ctx.graph.bitwiseOr(cleared, shifted);
+                        newVal->type = wType;
+                        newVal->loc = targetLoc;
+                        // Write back to whole signal
+                        std::string outputName = ctx.is_sequential
+                            ? (isFlopName(baseName) ? targetFullName + ".d"
+                               : throw CompilerError(std::format("{} NOT a flop and assigned on seq. block", baseName), targetLoc), std::string{})
+                            : targetFullName;
+                        if (!ctx.is_sequential) {
+                            if (!ctx.subroutine_locals.count(outputName))
+                                recordFullWrite(ctx, outputName, targetLoc, ctx.current_write_origin);
+                            connectNode(outputName, newVal);
+                            ctx.combDrivers[outputName] = newVal;
+                        } else {
+                            outputName = targetFullName + ".d";
+                            if (!ctx.subroutine_locals.count(outputName))
+                                recordFullWrite(ctx, outputName, targetLoc, ctx.current_write_origin);
+                            connectNode(outputName, newVal);
+                            recordFlopTriggerFact(ctx, flopTriggersKey(baseName), targetLoc);
+                        }
+                        return;
+                    }
                     throw CompilerError(
                         "Dynamic index on LHS not supported for: " + baseName,
                         resolveSourceLoc(assignExpr, ctx.sm));
@@ -4094,14 +4790,28 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         assignmentTargetType = *currentSelectedType;
     }
     if (right->kind == SyntaxKind::AssignmentPatternExpression) {
+        auto& patternExpr = right->as<AssignmentPatternExpressionSyntax>();
         if (!hasRangeSelect && assignmentTargetType &&
             typeContainsStructValue(*assignmentTargetType)) {
             RHSvalue = buildAssignmentPatternExprValueForTarget(
-                right->as<AssignmentPatternExpressionSyntax>(),
+                patternExpr,
                 *assignmentTargetType,
                 ctx,
                 assignLoc);
             RHSexprNode = RHSvalue.scalar;
+        } else if (!hasRangeSelect && assignmentTargetType &&
+                   assignmentTargetType->unpacked_dims.empty() && !assignmentTargetType->isStruct() &&
+                   patternExpr.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
+            // '{default: expr} for packed scalar — evaluate default as the RHS
+            auto& pattern = patternExpr.pattern->as<StructuredAssignmentPatternSyntax>();
+            for (const auto* item : pattern.items) {
+                if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression) {
+                    RHSexprNode = buildExprDFG(item->expr, ctx);
+                    break;
+                }
+            }
+            if (!RHSexprNode) throw CompilerError(
+                "Assignment pattern for packed scalar has no default key", assignLoc);
         } else {
             throw CompilerError(
                 "Assignment patterns are only supported for whole unpacked arrays or struct literals",
@@ -4122,7 +4832,28 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                     "whole-struct assignment requires matching typedef names",
                     assignLoc);
             }
-            throw CompilerError("struct/vector assignment is not supported", assignLoc);
+            // Scalar-to-struct: unpack scalar RHS bits into struct leaf fields (bit-vector reinterpret)
+            if (!RHSexprNode) throw CompilerError("struct/vector assignment is not supported", assignLoc);
+            std::vector<AggregateLeafBinding> lhsPlan;
+            collectAggregateLeafPlan(*assignmentTargetType, baseName + indexSuffix, {}, lhsPlan);
+            int bitOffset = assignmentTargetType->width;
+            for (const auto& leaf : lhsPlan) {
+                int leafWidth = leaf.leaf_type.width;
+                bitOffset -= leafWidth;
+                auto* hi = ctx.graph.constant(bitOffset + leafWidth - 1);
+                auto* lo = ctx.graph.constant(bitOffset);
+                auto* sliceNode = ctx.graph.slice(RHSexprNode, hi, lo);
+                sliceNode->type = leaf.leaf_type;
+                sliceNode->loc = assignLoc;
+                std::string outputName = leaf.name;
+                if (ctx.is_sequential) outputName += ".d";
+                if (!ctx.subroutine_locals.count(outputName))
+                    recordFullWrite(ctx, outputName, assignLoc, ctx.current_write_origin);
+                connectNode(outputName, sliceNode);
+                if (!ctx.is_sequential) ctx.combDrivers[outputName] = sliceNode;
+            }
+            if (ctx.is_sequential) recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
+            return;
         }
 
         std::vector<AggregateLeafBinding> lhsPlan;
@@ -4164,7 +4895,20 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             typeContainsStructValue(RHSvalue.type) &&
             (!assignmentTargetType ||
              !typeContainsStructValue(*assignmentTargetType))) {
-        throw CompilerError("struct/vector assignment is not supported", assignLoc);
+        // Struct RHS assigned to scalar LHS: pack all leaves into a concatenation
+        // (packed struct → packed vector bit-compatible reinterpretation)
+        if (!RHSvalue.leaves.empty()) {
+            std::vector<DFGNode*> parts;
+            parts.reserve(RHSvalue.leaves.size());
+            for (auto* leaf : RHSvalue.leaves) {
+                if (!leaf) throw CompilerError("Null leaf in struct-to-scalar assignment", assignLoc);
+                parts.push_back(leaf);
+            }
+            RHSexprNode = parts.size() == 1 ? parts[0] : ctx.graph.concat(parts);
+            RHSexprNode->loc = assignLoc;
+        } else {
+            throw CompilerError("struct/vector assignment is not supported", assignLoc);
+        }
     }
 
     if (!RHSexprNode) {
@@ -4347,21 +5091,48 @@ static DFGNode* inlineSubroutineCall(
 
     // 4. Bind input formals to actual argument DFG nodes
     const auto* portList = decl->prototype->portList;
-    std::vector<const ExpressionSyntax*> actuals;
+    std::vector<const ExpressionSyntax*> actuals;           // ordered args
+    std::map<std::string, const ExpressionSyntax*> namedActuals; // named args
+    bool hasNamed = false;
     if (invoc.arguments) {
         for (const auto* arg : invoc.arguments->parameters) {
-            if (arg->kind != SyntaxKind::OrderedArgument)
-                throw CompilerError("Only ordered function arguments are supported",
+            if (arg->kind == SyntaxKind::OrderedArgument) {
+                actuals.push_back(extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr));
+            } else if (arg->kind == SyntaxKind::NamedArgument) {
+                auto& namedArg = arg->as<NamedArgumentSyntax>();
+                std::string argName(namedArg.name.valueText());
+                namedActuals[argName] = namedArg.expr
+                    ? extractPortExpr(*namedArg.expr) : nullptr;
+                hasNamed = true;
+            } else {
+                throw CompilerError("Only ordered and named function arguments are supported",
                                     resolveSourceLoc(invoc, ctx.sm));
-            actuals.push_back(extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr));
+            }
         }
     }
+
+    // Helper: get actual expression by formal name (named) or index (ordered)
+    size_t argIdx = 0;
+    auto getActualExpr = [&](const std::string& formalName) -> const ExpressionSyntax* {
+        if (hasNamed) {
+            auto it = namedActuals.find(formalName);
+            if (it == namedActuals.end())
+                throw CompilerError(
+                    "Missing named argument '" + formalName + "' in call to '" + funcName + "'",
+                    resolveSourceLoc(invoc, ctx.sm));
+            return it->second;
+        }
+        if (argIdx >= actuals.size())
+            throw CompilerError(
+                "Too few arguments in call to function '" + funcName + "'",
+                resolveSourceLoc(invoc, ctx.sm));
+        return actuals[argIdx++];
+    };
 
     std::vector<std::pair<std::string, const ExpressionSyntax*>> outputBindings;
 
     if (portList) {
         slang::parsing::TokenKind curDir = slang::parsing::TokenKind::InputKeyword; // default
-        size_t argIdx = 0;
         for (const auto* portBase : portList->ports) {
             if (portBase->kind != SyntaxKind::FunctionPort) continue;
             auto& port = portBase->as<FunctionPortSyntax>();
@@ -4373,19 +5144,22 @@ static DFGNode* inlineSubroutineCall(
             std::string formalName(port.declarator->name.valueText());
 
             if (curDir == slang::parsing::TokenKind::InputKeyword) {
-                if (argIdx >= actuals.size())
-                    throw CompilerError(
-                        "Too few arguments in call to function '" + funcName + "'",
-                        resolveSourceLoc(invoc, ctx.sm));
-                auto* argNode = buildExprDFG(actuals[argIdx++], ctx);
+                auto* argNode = buildExprDFG(getActualExpr(formalName), ctx);
+                // Register the formal's declared type for lookups inside the function body
+                if (port.dataType) {
+                    try {
+                        Type formalType = resolveType(*port.dataType, sub.params,
+                                                       sub.namedTypeRegistry, &sub.pkgRegistry);
+                        sub.local_declared_types[formalName] = formalType;
+                        // Annotate the arg node if it has no type yet
+                        if (argNode && !argNode->hasType())
+                            argNode->type = formalType;
+                    } catch (const CompilerError&) {}
+                }
                 sub.combDrivers[formalName] = argNode;
                 sub.subroutine_locals.insert(formalName);  // input formals are locals in sub-ctx
             } else if (curDir == slang::parsing::TokenKind::OutputKeyword) {
-                if (argIdx >= actuals.size())
-                    throw CompilerError(
-                        "Too few arguments in call to '" + funcName + "'",
-                        resolveSourceLoc(invoc, ctx.sm));
-                outputBindings.emplace_back(formalName, actuals[argIdx++]);
+                outputBindings.emplace_back(formalName, getActualExpr(formalName));
                 sub.subroutine_locals.insert(formalName);
             } else if (curDir == slang::parsing::TokenKind::InOutKeyword) {
                 throw CompilerError(
@@ -4417,6 +5191,7 @@ static DFGNode* inlineSubroutineCall(
                     declaredType.unpacked_dims = unpacked;
                     std::string localName(d->name.valueText());
                     sub.subroutine_locals.insert(localName);
+                    sub.local_declared_types[localName] = declaredType;
                     if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
                         declareLocalAggregateValue(sub, localName, declaredType);
                     }
@@ -4460,9 +5235,48 @@ void resolveExpressionStatementInPlace(
 
     // Function calls used as statements (void functions or result discarded)
     if (expr->kind == SyntaxKind::InvocationExpression) {
-        inlineSubroutineCall(expr->as<InvocationExpressionSyntax>(), ctx);
+        auto& invoc = expr->as<InvocationExpressionSyntax>();
+        // Skip system task calls ($display, $write, etc.) — not synthesizable
+        if (invoc.left->kind == SyntaxKind::SystemName) return;
+        inlineSubroutineCall(invoc, ctx);
         return;
     }
+
+    // Compound assignment operators: a OP= b → a = a OP b
+    auto tryCompoundAssign = [&]() -> bool {
+        using BinFn = std::function<DFGNode*(DFGNode*, DFGNode*)>;
+        BinFn opFn;
+        switch (expr->kind) {
+            case SyntaxKind::AddAssignmentExpression:
+                opFn = [&](DFGNode* a, DFGNode* b){ return ctx.graph.add(a, b); }; break;
+            case SyntaxKind::SubtractAssignmentExpression:
+                opFn = [&](DFGNode* a, DFGNode* b){ return ctx.graph.sub(a, b); }; break;
+            case SyntaxKind::MultiplyAssignmentExpression:
+                opFn = [&](DFGNode* a, DFGNode* b){ return ctx.graph.mul(a, b); }; break;
+            case SyntaxKind::AndAssignmentExpression:
+                opFn = [&](DFGNode* a, DFGNode* b){ return ctx.graph.bitwiseAnd(a, b); }; break;
+            case SyntaxKind::OrAssignmentExpression:
+                opFn = [&](DFGNode* a, DFGNode* b){ return ctx.graph.bitwiseOr(a, b); }; break;
+            case SyntaxKind::XorAssignmentExpression:
+                opFn = [&](DFGNode* a, DFGNode* b){ return ctx.graph.bitwiseXor(a, b); }; break;
+            case SyntaxKind::LogicalLeftShiftAssignmentExpression:
+            case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
+                opFn = [&](DFGNode* a, DFGNode* b){ return ctx.graph.shl(a, b); }; break;
+            case SyntaxKind::LogicalRightShiftAssignmentExpression:
+            case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
+                opFn = [&](DFGNode* a, DFGNode* b){ return ctx.graph.asr(a, b); }; break;
+            default: return false;
+        }
+        auto& binaryExpr = expr->as<BinaryExpressionSyntax>();
+        DFGNode* lhsNode = buildExprDFG(binaryExpr.left, ctx);
+        DFGNode* rhsNode = buildExprDFG(binaryExpr.right, ctx);
+        DFGNode* result = opFn(lhsNode, rhsNode);
+        result->loc = resolveSourceLoc(*exprStatement, ctx.sm);
+        if (lhsNode && lhsNode->hasType()) result->type = lhsNode->type;
+        resolveAssignExpression(binaryExpr, ctx, result);
+        return true;
+    };
+    if (tryCompoundAssign()) return;
 
     const auto expectedKind = ctx.is_sequential ? SyntaxKind::NonblockingAssignmentExpression :
                                                   SyntaxKind::AssignmentExpression;
@@ -4479,14 +5293,7 @@ void resolveConditionalStatementInPlace(
         const ConditionalStatementSyntax* conditionalStatement,
         ResolutionContext& ctx){
     const auto& predicate = conditionalStatement->predicate;
-    if (conditionalStatement->uniqueOrPriority){
-        auto keyword = conditionalStatement->uniqueOrPriority.kind;
-        if (keyword == slang::parsing::TokenKind::UniqueKeyword ||
-                keyword == slang::parsing::TokenKind::Unique0Keyword) {
-            throw CompilerError("unique/unique0 modifiers are not supported on if",
-                                resolveSourceLoc(*conditionalStatement, ctx.sm));
-        }
-    }
+    // unique/unique0/priority modifiers on if are synthesis hints — treat as plain if
     if (predicate->conditions.size()>1){
         throw CompilerError("Support for single predicate on if",
                             resolveSourceLoc(*conditionalStatement, ctx.sm));
@@ -4539,25 +5346,77 @@ void resolveConditionalStatementInPlace(
                     condLoc);
 }
 
+// Parse a binary literal that may contain ? (don't-care) bits for casez.
+// Returns {value, careMask} where careMask bit=0 means don't-care.
+// Returns nullopt if no don't-care bits present (use normal evaluation).
+static std::optional<std::pair<int64_t,int64_t>> tryParseCaseZLiteral(
+        const ExpressionSyntax* expr) {
+    if (expr->kind != SyntaxKind::IntegerLiteralExpression) return std::nullopt;
+    auto& literal = expr->as<LiteralExpressionSyntax>();
+    std::string text(literal.literal.rawText());
+    text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
+
+    // Must have don't-care chars to bother
+    bool hasDC = false;
+    for (char c : text) { if (c == '?' || c == 'z' || c == 'Z') { hasDC = true; break; } }
+    if (!hasDC) return std::nullopt;
+
+    auto apostrophe = text.find('\'');
+    if (apostrophe == std::string::npos)
+        throw CompilerError("casez literal with '?' has no base specifier: " + text);
+
+    std::string after = text.substr(apostrophe + 1);
+    if (!after.empty() && std::tolower(after[0]) == 's') after = after.substr(1);
+    char base = after.empty() ? 'd' : std::tolower(after[0]);
+    std::string digits = after.size() > 1 ? after.substr(1) : "0";
+
+    if (base != 'b')
+        throw CompilerError("casez don't-care bits only supported in binary literals: " + text);
+
+    int64_t value = 0, careMask = 0;
+    for (char c : digits) {
+        value    <<= 1;
+        careMask <<= 1;
+        if      (c == '0') { careMask |= 1; }
+        else if (c == '1') { value |= 1; careMask |= 1; }
+        else if (c == '?' || c == 'z' || c == 'Z') { /* don't care — leave as 0 */ }
+        else throw CompilerError("Unexpected char in binary casez literal: " + text);
+    }
+    return std::make_pair(value, careMask);
+}
+
+// Expand a casez pattern (value + careMask) into all matching values within selectorWidth bits.
+static std::vector<int64_t> expandCaseZPattern(int64_t value, int64_t careMask, int selectorWidth) {
+    std::vector<int> dontCareBits;
+    for (int i = 0; i < selectorWidth && i < 63; i++) {
+        if (!(careMask & (int64_t(1) << i)))
+            dontCareBits.push_back(i);
+    }
+    if (dontCareBits.size() > 20)
+        throw CompilerError("casez pattern has too many don't-care bits");
+
+    int n = static_cast<int>(dontCareBits.size());
+    std::vector<int64_t> result;
+    result.reserve(1 << n);
+    for (int combo = 0; combo < (1 << n); combo++) {
+        int64_t val = value;
+        for (int j = 0; j < n; j++) {
+            if (combo & (1 << j))
+                val |= (int64_t(1) << dontCareBits[j]);
+        }
+        result.push_back(val);
+    }
+    return result;
+}
+
 void resolveCaseStatementInPlace(
         const CaseStatementSyntax* caseStatement,
         ResolutionContext& ctx) {
 
-    if (caseStatement->uniqueOrPriority) {
-        auto keyword = caseStatement->uniqueOrPriority.kind;
-        if (keyword == slang::parsing::TokenKind::UniqueKeyword ||
-                keyword == slang::parsing::TokenKind::Unique0Keyword) {
-            throw CompilerError("unique/unique0 modifiers are not supported on case",
-                                resolveSourceLoc(*caseStatement, ctx.sm));
-        }
-    }
+    // unique/unique0/priority modifiers are synthesis hints — treat as plain case
 
-    // Only support basic 'case', not casez/casex
     auto caseKeyword = caseStatement->caseKeyword.kind;
-    if (caseKeyword == slang::parsing::TokenKind::CaseZKeyword) {
-        throw CompilerError("casez not supported",
-                            resolveSourceLoc(*caseStatement, ctx.sm));
-    }
+    bool isCaseZ = (caseKeyword == slang::parsing::TokenKind::CaseZKeyword);
     if (caseKeyword == slang::parsing::TokenKind::CaseXKeyword) {
         throw CompilerError("casex not supported",
                             resolveSourceLoc(*caseStatement, ctx.sm));
@@ -4567,6 +5426,94 @@ void resolveCaseStatementInPlace(
     auto selectorNode = buildExprDFG(caseStatement->expr, ctx);
     const auto caseLoc = resolveSourceLoc(*caseStatement, ctx.sm);
     const auto baselineDrivers = snapshotDrivers(ctx);
+
+    // Get selector width for casez don't-care expansion
+    int selectorWidth = 0;
+    if (isCaseZ && selectorNode && selectorNode->hasType())
+        selectorWidth = selectorNode->type->width;
+
+    // Check if selector is a compile-time constant (for priority-case lowering).
+    std::optional<int64_t> selectorConst;
+    try {
+        selectorConst = evaluateConstantExpr(caseStatement->expr, ctx.params, &ctx.pkgRegistry);
+    } catch (const CompilerError&) {}
+
+    // Check whether all standard case items can be constant-evaluated.
+    // If not (runtime conditions), fall back to priority if-else lowering.
+    bool hasDynamicItems = false;
+    if (!isCaseZ) {
+        for (const auto* item : caseStatement->items) {
+            if (item->kind != SyntaxKind::StandardCaseItem) continue;
+            for (const auto* caseExpr : item->as<StandardCaseItemSyntax>().expressions) {
+                try {
+                    evaluateConstantExpr(caseExpr, ctx.params, &ctx.pkgRegistry);
+                } catch (const CompilerError&) {
+                    hasDynamicItems = true;
+                    break;
+                }
+            }
+            if (hasDynamicItems) break;
+        }
+    }
+
+    // Priority if-else lowering: used when case items are runtime expressions.
+    // Requires the selector to be a constant (e.g. case (1'b1) idiom).
+    if (hasDynamicItems) {
+        if (!selectorConst.has_value()) {
+            throw CompilerError(
+                "case statement with non-constant items requires a constant selector",
+                caseLoc);
+        }
+        int64_t selVal = *selectorConst;
+
+        std::vector<ConditionalBranch> branches;
+        std::optional<DriverMap> fallbackDrivers;
+        std::optional<PartialDriverMap> fallbackPartialDrivers;
+
+        for (const auto* item : caseStatement->items) {
+            if (item->kind == SyntaxKind::DefaultCaseItem) {
+                const auto& defaultItem = item->as<DefaultCaseItemSyntax>();
+                restoreDrivers(ctx, baselineDrivers);
+                executeConditionalBranch(defaultItem.clause->as<StatementSyntax>(), ctx);
+                fallbackDrivers = modifiedDriversSince(ctx, baselineDrivers);
+                fallbackPartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
+            } else if (item->kind == SyntaxKind::StandardCaseItem) {
+                const auto& caseItem = item->as<StandardCaseItemSyntax>();
+
+                // Build a combined condition: any item expression == selVal
+                DFGNode* condNode = nullptr;
+                for (const auto* caseExpr : caseItem.expressions) {
+                    DFGNode* itemNode = buildExprDFG(caseExpr, ctx);
+                    // Compare: itemNode == selVal (constant)
+                    DFGNode* selConstNode = ctx.graph.constant(selVal);
+                    selConstNode->loc = caseLoc;
+                    DFGNode* eqNode = ctx.graph.eq(itemNode, selConstNode);
+                    eqNode->loc = caseLoc;
+                    if (!condNode) {
+                        condNode = eqNode;
+                    } else {
+                        // OR multiple conditions together
+                        condNode = ctx.graph.bitwiseOr(condNode, eqNode);
+                        condNode->loc = caseLoc;
+                    }
+                }
+                if (!condNode) continue;
+
+                restoreDrivers(ctx, baselineDrivers);
+                executeConditionalBranch(caseItem.clause->as<StatementSyntax>(), ctx);
+                branches.push_back({
+                    condNode,
+                    modifiedDriversSince(ctx, baselineDrivers),
+                    modifiedPartialDriversSince(ctx, baselineDrivers)
+                });
+            }
+        }
+
+        restoreDrivers(ctx, baselineDrivers);
+        mergeIfBranches(ctx, branches, fallbackDrivers, fallbackPartialDrivers,
+                        baselineDrivers, caseLoc);
+        return;
+    }
 
     // Collect info for each case branch — drivers only contains signals
     // actually modified in that branch (diff against fallback)
@@ -4584,20 +5531,30 @@ void resolveCaseStatementInPlace(
         } else if (item->kind == SyntaxKind::StandardCaseItem) {
             const auto& caseItem = item->as<StandardCaseItemSyntax>();
 
-            if (caseItem.expressions.size() != 1) {
-                throw CompilerError("Multiple expressions per case item not yet supported",
-                                    resolveSourceLoc(*caseStatement, ctx.sm));
+            std::vector<int64_t> caseValues;
+            for (const auto* caseExpr : caseItem.expressions) {
+                if (isCaseZ) {
+                    auto dcPattern = tryParseCaseZLiteral(caseExpr);
+                    if (dcPattern) {
+                        // Expand don't-care bits into all matching values
+                        auto expanded = expandCaseZPattern(
+                            dcPattern->first, dcPattern->second, selectorWidth);
+                        for (int64_t v : expanded)
+                            caseValues.push_back(normalizeSelectorCode(v, selectorNode, caseLoc));
+                        continue;
+                    }
+                }
+                int64_t caseValue = normalizeSelectorCode(
+                    evaluateConstantExpr(caseExpr, ctx.params, ctx.sm, *caseStatement, &ctx.pkgRegistry),
+                    selectorNode,
+                    caseLoc);
+                caseValues.push_back(caseValue);
             }
-
-            int64_t caseValue = normalizeSelectorCode(
-                evaluateConstantExpr(caseItem.expressions[0], ctx.params, ctx.sm, *caseStatement, &ctx.pkgRegistry),
-                selectorNode,
-                caseLoc);
 
             restoreDrivers(ctx, baselineDrivers);
             executeConditionalBranch(caseItem.clause->as<StatementSyntax>(), ctx);
             normalCases.push_back({
-                {caseValue},
+                caseValues,
                 modifiedDriversSince(ctx, baselineDrivers),
                 modifiedPartialDriversSince(ctx, baselineDrivers)
             });
@@ -4639,6 +5596,7 @@ void resolveSequentialBlockStatementInPlace(
                 declaredType.unpacked_dims = unpacked;
                 std::string localName(decl->name.valueText());
                 ctx.subroutine_locals.insert(localName);
+                ctx.local_declared_types[localName] = declaredType;
                 if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
                     declareLocalAggregateValue(ctx, localName, declaredType);
                 }
@@ -4744,6 +5702,9 @@ void resolveStatementInPlace(
             DFGNode* val = ret.returnValue ? buildExprDFG(ret.returnValue, ctx) : nullptr;
             throw ReturnValue{val};
         }
+
+        case SyntaxKind::EmptyStatement:
+            break; // no-op
 
         default:
             throw CompilerError(
@@ -4992,12 +5953,13 @@ ParameterContext parseParameterValueAssignment(
         } else if (param->kind == SyntaxKind::NamedParamAssignment) {
             const auto& named = param->as<NamedParamAssignmentSyntax>();
             std::string paramName(named.name.valueText());
-            if (!named.expr) {
-                throw CompilerError(
-                    "Named parameter '" + paramName + "' has no value");
+            if (!named.expr) continue; // empty override (.Foo()) — skip
+            try {
+                int64_t value = evaluateConstantExpr(named.expr, evalCtx);
+                result.values[paramName] = static_cast<int>(value);
+            } catch (const CompilerError&) {
+                // Non-integer parameter override (struct, array, etc.) — skip
             }
-            int64_t value = evaluateConstantExpr(named.expr, evalCtx);
-            result.values[paramName] = static_cast<int>(value);
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +
@@ -5160,8 +6122,26 @@ void resolveNamedPortConnection(
         }
     } else if (subOutputNames.contains(portName)) {
         if (!named.expr) {
-            throw CompilerError(
-                "Output port '" + portName + "' requires a connection expression");
+            if (named.openParen.valid()) {
+                // Explicit empty connection (.port()) — output intentionally left unconnected; skip
+                return;
+            }
+            // Implicit connection (.port_name) — equivalent to .port_name(port_name)
+            auto* outputPort = findOutputNode(resolvedSub, portName);
+            if (!outputPort) throw CompilerError("Output port '" + portName + "' not found");
+            auto implicitLoc = resolveSourceLoc(named, ctx.sm);
+            if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
+                connectOutputPortLeaves(graph, binding, *outputPort, portName, ctx, implicitLoc);
+            } else {
+                auto* placeholder = getOrCreateOutputPlaceholder(
+                    graph, binding, portName, portName, {}, outputPort->type);
+                recordFullWrite(ctx, portName, implicitLoc,
+                    std::format("module-output:{}:{}", binding.instance_name, portName));
+                if (auto* target = lookupTargetNode(ctx, portName)) {
+                    graph.connectDriver(target, DFGOutput(placeholder));
+                }
+            }
+            return;
         }
         auto* expr = extractPortExpr(*named.expr);
         auto* outputPort = findOutputNode(resolvedSub, portName);
@@ -5576,6 +6556,48 @@ static void resolveGenerateScopeDecls(
         }
     };
 
+    // Pass 0: register any typedef declarations so their types are available
+    // when signal declarations are processed in Pass 1.
+    for (const auto* m : members) {
+        if (m->kind == SyntaxKind::TypedefDeclaration) {
+            auto& td = m->as<TypedefDeclarationSyntax>();
+            std::string typeName(td.name.valueText());
+            if (ctx.namedTypeRegistry.contains(typeName)) continue;
+            if (td.type->kind == SyntaxKind::EnumType) {
+                auto* enumSyntax = &td.type->as<EnumTypeSyntax>();
+                int width = 32;
+                if (enumSyntax->baseType)
+                    width = resolveType(*enumSyntax->baseType, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry).width;
+                std::vector<EnumMember> enumMembers;
+                int64_t nextVal = 0;
+                for (const auto* decl : enumSyntax->members) {
+                    int64_t val = nextVal;
+                    if (decl->initializer)
+                        val = evaluateConstantExpr(decl->initializer->expr, ctx.params);
+                    enumMembers.push_back({std::string(decl->name.valueText()), val});
+                    nextVal = val + 1;
+                }
+                Type enumType = Type::makeEnum(typeName, width, enumMembers);
+                ctx.namedTypeRegistry[typeName] = enumType;
+                ctx.params.values["$bits:" + typeName] = width;
+                for (const auto& mem : enumMembers) {
+                    ctx.params.values[mem.name] = mem.value;
+                    ctx.enumMemberValues[mem.name] = {mem.value, enumType};
+                }
+            } else if (td.type->kind == SyntaxKind::StructType) {
+                Type structType = resolveStructTypedef(
+                    UnresolvedTypedef{.name = typeName, .syntax = td.type},
+                    ctx.params, ctx.namedTypeRegistry, typeName, &ctx.pkgRegistry);
+                ctx.namedTypeRegistry[typeName] = structType;
+                ctx.params.values["$bits:" + typeName] = structType.width;
+            } else {
+                Type t = resolveType(*td.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+                ctx.namedTypeRegistry[typeName] = t;
+                ctx.params.values["$bits:" + typeName] = t.width;
+            }
+        }
+    }
+
     // Pass 1: create all DFG nodes for each declaration
     for (const auto* m : members) {
         if (m->kind == SyntaxKind::DataDeclaration) {
@@ -5857,6 +6879,75 @@ void resolveGenerateMemberInPlace(
             // Genvars handled by LoopGenerate via params — nothing to do here
             break;
 
+        case SyntaxKind::TypedefDeclaration: {
+            // Register type into the shared (mutable) namedTypeRegistry so subsequent
+            // signal declarations in this generate block can reference it.
+            auto& td = member->as<TypedefDeclarationSyntax>();
+            std::string typeName(td.name.valueText());
+            if (ctx.namedTypeRegistry.contains(typeName)) break; // already registered
+            if (td.type->kind == SyntaxKind::EnumType) {
+                auto* enumSyntax = &td.type->as<EnumTypeSyntax>();
+                int width = 32;
+                if (enumSyntax->baseType)
+                    width = resolveType(*enumSyntax->baseType, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry).width;
+                std::vector<EnumMember> members;
+                int64_t nextVal = 0;
+                for (const auto* decl : enumSyntax->members) {
+                    int64_t val = nextVal;
+                    if (decl->initializer)
+                        val = evaluateConstantExpr(decl->initializer->expr, ctx.params);
+                    members.push_back({std::string(decl->name.valueText()), val});
+                    nextVal = val + 1;
+                }
+                Type enumType = Type::makeEnum(typeName, width, members);
+                ctx.namedTypeRegistry[typeName] = enumType;
+                ctx.params.values["$bits:" + typeName] = width;
+                for (const auto& m : members) {
+                    ctx.params.values[m.name] = m.value;
+                    ctx.enumMemberValues[m.name] = {m.value, enumType};
+                }
+            } else if (td.type->kind == SyntaxKind::StructType) {
+                Type structType = resolveStructTypedef(
+                    UnresolvedTypedef{.name = typeName, .syntax = td.type},
+                    ctx.params, ctx.namedTypeRegistry, typeName, &ctx.pkgRegistry);
+                ctx.namedTypeRegistry[typeName] = structType;
+                ctx.params.values["$bits:" + typeName] = structType.width;
+            } else {
+                Type t = resolveType(*td.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+                ctx.namedTypeRegistry[typeName] = t;
+                ctx.params.values["$bits:" + typeName] = t.width;
+            }
+            break;
+        }
+
+        case SyntaxKind::ParameterDeclarationStatement: {
+            auto& paramStmt = member->as<ParameterDeclarationStatementSyntax>();
+            auto& paramBase = *paramStmt.parameter;
+            if (paramBase.kind == SyntaxKind::TypeParameterDeclaration) break;
+            auto& paramDecl = paramBase.as<ParameterDeclarationSyntax>();
+            for (const auto* decl : paramDecl.declarators) {
+                std::string paramName(decl->name.valueText());
+                // Always overwrite: ctx.params is a reference, so a value set in one
+                // generate-loop iteration would otherwise persist and shadow the next
+                // iteration's fresh computation of the same localparam.
+                if (decl->initializer) {
+                    int64_t val = evaluateConstantExpr(
+                        decl->initializer->expr, ctx.params, &ctx.pkgRegistry);
+                    ctx.params.values[paramName] = val;
+                }
+            }
+            break;
+        }
+
+        case SyntaxKind::DPIExport:
+        case SyntaxKind::DPIImport:
+        case SyntaxKind::ElabSystemTask:
+        case SyntaxKind::EmptyMember:
+        case SyntaxKind::FunctionDeclaration:
+        case SyntaxKind::TaskDeclaration:
+            // Non-synthesizable or already-registered declarations — ignore
+            break;
+
         default:
             throw CompilerError(
                 "Unsupported member inside generate block: " +
@@ -5918,12 +7009,32 @@ static PackageRegistry resolvePackages(
     for (const auto& pkg : packages) {
         PackageEntry entry;
         ParameterContext emptyCtx;
+        // First pass: resolve params with non-named types (int, logic, etc.) so they
+        // are available as constants when resolving enum/struct base types and dimensions.
+        // Params that fail to evaluate (complex types, struct defaults) are silently skipped.
+        for (const auto& lp : pkg->localparams) {
+            if (lp.type.syntax->kind != SyntaxKind::NamedType) {
+                try {
+                    ParameterContext localCtx = emptyCtx;
+                    Param resolved = resolveParameter(lp, emptyCtx, localCtx, /*isLocal=*/true);
+                    if (resolved.type.kind == TypeKind::Integer && resolved.type.width <= 64) {
+                        entry.params.values[resolved.name] = resolved.value;
+                        emptyCtx.values[resolved.name] = resolved.value;
+                    }
+                } catch (const CompilerError&) {
+                    // skip non-integer or unevaluatable params
+                }
+            }
+        }
+        for (const auto& td : pkg->plainTypedefs) {
+            entry.namedTypes[td.name] = resolveType(*td.syntax, emptyCtx, entry.namedTypes, nullptr);
+        }
         for (const auto& td : pkg->enumTypedefs) {
             auto& typeName = td.name;
             auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
             int width = 32;
             if (enumSyntax->baseType)
-                width = resolveType(*enumSyntax->baseType, emptyCtx, {}).width;
+                width = resolveType(*enumSyntax->baseType, emptyCtx, entry.namedTypes, nullptr).width;
             std::vector<EnumMember> members;
             int64_t nextValue = 0;
             for (const auto* decl : enumSyntax->members) {
@@ -5944,6 +7055,47 @@ static PackageRegistry resolvePackages(
             }
             entry.namedTypes[td.name] = resolveStructTypedef(
                 td, emptyCtx, entry.namedTypes, pkg->name + "::" + td.name);
+        }
+        // Second pass: resolve params with named types (now that typedefs are resolved).
+        for (const auto& lp : pkg->localparams) {
+            if (lp.type.syntax->kind == SyntaxKind::NamedType) {
+                try {
+                    ParameterContext localCtx = emptyCtx;
+                    Param resolved = resolveParameter(lp, emptyCtx, localCtx, /*isLocal=*/true, &entry.namedTypes);
+                    if (resolved.type.kind == TypeKind::Integer && resolved.type.width <= 64) {
+                        entry.params.values[resolved.name] = resolved.value;
+                        emptyCtx.values[resolved.name] = resolved.value;
+                    }
+                } catch (const CompilerError&) {
+                    // skip non-integer or unevaluatable params
+                }
+            }
+        }
+        // Third pass: extract field values from struct-typed localparams into flat dotted keys.
+        // This allows "ExcCauseIrqNm.lower_cause" to be resolved as a constant in module code.
+        for (const auto& lp : pkg->localparams) {
+            if (!lp.defaultValue) continue;
+            if (lp.dimensions.syntax && !lp.dimensions.syntax->empty()) continue;
+            if (lp.type.syntax->kind != SyntaxKind::NamedType) continue;
+            auto& named = lp.type.syntax->as<NamedTypeSyntax>();
+            if (named.name->kind != SyntaxKind::IdentifierName) continue;
+            std::string typeName(named.name->as<IdentifierNameSyntax>().identifier.valueText());
+            auto typeIt = entry.namedTypes.find(typeName);
+            if (typeIt == entry.namedTypes.end() || !typeIt->second.isStruct()) continue;
+            // Record that this localparam has a struct type (for whole-struct references)
+            entry.struct_const_type_names[lp.name] = typeName;
+            if (lp.defaultValue->kind != SyntaxKind::AssignmentPatternExpression) continue;
+            auto& patternExpr = lp.defaultValue->as<AssignmentPatternExpressionSyntax>();
+            if (patternExpr.pattern->kind != SyntaxKind::StructuredAssignmentPattern) continue;
+            auto& pattern = patternExpr.pattern->as<StructuredAssignmentPatternSyntax>();
+            for (const auto* item : pattern.items) {
+                if (item->key->kind != SyntaxKind::IdentifierName) continue;
+                std::string fieldName(item->key->as<IdentifierNameSyntax>().identifier.valueText());
+                try {
+                    int64_t val = evaluateConstantExpr(item->expr, emptyCtx, nullptr);
+                    entry.params.values[lp.name + "." + fieldName] = val;
+                } catch (const CompilerError&) {}
+            }
         }
         for (const auto* fn : pkg->functions)
             entry.functions[getFuncName(*fn)] = fn;
@@ -5973,6 +7125,9 @@ static void applyImports(
                 enumMemberValues[k] = v;
                 localCtx.values[k]  = v.first;
             }
+            // Import integer package params as constants
+            for (const auto& [k, v] : entry.params.values)
+                localCtx.values[k] = v;
         } else {
             // explicit import of a single name
             auto it = entry.namedTypes.find(*spec.item);
@@ -5983,6 +7138,10 @@ static void applyImports(
                 enumMemberValues[mit->first] = mit->second;
                 localCtx.values[mit->first]  = mit->second.first;
             }
+            // Import single package param if it matches
+            auto pit = entry.params.values.find(*spec.item);
+            if (pit != entry.params.values.end())
+                localCtx.values[pit->first] = pit->second;
         }
     }
 }
@@ -6038,6 +7197,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
         Type enumType = Type::makeEnum(typeName, width, members);
         namedTypeRegistry[typeName] = enumType;
+        localCtx->values["$bits:" + typeName] = width;
 
         // Inject member names as integer constants (for evaluateConstantExpr in localparams)
         // and as typed entries (for buildExprDFG)
@@ -6053,18 +7213,28 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
         namedTypeRegistry[td.name] = resolveStructTypedef(
             td, *localCtx, namedTypeRegistry, unresolved.name + "::" + td.name, &pkgRegistry);
+        localCtx->values["$bits:" + td.name] = namedTypeRegistry[td.name].width;
     }
+
+    // Record plain typedef widths too
+    for (const auto& td : unresolved.plainTypedefs) {
+        if (namedTypeRegistry.contains(td.name)) continue;
+        Type t = resolveType(*td.syntax, *localCtx, namedTypeRegistry, &pkgRegistry);
+        namedTypeRegistry[td.name] = t;
+        localCtx->values["$bits:" + td.name] = t.width;
+    }
+
     resolved.named_types = namedTypeRegistry;
 
     // Resolve parameters
     for (const auto& param : unresolved.parameters) {
-        resolved.parameters.push_back(resolveParameter(param, topCtx, *localCtx));
+        resolved.parameters.push_back(resolveParameter(param, topCtx, *localCtx, false, &namedTypeRegistry, &pkgRegistry));
     }
 
     // Resolve localparams (cannot be overridden by instantiation context)
     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
     for (const auto& param : unresolved.localparams) {
-        resolved.localparams.push_back(resolveParameter(param, topCtx, *localCtx, true, &namedTypeRegistry));
+        resolved.localparams.push_back(resolveParameter(param, topCtx, *localCtx, true, &namedTypeRegistry, &pkgRegistry));
     }
 
     auto mergedCtx = std::make_unique<ParameterContext>(topCtx);

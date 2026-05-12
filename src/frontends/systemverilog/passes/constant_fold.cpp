@@ -178,9 +178,17 @@ static bool tryConstantFold(DFGNode* node) {
         case DFGOp::UNARY_NEGATE:
             result = -unaryConst();
             break;
-        case DFGOp::BITWISE_NOT:
-            result = ~unaryConst();
+        case DFGOp::BITWISE_NOT: {
+            int64_t val = unaryConst();
+            result = ~val;
+            // Mask to the operand's type width so 1-bit NOT(1) = 0, not -2
+            auto* operand = unaryNode(node);
+            if (operand->hasType() && operand->type->width > 0 && operand->type->width < 63) {
+                int64_t mask = (int64_t(1) << operand->type->width) - 1;
+                result &= mask;
+            }
             break;
+        }
         case DFGOp::BITWISE_AND: {
             auto [lhs, rhs] = binaryConst();
             result = lhs & rhs;
@@ -197,8 +205,14 @@ static bool tryConstantFold(DFGNode* node) {
             break;
         }
         case DFGOp::BITWISE_XNOR: {
-            auto [lhs, rhs] = binaryConst();
-            result = ~(lhs ^ rhs);
+            auto [lhsV, rhsV] = binaryConst();
+            result = ~(lhsV ^ rhsV);
+            // Mask to the lhs type width
+            auto [lhsN, rhsN] = binaryNodes(node);
+            if (lhsN->hasType() && lhsN->type->width > 0 && lhsN->type->width < 63) {
+                int64_t mask = (int64_t(1) << lhsN->type->width) - 1;
+                result &= mask;
+            }
             break;
         }
         case DFGOp::REDUCTION_AND:

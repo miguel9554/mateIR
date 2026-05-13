@@ -32,10 +32,14 @@ std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSynt
         if (declarator->initializer) {
             defaultValue = declarator->initializer->expr;
         }
+        UnresolvedDimension dimensions;
+        if (!declarator->dimensions.empty()) {
+            dimensions.syntax = &(declarator->dimensions);
+        }
         params.push_back(UnresolvedParam{
             .name = paramName,
             .type = typeInfo,
-            .dimensions = {},
+            .dimensions = dimensions,
             .defaultValue = defaultValue
         });
     }
@@ -89,11 +93,15 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
                 auto& varHeader = port.header->as<VariablePortHeaderSyntax>();
                 auto dir = varHeader.direction.kind;
                 UnresolvedType typeInfo = extractDataType(*varHeader.dataType);
+                UnresolvedDimension dimensions;
+                if (!port.declarator->dimensions.empty()) {
+                    dimensions.syntax = &(port.declarator->dimensions);
+                }
 
                 UnresolvedSignal portInfo{
                     .name = portName,
                     .type = typeInfo,
-                    .dimensions = {}
+                    .dimensions = dimensions
                 };
 
                 if (dir == TokenKind::InputKeyword) {
@@ -108,11 +116,15 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
                 auto& netHeader = port.header->as<NetPortHeaderSyntax>();
                 auto dir = netHeader.direction.kind;
                 UnresolvedType typeInfo = extractDataType(*netHeader.dataType);
+                UnresolvedDimension dimensions;
+                if (!port.declarator->dimensions.empty()) {
+                    dimensions.syntax = &(port.declarator->dimensions);
+                }
 
                 UnresolvedSignal portInfo{
                     .name = portName,
                     .type = typeInfo,
-                    .dimensions = {}
+                    .dimensions = dimensions
                 };
 
                 if (dir == TokenKind::InputKeyword) {

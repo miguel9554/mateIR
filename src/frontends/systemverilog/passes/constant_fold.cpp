@@ -166,6 +166,12 @@ static bool tryConstantFold(DFGNode* node) {
         }
         case DFGOp::MUX: {
             int64_t sel = getConst(node->muxSelector().node);
+            if (node->muxSelector().node->type.has_value()) {
+                int width = node->muxSelector().node->type->width;
+                if (width > 0 && width < 63) {
+                    sel &= ((int64_t{1} << width) - 1);
+                }
+            }
             auto* selected = node->muxDataForValue(sel);
             if (!selected) {
                 throw CompilerError(

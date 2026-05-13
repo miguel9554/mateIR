@@ -29,11 +29,9 @@ public:
 
     explicit FlopFinderVisitor(const slang::SourceManager& sm) : sm(sm) {}
 
-    // Stop traversal into generate blocks — their flops are discovered during elaboration
-    void handle(const LoopGenerateSyntax&) {}
-    void handle(const IfGenerateSyntax&) {}
-    void handle(const GenerateRegionSyntax&) {}
-    void handle(const GenerateBlockSyntax&) {}
+    // Traverse generate blocks so module-scope signals assigned inside generate
+    // conditionals are still classified as flops. Generate-local declarations
+    // are filtered out later when they are not found in module-scope signals.
     // Stop traversal into function/task bodies — their assignments are NOT module-level flops
     void handle(const FunctionDeclarationSyntax&) {}
 
@@ -108,7 +106,7 @@ public:
         SyntaxKind::GenvarDeclaration,
         SyntaxKind::EmptyMember,
         // SyntaxKind::ProceduralBlock,
-        // SyntaxKind::InitialBlock,
+        SyntaxKind::InitialBlock,
         // SyntaxKind::FinalBlock,
         SyntaxKind::AlwaysBlock,
         SyntaxKind::AlwaysCombBlock,
@@ -125,6 +123,7 @@ public:
         SyntaxKind::TaskDeclaration,
         SyntaxKind::ContinuousAssign,
         SyntaxKind::TypedefDeclaration,
+        SyntaxKind::PackageImportDeclaration,
         // SyntaxKind::DefParam,
         // SyntaxKind::ElabSystemTask,
         // SyntaxKind::LocalVariableDeclaration,
@@ -142,6 +141,7 @@ public:
             currentPackage = pkg.get();
             for (auto* member : node.members) {
                 if (member->kind == SyntaxKind::TypedefDeclaration ||
+                    member->kind == SyntaxKind::ParameterDeclarationStatement ||
                     member->kind == SyntaxKind::FunctionDeclaration ||
                     member->kind == SyntaxKind::TaskDeclaration ||
                     member->kind == SyntaxKind::PackageImportDeclaration ||
@@ -165,8 +165,6 @@ public:
         module->inputs = std::move(headerInfo.inputs);
         module->outputs = std::move(headerInfo.outputs);
         module->imports = std::move(headerInfo.imports);
-
-        if (node.blockName) throw CompilerError("Can't parse blockName", resolveSourceLoc(node, sm));
 
         // Set current module context
         currentModule = module.get();
@@ -199,8 +197,7 @@ public:
                                        [&](const auto& o) { return o.name == flopName; });
 
             if (sigIt == currentModule->signals.end() && outIt == currentModule->outputs.end()) {
-                throw CompilerError("Flop '" + flopName + "' not found in signals or outputs",
-                                    resolveSourceLoc(node, sm));
+                continue;
             }
 
             // Get the flop's type info from whichever list it was found in
@@ -254,7 +251,16 @@ public:
     }
 
     void handle(const ParameterDeclarationStatementSyntax& node) {
-        currentModule->localparams = extractParameter(node.parameter, currentModule->localparams);
+        if (currentModule) {
+            currentModule->localparams = extractParameter(node.parameter, currentModule->localparams);
+            return;
+        }
+        if (currentPackage) {
+            currentPackage->localparams = extractParameter(node.parameter, currentPackage->localparams);
+            return;
+        }
+        throw CompilerError(
+                "Parameter declaration must be inside module or package.", resolveSourceLoc(node, sm));
     }
 
     void handle(const DataDeclarationSyntax& node) {
@@ -296,25 +302,42 @@ public:
     }
 
     void handle(const PackageImportDeclarationSyntax& node) {
-        // Compilation-unit-scope import (outside any module or package)
-        if (currentModule == nullptr && currentPackage == nullptr) {
+        auto appendImports = [&](std::vector<ImportSpec>& dest) {
             for (const auto* item : node.items) {
                 ImportSpec spec;
                 spec.package_name = std::string(item->package.valueText());
                 bool isWildcard = (item->item.kind == slang::parsing::TokenKind::Star);
                 spec.item = isWildcard ? std::nullopt
                                        : std::optional<std::string>(item->item.valueText());
-                globalImports.push_back(spec);
+                dest.push_back(std::move(spec));
             }
+        };
+
+        if (currentModule) {
+            appendImports(currentModule->imports);
+            return;
         }
-        // Body-level imports inside a module body are not yet supported (deferred)
-        // Package body imports are handled via the package member loop in handlePackage
+        if (currentPackage) {
+            return;
+        }
+        appendImports(globalImports);
     }
 
     void handle(const TypedefDeclarationSyntax& node) {
         if (!currentModule && !currentPackage) throw CompilerError(
             "Typedef declaration must be inside a module or package.", resolveSourceLoc(node, sm));
         const std::string typeName(node.name.valueText());
+        if (node.type->kind != SyntaxKind::EnumType &&
+            node.type->kind != SyntaxKind::StructType &&
+            node.type->kind != SyntaxKind::UnionType) {
+            UnresolvedTypedef td{.name = typeName, .syntax = node.type};
+            if (currentPackage) {
+                currentPackage->aliasTypedefs.push_back(td);
+            } else {
+                currentModule->aliasTypedefs.push_back(td);
+            }
+            return;
+        }
         if (node.type->kind == SyntaxKind::EnumType) {
             UnresolvedTypedef td{.name = typeName, .syntax = node.type};
             if (currentPackage) {
@@ -338,10 +361,6 @@ public:
                 "union types are not supported",
                 resolveSourceLoc(node, sm));
         }
-        throw CompilerError(
-            "Only enum and struct typedefs are supported (got " +
-            std::string(toString(node.type->kind)) + ")",
-            resolveSourceLoc(node, sm));
     }
 
     void handle(const GenerateRegionSyntax& node) {
@@ -407,7 +426,7 @@ public:
             case SyntaxKind::AlwaysLatchBlock:
                 throw CompilerError("Latch not allowed.", resolveSourceLoc(node, sm));
             case SyntaxKind::InitialBlock:
-                throw CompilerError("Initial block not synthesizable", resolveSourceLoc(node, sm));
+                break;
             default:
                 throw CompilerError("Unknown procedural block kind", resolveSourceLoc(node, sm));
         }

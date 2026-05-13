@@ -26,17 +26,6 @@ struct UnresolvedTypedef {
 };
 
 // ============================================================================
-// Unresolved package - typedef enum declarations inside a package body
-// ============================================================================
-
-struct UnresolvedPackage {
-    std::string name;
-    std::vector<UnresolvedTypedef> enumTypedefs;
-    std::vector<UnresolvedTypedef> structTypedefs;
-    std::vector<const slang::syntax::FunctionDeclarationSyntax*> functions;
-};
-
-// ============================================================================
 // Unresolved types - store pointers to slang syntax nodes
 // Resolution happens in pass 2 when parameter values are known
 // ============================================================================
@@ -67,6 +56,19 @@ struct UnresolvedParam {
     const slang::syntax::ExpressionSyntax* defaultValue = nullptr;
 
     void print(std::ostream& os) const;
+};
+
+// ============================================================================
+// Unresolved package - typedef enum declarations inside a package body
+// ============================================================================
+
+struct UnresolvedPackage {
+    std::string name;
+    std::vector<UnresolvedTypedef> aliasTypedefs;
+    std::vector<UnresolvedTypedef> enumTypedefs;
+    std::vector<UnresolvedTypedef> structTypedefs;
+    std::vector<UnresolvedParam> localparams;
+    std::vector<const slang::syntax::FunctionDeclarationSyntax*> functions;
 };
 
 // ============================================================================
@@ -120,7 +122,8 @@ struct UnresolvedModule {
     // Generate constructs (IfGenerate, LoopGenerate, GenerateRegion) — flattened at elaboration time
     std::vector<UnresolvedTypes::Generate> generateBlocks;
 
-    // Enum typedef declarations (typedef_name → EnumType syntax pointer)
+    // Typedef declarations (typedef_name → syntax pointer)
+    std::vector<UnresolvedTypedef> aliasTypedefs;
     std::vector<UnresolvedTypedef> enumTypedefs;
     std::vector<UnresolvedTypedef> structTypedefs;
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -53,6 +54,25 @@ bool isFlopQValue(const DFGNode* node, const std::string& flop_name) {
     }
     auto* source = node->sliceInputs().source.node;
     return source->kind() == DFGOp::INPUT && source->name == flop_name + ".q";
+}
+
+std::string baseFlopName(const std::string& flop_name) {
+    auto bracket = flop_name.find('[');
+    return bracket == std::string::npos ? flop_name : flop_name.substr(0, bracket);
+}
+
+const FlopTriggerFact* findFlopTriggerFact(const ModuleDomainFacts& moduleFacts,
+                                           const std::string& flop_name) {
+    if (auto it = moduleFacts.flop_triggers.find(flop_name); it != moduleFacts.flop_triggers.end()) {
+        return &it->second;
+    }
+    std::string base = baseFlopName(flop_name);
+    if (base != flop_name) {
+        if (auto it = moduleFacts.flop_triggers.find(base); it != moduleFacts.flop_triggers.end()) {
+            return &it->second;
+        }
+    }
+    return nullptr;
 }
 
 int64_t maskForWidth(int width) {
@@ -300,13 +320,13 @@ FlopInfo extractFlopClockAndReset(
             instance_path.empty() ? flop_name : instance_path + "." + flop_name + ".d"), dNode->loc);
     }
     auto* dNodeDriver = dDriver->node;
-    auto triggerIt = moduleFacts.flop_triggers.find(flopIn.name);
-    if (triggerIt == moduleFacts.flop_triggers.end()) {
+    const auto* triggerFact = findFlopTriggerFact(moduleFacts, flop_name);
+    if (!triggerFact) {
         throw CompilerError(std::format(
             "flop_resolve: missing trigger facts for flop '{}' in module '{}'",
             flopIn.name, resolved.name));
     }
-    const auto& triggers = triggerIt->second.triggers;
+    const auto& triggers = triggerFact->triggers;
 
     EventTriggerFact clock;
     EventTriggerFact reset;
@@ -357,6 +377,25 @@ void check_logic_no_clock_reset(
 {
     std::set<DFGNode*> visited;
     std::vector<DFGNode*> to_visit = {root};
+    std::map<DFGNode*, DFGNode*> parent;
+
+    auto format_path = [&](DFGNode* leaf) {
+        std::vector<std::string> path;
+        for (DFGNode* cur = leaf; cur; ) {
+            path.push_back(cur->name.empty()
+                ? std::string(to_string(cur->kind()))
+                : std::format("{}({})", cur->name, to_string(cur->kind())));
+            auto it = parent.find(cur);
+            cur = it == parent.end() ? nullptr : it->second;
+        }
+        std::reverse(path.begin(), path.end());
+        std::string out;
+        for (size_t i = 0; i < path.size(); ++i) {
+            if (i) out += " <- ";
+            out += path[i];
+        }
+        return out;
+    };
 
     while (!to_visit.empty()) {
         DFGNode* current = to_visit.back();
@@ -372,20 +411,21 @@ void check_logic_no_clock_reset(
             for (const auto& clk : clocks) {
                 if (current->name == clk) {
                     throw CompilerError(std::format(
-                        "module '{}': logic for '{}' uses clock signal '{}'",
-                        moduleName, rootName, clk), loc);
+                        "module '{}': logic for '{}' uses clock signal '{}' via {}",
+                        moduleName, rootName, clk, format_path(current)), loc);
                 }
             }
             for (const auto& rst : resets) {
                 if (current->name == rst) {
                     throw CompilerError(std::format(
-                        "module '{}': logic for '{}' uses reset signal '{}'",
-                        moduleName, rootName, rst), loc);
+                        "module '{}': logic for '{}' uses reset signal '{}' via {}",
+                        moduleName, rootName, rst, format_path(current)), loc);
                 }
             }
         }
 
         DFGTraversal::forEachInput(current, [&](size_t, const DFGOutput& inp) {
+            parent.try_emplace(inp.node, current);
             to_visit.push_back(inp.node);
         });
     }
@@ -459,6 +499,35 @@ static void resolveFlopsForModule(Module& resolved,
     std::vector<FlopInfo> resolved_flops;
     for (const auto& flop : resolved.flops) {
         for (const auto& name : allElements(flop.name, flop.type)) {
+            auto* dNode = graph.getGraphOutput(dfgInstancePath, name + ".d");
+            auto* qNode = graph.getGraphInput(dfgInstancePath, name + ".q");
+
+            if (dNode && !dNode->driver()) {
+                if (auto* plainNode = findNode(resolved, name);
+                    plainNode && plainNode->type.unpacked_dims.empty()) {
+                    if (auto* scalarNode = scalarModuleNode(*plainNode);
+                        scalarNode && scalarNode->driver()) {
+                        graph.connectDriver(dNode, *scalarNode->driver());
+                        if (qNode) {
+                            graph.redirectConsumers(qNode, scalarNode->driver()->node);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if (!findFlopTriggerFact(privateFacts, name) && dNode && dNode->driver()) {
+                if (qNode) {
+                    graph.redirectConsumers(qNode, dNode->driver()->node);
+                }
+                if (auto* plainNode = findNode(resolved, name);
+                    plainNode && plainNode->type.unpacked_dims.empty()) {
+                    if (auto* scalarNode = scalarModuleNode(*plainNode);
+                        scalarNode && !scalarNode->driver()) {
+                        graph.connectDriver(scalarNode, *dNode->driver());
+                    }
+                }
+                continue;
+            }
             DFGNode* functional_logic;
             resolved_flops.push_back(
                 extractFlopClockAndReset(

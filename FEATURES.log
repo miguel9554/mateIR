@@ -1,108 +1,109 @@
 # SystemVerilog Features — Support Added
 
+Legend: [feature] = new language feature support, [fix] = correction to wrong/crashing behavior
+
 ## Expressions
 
 ### Operators
-- **Compound assignment operators**: `+=`, `-=`, `*=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=`, `<<<<=`, `>>>=` — lowered to read-modify-write in the DFG.
-- **`inside` expression**: `expr inside {v1, v2, [lo:hi], ...}` — lowered to equality comparisons and range checks (`>=`/`<=`).
-- **Dynamic bit-select on RHS**: `vec[dynamic_idx]` — implemented as a SLICE node with scaled index.
-- **Dynamic bit-select on LHS**: `A[dynamic_idx] = rhs` — implemented as read-modify-write using shift/mask.
-- **Wide boolean condition reduction**: multi-bit signal used as an `if`/`case` condition is automatically reduced via REDUCTION_OR.
+- [feature] **Compound assignment operators**: `+=`, `-=`, `*=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=` — lowered to read-modify-write in the DFG.
+- [feature] **`inside` expression**: `expr inside {v1, v2, [lo:hi], ...}` — lowered to equality comparisons and range checks (`>=`/`<=`).
+- [feature] **Dynamic bit-select on RHS**: `vec[dynamic_idx]` — implemented as a SLICE node with scaled index.
+- [feature] **Dynamic bit-select on LHS**: `A[dynamic_idx] = rhs` — implemented as read-modify-write using shift/mask.
+- [fix]     **Wide boolean condition reduction**: multi-bit signal used as an `if`/`case` condition was silently passed through as a multi-bit node; now correctly reduced to 1 bit via REDUCTION_OR.
 
 ### Casts
-- **`signed'(expr)` / `unsigned'(expr)`** — pass bits through, update signedness metadata.
-- **`$signed(x)` / `$unsigned(x)` system functions** — same semantics as the keyword cast forms.
-- **Struct cast `T'(expr)`** — scalar bits unpacked into struct leaf fields (bit-vector reinterpretation).
-- **Scalar-to-struct assignment** — scalar RHS bit-vector reinterpreted into struct leaf fields.
-- **Struct-to-scalar** — packed struct used in a scalar context is concatenated into a bit-vector.
+- [feature] **`signed'(expr)` / `unsigned'(expr)`** — pass bits through, update signedness metadata.
+- [feature] **`$signed(x)` / `$unsigned(x)` system functions** — same semantics as the keyword cast forms.
+- [feature] **Struct cast `T'(expr)`** — scalar bits unpacked into struct leaf fields (bit-vector reinterpretation).
+- [feature] **Scalar-to-struct assignment** — scalar RHS bit-vector reinterpreted into struct leaf fields.
+- [feature] **Struct-to-scalar** — packed struct used in a scalar context is concatenated into a bit-vector.
 
 ### Literals
-- **Sized integer literals with all bases**: `'h`, `'b`, `'o`, `'d` — previously only plain decimal was supported in `evaluateConstantExpr`.
-- **Underscore separators in literals**: `32'hDEAD_BEEF` — separators stripped before parsing.
-- **Unbased unsized literals**: `'0`, `'1`.
-- **String literals in constant expressions** — packed into an integer MSB-first.
-- **Integer literals wider than 64 bits** — lower 64 bits kept instead of throwing.
+- [fix]     **Sized integer literals with all bases** (`'h`, `'b`, `'o`, `'d`) — `evaluateConstantExpr` previously only handled plain decimal; sized literals and non-decimal bases would crash or produce wrong values.
+- [fix]     **Underscore separators in literals**: `32'hDEAD_BEEF` — underscores caused parse failure.
+- [feature] **Unbased unsized literals**: `'0`, `'1`.
+- [feature] **String literals in constant expressions** — packed into an integer MSB-first.
+- [fix]     **Integer literals wider than 64 bits** — previously threw `std::out_of_range`; now keeps lower 64 bits.
 
 ### Constant evaluation (`evaluateConstantExpr`)
-The following expression kinds are now evaluated at compile time:
-- Bitwise operators: `|`, `&`, `^`
-- Shift operators: `<<`, `>>`, `<<<`, `>>>`
-- Logical/bitwise NOT: `!`, `~` (with correct width masking)
-- Conditional expression `? :`
-- Concatenation `{a, b, c}`
-- `signed'()`/`unsigned'()` casts, `type'()` casts
-- `$clog2()`, `$bits()` system functions
-- `pkg::CONST` integer parameter references
+- [fix]     **Bitwise operators** (`|`, `&`, `^`) and **shift operators** (`<<`, `>>`, `<<<`, `>>>`) — these fundamental operators were missing from `evaluateConstantExpr`, causing any localparam or parameter default using them to crash.
+- [fix]     **Logical/bitwise NOT** (`!`, `~`) — were missing; also `~` now masks to operand width so e.g. `~1'b1` correctly folds to `0` instead of `-2`.
+- [feature] **Conditional expression** (`? :`) in constant evaluation.
+- [feature] **Concatenation** (`{a, b, c}`) in constant evaluation.
+- [feature] **`signed'()`/`unsigned'()` and `type'()` casts** in constant evaluation.
+- [feature] **`$clog2()` and `$bits()` system functions** in constant evaluation.
+- [fix]     **`pkg::CONST` integer parameter references** — package constants were not looked up in `evaluateConstantExpr`, causing any parameter default that referenced them to crash.
 
 ---
 
 ## Types
 
-- **`int`** (32-bit signed), **`shortint`** (16-bit signed), **`longint`** (64-bit signed), **`byte`** (8-bit signed) — now resolved by `resolveType` and `resolveParameter`.
-- **`bit`** type — now resolved alongside `logic` and `reg`.
-- **`integer`** (4-state 32-bit) type — now resolved.
-- **Plain typedefs** (`typedef logic [N:0] name_t`, `typedef int name_t`, etc.) — supported in both modules and packages.
-- **Non-scalar parameter types** (struct, array) — gracefully skipped in value evaluation instead of throwing.
-- **Enum vs integer comparison/MUX** — no longer an error; enum is treated as its underlying integer width when compared or muxed against a plain integer.
+- [feature] **`int`** (32-bit signed), **`shortint`** (16-bit signed), **`longint`** (64-bit signed), **`byte`** (8-bit signed) — now resolved by `resolveType` and `resolveParameter`.
+- [feature] **`bit`** type — now resolved alongside `logic` and `reg`.
+- [feature] **`integer`** (4-state 32-bit) type — now resolved.
+- [feature] **Plain typedefs** (`typedef logic [N:0] name_t`, `typedef int name_t`, etc.) — supported in both modules and packages.
+- [fix]     **Non-scalar parameter types** (struct, array) — previously threw an unconditional error; now gracefully skipped.
+- [fix]     **Enum vs integer comparison/MUX** — valid SV (e.g. comparing an enum signal to an integer mask) was incorrectly rejected; enum is now treated as its underlying integer width in mixed comparisons and MUX branches.
 
 ---
 
 ## Parameters & Localparams
 
-- **`int`/`shortint`/`longint`/`byte`/`bit`/`logic`/`reg` typed parameters** — type is now resolved correctly.
-- **`localparam` declarations inside generate blocks** — evaluated during elaboration.
-- **Non-integer parameter overrides** (struct, array types) — silently skipped instead of throwing.
-- **Empty named parameter override** (`.Foo()`) — silently skipped.
+- [feature] **`int`/`shortint`/`longint`/`byte`/`bit`/`logic`/`reg` typed parameters** — type now resolved correctly instead of throwing "Only implicit param type supported".
+- [feature] **`localparam` declarations inside generate blocks** — evaluated during elaboration.
+- [fix]     **Non-integer parameter overrides** (struct, array types at instantiation) — previously threw; now silently skipped.
+- [fix]     **Empty named parameter override** (`.Foo()`) — previously threw "no value"; now silently skipped as valid SV.
 
 ---
 
 ## Packages
 
-- **Package `localparam` constants** — integer-typed localparams are now extracted and made available as `pkg::CONST` references and via `import pkg::*`.
-- **Plain typedefs in packages** (`typedef logic [N:0] name_t`) — now extracted and imported.
-- **Struct-typed package localparams** — field values extracted as dotted keys (`ConstName.field`) for use in module code.
-- **`import pkg::*` and `import pkg::name` at module body level** — previously deferred; now correctly applied.
-- **Package integer params imported with `import pkg::*`** — now available as local constants.
+- [feature] **Package `localparam` constants** — integer-typed localparams are now extracted and available as `pkg::CONST` references and via `import pkg::*`.
+- [feature] **Plain typedefs in packages** (`typedef logic [N:0] name_t`) — now extracted and imported.
+- [feature] **Struct-typed package localparams** — field values extracted as dotted keys (`ConstName.field`) for use in module code.
+- [fix]     **`import pkg::*` and `import pkg::name` at module body level** — imports declared inside the module body were silently dropped; now correctly applied.
+- [fix]     **Package integer params not imported** — wildcard `import pkg::*` previously only imported enum members and types; integer params were not made available as local constants.
 
 ---
 
 ## Statements
 
-- **`casez`** — implemented with don't-care bit expansion (binary literals with `?`/`z`/`Z`). Each don't-care bit expands to both 0 and 1.
-- **Multiple expressions per `case` item** (`3, 5, 7: ...`) — previously limited to one expression per item.
-- **`unique`/`unique0`/`priority` modifiers on `if` and `case`** — previously errors; now accepted as synthesis hints and treated as plain `if`/`case`.
-- **`case(1'b1)` idiom** — `case` with runtime (non-constant) item expressions and a constant selector is lowered to priority if-else chains.
-- **Compound assignments as statements** — see Operators section above.
-- **`EmptyStatement`** — no longer an error; treated as a no-op.
-- **`initial` and `final` blocks** — silently ignored (simulation-only).
+- [feature] **`casez`** — implemented with don't-care bit expansion (binary literals with `?`/`z`/`Z`). Each don't-care bit expands to both 0 and 1.
+- [fix]     **Multiple expressions per `case` item** (`3, 5, 7: ...`) — previously threw "not yet supported" for valid SV syntax.
+- [fix]     **`unique`/`unique0`/`priority` modifiers on `if` and `case`** — previously threw an error; these are synthesis hints and should be accepted silently.
+- [feature] **`case(1'b1)` idiom** — `case` with runtime item expressions and a constant selector is lowered to priority if-else chains.
+- [feature] **Compound assignments as statements** — see Operators section.
+- [fix]     **`EmptyStatement`** — previously threw "unexpected statement kind"; now treated as no-op.
+- [fix]     **`initial` and `final` blocks** — `initial` previously threw "not synthesizable"; now both are silently ignored.
 
 ---
 
 ## Typedefs in Generate Blocks
 
-- **`typedef` declarations inside generate blocks** — registered into the named type registry during elaboration so subsequent signal declarations in the same block can reference them.
+- [feature] **`typedef` declarations inside generate blocks** — registered into the named type registry during elaboration so subsequent signal declarations in the same block can reference them.
 
 ---
 
 ## Module Instantiation / Ports
 
-- **Empty output port connection** (`.port()`) — output intentionally left unconnected; no longer throws.
-- **Implicit output port connection** (`.port_name` without parentheses) — equivalent to `.port_name(port_name)`.
-- **Port unpacked dimensions** — now propagated from the declarator syntax.
+- [fix]     **Empty output port connection** (`.port()`) — previously threw "requires a connection expression"; empty connection is valid SV meaning the output is intentionally left unconnected.
+- [feature] **Implicit output port connection** (`.port_name` without parentheses) — now handled as `.port_name(port_name)`.
+- [fix]     **Port unpacked dimensions** — declarator dimensions were not propagated; ports with unpacked array dimensions were silently treated as scalar.
 
 ---
 
 ## Function Calls
 
-- **Named function arguments** (`.arg_name(expr)` syntax) — previously only positional arguments were supported.
-- **Formal type registration** — input formal types are now registered in the sub-context so inner expressions resolve correctly.
-- **System task calls as statements** (`$display`, `$write`, etc.) — silently ignored.
+- [feature] **Named function arguments** (`.arg_name(expr)` syntax) — previously only positional arguments were supported.
+- [fix]     **Formal type registration** — input formal types were not recorded in the sub-context, causing type lookup failures inside inlined function bodies.
+- [fix]     **System task calls as statements** (`$display`, `$write`, etc.) — previously threw; now silently ignored as non-synthesizable.
 
 ---
 
 ## Miscellaneous
 
-- **`endmodule : label`** — optional label after `endmodule` no longer throws; silently ignored.
-- **Flop discovery in generate blocks** — the flop finder now traverses `if-generate` and `loop-generate` blocks, with intersection logic for `if-generate` (a signal is pre-registered as a flop only if it is a flop in all branches).
-- **`DPIExport`, `DPIImport`, `ElabSystemTask`, `EmptyMember`, `FunctionDeclaration`, `TaskDeclaration` inside generate blocks** — silently ignored instead of throwing.
-- **Stack trace on `std::length_error`** — `main.cpp` now prints a backtrace on unexpected length_error exceptions to aid debugging.
+- [fix]     **`endmodule : label`** — optional end-label threw "Can't parse blockName"; now silently ignored.
+- [fix]     **Flop discovery in generate blocks** — flops declared and assigned inside generate blocks were not discovered by the flop finder pass; now traverses generate blocks with correct intersection logic for `if-generate`.
+- [fix]     **`DPIExport`, `DPIImport`, `ElabSystemTask`, `EmptyMember`, `FunctionDeclaration`, `TaskDeclaration` inside generate blocks** — previously threw "unsupported member inside generate block".
+- [fix]     **Range select type inference** — `vec[hi:lo]` produced a node with no type annotation when bounds were constants; type is now set from the computed width.
+- [fix]     **Concatenation type inference** — `{a, b, c}` produced a node with no type when all parts had known types; total width is now computed and annotated.

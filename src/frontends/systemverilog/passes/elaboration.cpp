@@ -1586,7 +1586,8 @@ Type resolveType(
     const DataTypeSyntax& syntax,
     const ParameterContext& ctx,
     const NamedTypeRegistry& namedTypeRegistry,
-    const PackageRegistry* pkgRegistry);
+    const PackageRegistry* pkgRegistry,
+    const slang::SourceManager* sm = nullptr);
 
 // IntegerType
 // KeywordType
@@ -1602,7 +1603,8 @@ Type resolveType(
 Param resolveParameter(const UnresolvedParam& param, const ParameterContext& topCtx,
                                ParameterContext& localCtx, bool isLocal = false,
                                const NamedTypeRegistry* namedTypeRegistry = nullptr,
-                               const PackageRegistry* pkgRegistry = nullptr) {
+                               const PackageRegistry* pkgRegistry = nullptr,
+                               const slang::SourceManager* sm = nullptr) {
     Param resolved;
     resolved.name = param.name;
 
@@ -1611,7 +1613,8 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
     } else {
         resolved.type = resolveType(*param.type.syntax, localCtx,
                                     namedTypeRegistry ? *namedTypeRegistry : NamedTypeRegistry{},
-                                    pkgRegistry);
+                                    pkgRegistry,
+                                    sm);
     }
 
     const bool hasParamDimensions = param.dimensions.syntax && !param.dimensions.syntax->empty();
@@ -1745,7 +1748,8 @@ Type resolveType(
     const DataTypeSyntax& syntax,
     const ParameterContext& ctx,
     const NamedTypeRegistry& namedTypeRegistry,
-    const PackageRegistry* pkgRegistry = nullptr)
+    const PackageRegistry* pkgRegistry = nullptr,
+    const slang::SourceManager* sm)
 {
     // Enum named type: look up in registry
     if (syntax.kind == SyntaxKind::NamedType) {
@@ -1780,7 +1784,7 @@ Type resolveType(
         int width = 32;
         if (enumSyntax.baseType) {
             NamedTypeRegistry emptyReg;
-            width = resolveType(*enumSyntax.baseType, ctx, emptyReg).width;
+            width = resolveType(*enumSyntax.baseType, ctx, emptyReg, nullptr, sm).width;
         }
         std::vector<EnumMember> members;
         int64_t nextValue = 0;
@@ -1836,41 +1840,43 @@ Type resolveType(
                         slang::parsing::TokenKind::SignedKeyword;
             break;
         }
-        case SyntaxKind::ByteType:
         case SyntaxKind::ShortIntType:
         case SyntaxKind::IntType:
         case SyntaxKind::LongIntType:
-        case SyntaxKind::IntegerType:
-        case SyntaxKind::TimeType: {
+        case SyntaxKind::IntegerType: {
             packedDimensionsSyntax = (syntax.as<IntegerTypeSyntax>()).dimensions;
             hasExplicitPackedDimensions = packedDimensionsSyntax.size() != 0;
+            if (hasExplicitPackedDimensions) {
+                throw CompilerError(
+                    "Explicit packed dimensions are not allowed on type: " +
+                    std::string(toString(syntax.kind)),
+                    sm ? std::optional<SourceLoc>(resolveSourceLoc(syntax, *sm)) : std::nullopt);
+            }
             auto signing = (syntax.as<IntegerTypeSyntax>()).signing.kind;
             if (signing == slang::parsing::TokenKind::SignedKeyword ||
                 signing == slang::parsing::TokenKind::UnsignedKeyword) {
                 is_signed = signing == slang::parsing::TokenKind::SignedKeyword;
             } else {
-                is_signed = syntax.kind != SyntaxKind::TimeType;
+                is_signed = true;
             }
             break;
         }
         default:
             throw CompilerError(
                 "Unsupported type: " +
-                std::string(toString(syntax.kind)));
+                std::string(toString(syntax.kind)),
+                sm ? std::optional<SourceLoc>(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
 
     auto packedDimensions = ResolveDimensions(packedDimensionsSyntax, ctx, nullptr,
                                              &namedTypeRegistry, pkgRegistry);
 
-    if (syntax.kind == SyntaxKind::ByteType && !hasExplicitPackedDimensions) {
-        packedDimensions = {Dimension{.left = 7, .right = 0}};
-    } else if (syntax.kind == SyntaxKind::ShortIntType && !hasExplicitPackedDimensions) {
+    if (syntax.kind == SyntaxKind::ShortIntType && !hasExplicitPackedDimensions) {
         packedDimensions = {Dimension{.left = 15, .right = 0}};
     } else if ((syntax.kind == SyntaxKind::IntType || syntax.kind == SyntaxKind::IntegerType) &&
                !hasExplicitPackedDimensions) {
         packedDimensions = {Dimension{.left = 31, .right = 0}};
-    } else if ((syntax.kind == SyntaxKind::LongIntType || syntax.kind == SyntaxKind::TimeType) &&
-               !hasExplicitPackedDimensions) {
+    } else if (syntax.kind == SyntaxKind::LongIntType && !hasExplicitPackedDimensions) {
         packedDimensions = {Dimension{.left = 63, .right = 0}};
     }
 
@@ -5482,7 +5488,7 @@ static DFGNode* inlineSubroutineCall(
                     : Type::makeInteger(32, false);
                 if (port.dataType) {
                     formalType = resolveType(*port.dataType, sub.params,
-                                             sub.namedTypeRegistry, &sub.pkgRegistry);
+                                             sub.namedTypeRegistry, &sub.pkgRegistry, &sub.sm);
                 }
                 auto unpacked = ResolveDimensions(port.declarator->dimensions, sub.params, &sub.sm,
                                                  &sub.namedTypeRegistry, &sub.pkgRegistry);
@@ -5545,7 +5551,8 @@ static DFGNode* inlineSubroutineCall(
         for (const auto* item : decl->items) {
             if (item->kind == SyntaxKind::DataDeclaration) {
                 auto& dataDecl = item->as<DataDeclarationSyntax>();
-                Type localType = resolveType(*dataDecl.type, sub.params, sub.namedTypeRegistry, &sub.pkgRegistry);
+                Type localType = resolveType(*dataDecl.type, sub.params, sub.namedTypeRegistry,
+                                             &sub.pkgRegistry, &sub.sm);
                 for (auto* d : dataDecl.declarators) {
                     Type declaredType = localType;
                     auto unpacked = ResolveDimensions(d->dimensions, sub.params, &sub.sm,
@@ -5904,7 +5911,8 @@ void resolveSequentialBlockStatementInPlace(
                     resolveSourceLoc(*item, ctx.sm));
             }
             auto& dataDecl = item->as<DataDeclarationSyntax>();
-            Type localType = resolveType(*dataDecl.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+            Type localType = resolveType(*dataDecl.type, ctx.params, ctx.namedTypeRegistry,
+                                         &ctx.pkgRegistry, &ctx.sm);
             for (auto* decl : dataDecl.declarators) {
                 Type declaredType = localType;
                 auto unpacked = ResolveDimensions(decl->dimensions, ctx.params, &ctx.sm,
@@ -6149,7 +6157,8 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
         *signal.type.syntax,
         ctx,
         namedTypeRegistry,
-        pkgRegistry);
+        pkgRegistry,
+        sm);
 
     if (signal.dimensions.syntax) {
         resolved.type.unpacked_dims = ResolveDimensions(*signal.dimensions.syntax, ctx, sm,
@@ -6832,7 +6841,7 @@ static void resolveGenerateScopeTypedefs(const SyntaxList<MemberSyntax>& members
             int width = 32;
             if (enumSyntax.baseType) {
                 width = resolveType(*enumSyntax.baseType, ctx.params,
-                                    ctx.namedTypeRegistry, &ctx.pkgRegistry).width;
+                                    ctx.namedTypeRegistry, &ctx.pkgRegistry, &ctx.sm).width;
             }
             std::vector<EnumMember> membersOut;
             int64_t nextValue = 0;
@@ -6868,7 +6877,7 @@ static void resolveGenerateScopeTypedefs(const SyntaxList<MemberSyntax>& members
         }
 
         ctx.namedTypeRegistry[typeName] = resolveType(
-            *td.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+            *td.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry, &ctx.sm);
     }
 }
 
@@ -6880,7 +6889,7 @@ static void resolveGenerateScopeLocalparams(const SyntaxList<MemberSyntax>& memb
         auto params = extractParameter(paramStmt.parameter, {});
         for (const auto& param : params) {
             Param resolved = resolveParameter(param, ctx.params, ctx.params, true,
-                                              &ctx.namedTypeRegistry, &ctx.pkgRegistry);
+                                              &ctx.namedTypeRegistry, &ctx.pkgRegistry, &ctx.sm);
             if (resolved.type.isEnum()) {
                 ctx.enumMemberValues[resolved.name] = {
                     static_cast<int64_t>(resolved.value), resolved.type};
@@ -6902,7 +6911,8 @@ static void resolveGenerateScopeDecls(
                                   const DeclaratorSyntax& decl,
                                   bool isFlop) {
         std::string name(decl.name.valueText());
-        Type type = resolveType(typeSyntax, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+        Type type = resolveType(typeSyntax, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry,
+                                &ctx.sm);
 
         // Resolve unpacked dimensions from the declarator
         auto unpacked = ResolveDimensions(decl.dimensions, ctx.params, &ctx.sm,
@@ -7345,7 +7355,8 @@ static Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
 
 // Resolve all packages into a PackageRegistry
 static PackageRegistry resolvePackages(
-    const std::vector<std::unique_ptr<UnresolvedPackage>>& packages)
+    const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
+    const slang::SourceManager& sourceManager)
 {
     PackageRegistry registry;
     for (const auto& pkg : packages) {
@@ -7370,14 +7381,16 @@ static PackageRegistry resolvePackages(
             if (entry.namedTypes.contains(td.name)) {
                 throw CompilerError("Duplicate typedef in package '" + pkg->name + "': " + td.name);
             }
-            entry.namedTypes[td.name] = resolveType(*td.syntax, emptyCtx, entry.namedTypes, &registry);
+            entry.namedTypes[td.name] = resolveType(*td.syntax, emptyCtx, entry.namedTypes,
+                                                    &registry, &sourceManager);
         }
         for (const auto& td : pkg->enumTypedefs) {
             auto& typeName = td.name;
             auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
             int width = 32;
             if (enumSyntax->baseType)
-                width = resolveType(*enumSyntax->baseType, emptyCtx, entry.namedTypes, &registry).width;
+                width = resolveType(*enumSyntax->baseType, emptyCtx, entry.namedTypes,
+                                    &registry, &sourceManager).width;
             std::vector<EnumMember> members;
             int64_t nextValue = 0;
             for (const auto* decl : enumSyntax->members) {
@@ -7403,7 +7416,8 @@ static PackageRegistry resolvePackages(
             if (!param.defaultValue || !param.type.syntax) continue;
             Type paramType;
             try {
-                paramType = resolveType(*param.type.syntax, emptyCtx, entry.namedTypes, &registry);
+                paramType = resolveType(*param.type.syntax, emptyCtx, entry.namedTypes, &registry,
+                                        &sourceManager);
             } catch (const CompilerError&) {
                 continue;
             }
@@ -7532,7 +7546,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if (namedTypeRegistry.contains(td.name)) {
             throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + td.name);
         }
-        namedTypeRegistry[td.name] = resolveType(*td.syntax, *localCtx, namedTypeRegistry, &pkgRegistry);
+        namedTypeRegistry[td.name] = resolveType(*td.syntax, *localCtx, namedTypeRegistry,
+                                                 &pkgRegistry, &sourceManager);
     }
 
     for (const auto& td : unresolved.enumTypedefs) {
@@ -7544,7 +7559,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         // Resolve the underlying base type width (e.g. logic [1:0] → width 2)
         int width = 32;  // default if no explicit base type
         if (enumSyntax->baseType) {
-            Type base = resolveType(*enumSyntax->baseType, *localCtx, namedTypeRegistry, &pkgRegistry);
+            Type base = resolveType(*enumSyntax->baseType, *localCtx, namedTypeRegistry,
+                                    &pkgRegistry, &sourceManager);
             width = base.width;
         }
 
@@ -7583,14 +7599,16 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Resolve parameters
     for (const auto& param : unresolved.parameters) {
         resolved.parameters.push_back(resolveParameter(param, topCtx, *localCtx, false,
-                                                       &namedTypeRegistry, &pkgRegistry));
+                                                       &namedTypeRegistry, &pkgRegistry,
+                                                       &sourceManager));
     }
 
     // Resolve localparams (cannot be overridden by instantiation context)
     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
     for (const auto& param : unresolved.localparams) {
         resolved.localparams.push_back(resolveParameter(param, topCtx, *localCtx, true,
-                                                        &namedTypeRegistry, &pkgRegistry));
+                                                        &namedTypeRegistry, &pkgRegistry,
+                                                        &sourceManager));
     }
 
     auto mergedCtx = std::make_unique<ParameterContext>(topCtx);
@@ -7806,7 +7824,7 @@ Module resolveModules(
             modules.size()));
     }
 
-    PackageRegistry pkgRegistry = resolvePackages(packages);
+    PackageRegistry pkgRegistry = resolvePackages(packages, sourceManager);
 
     ModuleLookup moduleLookup;
     for (const auto& module : modules) {
@@ -7827,7 +7845,7 @@ Module resolveModules(
     const ParameterContext& topParams,
     FrontendDomainFacts* domainFacts) {
 
-    PackageRegistry pkgRegistry = resolvePackages(packages);
+    PackageRegistry pkgRegistry = resolvePackages(packages, sourceManager);
 
     ModuleLookup moduleLookup;
     for (const auto& module : modules) {

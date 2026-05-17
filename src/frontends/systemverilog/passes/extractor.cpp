@@ -106,7 +106,7 @@ public:
         SyntaxKind::GenvarDeclaration,
         SyntaxKind::EmptyMember,
         // SyntaxKind::ProceduralBlock,
-        SyntaxKind::InitialBlock,
+        // SyntaxKind::InitialBlock,
         // SyntaxKind::FinalBlock,
         SyntaxKind::AlwaysBlock,
         SyntaxKind::AlwaysCombBlock,
@@ -425,8 +425,6 @@ public:
              }
             case SyntaxKind::AlwaysLatchBlock:
                 throw CompilerError("Latch not allowed.", resolveSourceLoc(node, sm));
-            case SyntaxKind::InitialBlock:
-                break;
             default:
                 throw CompilerError("Unknown procedural block kind", resolveSourceLoc(node, sm));
         }

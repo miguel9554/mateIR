@@ -7367,15 +7367,9 @@ static PackageRegistry resolvePackages(
                 throw CompilerError("Package parameter '" + pkg->name + "::" + param.name +
                                     "' must have a default value");
             }
-            try {
-                int64_t value = evaluateConstantExpr(param.defaultValue, emptyCtx, nullptr, &registry);
-                entry.constantMembers[param.name] = value;
-                emptyCtx.values[param.name] = static_cast<int>(value);
-            } catch (const CompilerError&) {
-                // Aggregate-valued package parameters are not scalar constants.
-                // Leave them unresolved here; if elaboration needs them as values,
-                // it will report a more specific unsupported-use error at that point.
-            }
+            int64_t value = evaluateConstantExpr(param.defaultValue, emptyCtx, nullptr, &registry);
+            entry.constantMembers[param.name] = value;
+            emptyCtx.values[param.name] = static_cast<int>(value);
         }
         for (const auto& td : pkg->aliasTypedefs) {
             if (entry.namedTypes.contains(td.name)) {

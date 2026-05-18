@@ -20,7 +20,7 @@ namespace {
 
 int nodeWidth(const DFGNode* node) {
     if (!node || !node->type.has_value() || node->type->width <= 0)
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: node {} has no resolved type width (type_propagation incomplete?)",
             node ? node->str() : "<null>"),
             node);
@@ -37,7 +37,7 @@ SimValue simValueFromInt(int64_t value, const DFGNode* node) {
 
 SimValue simValueFromType(int64_t value, const Type& type) {
     if (type.width <= 0)
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: Type has no width (type_propagation incomplete?)"));
     return SimValue::fromI64(value, type.width, type.isSigned());
 }
@@ -58,7 +58,7 @@ void copyFlopDToQLeaves(ModuleInstance& root, const FlopInfo& flop) {
     const auto& qLeaves = flopQLeaves(flop);
     const auto& dLeaves = flopDLeaves(flop);
     if (qLeaves.size() != dLeaves.size()) {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: flop '{}' has mismatched d/q leaf counts ({} vs {})",
             flop.name, dLeaves.size(), qLeaves.size()));
     }
@@ -117,7 +117,7 @@ ModuleInstance::ModuleInstance(const std::string& name, const Module& mod, const
 SimValue ModuleInstance::maskToWidth(const SimValue& val, const DFGNode* node) {
     if (val.isAggregate()) return val;
     if (!node->type.has_value() || node->type->width <= 0)
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: node {} has no resolved type width for masking (type_propagation incomplete?)",
             node->str()),
             node);
@@ -164,7 +164,7 @@ void ModuleInstance::buildTopology() {
     }
 
     if (topo_order.size() != nodes.size()) {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: topological sort failed — {} of {} nodes sorted (cycle in DFG?)",
             topo_order.size(), nodes.size()));
     }
@@ -183,12 +183,12 @@ void ModuleInstance::buildFlopMaps() {
                 if (qLeaf) flop_q_nodes[qLeaf] = &flop;
             }
             if (flop.clock_domain == InvalidClockId) {
-                throw CompilerError(std::format(
+                throw SimulationError(std::format(
                     "Simulator: flop '{}' has no resolved clock domain", flop.name));
             }
             if (flop.clock_domain.value >= ir.clocks.size() ||
                     ir.clocks[flop.clock_domain.value].id != flop.clock_domain) {
-                throw CompilerError(std::format(
+                throw SimulationError(std::format(
                     "Simulator: flop '{}' has invalid ClockId {}",
                     flop.name, flop.clock_domain.value));
             }
@@ -196,13 +196,13 @@ void ModuleInstance::buildFlopMaps() {
                 if (resetId == InvalidResetId ||
                         resetId.value >= ir.resets.size() ||
                         ir.resets[resetId.value].id != resetId) {
-                    throw CompilerError(std::format(
+                    throw SimulationError(std::format(
                         "Simulator: flop '{}' has invalid ResetId {}",
                         flop.name, resetId.value));
                 }
             }
             if (!flop.reset_domains.empty() && !flop.reset_value.has_value()) {
-                throw CompilerError(std::format(
+                throw SimulationError(std::format(
                     "Simulator: flop '{}' has reset domains but no reset value",
                     flop.name));
             }
@@ -261,7 +261,7 @@ void ModuleInstance::initFlops(FlopsInitial mode, std::mt19937_64& rng) {
 SimValue ModuleInstance::checkedGet(const DFGNode* node, const DFGNode* context) const {
     auto it = values.find(node);
     if (it == values.end())
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: node {} has no computed value{}",
             node->str(),
             context && context != node
@@ -362,7 +362,7 @@ SimValue ModuleInstance::evaluateNode(const DFGNode* node) {
             int64_t selectorValue = static_cast<int64_t>(checkedGet(node->muxSelector().node, node).lowU64());
             int armIndex = node->muxArmIndexForValue(selectorValue);
             if (armIndex < 0) {
-                throw CompilerError(
+                throw SimulationError(
                     std::format("Simulator: MUX {} has no arm for selector value {}",
                         node->str(), selectorValue),
                     node);
@@ -441,7 +441,7 @@ SimValue ModuleInstance::evaluateNode(const DFGNode* node) {
         }
     }
 
-    throw CompilerError(std::format("Simulator: unhandled op {}", to_string(node->kind())), node);
+    throw SimulationError(std::format("Simulator: unhandled op {}", to_string(node->kind())), node);
 }
 
 // ============================================================================
@@ -470,7 +470,7 @@ static int64_t parseTimeWithUnit(const std::string& token,
     }
 
     if (unit_start == 0 || unit_start == token.size()) {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: bad time token '{}' in '{}' (line: {})"
             " — expected <number><unit> like 5ns or 1.5us",
             token, file_path, line));
@@ -485,7 +485,7 @@ static int64_t parseTimeWithUnit(const std::string& token,
         value = std::stod(num_str, &pos);
         if (pos != num_str.size()) throw std::invalid_argument("trailing chars");
     } catch (...) {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: cannot parse number '{}' in time token '{}' (file '{}', line: {})",
             num_str, token, file_path, line));
     }
@@ -498,7 +498,7 @@ static int64_t parseTimeWithUnit(const std::string& token,
     else if (unit == "ps") multiplier = 1e-3;
     else if (unit == "fs") multiplier = 1e-6;
     else {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: unknown time unit '{}' in token '{}' (file '{}', line: {})"
             " — supported: s, ms, us, ns, ps, fs",
             unit, token, file_path, line));
@@ -518,7 +518,7 @@ void Simulator::buildTopInputDomainMaps() {
 
     for (const auto& clock : ir_.clocks) {
         if (!isTopInputSource(clock.source)) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "Simulator: clock domain '{}' has unsupported non-top-input source",
                 clock.display_name));
         }
@@ -527,7 +527,7 @@ void Simulator::buildTopInputDomainMaps() {
 
     for (const auto& reset : ir_.resets) {
         if (!isTopInputSource(reset.source)) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "Simulator: reset domain '{}' has unsupported non-top-input source",
                 reset.display_name));
         }
@@ -557,17 +557,17 @@ void Simulator::buildTimeline() {
         const auto* sync = std::get_if<SyncSignal>(&input.sync_type);
         if (!sync) {
             if (std::holds_alternative<StaticSignal>(input.sync_type)) {
-                throw CompilerError(std::format(
+                throw SimulationError(std::format(
                     "Simulator: top-level input '{}' cannot be static", input.name));
             }
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "Simulator: input '{}' has unsupported sync type for synchronous input",
                 input.name));
         }
         ClockId id = sync->clock_domain;
         if (id == InvalidClockId || id.value >= ir_.clocks.size() ||
                 ir_.clocks[id.value].id != id) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "Simulator: sync input '{}' references invalid ClockId {}",
                 input.name, id.value));
         }
@@ -580,7 +580,7 @@ void Simulator::buildTimeline() {
 
         std::ifstream file(path);
         if (!file.is_open()) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "Simulator: cannot open async input file '{}'", path));
         }
 
@@ -591,25 +591,25 @@ void Simulator::buildTimeline() {
             std::string time_token;
             std::string value_token;
             if (!(iss >> time_token >> value_token)) {
-                throw CompilerError(std::format(
+                throw SimulationError(std::format(
                     "Simulator: bad line in async file '{}': {}", path, line));
             }
             SimValue parsedValue;
             try {
                 auto* input = findInputNode(module_, name);
                 if (!input) {
-                    throw CompilerError(std::format(
+                    throw SimulationError(std::format(
                         "Simulator: unknown async input '{}'", name));
                 }
                 if (input->type.width <= 0)
-                    throw CompilerError(std::format(
+                    throw SimulationError(std::format(
                         "Simulator: async input '{}' has no resolved type width", name));
                 parsedValue = SimValue::fromHexString(
                     value_token,
                     input->type.width,
                     input->type.isSigned());
             } catch (const std::invalid_argument&) {
-                throw CompilerError(std::format(
+                throw SimulationError(std::format(
                     "Simulator: async file '{}' has bad value "
                     "(expected leading token like 0x1a2b, optional trailing debug text): {}",
                     path, line));
@@ -635,7 +635,7 @@ void Simulator::loadSyncInputs() {
             std::string path = config_.inputs_dir + "/" + name + ".txt";
             std::ifstream file(path);
             if (!file.is_open()) {
-                throw CompilerError(std::format(
+                throw SimulationError(std::format(
                     "Simulator: cannot open sync input file '{}'", path));
             }
 
@@ -646,7 +646,7 @@ void Simulator::loadSyncInputs() {
                 std::istringstream iss(line);
                 std::string hex_text;
                 if (!(iss >> hex_text)) {
-                    throw CompilerError(std::format(
+                    throw SimulationError(std::format(
                         "Simulator: sync file '{}' has unparseable line: {}", path, line));
                 }
                 try {
@@ -654,14 +654,14 @@ void Simulator::loadSyncInputs() {
                         ? *leaf.node->type
                         : input.type;
                     if (leafType.width <= 0)
-                        throw CompilerError(std::format(
+                        throw SimulationError(std::format(
                             "Simulator: sync input '{}' has no resolved type width", name));
                     values.push_back(SimValue::fromHexString(
                         hex_text,
                         leafType.width,
                         leafType.isSigned()));
                 } catch (const std::invalid_argument&) {
-                    throw CompilerError(std::format(
+                    throw SimulationError(std::format(
                         "Simulator: sync file '{}' has bad hex value "
                         "(expected leading token like 0x1a2b, optional trailing debug text): {}",
                         path, line));
@@ -669,7 +669,7 @@ void Simulator::loadSyncInputs() {
             }
 
             if (values.empty()) {
-                throw CompilerError(std::format(
+                throw SimulationError(std::format(
                     "Simulator: sync input file '{}' is empty", path));
             }
 
@@ -702,12 +702,12 @@ void Simulator::advanceSyncInputs(const std::set<ClockId>& active_clocks) {
 bool Simulator::resetDomainActive(ResetId id) const {
     auto sourceIt = reset_top_input_by_id_.find(id);
     if (sourceIt == reset_top_input_by_id_.end()) {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: reset domain {} has no top-level input source", id.value));
     }
     auto valueIt = root_->async_values.find(sourceIt->second);
     if (valueIt == root_->async_values.end()) {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "Simulator: reset input '{}' has no runtime value", sourceIt->second));
     }
     return isActiveLevel(valueIt->second, ir_.resets[id.value].active_edge);
@@ -743,7 +743,7 @@ void Simulator::writeOutputFiles() {
         std::string filepath = config_.output_dir + "/" + name + ".txt";
         std::ofstream out(filepath);
         if (!out.is_open()) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "Simulator: cannot open output file '{}'", filepath));
         }
         for (const SimValue& v : values) {
@@ -761,7 +761,7 @@ Simulator::Simulator(const MateIR& ir, const SimConfig& config)
     : ir_(ir), module_(ir.top), config_(config)
 {
     if (!module_.dfg) {
-        throw CompilerError("Simulator: module has no DFG");
+        throw SimulationError("Simulator: module has no DFG");
     }
 
     buildTopInputDomainMaps();
@@ -802,7 +802,7 @@ void Simulator::run() {
         for (const auto& evt : timeline_) {
             if (evt.signal_name == name) {
                 if (evt.time != 0) {
-                    throw CompilerError(std::format(
+                    throw SimulationError(std::format(
                         "Simulator: async input '{}' first event is at time {} (must be 0)",
                         name, evt.time));
                 }
@@ -817,7 +817,7 @@ void Simulator::run() {
             }
         }
         if (!found) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "Simulator: async input '{}' has no events in timeline", name));
         }
     }
@@ -872,7 +872,7 @@ void Simulator::run() {
         }
 
         if (batch_time != 0 && batch.size() > 1) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "Simulator: multiple async events share timestamp {} ps; this is unsupported",
                 batch_time));
         }

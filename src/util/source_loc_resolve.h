@@ -16,4 +16,9 @@ inline SourceLoc resolveSourceLoc(const slang::syntax::SyntaxNode& node,
     };
 }
 
+inline CompilerError::CompilerError(const std::string& msg,
+                                    const slang::syntax::SyntaxNode& node,
+                                    const slang::SourceManager& sm)
+    : CompilerError(msg, resolveSourceLoc(node, sm)) {}
+
 } // namespace mate

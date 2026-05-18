@@ -141,7 +141,7 @@ std::string VcdWriter::requireTopInputSourceName(const ModuleNode& sig,
         ClockId id = clock->clock_domain;
         if (id == InvalidClockId || id.value >= ir_.clocks.size() ||
                 ir_.clocks[id.value].id != id) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "VcdWriter: {} references invalid ClockId {}", context, id.value));
         }
         source = &ir_.clocks[id.value].source;
@@ -149,17 +149,17 @@ std::string VcdWriter::requireTopInputSourceName(const ModuleNode& sig,
         ResetId id = reset->reset_domain;
         if (id == InvalidResetId || id.value >= ir_.resets.size() ||
                 ir_.resets[id.value].id != id) {
-            throw CompilerError(std::format(
+            throw SimulationError(std::format(
                 "VcdWriter: {} references invalid ResetId {}", context, id.value));
         }
         source = &ir_.resets[id.value].source;
     } else {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "VcdWriter: {} is not a clock/reset domain input", context));
     }
 
     if (!source->instance_path.elems.empty() || source->ns != SignalNamespace::Input) {
-        throw CompilerError(std::format(
+        throw SimulationError(std::format(
             "VcdWriter: {} has unsupported non-top-input clock/reset source '{}'",
             context, source->name));
     }
@@ -419,11 +419,11 @@ VcdWriter::VcdWriter(const MateIR& ir, const std::string& output_dir)
 
     grouped_out_.open(grouped_path_);
     if (!grouped_out_.is_open())
-        throw CompilerError(std::format("VcdWriter: cannot open '{}'", grouped_path_));
+        throw SimulationError(std::format("VcdWriter: cannot open '{}'", grouped_path_));
 
     raw_out_.open(raw_path_);
     if (!raw_out_.is_open())
-        throw CompilerError(std::format("VcdWriter: cannot open '{}'", raw_path_));
+        throw SimulationError(std::format("VcdWriter: cannot open '{}'", raw_path_));
 
     // Build alive set: nodes still in the DFG after DCE
     std::unordered_set<const DFGNode*> alive;

@@ -151,8 +151,8 @@ struct DFGOutput {
     DFGNode* node;
     int port = 0;
     DFGOutput(DFGNode* n, int p = 0) : node(n), port(p) {
-        if (!n) throw CompilerError("DFGOutput: null node");
-        if (p < 0) throw CompilerError("DFGOutput: negative port");
+        if (!n) throw DFGInvariantError("DFGOutput: null node", unknownSourceLoc());
+        if (p < 0) throw DFGInvariantError("DFGOutput: negative port", unknownSourceLoc());
     }
 };
 
@@ -273,7 +273,7 @@ public:
         if (std::holds_alternative<DFGSlicePayload>(payload_)) return DFGOp::SLICE;
         if (std::holds_alternative<DFGConcatPayload>(payload_)) return DFGOp::CONCAT;
         if (std::holds_alternative<DFGMuxPayload>(payload_)) return DFGOp::MUX;
-        throw CompilerError("DFGNode: invalid payload", this);
+        throw DFGInvariantError("DFGNode: invalid payload", this);
     }
 
     DFGOp opValue() const { return kind(); }
@@ -308,7 +308,7 @@ public:
     std::optional<DFGOutput> driver() const {
         if (const auto* p = std::get_if<DFGOutputPayload>(&payload_)) return p->driver;
         if (const auto* p = std::get_if<DFGSignalPayload>(&payload_)) return p->driver;
-        throw CompilerError(std::format("driver: {} is not OUTPUT or SIGNAL", str()), this);
+        throw DFGInvariantError(std::format("driver: {} is not OUTPUT or SIGNAL", str()), this);
     }
 
     DFGUnaryInputs unaryInputs() const {
@@ -394,7 +394,7 @@ public:
             p->driver = driver;
             return;
         }
-        throw CompilerError(std::format("setDriver: target {} is not OUTPUT or SIGNAL", str()), this);
+        throw DFGInvariantError(std::format("setDriver: target {} is not OUTPUT or SIGNAL", str()), this);
     }
 
     void clearDriver() {
@@ -406,7 +406,7 @@ public:
             p->driver.reset();
             return;
         }
-        throw CompilerError(std::format("clearDriver: target {} is not OUTPUT or SIGNAL", str()), this);
+        throw DFGInvariantError(std::format("clearDriver: target {} is not OUTPUT or SIGNAL", str()), this);
     }
 
     void rewriteToConst(int64_t value) {
@@ -415,39 +415,39 @@ public:
     }
 
     void rewriteToUnary(DFGOp newOp, DFGOutput operand) {
-        if (!isUnaryDFGOp(newOp)) throw CompilerError("rewriteToUnary: op is not unary", this);
+        if (!isUnaryDFGOp(newOp)) throw DFGInvariantError("rewriteToUnary: op is not unary", this);
         payload_ = DFGUnaryPayload{newOp, operand};
     }
 
     void rewriteToBinary(DFGOp newOp, DFGOutput lhs, DFGOutput rhs) {
-        if (!isBinaryDFGOp(newOp)) throw CompilerError("rewriteToBinary: op is not binary", this);
+        if (!isBinaryDFGOp(newOp)) throw DFGInvariantError("rewriteToBinary: op is not binary", this);
         payload_ = DFGBinaryPayload{newOp, lhs, rhs};
     }
 
     void replaceInputAt(size_t index, DFGOutput replacement) {
         if (auto* p = std::get_if<DFGOutputPayload>(&payload_)) {
-            if (index != 0 || !p->driver) throw CompilerError("replaceInputAt: OUTPUT index out of range", this);
+            if (index != 0 || !p->driver) throw DFGInvariantError("replaceInputAt: OUTPUT index out of range", this);
             p->driver = replacement; return;
         }
         if (auto* p = std::get_if<DFGSignalPayload>(&payload_)) {
-            if (index != 0 || !p->driver) throw CompilerError("replaceInputAt: SIGNAL index out of range", this);
+            if (index != 0 || !p->driver) throw DFGInvariantError("replaceInputAt: SIGNAL index out of range", this);
             p->driver = replacement; return;
         }
         if (auto* p = std::get_if<DFGUnaryPayload>(&payload_)) {
-            if (index != 0) throw CompilerError("replaceInputAt: unary index out of range", this);
+            if (index != 0) throw DFGInvariantError("replaceInputAt: unary index out of range", this);
             p->operand = replacement; return;
         }
         if (auto* p = std::get_if<DFGBinaryPayload>(&payload_)) {
             if (index == 0) p->lhs = replacement;
             else if (index == 1) p->rhs = replacement;
-            else throw CompilerError("replaceInputAt: binary index out of range", this);
+            else throw DFGInvariantError("replaceInputAt: binary index out of range", this);
             return;
         }
         if (auto* p = std::get_if<DFGSlicePayload>(&payload_)) {
             if (index == 0) p->source = replacement;
             else if (index == 1) p->high = replacement;
             else if (index == 2) p->low = replacement;
-            else throw CompilerError("replaceInputAt: SLICE index out of range", this);
+            else throw DFGInvariantError("replaceInputAt: SLICE index out of range", this);
             return;
         }
         if (auto* p = std::get_if<DFGConcatPayload>(&payload_)) {
@@ -458,7 +458,7 @@ public:
             else p->arms.at(index - 1).data = replacement;
             return;
         }
-        throw CompilerError("replaceInputAt: node has no inputs", this);
+        throw DFGInvariantError("replaceInputAt: node has no inputs", this);
     }
 
     void replaceInputNode(DFGNode* oldNode, DFGOutput replacement) {
@@ -501,6 +501,16 @@ struct DFGTraversal {
 };
 
 inline CompilerError::CompilerError(const std::string& msg, const DFGNode* node)
+    : std::runtime_error(node && node->loc ? node->loc->str() + ": " + msg : msg),
+      loc(node ? node->loc : std::nullopt),
+      errorNode(node) {}
+
+inline DFGInvariantError::DFGInvariantError(const std::string& msg, const DFGNode* node)
+    : std::runtime_error(node && node->loc ? node->loc->str() + ": " + msg : msg),
+      loc(node ? node->loc : std::nullopt),
+      errorNode(node) {}
+
+inline SimulationError::SimulationError(const std::string& msg, const DFGNode* node)
     : std::runtime_error(node && node->loc ? node->loc->str() + ": " + msg : msg),
       loc(node ? node->loc : std::nullopt),
       errorNode(node) {}
@@ -558,7 +568,7 @@ struct DFG {
         nodes.push_back(std::move(n));
         auto result = outputs.insert({nodeKey(instance_path, name), nodes.back().get()});
         if (!result.second) {
-            throw CompilerError(std::format("Output {} already exists", name));
+            throw DFGInvariantError(std::format("Output {} already exists", name), unknownSourceLoc());
         }
         return nodes.back().get();
     }
@@ -631,7 +641,7 @@ public:
         auto result = inputs.insert({nodeKey(instance_path, name), nodes.back().get()});
         if (!result.second) {
             // Key already exists - insertion failed
-            throw CompilerError(std::format("Input {} already exists", name));
+            throw DFGInvariantError(std::format("Input {} already exists", name), unknownSourceLoc());
         }
         return nodes.back().get();
     }
@@ -685,8 +695,9 @@ public:
     // Low-level: connect a single driver to an OUTPUT or SIGNAL node.
     void connectDriver(DFGNode* target, DFGOutput driver) {
         if (!target || (target->kind() != DFGOp::OUTPUT && target->kind() != DFGOp::SIGNAL))
-            throw CompilerError(std::format(
-                "connectDriver: target {} is not OUTPUT or SIGNAL", target ? target->str() : "null"));
+            throw DFGInvariantError(std::format(
+                "connectDriver: target {} is not OUTPUT or SIGNAL", target ? target->str() : "null"),
+                unknownSourceLoc());
         target->setDriver(driver);
     }
 
@@ -694,7 +705,7 @@ public:
     void connectGraphOutput(const std::string& instance_path, const std::string& name, DFGOutput driver) {
         auto it = outputs.find(nodeKey(instance_path, name));
         if (it == outputs.end()) {
-            throw CompilerError(std::format("Output {} not found", name));
+            throw DFGInvariantError(std::format("Output {} not found", name), unknownSourceLoc());
         }
         connectDriver(it->second, driver);
     }
@@ -743,10 +754,10 @@ public:
                  const std::vector<DFGNode*>& data,
                  const std::string& name = "") {
         if (selectorValues.size() != data.size()) {
-            throw CompilerError("mux: selectorValues and data must have same size");
+            throw DFGInvariantError("mux: selectorValues and data must have same size", unknownSourceLoc());
         }
         if (selectorValues.size() < 2) {
-            throw CompilerError("mux: must have at least two data arms");
+            throw DFGInvariantError("mux: must have at least two data arms", unknownSourceLoc());
         }
         std::vector<DFGMuxArm> arms;
         arms.reserve(data.size());
@@ -767,7 +778,8 @@ public:
     // Helper for unary operations (single input)
     DFGNode* binaryOp(DFGOp op, DFGNode* a, DFGNode* b, const std::string& name = "") {
         if (!isBinaryDFGOp(op))
-            throw CompilerError(std::format("binaryOp: {} is not a binary op", to_string(op)));
+            throw DFGInvariantError(std::format("binaryOp: {} is not a binary op", to_string(op)),
+                                unknownSourceLoc());
         auto n = name.empty()
             ? std::make_unique<DFGNode>(DFGNode::ConstructionKey{}, DFGBinaryPayload{op, DFGOutput(a), DFGOutput(b)})
             : std::make_unique<DFGNode>(DFGNode::ConstructionKey{}, DFGBinaryPayload{op, DFGOutput(a), DFGOutput(b)}, name);
@@ -777,7 +789,8 @@ public:
 
     DFGNode* unaryOp(DFGOp op, DFGNode* a, const std::string& name = "") {
         if (!isUnaryDFGOp(op))
-            throw CompilerError(std::format("unaryOp: {} is not a unary op", to_string(op)));
+            throw DFGInvariantError(std::format("unaryOp: {} is not a unary op", to_string(op)),
+                                unknownSourceLoc());
         auto n = name.empty()
             ? std::make_unique<DFGNode>(DFGNode::ConstructionKey{}, DFGUnaryPayload{op, DFGOutput(a)})
             : std::make_unique<DFGNode>(DFGNode::ConstructionKey{}, DFGUnaryPayload{op, DFGOutput(a)}, name);
@@ -842,7 +855,7 @@ public:
                     node->kind() != DFGOp::CONST &&
                     node->kind() != DFGOp::OUTPUT &&
                     node->kind() != DFGOp::SIGNAL) {
-                    throw CompilerError(std::format(
+                    throw DFGInvariantError(std::format(
                         "DFG validate: {} has no inputs but is not INPUT, CONST, OUTPUT, or SIGNAL",
                         node->str()), node.get());
                 }
@@ -850,7 +863,7 @@ public:
             }
 
             if (expected >= 0 && actual != expected) {
-                throw CompilerError(std::format(
+                throw DFGInvariantError(std::format(
                     "DFG validate: {} expects {} inputs, has {}",
                     node->str(), expected, actual), node.get());
             }
@@ -858,10 +871,10 @@ public:
             // All DFGOutput entries must have non-null node and valid port
             for (const auto& input : node->rawInputs()) {
                 if (!input.node)
-                    throw CompilerError(std::format(
+                    throw DFGInvariantError(std::format(
                         "DFG validate: node {} has null input node", node->str()), node.get());
                 if (input.port < 0 || input.port >= input.node->num_outputs())
-                    throw CompilerError(std::format(
+                    throw DFGInvariantError(std::format(
                         "DFG validate: node {} references port {} of {} (has {} outputs)",
                         node->str(), input.port, input.node->str(),
                         input.node->num_outputs()), node.get());
@@ -869,31 +882,31 @@ public:
 
             // SIGNAL has at most one driver
             if (node->kind() == DFGOp::SIGNAL && actual > 1)
-                throw CompilerError(std::format(
+                throw DFGInvariantError(std::format(
                     "DFG validate: SIGNAL {} has {} inputs (expected 0 or 1)",
                     node->name, actual), node.get());
 
             // Variable-count ops with specific constraints
             if (node->kind() == DFGOp::OUTPUT && actual > 1) {
-                throw CompilerError(std::format(
+                throw DFGInvariantError(std::format(
                     "DFG validate: OUTPUT {} has {} inputs (expected 0 or 1)",
                     node->name, actual), node.get());
             }
             if (node->kind() == DFGOp::MUX) {
                 if (actual < 3) {
-                    throw CompilerError(std::format(
+                    throw DFGInvariantError(std::format(
                         "DFG validate: MUX {} has {} inputs (expected selector + at least 2 arms)",
                         node->str(), actual), node.get());
                 }
                 const auto& muxValues = node->muxValues();
                 if (muxValues.size() + 1 != node->rawInputs().size()) {
-                    throw CompilerError(std::format(
+                    throw DFGInvariantError(std::format(
                         "DFG validate: MUX {} has {} arms but {} mux_values",
                         node->str(), actual - 1, muxValues.size()), node.get());
                 }
                 std::set<int64_t> seenValues(muxValues.begin(), muxValues.end());
                 if (seenValues.size() != muxValues.size()) {
-                    throw CompilerError(std::format(
+                    throw DFGInvariantError(std::format(
                         "DFG validate: MUX {} has duplicate selector values", node->str()), node.get());
                 }
                 auto* selector = node->muxSelector().node;
@@ -902,19 +915,19 @@ public:
                 }
                 int width = selector->type->width;
                 if (width <= 0 || width >= 63) {
-                    throw CompilerError(std::format(
+                    throw DFGInvariantError(std::format(
                         "DFG validate: MUX {} has unsupported selector width {}",
                         node->str(), width), node.get());
                 }
                 int64_t expectedArms = int64_t(1) << width;
                 if (static_cast<int64_t>(muxValues.size()) != expectedArms) {
-                    throw CompilerError(std::format(
+                    throw DFGInvariantError(std::format(
                         "DFG validate: MUX {} has {} arms for selector width {} (expected {})",
                         node->str(), muxValues.size(), width, expectedArms), node.get());
                 }
                 for (int64_t value = 0; value < expectedArms; ++value) {
                     if (!seenValues.contains(value)) {
-                        throw CompilerError(std::format(
+                        throw DFGInvariantError(std::format(
                             "DFG validate: MUX {} is missing selector value {}",
                             node->str(), value), node.get());
                     }
@@ -931,12 +944,12 @@ public:
             if (node->rawInputs().empty() &&
                 node->kind() != DFGOp::INPUT &&
                 node->kind() != DFGOp::CONST) {
-                throw CompilerError(std::format(
+                throw DFGInvariantError(std::format(
                     "DFG validateStrict: node {} has no inputs but is not INPUT or CONST",
                     node->str()), node.get());
             }
             if (node->type.has_value() && !node->type->unpacked_dims.empty()) {
-                throw CompilerError(std::format(
+                throw DFGInvariantError(std::format(
                     "DFG validateStrict: node {} still carries unpacked_dims",
                     node->str()), node.get());
             }
@@ -950,7 +963,7 @@ public:
             int expected = expectedInputs(node->kind());
             int actual = static_cast<int>(node->rawInputs().size());
             if (expected > 0 && actual == 0) {
-                throw CompilerError(std::format(
+                throw DFGInvariantError(std::format(
                     "DFG validateNoOrphans: {} expects {} inputs, has 0",
                     node->str(), expected), node.get());
             }

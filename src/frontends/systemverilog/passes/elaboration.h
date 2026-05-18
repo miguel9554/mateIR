@@ -20,6 +20,21 @@ namespace mate {
 // Module lookup table: maps module name -> unresolved module
 using ModuleLookup = std::unordered_map<std::string, const UnresolvedModule*>;
 
+// Named type registry: typedef name → Type (enum/struct)
+using NamedTypeRegistry = std::map<std::string, Type>;
+
+// Package registry: package name → its resolved enum types and members
+struct PackageEntry;
+using PackageRegistry = std::map<std::string, PackageEntry>;
+
+// Context for early-phase elaboration helpers (before ResolutionContext is constructed)
+// Provides mandatory access to SourceManager and type registries for error reporting.
+struct EarlyResolutionContext {
+    const slang::SourceManager& sm;
+    const PackageRegistry& pkgRegistry;
+    const NamedTypeRegistry& namedTypes;
+};
+
 // Resolve the single module in the input (errors if there are multiple — use --top)
 Module resolveModules(
     const std::vector<std::unique_ptr<UnresolvedModule>>& modules,

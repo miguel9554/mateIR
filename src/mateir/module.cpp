@@ -100,7 +100,7 @@ size_t unpackedLeafCount(const Type& type) {
 size_t linearUnpackedIndex(const std::vector<Dimension>& dims,
                            const std::vector<int64_t>& indices) {
     if (indices.size() != dims.size()) {
-        throw CompilerError("unpacked index rank mismatch");
+        throw DFGInvariantError("unpacked index rank mismatch");
     }
 
     size_t linear = 0;
@@ -114,7 +114,7 @@ size_t linearUnpackedIndex(const std::vector<Dimension>& dims,
         int64_t lo = std::min<int64_t>(dim.left, dim.right);
         int64_t hi = std::max<int64_t>(dim.left, dim.right);
         if (idx < lo || idx > hi) {
-            throw CompilerError(std::format("unpacked index {} out of bounds [{}, {}]",
+            throw DFGInvariantError(std::format("unpacked index {} out of bounds [{}, {}]",
                                             idx, lo, hi));
         }
 
@@ -167,7 +167,7 @@ Type unpackedElementType(const Type& type) {
 
 DFGNode* scalarLeaf(const ModuleNodeBinding& binding) {
     if (binding.leaves.size() != 1) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "scalarLeaf: expected 1 leaf, got {}", binding.leaves.size()));
     }
     return binding.leaves[0];
@@ -178,7 +178,7 @@ DFGNode* leafAt(const ModuleNodeBinding& binding,
                 const std::vector<int64_t>& indices) {
     size_t idx = linearUnpackedIndex(type.unpacked_dims, indices);
     if (idx >= binding.leaves.size()) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "leafAt: index {} out of range (binding has {} leaves)", idx, binding.leaves.size()));
     }
     return binding.leaves[idx];
@@ -191,12 +191,12 @@ static size_t expectedModuleNodeLeafCount(const Type& type) {
 static void validateModuleNodeBindingShape(const ModuleNode& module_node) {
     const size_t expected = expectedModuleNodeLeafCount(module_node.type);
     if (module_node.binding.aggregate_leaves.size() != expected) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "module node '{}' aggregate binding mismatch: expected {} leaf/leaves, got {}",
             module_node.name, expected, module_node.binding.aggregate_leaves.size()));
     }
     if (module_node.binding.leaves.size() != expected) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "module node '{}' binding mismatch: expected {} leaf/leaves, got {}",
             module_node.name, expected, module_node.binding.leaves.size()));
     }
@@ -275,7 +275,7 @@ ModuleNode* findInternalNode(Module& module, const std::string& name) {
 void validateModuleNodeNamespace(const Module& module) {
     for (const auto& [name, node] : module.nodes) {
         if (node.name != name) {
-            throw CompilerError(std::format(
+            throw DFGInvariantError(std::format(
                 "module '{}' has mismatched node key/name for '{}'", module.name, name));
         }
     }
@@ -284,7 +284,7 @@ void validateModuleNodeNamespace(const Module& module) {
 ModuleNode& addModuleNode(Module& module, const ModuleNode& node) {
     ModuleNode copy = node;
     if (auto it = module.nodes.find(copy.name); it != module.nodes.end()) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "module '{}' has duplicate named-value node '{}' across roles '{}' and '{}'",
             module.name, copy.name, moduleNodeRoleName(it->second.role), moduleNodeRoleName(copy.role)));
     }
@@ -327,7 +327,7 @@ static void validateFlopBindingShape(const FlopInfo& flop,
                                      const char* kind) {
     const size_t expected = expectedModuleNodeLeafCount(flop.type);
     if (leaves.size() != expected) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "flop '{}' {} binding mismatch: expected {} leaf/leaves, got {}",
             flop.name, kind, expected, leaves.size()));
     }
@@ -342,7 +342,7 @@ DFGNode* scalarModuleNode(const ModuleNode& module_node) {
     try {
         return scalarLeaf(module_node.binding);
     } catch (const CompilerError&) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "scalarModuleNode: module node '{}' is not scalar-bound ({} leaves)",
             module_node.name, module_node.binding.leaves.size()));
     }
@@ -360,7 +360,7 @@ const std::vector<DFGNode*>& flopQLeaves(const FlopInfo& flop) {
 
 DFGNode* scalarFlopDNode(const FlopInfo& flop) {
     if (flop.binding.d_leaves.size() != 1) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "scalarFlopDNode: flop '{}' is not scalar-bound ({} d leaves)",
             flop.name, flop.binding.d_leaves.size()));
     }
@@ -369,7 +369,7 @@ DFGNode* scalarFlopDNode(const FlopInfo& flop) {
 
 DFGNode* scalarFlopQNode(const FlopInfo& flop) {
     if (flop.binding.q_leaves.size() != 1) {
-        throw CompilerError(std::format(
+        throw DFGInvariantError(std::format(
             "scalarFlopQNode: flop '{}' is not scalar-bound ({} q leaves)",
             flop.name, flop.binding.q_leaves.size()));
     }
@@ -418,7 +418,7 @@ static std::vector<FlopLeafRef> flopLeafRefsImpl(const FlopInfo& flop,
         } else if (leaves.size() == 1) {
             leafName = flop.name + suffix;
         } else {
-            throw CompilerError(std::format(
+            throw DFGInvariantError(std::format(
                 "flop '{}' is missing aggregate leaf metadata for {} leaves",
                 flop.name, leaves.size()));
         }
@@ -1114,7 +1114,7 @@ void validateNoCombLoops(const Module& module) {
         msg += std::format("    {} <- [{}]\n", node->str(), loopInputs);
     }
 
-    throw CompilerError(msg);
+    throw DFGInvariantError(msg);
 }
 
 } // namespace mate

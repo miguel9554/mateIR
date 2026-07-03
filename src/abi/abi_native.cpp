@@ -92,9 +92,6 @@ struct MateModel {
 
 struct MateInstance {
     const MateModel* model = nullptr;
-    std::vector<std::vector<uint64_t>> input_words;
-    std::vector<std::vector<uint64_t>> output_words;
-    std::vector<std::vector<uint64_t>> observable_words;
     std::vector<mate::SimValue> native_inputs;
     std::vector<mate::SimValue> native_outputs;
     std::vector<mate::SimValue> native_storage;
@@ -189,6 +186,9 @@ mate::SimValue wordsToSimValue(int32_t width,
                                const uint64_t* words,
                                int32_t nwords) {
     validateWords("input", leaf_name.c_str(), words, nwords, width);
+    if (nwords == 1) {
+        return mate::SimValue::fromU64(words[0], width, is_signed);
+    }
     mate::SimValue value = mate::SimValue::zero(width, is_signed);
     for (int32_t word = 0; word < nwords; ++word) {
         for (int32_t bit = 0; bit < 64; ++bit) {
@@ -198,22 +198,6 @@ mate::SimValue wordsToSimValue(int32_t width,
         }
     }
     return value;
-}
-
-void copyWordsToStorage(const char* role,
-                        const std::string& leaf_name,
-                        int32_t width,
-                        const uint64_t* words,
-                        int32_t nwords,
-                        std::vector<uint64_t>& storage) {
-    validateWords(role, leaf_name.c_str(), words, nwords, width);
-    const int32_t expected = wordCount(width);
-    if (storage.size() != static_cast<size_t>(expected)) {
-        throw mate::CompilerError(std::format(
-            "Mate ABI: storage for {} '{}' expected {} words, has {}",
-            role, leaf_name, expected, storage.size()));
-    }
-    std::copy(words, words + nwords, storage.begin());
 }
 
 void simValueToWords(const std::string& leaf_name,
@@ -230,6 +214,15 @@ void simValueToWords(const std::string& leaf_name,
             "Mate ABI: output '{}' expected {} words for width {}, got {}",
             leaf_name, expected, value.width(), nwords));
     }
+    if (nwords == 1) {
+        uint64_t raw = value.lowU64();
+        const int32_t used_top_bits = value.width() % 64;
+        if (used_top_bits != 0) {
+            raw &= (uint64_t{1} << used_top_bits) - 1;
+        }
+        words[0] = raw;
+        return;
+    }
     std::fill(words, words + nwords, uint64_t{0});
     for (int32_t word = 0; word < nwords; ++word) {
         for (int32_t bit = 0; bit < 64; ++bit) {
@@ -242,50 +235,6 @@ void simValueToWords(const std::string& leaf_name,
     }
 }
 
-void simValueToStorage(const std::string& leaf_name,
-                       const mate::SimValue& value,
-                       std::vector<uint64_t>& storage) {
-    const int32_t expected = wordCount(value.width());
-    if (storage.size() != static_cast<size_t>(expected)) {
-        throw mate::CompilerError(std::format(
-            "Mate ABI: storage for '{}' expected {} words for width {}, has {}",
-            leaf_name, expected, value.width(), storage.size()));
-    }
-    simValueToWords(leaf_name, value, storage.data(), expected);
-}
-
-void storageToWords(const std::string& leaf_name,
-                    const std::vector<uint64_t>& storage,
-                    int32_t width,
-                    uint64_t* words,
-                    int32_t nwords) {
-    if (!words) {
-        throw mate::CompilerError(std::format(
-            "Mate ABI: output '{}' word pointer is null", leaf_name));
-    }
-    const int32_t expected = wordCount(width);
-    if (nwords != expected) {
-        throw mate::CompilerError(std::format(
-            "Mate ABI: output '{}' expected {} words for width {}, got {}",
-            leaf_name, expected, width, nwords));
-    }
-    if (storage.size() != static_cast<size_t>(expected)) {
-        throw mate::CompilerError(std::format(
-            "Mate ABI: output '{}' storage expected {} words, has {}",
-            leaf_name, expected, storage.size()));
-    }
-    std::copy(storage.begin(), storage.end(), words);
-}
-
-std::vector<std::vector<uint64_t>> allocateStorage(const std::vector<AbiStorageSlot>& slots) {
-    std::vector<std::vector<uint64_t>> storage;
-    storage.reserve(slots.size());
-    for (const auto& slot : slots) {
-        storage.emplace_back(static_cast<size_t>(wordCount(slot.width)), uint64_t{0});
-    }
-    return storage;
-}
-
 std::vector<mate::SimValue> allocateSimStorage(const std::vector<AbiStorageSlot>& slots) {
     std::vector<mate::SimValue> storage;
     storage.reserve(slots.size());
@@ -295,28 +244,9 @@ std::vector<mate::SimValue> allocateSimStorage(const std::vector<AbiStorageSlot>
     return storage;
 }
 
-void copyNativeOutputsToWordStorage(MateInstance& instance) {
-    for (const auto& output : instance.model->outputs) {
-        simValueToStorage(output.leaf_name,
-                          instance.native_outputs.at(output.storage_index),
-                          instance.output_words.at(output.storage_index));
-    }
-}
-
-void copyNativeObservablesToWordStorage(MateInstance& instance) {
-    for (size_t i = 0; i < instance.model->observable_storage.size(); ++i) {
-        const auto& slot = instance.model->observable_storage.at(i);
-        simValueToStorage(slot.full_path,
-                          instance.native_storage.at(i),
-                          instance.observable_words.at(i));
-    }
-}
-
 void evaluateAndPublish(MateInstance& instance) {
     instance.model->evaluate_combinational(instance.native_inputs, instance.native_outputs,
                                            instance.native_storage, instance.native_temporaries);
-    copyNativeOutputsToWordStorage(instance);
-    copyNativeObservablesToWordStorage(instance);
 }
 
 // Mirrors MateIRRuntime::applyClockEdge (src/sim/runtime.cpp): drive the
@@ -364,8 +294,6 @@ void applyClockEdge(MateInstance& instance,
         const mate::SimValue value =
             wordsToSimValue(input.width, input.is_signed, input.leaf_name, update.words, update.nwords);
         instance.native_inputs.at(input.storage_index) = value;
-        copyWordsToStorage("input", input.leaf_name, input.width, update.words, update.nwords,
-                           instance.input_words.at(input.storage_index));
     }
 
     if (active_edge) {
@@ -412,8 +340,6 @@ void applyRawInputUpdates(MateInstance& instance, const MateInputUpdate* updates
         const mate::SimValue value =
             wordsToSimValue(input.width, input.is_signed, input.leaf_name, update.words, update.nwords);
         instance.native_inputs.at(input.storage_index) = value;
-        copyWordsToStorage("input", input.leaf_name, input.width, update.words, update.nwords,
-                           instance.input_words.at(input.storage_index));
     }
 }
 
@@ -635,9 +561,6 @@ MateStatusCode mate_instance_create(const MateModel* model,
         }
         auto instance = std::make_unique<MateInstance>();
         instance->model = &checked_model;
-        instance->input_words = allocateStorage(checked_model.input_storage);
-        instance->output_words = allocateStorage(checked_model.output_storage);
-        instance->observable_words = allocateStorage(checked_model.observable_storage);
         instance->native_inputs = allocateSimStorage(checked_model.input_storage);
         instance->native_outputs = allocateSimStorage(checked_model.output_storage);
         instance->native_storage = allocateSimStorage(checked_model.observable_storage);
@@ -783,14 +706,23 @@ MateStatusCode mate_set_input(MateInstance* instance,
                               MateStatus* status) {
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
-        if (input_id < 0 || static_cast<size_t>(input_id) >= checked.model->inputs.size()) {
-            throw mate::CompilerError(std::format("Mate ABI: invalid input handle {}", input_id));
-        }
-        const auto& input = checked.model->inputs.at(static_cast<size_t>(input_id));
-        copyWordsToStorage("input", input.leaf_name, input.width, words, nwords,
-                           checked.input_words.at(input.storage_index));
-        checked.native_inputs.at(input.storage_index) =
-            wordsToSimValue(input.width, input.is_signed, input.leaf_name, words, nwords);
+        MateInputUpdate update{
+            .input_id = input_id,
+            .words = words,
+            .nwords = nwords,
+        };
+        applyRawInputUpdates(checked, &update, 1);
+        evaluateAndPublish(checked);
+    });
+}
+
+MateStatusCode mate_set_inputs(MateInstance* instance,
+                               const MateInputUpdate* updates,
+                               int32_t update_count,
+                               MateStatus* status) {
+    return guard(status, [&]() {
+        MateInstance& checked = checkedInstance(instance);
+        applyRawInputUpdates(checked, updates, update_count);
         evaluateAndPublish(checked);
     });
 }
@@ -837,8 +769,10 @@ MateStatusCode mate_get_output(const MateInstance* instance,
             throw mate::CompilerError(std::format("Mate ABI: invalid output handle {}", output_id));
         }
         const auto& output = checked.model->outputs.at(static_cast<size_t>(output_id));
-        storageToWords(output.leaf_name, checked.output_words.at(output.storage_index),
-                       output.width, words, nwords);
+        simValueToWords(output.leaf_name,
+                        checked.native_outputs.at(output.storage_index),
+                        words,
+                        nwords);
     });
 }
 

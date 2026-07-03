@@ -227,6 +227,9 @@ mate::SimValue wordsToSimValue(const mate::Type& type,
                                const uint64_t* words,
                                int32_t nwords) {
     validateWords("input", leaf_name.c_str(), words, nwords, type.width);
+    if (nwords == 1) {
+        return mate::SimValue::fromU64(words[0], type.width, type.isSigned());
+    }
     mate::SimValue value = mate::SimValue::zero(type.width, type.isSigned());
     for (int32_t word = 0; word < nwords; ++word) {
         for (int32_t bit = 0; bit < 64; ++bit) {
@@ -267,6 +270,15 @@ void simValueToWords(const std::string& leaf_name,
         throw mate::CompilerError(std::format(
             "Mate ABI: output '{}' expected {} words for width {}, got {}",
             leaf_name, expected, value.width(), nwords));
+    }
+    if (nwords == 1) {
+        uint64_t raw = value.lowU64();
+        const int32_t used_top_bits = value.width() % 64;
+        if (used_top_bits != 0) {
+            raw &= (uint64_t{1} << used_top_bits) - 1;
+        }
+        words[0] = raw;
+        return;
     }
     std::fill(words, words + nwords, uint64_t{0});
     for (int32_t word = 0; word < nwords; ++word) {
@@ -1111,32 +1123,45 @@ MateStatusCode mate_set_input(MateInstance* instance,
                               MateStatus* status) {
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
-        if (input_id < 0 || static_cast<size_t>(input_id) >= checked.model->inputs.size()) {
-            throw mate::CompilerError(std::format("Mate ABI: invalid input handle {}", input_id));
-        }
-        const auto& input = checked.model->inputs.at(static_cast<size_t>(input_id));
-        copyWordsToStorage("input",
-                           input.leaf_name,
-                           input.type,
-                           words,
-                           nwords,
-                           checked.input_words.at(input.storage_index));
-        const mate::SimValue value = wordsToSimValue(input.type, input.leaf_name, words, nwords);
-        checked.native_inputs.at(input.storage_index) = value;
+        MateInputUpdate update{
+            .input_id = input_id,
+            .words = words,
+            .nwords = nwords,
+        };
         if (checked.model->evaluate_combinational) {
             // Fully native: do not touch RtlRuntimeInstance here. Once any
             // native clock/reset edge has committed a flop, the interpreter's
             // own flop state is stale, so refreshNativeStorage's interpreter
             // pull (refreshObservableStorage) would clobber native FlopQ
             // storage with outdated values.
+            convertAndStoreUpdates(checked, &update, 1);
             checked.model->evaluate_combinational(checked.native_inputs, checked.native_outputs,
                                                   checked.native_storage, checked.native_temporaries);
             copyNativeOutputsToWordStorage(checked);
             copyNativeObservablesToWordStorage(checked);
             return;
         }
-        mate::RuntimeInputUpdate update{.input = input.runtime_id, .value = value};
-        checked.runtime->setInputValues(std::span<const mate::RuntimeInputUpdate>(&update, 1));
+        auto runtime_updates = convertAndStoreUpdates(checked, &update, 1);
+        checked.runtime->setInputValues(runtime_updates);
+        refreshNativeStorage(checked);
+    });
+}
+
+MateStatusCode mate_set_inputs(MateInstance* instance,
+                               const MateInputUpdate* updates,
+                               int32_t update_count,
+                               MateStatus* status) {
+    return guard(status, [&]() {
+        MateInstance& checked = checkedInstance(instance);
+        auto runtime_updates = convertAndStoreUpdates(checked, updates, update_count);
+        if (checked.model->evaluate_combinational) {
+            checked.model->evaluate_combinational(checked.native_inputs, checked.native_outputs,
+                                                  checked.native_storage, checked.native_temporaries);
+            copyNativeOutputsToWordStorage(checked);
+            copyNativeObservablesToWordStorage(checked);
+            return;
+        }
+        checked.runtime->setInputValues(runtime_updates);
         refreshNativeStorage(checked);
     });
 }

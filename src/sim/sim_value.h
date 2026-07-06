@@ -63,12 +63,17 @@ private:
     int width_ = 0;
     bool signed_ = false;
     bool aggregate_ = false;
+    uint64_t small_word_ = 0;
     std::vector<uint64_t> words_;
     std::vector<SimValue> elements_;
 
     explicit SimValue(int width, bool is_signed);
 
     static size_t wordCount(int width);
+    bool usesSmallStorage() const;
+    size_t storageWordCount() const;
+    uint64_t wordAt(size_t index) const;
+    uint64_t& wordRef(size_t index);
     void maskTopWord();
     void mulAddSmall(uint32_t mul, uint32_t add);
     void copyBitsFrom(const SimValue& src, int src_start, int dst_start, int count);

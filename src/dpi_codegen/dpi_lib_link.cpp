@@ -35,6 +35,12 @@ void runCommand(const std::string& description, const std::vector<std::string>& 
     }
 }
 
+std::string cxxOptFlag() {
+    const char* opt = std::getenv("MATE_DPI_CXX_OPT");
+    if (!opt || opt[0] == '\0') return "-O2";
+    return opt;
+}
+
 std::filesystem::path compileToObject(const mate::DpiLibLinkConfig& config,
                                       const std::filesystem::path& source) {
     std::filesystem::path object = source;
@@ -42,6 +48,7 @@ std::filesystem::path compileToObject(const mate::DpiLibLinkConfig& config,
     std::vector<std::string> args = {
         quoteShellArg(config.cxx),
         "-std=c++20",
+        cxxOptFlag(),
         "-fPIC",
         "-c",
         quoteShellArg(source),

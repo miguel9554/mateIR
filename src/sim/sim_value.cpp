@@ -10,7 +10,7 @@ namespace mate {
 SimValue::SimValue(int width, bool is_signed)
     : width_(std::max(width, 0)),
       signed_(is_signed),
-      words_(wordCount(width_))
+      words_(width_ > 64 ? wordCount(width_) : 0)
 {
 }
 
@@ -24,15 +24,17 @@ SimValue SimValue::zero(int width, bool is_signed) {
 
 SimValue SimValue::ones(int width, bool is_signed) {
     SimValue value(width, is_signed);
-    std::fill(value.words_.begin(), value.words_.end(), ~0ULL);
+    for (size_t i = 0; i < value.storageWordCount(); ++i) {
+        value.wordRef(i) = ~0ULL;
+    }
     value.maskTopWord();
     return value;
 }
 
 SimValue SimValue::fromU64(uint64_t raw, int width, bool is_signed) {
     SimValue value(width, is_signed);
-    if (!value.words_.empty()) {
-        value.words_[0] = raw;
+    if (value.storageWordCount() > 0) {
+        value.wordRef(0) = raw;
     }
     value.maskTopWord();
     return value;
@@ -109,8 +111,8 @@ SimValue SimValue::fromHexString(const std::string& text, int width, bool is_sig
 
 SimValue SimValue::random(int width, bool is_signed, std::mt19937_64& rng) {
     SimValue value(width, is_signed);
-    for (auto& word : value.words_) {
-        word = rng();
+    for (size_t i = 0; i < value.storageWordCount(); ++i) {
+        value.wordRef(i) = rng();
     }
     value.maskTopWord();
     return value;
@@ -143,12 +145,33 @@ const SimValue& SimValue::element(size_t index) const {
     return elements_[index];
 }
 
+bool SimValue::usesSmallStorage() const {
+    return !aggregate_ && width_ > 0 && width_ <= 64;
+}
+
+size_t SimValue::storageWordCount() const {
+    if (aggregate_ || width_ <= 0) return 0;
+    return usesSmallStorage() ? 1 : words_.size();
+}
+
+uint64_t SimValue::wordAt(size_t index) const {
+    return usesSmallStorage() ? (index == 0 ? small_word_ : 0) : words_.at(index);
+}
+
+uint64_t& SimValue::wordRef(size_t index) {
+    if (usesSmallStorage()) {
+        if (index != 0) throw std::out_of_range("small SimValue word index");
+        return small_word_;
+    }
+    return words_.at(index);
+}
+
 void SimValue::maskTopWord() {
-    if (words_.empty()) return;
+    if (storageWordCount() == 0) return;
     int used = width_ % 64;
     if (used == 0) return;
     uint64_t mask = (1ULL << used) - 1ULL;
-    words_.back() &= mask;
+    wordRef(storageWordCount() - 1) &= mask;
 }
 
 bool SimValue::isZero() const {
@@ -156,23 +179,26 @@ bool SimValue::isZero() const {
         return std::all_of(elements_.begin(), elements_.end(),
             [](const SimValue& element) { return element.isZero(); });
     }
-    return std::all_of(words_.begin(), words_.end(), [](uint64_t word) { return word == 0; });
+    for (size_t i = 0; i < storageWordCount(); ++i) {
+        if (wordAt(i) != 0) return false;
+    }
+    return true;
 }
 
 uint64_t SimValue::lowU64() const {
     if (aggregate_) return elements_.empty() ? 0 : elements_.front().lowU64();
-    return words_.empty() ? 0 : words_[0];
+    return storageWordCount() == 0 ? 0 : wordAt(0);
 }
 
 bool SimValue::getBit(int bit) const {
     if (bit < 0 || bit >= width_) return false;
-    return (words_[static_cast<size_t>(bit / 64)] >> (bit % 64)) & 1ULL;
+    return (wordAt(static_cast<size_t>(bit / 64)) >> (bit % 64)) & 1ULL;
 }
 
 void SimValue::setBit(int bit, bool value) {
     if (bit < 0 || bit >= width_) return;
     uint64_t mask = 1ULL << (bit % 64);
-    auto& word = words_[static_cast<size_t>(bit / 64)];
+    auto& word = wordRef(static_cast<size_t>(bit / 64));
     if (value) word |= mask;
     else word &= ~mask;
 }
@@ -233,37 +259,61 @@ SimValue SimValue::negated() const {
 
 SimValue SimValue::bitwiseNot() const {
     SimValue result(width_, signed_);
-    for (size_t i = 0; i < words_.size(); i++) result.words_[i] = ~words_[i];
+    for (size_t i = 0; i < storageWordCount(); i++) result.wordRef(i) = ~wordAt(i);
     result.maskTopWord();
     return result;
 }
 
 SimValue SimValue::bitwiseAnd(const SimValue& rhs) const {
     int width = std::max(width_, rhs.width_);
+    if (width <= 64) {
+        SimValue result(width, signed_ && rhs.signed_);
+        result.small_word_ = lowU64() & rhs.lowU64();
+        result.maskTopWord();
+        return result;
+    }
     SimValue a = resized(width, signed_);
     SimValue b = rhs.resized(width, rhs.signed_);
     SimValue result(width, signed_ && rhs.signed_);
-    for (size_t i = 0; i < result.words_.size(); i++) result.words_[i] = a.words_[i] & b.words_[i];
+    for (size_t i = 0; i < result.storageWordCount(); i++) {
+        result.wordRef(i) = a.wordAt(i) & b.wordAt(i);
+    }
     result.maskTopWord();
     return result;
 }
 
 SimValue SimValue::bitwiseOr(const SimValue& rhs) const {
     int width = std::max(width_, rhs.width_);
+    if (width <= 64) {
+        SimValue result(width, signed_ && rhs.signed_);
+        result.small_word_ = lowU64() | rhs.lowU64();
+        result.maskTopWord();
+        return result;
+    }
     SimValue a = resized(width, signed_);
     SimValue b = rhs.resized(width, rhs.signed_);
     SimValue result(width, signed_ && rhs.signed_);
-    for (size_t i = 0; i < result.words_.size(); i++) result.words_[i] = a.words_[i] | b.words_[i];
+    for (size_t i = 0; i < result.storageWordCount(); i++) {
+        result.wordRef(i) = a.wordAt(i) | b.wordAt(i);
+    }
     result.maskTopWord();
     return result;
 }
 
 SimValue SimValue::bitwiseXor(const SimValue& rhs) const {
     int width = std::max(width_, rhs.width_);
+    if (width <= 64) {
+        SimValue result(width, signed_ && rhs.signed_);
+        result.small_word_ = lowU64() ^ rhs.lowU64();
+        result.maskTopWord();
+        return result;
+    }
     SimValue a = resized(width, signed_);
     SimValue b = rhs.resized(width, rhs.signed_);
     SimValue result(width, signed_ && rhs.signed_);
-    for (size_t i = 0; i < result.words_.size(); i++) result.words_[i] = a.words_[i] ^ b.words_[i];
+    for (size_t i = 0; i < result.storageWordCount(); i++) {
+        result.wordRef(i) = a.wordAt(i) ^ b.wordAt(i);
+    }
     result.maskTopWord();
     return result;
 }
@@ -277,16 +327,24 @@ SimValue SimValue::bitwiseXnor(const SimValue& rhs) const {
 
 SimValue SimValue::add(const SimValue& rhs) const {
     int width = std::max(width_, rhs.width_);
+    if (width <= 64) {
+        SimValue result(width, signed_ && rhs.signed_);
+        result.small_word_ = lowU64() + rhs.lowU64();
+        result.maskTopWord();
+        return result;
+    }
     SimValue a = resized(width, signed_);
     SimValue b = rhs.resized(width, rhs.signed_);
     SimValue result(width, signed_ && rhs.signed_);
     uint64_t carry = 0;
-    for (size_t i = 0; i < result.words_.size(); i++) {
-        uint64_t sum = a.words_[i] + carry;
-        carry = sum < a.words_[i] ? 1 : 0;
-        uint64_t sum2 = sum + b.words_[i];
+    for (size_t i = 0; i < result.storageWordCount(); i++) {
+        uint64_t a_word = a.wordAt(i);
+        uint64_t b_word = b.wordAt(i);
+        uint64_t sum = a_word + carry;
+        carry = sum < a_word ? 1 : 0;
+        uint64_t sum2 = sum + b_word;
         if (sum2 < sum) carry++;
-        result.words_[i] = sum2;
+        result.wordRef(i) = sum2;
     }
     result.maskTopWord();
     return result;
@@ -294,6 +352,12 @@ SimValue SimValue::add(const SimValue& rhs) const {
 
 SimValue SimValue::sub(const SimValue& rhs) const {
     int width = std::max(width_, rhs.width_);
+    if (width <= 64) {
+        SimValue result(width, signed_ && rhs.signed_);
+        result.small_word_ = lowU64() - rhs.lowU64();
+        result.maskTopWord();
+        return result;
+    }
     SimValue a = resized(width, signed_);
     SimValue b = rhs.resized(width, rhs.signed_).negated();
     return a.add(b).resized(width, signed_ && rhs.signed_);
@@ -314,15 +378,22 @@ SimValue SimValue::mul(const SimValue& rhs) const {
 
 bool SimValue::eq(const SimValue& rhs) const {
     int width = std::max(width_, rhs.width_);
-    return resized(width, signed_).words_ == rhs.resized(width, rhs.signed_).words_;
+    SimValue a = resized(width, signed_);
+    SimValue b = rhs.resized(width, rhs.signed_);
+    if (a.storageWordCount() != b.storageWordCount()) return false;
+    for (size_t i = 0; i < a.storageWordCount(); ++i) {
+        if (a.wordAt(i) != b.wordAt(i)) return false;
+    }
+    return true;
 }
 
 bool SimValue::unsignedLt(const SimValue& rhs) const {
     int width = std::max(width_, rhs.width_);
+    if (width <= 64) return lowU64() < rhs.lowU64();
     SimValue a = resized(width, false);
     SimValue b = rhs.resized(width, false);
-    for (size_t i = a.words_.size(); i > 0; i--) {
-        if (a.words_[i - 1] != b.words_[i - 1]) return a.words_[i - 1] < b.words_[i - 1];
+    for (size_t i = a.storageWordCount(); i > 0; i--) {
+        if (a.wordAt(i - 1) != b.wordAt(i - 1)) return a.wordAt(i - 1) < b.wordAt(i - 1);
     }
     return false;
 }
@@ -353,9 +424,9 @@ bool SimValue::reductionOr() const {
 
 bool SimValue::reductionXor() const {
     bool parity = false;
-    for (size_t i = 0; i < words_.size(); i++) {
-        uint64_t word = words_[i];
-        if (i + 1 == words_.size()) {
+    for (size_t i = 0; i < storageWordCount(); i++) {
+        uint64_t word = wordAt(i);
+        if (i + 1 == storageWordCount()) {
             int used = width_ % 64;
             if (used != 0) word &= (1ULL << used) - 1ULL;
         }
@@ -383,7 +454,8 @@ std::string SimValue::toBinaryString() const {
 
 void SimValue::mulAddSmall(uint32_t mul, uint32_t add) {
     uint64_t carry = add;
-    for (auto& word : words_) {
+    for (size_t i = 0; i < storageWordCount(); ++i) {
+        uint64_t& word = wordRef(i);
         uint64_t next_carry = 0;
         uint64_t result = 0;
         for (int chunk = 0; chunk < 4; chunk++) {

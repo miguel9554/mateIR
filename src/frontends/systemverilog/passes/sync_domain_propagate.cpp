@@ -3,6 +3,8 @@
 #include "util/source_loc.h"
 
 #include <format>
+#include <functional>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -399,105 +401,89 @@ void seedDeclaredInputSyncTypes(
 // this in a fixpoint with propagateNodeSyncTypes. Returns true if it seeded
 // anything this round; each external instance seeds at most once, so the loop
 // is bounded by the number of external instances.
-bool seedExternalSourceSyncTypes(
-        Module& module,
-        const InstancePath& path,
-        std::map<const DFGNode*, SyncType>& nodeSync,
-        std::set<const Module*>& seededInstances) {
-    bool seeded = false;
+// Domain of an external module's output source, inferred ONLY from where its
+// value sinks, using the same rule as any other signal:
+//   - reaches flops of exactly one clock domain -> sync to that domain
+//   - anything else (no flop, or several domains) -> async
+//
+// Nothing is assumed about the black box's internals. In particular, a clock
+// wired to the instance says NOTHING about which domain its ports carry: mate
+// cannot see whether the module samples a given port on that clock, so guessing
+// so would invent knowledge. Unknown means async, and the designer promotes it
+// with a sidecar if they know better.
+//
+// This seeding is required: a producer-less source that reaches
+// propagateNodeSyncTypes with no entry is silently typed StaticSignal, i.e.
+// treated as a compile-time constant, and every CDC check over it then passes
+// vacuously.
+void seedExternalSourceSyncTypes(
+        Module& top,
+        const std::map<const DFGNode*, ClockId>& flopDClockDomain,
+        std::map<const DFGNode*, SyncType>& nodeSync) {
+    if (!top.dfg) return;
 
-    if (module.external && !seededInstances.contains(&module)) {
-        // Classify the instance's input sinks by the domain of whatever DRIVES
-        // them, not by the sink's own propagated type: merging any clock or
-        // reset input collapses to Async, so a sink fed by a clock reads Async.
-        std::set<ClockId> clocks;
-        ResetDomains resets;
-        std::vector<SyncType> dataSinkTypes;
-        bool sinkUnresolved = false;
+    // Forward edges, so a source can be walked to the flops it feeds.
+    std::map<const DFGNode*, std::vector<const DFGNode*>> users;
+    for (const auto& node : top.dfg->nodes) {
+        DFGTraversal::forEachInput(node.get(), [&](size_t, const DFGOutput& input) {
+            users[input.node].push_back(node.get());
+        });
+    }
 
-        forEachInputNode(module, [&](const ModuleNode& in) {
-            for (const auto* leaf : moduleNodeLeaves(in)) {
-                DFGTraversal::forEachInput(leaf, [&](size_t, const DFGOutput& driver) {
-                    auto syncType = nodeSyncType(nodeSync, driver.node);
-                    if (!syncType) {
-                        if (driver.node->kind() != DFGOp::CONST) sinkUnresolved = true;
-                        return;
-                    }
-                    if (const auto* clk = std::get_if<ClockSignal>(&*syncType)) {
-                        clocks.insert(clk->clock_domain);
-                    } else if (const auto* rst = std::get_if<ResetSignal>(&*syncType)) {
-                        resets.insert(rst->reset_domain);
-                    } else {
-                        dataSinkTypes.push_back(*syncType);
-                    }
-                });
+    auto domainsReachedFrom = [&](const DFGNode* source) {
+        std::set<ClockId> domains;
+        std::set<const DFGNode*> seen;
+        std::vector<const DFGNode*> stack{source};
+        while (!stack.empty()) {
+            const DFGNode* node = stack.back();
+            stack.pop_back();
+            if (!seen.insert(node).second) continue;
+            // A flop D leaf is a terminus: it names the domain that samples it.
+            if (auto it = flopDClockDomain.find(node); it != flopDClockDomain.end()) {
+                domains.insert(it->second);
+                continue;
             }
-        });
-
-        // A sink whose driver has no domain yet: retry on a later round.
-        if (sinkUnresolved) return false;
-
-        if (clocks.size() > 1) {
-            throw CompilerError(std::format(
-                "External module '{}' instance '{}' is driven by {} distinct clock "
-                "domains; multi-clock external modules are not supported",
-                module.name, pathString(path), clocks.size()));
+            if (auto it = users.find(node); it != users.end()) {
+                for (const DFGNode* user : it->second) stack.push_back(user);
+            }
         }
+        return domains;
+    };
 
-        SyncType sourceSync = [&]() -> SyncType {
-            if (clocks.size() == 1)
-                return SyncSignal{.clock_domain = *clocks.begin(), .reset_domains = resets};
-            // No clock port: the black box is combinational, so its outputs
-            // carry whatever domain its data inputs carry.
-            return mergeSyncTypes(dataSinkTypes);
-        }();
-
-        if (std::holds_alternative<StaticSignal>(sourceSync)) {
-            throw CompilerError(std::format(
-                "External module '{}' instance '{}': cannot determine the domain of its "
-                "outputs -- it has no clock input and no domain-carrying data input. "
-                "Declare its domains in a '{}.domains.yaml' sidecar",
-                module.name, pathString(path), module.name));
+    std::function<void(Module&)> walk = [&](Module& module) {
+        if (module.external) {
+            forEachOutputNode(module, [&](ModuleNode& out) {
+                for (auto* leaf : moduleNodeLeaves(out)) {
+                    std::set<ClockId> domains = domainsReachedFrom(leaf);
+                    SyncType syncType = domains.size() == 1
+                        ? SyncType{SyncSignal{.clock_domain = *domains.begin(),
+                                              .reset_domains = {}}}
+                        : SyncType{AsyncSignal{}};
+                    out.sync_type = syncType;
+                    // Assign, do not merge: this is the authoritative domain for
+                    // a boundary source and must win over any StaticSignal a
+                    // propagation round would otherwise leave here.
+                    nodeSync[leaf] = syncType;
+                }
+            });
         }
-
-        forEachOutputNode(module, [&](ModuleNode& out) {
-            out.sync_type = sourceSync;
-            // Assign, do not merge: an earlier propagation round will have
-            // typed these producer-less sources StaticSignal, and this seed is
-            // the authoritative domain for a boundary source.
-            for (auto* leaf : moduleNodeLeaves(out))
-                nodeSync[leaf] = sourceSync;
-        });
-        seededInstances.insert(&module);
-        seeded = true;
-    }
-
-    for (auto& sub : module.hierarchyInstantiation) {
-        seeded |= seedExternalSourceSyncTypes(
-            sub, childPath(path, sub.instance_name), nodeSync, seededInstances);
-    }
-    return seeded;
+        for (auto& sub : module.hierarchyInstantiation) walk(sub);
+    };
+    walk(top);
 }
 
-// Every external instance must have been seeded once the fixpoint settles.
-// One that never resolved would otherwise keep the StaticSignal the first
-// propagation round gave it and silently behave as a constant -- which happens
-// if external instances form a dependency cycle, each waiting on the other.
-void validateExternalSourcesSeeded(
+// Clock domain of every flop D leaf in the hierarchy, for the walk above.
+void collectFlopDClockDomains(
         const Module& module,
-        const InstancePath& path,
-        const std::set<const Module*>& seededInstances) {
-    if (module.external && !seededInstances.contains(&module)) {
-        throw CompilerError(std::format(
-            "External module '{}' instance '{}': could not resolve the domain of its "
-            "outputs. Its inputs depend on another external module's outputs, so "
-            "neither can be resolved; break the cycle or declare the domains in a "
-            "'{}.domains.yaml' sidecar",
-            module.name, pathString(path), module.name));
+        std::map<const DFGNode*, ClockId>& flopDClockDomain) {
+    for (const auto& flop : module.flops) {
+        for (const auto* leaf : flopDLeaves(flop))
+            flopDClockDomain[leaf] = flop.clock_domain;
     }
     for (const auto& sub : module.hierarchyInstantiation)
-        validateExternalSourcesSeeded(sub, childPath(path, sub.instance_name), seededInstances);
+        collectFlopDClockDomains(sub, flopDClockDomain);
 }
+
 
 void seedFlopSyncTypes(
         const Module& module,
@@ -729,14 +715,14 @@ SyncDomainAnalysis propagateSyncDomains(
 
     seedDeclaredInputSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
     seedFlopSyncTypes(module, analysis.node_sync);
-    // External boundary sources can only be seeded once their instance's input
-    // sinks have a domain, which takes a propagation round; iterate until no
-    // further instance can be seeded.
-    std::set<const Module*> seededExternals;
-    do {
-        analysis.node_sync = propagateNodeSyncTypes(*module.dfg, std::move(analysis.node_sync));
-    } while (seedExternalSourceSyncTypes(module, {}, analysis.node_sync, seededExternals));
-    validateExternalSourcesSeeded(module, {}, seededExternals);
+    // External boundary sources are inferred from the flop domains they reach,
+    // which are already resolved here, so this needs no propagation round and
+    // no fixpoint.
+    std::map<const DFGNode*, ClockId> flopDClockDomain;
+    collectFlopDClockDomains(module, flopDClockDomain);
+    seedExternalSourceSyncTypes(module, flopDClockDomain, analysis.node_sync);
+
+    analysis.node_sync = propagateNodeSyncTypes(*module.dfg, std::move(analysis.node_sync));
 
     assignModuleNodeSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
     collectFlopDSyncTypes(module, analysis.node_sync, analysis.flop_d_domains);

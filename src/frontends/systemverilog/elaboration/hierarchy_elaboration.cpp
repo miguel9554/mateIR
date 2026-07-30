@@ -114,6 +114,19 @@ void prePopulateOutput(DFG& graph, ModuleNode& sig) {
     prePopulateAggregateModuleNode(graph, sig, AggregateLeafNodeKind::Output);
 }
 
+// Pre-populate the ports of an external module. Direction is reversed relative
+// to a normal module: mate drives the external module's inputs, so an input
+// port leaf is an OUTPUT sink; mate reads its outputs, so an output port leaf
+// is a producer-less INPUT source. This is the same shape as a flop's .d/.q,
+// which is what lets these nodes survive dfg_inline as boundary nodes.
+void prePopulateExternalInput(DFG& graph, ModuleNode& sig) {
+    prePopulateAggregateModuleNode(graph, sig, AggregateLeafNodeKind::Output);
+}
+
+void prePopulateExternalOutput(DFG& graph, ModuleNode& sig) {
+    prePopulateAggregateModuleNode(graph, sig, AggregateLeafNodeKind::Input);
+}
+
 // Pre-populate internal signal with all bit indices.
 // Only called for plain (non-flop) signals; .d/.q nodes are handled by
 // prePopulateFlopNodes below.
@@ -959,6 +972,28 @@ void instantiateSubmoduleInstance(
         resolvePortConnection(conn, ctx.graph, binding,
                               resolvedSub, subInputNames, subOutputNames,
                               subIfacePorts, ctx);
+    }
+
+    // An external module's ports are the model boundary, so every one of them
+    // must be wired. An unconnected input port would otherwise leave its sink
+    // undriven and surface much later as a cryptic validateStrictLiveDFG
+    // failure; an unconnected output port would create a boundary source that
+    // nothing reads.
+    if (resolvedSub.external) {
+        std::set<std::string> connectedInputs, connectedOutputs;
+        for (const auto& in : binding.inputs) connectedInputs.insert(in.port_name);
+        for (const auto& out : binding.output_bindings) connectedOutputs.insert(out.port_name);
+        forEachNamedValueNode(resolvedSub, [&](const ModuleNode& port) {
+            const bool connected = isInputNode(port) ? connectedInputs.contains(port.name)
+                                                     : connectedOutputs.contains(port.name);
+            if (!connected) {
+                throw CompilerError(std::format(
+                    "External module '{}' instance '{}': port '{}' is not connected; "
+                    "every port of an external module must be wired",
+                    resolvedSub.name, effectiveInstanceName, port.name),
+                    binding.loc);
+            }
+        });
     }
 
     resolvedSub.instance_name = effectiveInstanceName;

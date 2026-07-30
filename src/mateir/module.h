@@ -228,6 +228,14 @@ struct ModuleInstanceBinding {
 struct Module {
     std::string name;           // module type name
     std::string instance_name;  // instance name (empty for the top module)
+    // Declared external by a `<module>.external.yaml` sidecar: the body is
+    // never elaborated, so this Module holds only parameters and port nodes.
+    // Its port DFG nodes are direction-reversed relative to a normal module --
+    // an input port leaf is an OUTPUT sink driven by the parent, an output port
+    // leaf is a producer-less INPUT source -- so the instance behaves as a set
+    // of implicit IOs at the model boundary, shaped exactly like a flop's
+    // .d/.q pair and surviving dfg_inline the same way.
+    bool external = false;
     std::vector<Param> parameters;
     // Module-level localparams plus generate-local localparams qualified with
     // their generate instance path (for example `g_lane[0].Cnt`).

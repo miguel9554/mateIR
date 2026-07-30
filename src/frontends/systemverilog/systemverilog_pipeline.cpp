@@ -68,40 +68,51 @@ std::string loadTopDomainPath(
     return *topDomainPath;
 }
 
-std::map<std::string, std::string> loadCdcPathsByModule(
+// Scan the directories holding the given files for "<module><suffix>" sidecars.
+// `kind` names the sidecar in the duplicate-sidecar error message.
+std::map<std::string, std::string> discoverSidecarsByModule(
         const std::vector<std::string>& sourceFiles,
-        const std::vector<std::string>& domainFiles) {
+        const std::vector<std::string>& domainFiles,
+        const std::vector<std::string>& suffixes,
+        const std::string& kind) {
     std::set<std::filesystem::path> searchDirs;
     for (const auto& path : sourceFiles)
         searchDirs.insert(std::filesystem::path(path).parent_path());
     for (const auto& path : domainFiles)
         searchDirs.insert(std::filesystem::path(path).parent_path());
 
-    std::map<std::string, std::string> cdcPathsByModule;
+    std::map<std::string, std::string> pathsByModule;
     for (const auto& dir : searchDirs) {
         if (dir.empty() || !std::filesystem::exists(dir)) continue;
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
             if (!entry.is_regular_file()) continue;
             std::string filename = entry.path().filename().string();
             std::string moduleName;
-            if (filename.ends_with(".cdc.yaml")) {
-                moduleName = filename.substr(0, filename.size() - std::string(".cdc.yaml").size());
-            } else if (filename.ends_with(".cdc.yml")) {
-                moduleName = filename.substr(0, filename.size() - std::string(".cdc.yml").size());
-            } else {
-                continue;
+            for (const auto& suffix : suffixes) {
+                if (filename.size() > suffix.size() && filename.ends_with(suffix)) {
+                    moduleName = filename.substr(0, filename.size() - suffix.size());
+                    break;
+                }
             }
+            if (moduleName.empty()) continue;
 
             std::string path = entry.path().string();
-            if (cdcPathsByModule.contains(moduleName)) {
+            if (pathsByModule.contains(moduleName)) {
                 throw CompilerError(std::format(
-                    "Duplicate CDC sidecar for module '{}': '{}' and '{}'",
-                    moduleName, cdcPathsByModule[moduleName], path));
+                    "Duplicate {} sidecar for module '{}': '{}' and '{}'",
+                    kind, moduleName, pathsByModule[moduleName], path));
             }
-            cdcPathsByModule[moduleName] = path;
+            pathsByModule[moduleName] = path;
         }
     }
-    return cdcPathsByModule;
+    return pathsByModule;
+}
+
+std::map<std::string, std::string> loadCdcPathsByModule(
+        const std::vector<std::string>& sourceFiles,
+        const std::vector<std::string>& domainFiles) {
+    return discoverSidecarsByModule(sourceFiles, domainFiles,
+                                    {".cdc.yaml", ".cdc.yml"}, "CDC");
 }
 
 bool debugPathMatches(const std::string& currentPath,
@@ -393,6 +404,30 @@ void runMateIRPipeline(MateIR& ir,
 }
 
 } // namespace
+
+std::set<std::string> loadExternalModuleNames(
+        const std::vector<std::string>& sourceFiles,
+        const std::vector<std::string>& domainFiles) {
+    auto pathsByModule = discoverSidecarsByModule(
+        sourceFiles, domainFiles, {".external.yaml", ".external.yml"}, "external-module");
+
+    std::set<std::string> names;
+    for (const auto& [moduleName, path] : pathsByModule) {
+        YAML::Node cfg = YAML::LoadFile(path);
+        if (!cfg["module_name"]) {
+            throw CompilerError(std::format(
+                "External-module sidecar '{}' is missing 'module_name' key", path));
+        }
+        std::string declared = cfg["module_name"].as<std::string>();
+        if (declared != moduleName) {
+            throw CompilerError(std::format(
+                "External-module sidecar '{}' declares module_name '{}', which does not "
+                "match the file name (expected '{}')", path, declared, moduleName));
+        }
+        names.insert(declared);
+    }
+    return names;
+}
 
 MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
                                   const slang::SourceManager& sourceManager,

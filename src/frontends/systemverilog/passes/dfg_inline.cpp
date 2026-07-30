@@ -35,6 +35,20 @@ void inlineModuleNode(Module& parent, ModuleInstanceBinding& binding) {
         const std::string& leafName = inputBinding.leaf_name;
         DFGOutput driver = inputBinding.driver;
 
+        // An external module's input port leaf is an OUTPUT sink, not an INPUT
+        // to be rewired away: connect the parent driver straight to it so it
+        // survives inlining as a boundary node.
+        if (sub->external) {
+            DFGNode* sink = sub->dfg->getGraphOutput("", leafName);
+            if (!sink) {
+                throw CompilerError(std::format(
+                    "inlineDFGs: external instance '{}' (type '{}') has no boundary sink "
+                    "for input port leaf '{}'", instanceName, moduleTypeName, leafName));
+            }
+            sub->dfg->connectDriver(sink, driver);
+            continue;
+        }
+
         DFGNode* subInputNode = sub->dfg->getGraphInput("", leafName);
         if (!subInputNode) continue;
 
@@ -74,8 +88,17 @@ void inlineModuleNode(Module& parent, ModuleInstanceBinding& binding) {
 
     // Step 2: Rewire parent-side child output placeholders to actual child outputs.
     for (const auto& outputBinding : binding.output_bindings) {
-        DFGNode* subOutputNode = sub->dfg->getGraphOutput("", outputBinding.leaf_name);
-        if (!subOutputNode) continue;
+        // An external module's output port leaf is a producer-less INPUT source.
+        DFGNode* subOutputNode = sub->external
+            ? sub->dfg->getGraphInput("", outputBinding.leaf_name)
+            : sub->dfg->getGraphOutput("", outputBinding.leaf_name);
+        if (!subOutputNode) {
+            if (!sub->external) continue;
+            throw CompilerError(std::format(
+                "inlineDFGs: external instance '{}' (type '{}') has no boundary source "
+                "for output port leaf '{}'",
+                instanceName, moduleTypeName, outputBinding.leaf_name));
+        }
         parent.dfg->redirectConsumers(outputBinding.placeholder, DFGOutput{subOutputNode, 0});
     }
 
@@ -91,16 +114,38 @@ void inlineModuleNode(Module& parent, ModuleInstanceBinding& binding) {
 
     // Step 4: Adopt sub .d GraphOutput and .q GraphInput nodes into the parent boundary maps.
     // Map key is computed from node->instance_path + node->name by adoptGraphOutput/adoptGraphInput.
-    sub->dfg->forEachGraphOutput([&](const std::string&, DFGNode* node) {
-        if (node->name.ends_with(".d")) {
+    // Every boundary node of an external module must survive: its ports ARE the
+    // model boundary. adoptGraphInput/adoptGraphOutput overwrite silently, so
+    // check for a key collision explicitly rather than losing a node.
+    if (sub->external) {
+        sub->dfg->forEachGraphOutput([&](const std::string&, DFGNode* node) {
+            if (parent.dfg->hasGraphOutput(node->instance_path, node->name)) {
+                throw CompilerError(std::format(
+                    "inlineDFGs: external instance '{}' boundary sink '{}.{}' collides with "
+                    "an existing graph output", instanceName, node->instance_path, node->name));
+            }
             parent.dfg->adoptGraphOutput(node);
-        }
-    });
-    sub->dfg->forEachGraphInput([&](const std::string&, DFGNode* node) {
-        if (node->name.ends_with(".q")) {
+        });
+        sub->dfg->forEachGraphInput([&](const std::string&, DFGNode* node) {
+            if (parent.dfg->hasGraphInput(node->instance_path, node->name)) {
+                throw CompilerError(std::format(
+                    "inlineDFGs: external instance '{}' boundary source '{}.{}' collides with "
+                    "an existing graph input", instanceName, node->instance_path, node->name));
+            }
             parent.dfg->adoptGraphInput(node);
-        }
-    });
+        });
+    } else {
+        sub->dfg->forEachGraphOutput([&](const std::string&, DFGNode* node) {
+            if (node->name.ends_with(".d")) {
+                parent.dfg->adoptGraphOutput(node);
+            }
+        });
+        sub->dfg->forEachGraphInput([&](const std::string&, DFGNode* node) {
+            if (node->name.ends_with(".q")) {
+                parent.dfg->adoptGraphInput(node);
+            }
+        });
+    }
 
     // Step 5: Move nodes from sub.dfg to parent.dfg
     for (auto& node : sub->dfg->nodes) {

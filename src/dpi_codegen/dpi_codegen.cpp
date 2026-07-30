@@ -40,6 +40,11 @@ struct PortLeaf {
     RuntimeInputKind input_kind = RuntimeInputKind::Async;
     std::optional<ClockId> clock_domain;
     std::optional<ResetId> reset_domain;
+    // External-module boundary leaf: not a pin of the generated wrapper but an
+    // internal net wired to the external instance the wrapper declares. All SV
+    // expressions for it use `net_name` instead of the port path.
+    bool external = false;
+    std::string net_name;
 };
 
 struct Port {
@@ -50,6 +55,27 @@ struct Port {
     RuntimeInputKind input_kind = RuntimeInputKind::Async;
     std::optional<ClockId> clock_domain;
     std::optional<ResetId> reset_domain;
+    bool external = false;
+};
+
+// One port of an external instance, as the generated wrapper must wire it.
+struct ExternalPortNet {
+    std::string port_name;   // port on the external module ("clk")
+    std::string net_name;    // wrapper net ("u_ram__clk")
+    Type type;
+    bool is_input = false;   // input port of the external module (mate drives it)
+    // Set for clock/reset ports driven straight by a top clock/reset pin. Those
+    // are wired with a continuous assign and never routed through the DPI: an
+    // NBA-delayed clock would shift the edge by a delta cycle.
+    std::optional<std::string> passthrough_source;
+};
+
+struct ExternalInstance {
+    std::string instance_name;  // dotted path from the top ("u_ram")
+    std::string sv_instance_name;
+    std::string module_type;
+    std::vector<std::pair<std::string, int64_t>> parameters;
+    std::vector<ExternalPortNet> ports;
 };
 
 struct LeafIndex {
@@ -64,6 +90,7 @@ struct ModelPorts {
     std::vector<size_t> resets;
     std::vector<LeafIndex> async_inputs;
     std::vector<LeafIndex> sync_inputs;
+    std::vector<ExternalInstance> external_instances;
 };
 
 using Config = DpiCodegenConfig;
@@ -135,6 +162,20 @@ std::string leafIdentifier(std::string_view leaf_name) {
     return sanitizeIdentifier(leaf_name);
 }
 
+// Runtime-metadata leaf name for a DFG node. Top port leaves carry an empty
+// instance_path so their bare name is the leaf name; external-module boundary
+// leaves are registered under their instance-scoped name ("u_ram.rdata").
+const RuntimeInputLeafMetadata* findInputForNode(const MateIRRuntimeMetadata& metadata,
+                                                const DFGNode* node) {
+    if (!node->instance_path.empty()) {
+        if (const auto* scoped =
+                metadata.findInput(node->instance_path + "." + node->name)) {
+            return scoped;
+        }
+    }
+    return metadata.findInput(node->name);
+}
+
 std::string nextOutputLeafName(const PortLeaf& leaf) {
     return "next_" + leafIdentifier(leaf.leaf_name);
 }
@@ -154,10 +195,12 @@ std::string svPathExpr(std::string_view base, const AggregatePath& path) {
 }
 
 std::string svInputLeafExpr(const PortLeaf& leaf) {
+    if (leaf.external) return leaf.net_name;
     return svPathExpr(leaf.port_name, leaf.path);
 }
 
 std::string svOutputLeafExpr(const PortLeaf& leaf) {
+    if (leaf.external) return leaf.net_name;
     return svPathExpr(leaf.port_name, leaf.path);
 }
 
@@ -354,6 +397,173 @@ std::optional<std::string> svTypeNameForPort(const PortTypeNames& port_type_name
     return it->second;
 }
 
+// Append synthetic ports for every external module instance, and record how the
+// generated wrapper must instantiate and wire each one.
+//
+// Direction is reversed relative to the external module's own declaration: its
+// output ports are producer-less sources, so they become model INPUTS; its
+// input ports are sinks driven by mate, so they become model OUTPUTS. Clock and
+// reset ports driven straight by a top pin are excluded from the DPI surface
+// entirely and wired with a continuous assign instead.
+void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
+    const auto& metadata = model.metadata();
+
+    // Top clock/reset input leaves, for pass-through detection.
+    std::map<const DFGNode*, std::string> clockResetLeafName;
+    for (const auto& input : metadata.input_leaves) {
+        if (input.kind == RuntimeInputKind::Clock || input.kind == RuntimeInputKind::Reset) {
+            if (input.node) clockResetLeafName[input.node] = input.leaf_name;
+        }
+    }
+    auto sinkDriver = [](const DFGNode* sink) -> const DFGNode* {
+        const DFGNode* driver = nullptr;
+        DFGTraversal::forEachInput(sink, [&](size_t, const DFGOutput& in) {
+            if (!driver) driver = in.node;
+        });
+        return driver;
+    };
+
+    std::function<void(const Module&, const std::string&)> walk =
+        [&](const Module& module, const std::string& path) {
+            if (module.external) {
+                ExternalInstance instance{
+                    .instance_name = path,
+                    .sv_instance_name = sanitizeIdentifier(path),
+                    .module_type = module.name,
+                    .parameters = {},
+                    .ports = {},
+                };
+                for (const auto& param : module.parameters) {
+                    auto value = param.value.asInt64();
+                    if (!value) {
+                        throw CompilerError(std::format(
+                            "mate-dpi-codegen: external instance '{}' parameter '{}' has a "
+                            "non-integer value and cannot be re-emitted",
+                            path, param.name));
+                    }
+                    instance.parameters.emplace_back(param.name, *value);
+                }
+
+                // Output ports -> model inputs.
+                forEachOutputNode(module, [&](const ModuleNode& node) {
+                    const size_t index = ports.inputs.size();
+                    Port port{
+                        .name = path + "." + node.name,
+                        .type = node.type,
+                        .sv_type_name = std::nullopt,
+                        .leaves = {},
+                        .input_kind = RuntimeInputKind::Async,
+                        .clock_domain = std::nullopt,
+                        .reset_domain = std::nullopt,
+                        .external = true,
+                    };
+                    for (const auto& leaf : node.binding.aggregate_leaves) {
+                        const std::string leaf_name = path + "." + leaf.name;
+                        const auto* input = metadata.findInput(leaf_name);
+                        if (!input) {
+                            throw CompilerError(std::format(
+                                "mate-dpi-codegen: runtime metadata is missing external "
+                                "boundary input '{}'", leaf_name));
+                        }
+                        const std::string net_name = leafIdentifier(leaf_name);
+                        port.input_kind = input->kind;
+                        port.clock_domain = input->clock_domain;
+                        port.leaves.push_back(PortLeaf{
+                            .port_name = port.name,
+                            .leaf_name = leaf_name,
+                            .type = leaf.leaf_type,
+                            .path = {},
+                            .input_kind = input->kind,
+                            .clock_domain = input->clock_domain,
+                            .reset_domain = std::nullopt,
+                            .external = true,
+                            .net_name = net_name,
+                        });
+                        const LeafIndex leaf_index{
+                            .port = index, .leaf = port.leaves.size() - 1};
+                        if (input->kind == RuntimeInputKind::Sync) {
+                            ports.sync_inputs.push_back(leaf_index);
+                        } else {
+                            ports.async_inputs.push_back(leaf_index);
+                        }
+                        instance.ports.push_back(ExternalPortNet{
+                            .port_name = node.name,
+                            .net_name = net_name,
+                            .type = leaf.leaf_type,
+                            .is_input = false,
+                            .passthrough_source = std::nullopt,
+                        });
+                    }
+                    ports.inputs.push_back(std::move(port));
+                });
+
+                // Input ports -> model outputs, except pass-through clock/reset.
+                forEachInputNode(module, [&](const ModuleNode& node) {
+                    Port port{
+                        .name = path + "." + node.name,
+                        .type = node.type,
+                        .sv_type_name = std::nullopt,
+                        .leaves = {},
+                        .input_kind = RuntimeInputKind::Async,
+                        .clock_domain = std::nullopt,
+                        .reset_domain = std::nullopt,
+                        .external = true,
+                    };
+                    for (const auto& leaf : node.binding.aggregate_leaves) {
+                        const std::string leaf_name = path + "." + leaf.name;
+                        const std::string net_name = leafIdentifier(leaf_name);
+
+                        auto passthrough = clockResetLeafName.find(sinkDriver(leaf.leaf));
+                        if (passthrough != clockResetLeafName.end()) {
+                            instance.ports.push_back(ExternalPortNet{
+                                .port_name = node.name,
+                                .net_name = net_name,
+                                .type = leaf.leaf_type,
+                                .is_input = true,
+                                .passthrough_source = passthrough->second,
+                            });
+                            continue;
+                        }
+
+                        const auto* output = metadata.findOutput(leaf_name);
+                        if (!output) {
+                            throw CompilerError(std::format(
+                                "mate-dpi-codegen: runtime metadata is missing external "
+                                "boundary output '{}'", leaf_name));
+                        }
+                        port.leaves.push_back(PortLeaf{
+                            .port_name = port.name,
+                            .leaf_name = leaf_name,
+                            .type = leaf.leaf_type,
+                            .path = {},
+                            .input_kind = RuntimeInputKind::Async,
+                            .clock_domain = std::nullopt,
+                            .reset_domain = std::nullopt,
+                            .external = true,
+                            .net_name = net_name,
+                        });
+                        instance.ports.push_back(ExternalPortNet{
+                            .port_name = node.name,
+                            .net_name = net_name,
+                            .type = leaf.leaf_type,
+                            .is_input = true,
+                            .passthrough_source = std::nullopt,
+                        });
+                    }
+                    if (!port.leaves.empty()) ports.outputs.push_back(std::move(port));
+                });
+
+                ports.external_instances.push_back(std::move(instance));
+            }
+
+            for (const auto& sub : module.hierarchyInstantiation) {
+                walk(sub, path.empty() ? sub.instance_name : path + "." + sub.instance_name);
+            }
+        };
+
+    walk(model.top(), "");
+}
+
 ModelPorts collectPorts(const RtlRuntimeModel& model, const PortTypeNames& port_type_names) {
     ModelPorts ports;
     const auto& top = model.top();
@@ -473,6 +683,8 @@ ModelPorts collectPorts(const RtlRuntimeModel& model, const PortTypeNames& port_
     if (ports.clocks.empty()) {
         throw CompilerError("mate-dpi-codegen: supported DPI shape requires at least one clock input");
     }
+
+    collectExternalPorts(model, ports);
     return ports;
 }
 
@@ -1413,10 +1625,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     std::vector<std::string> port_decls;
     for (const auto& port : ports.inputs) {
         if (iface_member_ports.contains(port.name)) continue;
+        // External boundary nets are internal to the wrapper, never pins: the
+        // wrapper must stay pin-compatible with the real top module.
+        if (port.external) continue;
         port_decls.push_back(svPortDecl("input ", port));
     }
     for (const auto& port : ports.outputs) {
         if (iface_member_ports.contains(port.name)) continue;
+        if (port.external) continue;
         port_decls.push_back(svPortDecl("output", port));
     }
     for (const auto& group : iface_groups) {
@@ -1442,6 +1658,43 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "    assign " << svDpiInputWireName(leaf) << " = " << svInputLeafExpr(leaf) << ";\n";
     }
     out << "\n";
+
+    // External module instances. The simulator has the real RTL, so the wrapper
+    // instantiates it and wires it to the model boundary: sinks are driven from
+    // the DPI, sources feed back in, and clock/reset pass through untouched.
+    for (const auto& instance : ports.external_instances) {
+        // A sink net is refreshed by the unclocked combinational block and
+        // committed again by the clocked edge block -- the same two-writer
+        // pattern the wrapper already uses for every output leaf, and
+        // intentional here. Verilator reports that as MULTIDRIVEN, so waive it
+        // on these wrapper-internal nets only.
+        out << "    /* verilator lint_off MULTIDRIVEN */\n";
+        for (const auto& net : instance.ports) {
+            out << "    logic " << svRange(net.type) << net.net_name << ";\n";
+        }
+        out << "    /* verilator lint_on MULTIDRIVEN */\n";
+        for (const auto& net : instance.ports) {
+            if (!net.passthrough_source) continue;
+            out << "    assign " << net.net_name << " = " << *net.passthrough_source << ";\n";
+        }
+        out << "    " << instance.module_type;
+        if (!instance.parameters.empty()) {
+            out << " #(\n";
+            for (size_t i = 0; i < instance.parameters.size(); ++i) {
+                out << "        ." << instance.parameters[i].first << "("
+                    << instance.parameters[i].second << ")"
+                    << (i + 1 == instance.parameters.size() ? "\n" : ",\n");
+            }
+            out << "    )";
+        }
+        out << " " << instance.sv_instance_name << " (\n";
+        for (size_t i = 0; i < instance.ports.size(); ++i) {
+            out << "        ." << instance.ports[i].port_name << "("
+                << instance.ports[i].net_name << ")"
+                << (i + 1 == instance.ports.size() ? "\n" : ",\n");
+        }
+        out << "    );\n\n";
+    }
 
     out << "    chandle ctx;\n";
     out << "    logic initialized;\n";
@@ -1522,8 +1775,13 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
                                const std::set<std::string>* filter) {
         std::vector<std::string> names;
         for (LeafIndex index : indices) {
-            const std::string& name = ports.inputs[index.port].name;
-            if (filter && !filter->contains(name)) continue;
+            const auto& port = ports.inputs[index.port];
+            // Filtering keys off the port name (what the comb analysis reports),
+            // but an external boundary leaf is sensed through its wrapper net,
+            // not through its dotted instance path.
+            if (filter && !filter->contains(port.name)) continue;
+            const std::string name =
+                port.external ? inputLeaf(ports, index).net_name : port.name;
             if (std::find(names.begin(), names.end(), name) == names.end()) {
                 names.push_back(name);
             }
@@ -1576,7 +1834,15 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         for (LeafIndex index : comb_output_leaves) {
             const auto& port = ports.outputs[index.port];
             const auto& output = outputLeaf(ports, index);
-            out << "            " << svOutputLeafExpr(output) << " = "
+            // External sinks use a non-blocking assign so the external module
+            // always samples their PRE-edge values. Both this block and the
+            // external module's own always_ff can trigger on the same clock
+            // edge in unspecified order; a blocking write here would let the
+            // external module commit post-edge data. NBA lands strictly after
+            // every active-region always_ff, which is what RTL does. Top
+            // outputs keep blocking assigns so their behaviour is unchanged.
+            const char* assign_op = output.external ? "<=" : "=";
+            out << "            " << svOutputLeafExpr(output) << " " << assign_op << " "
                 << svOutputLeafValueExpr(port, output) << ";\n";
         }
         out << "        end\n";
@@ -2046,7 +2312,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
 
             const auto& type = checkedType(node);
             if (node->kind() == DFGOp::INPUT) {
-                if (const auto* input = model.metadata().findInput(node->name)) {
+                if (const auto* input = findInputForNode(model.metadata(), node)) {
                     return loadExpr("inputs", input->id.value, type);
                 }
                 if (auto storage_index = storageIndexForObservable(
@@ -2389,7 +2655,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         const auto& type = checkedType(node);
         std::string value_expr;
         if (node->kind() == DFGOp::INPUT) {
-            const auto* input = model.metadata().findInput(node->name);
+            const auto* input = findInputForNode(model.metadata(), node);
             if (!input) {
                 throw CompilerError(std::format(
                     "mate-dpi-codegen: internal observable '{}' is bound to INPUT node '{}' "

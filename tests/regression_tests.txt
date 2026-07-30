@@ -160,3 +160,7 @@ iface_nba_member_fail FAIL Non-blocking assignment to a member of interface port
 iface_drive_input_member_fail FAIL Cannot drive interface member
 iface_clk_member PASS
 iface_clk_member_data_fail FAIL uses clock signal
+apb_ram PASS
+external_unconnected_port_fail FAIL port 'din' is not connected
+external_unpacked_port_fail FAIL port 'dout' has unpacked dimensions
+external_sidecar_unknown_module_fail FAIL which is not declared in any source file

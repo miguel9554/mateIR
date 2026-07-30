@@ -130,6 +130,10 @@ struct UnresolvedInterfacePort {
 
 struct UnresolvedModule {
     std::string name;
+    // Declared external by a `<module>.external.yaml` sidecar: only the header
+    // (parameters and ports) is extracted, the body is never visited, and the
+    // module is never elaborated.
+    bool is_external = false;
     std::vector<UnresolvedTypes::Param> parameters;
     std::vector<UnresolvedTypes::Param> localparams;
     std::vector<UnresolvedTypes::Signal> inputs;

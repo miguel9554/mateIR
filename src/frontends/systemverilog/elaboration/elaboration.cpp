@@ -3210,6 +3210,11 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }();
     Module resolved;
     resolved.name = unresolved.name;
+    // The extractor leaves an external module's body empty, so the rest of this
+    // function naturally produces exactly the stub an external module needs:
+    // parameters and port nodes and nothing else. Only the port node kinds
+    // differ, at the pre-population step below.
+    resolved.external = unresolved.is_external;
     ModuleOccurrenceKey occurrence{occurrencePath, resolved.name};
     if (domainFacts) domainFacts->getOrCreate(occurrence);
     auto localCtx = std::make_unique<ParameterContext>(topCtx);
@@ -3316,6 +3321,29 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     for (const auto& output : unresolved.outputs) {
         addOutputNode(resolved, resolveModuleNode(
             output, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager));
+    }
+
+    // v1 external modules carry packed scalar/vector ports only. Aggregates
+    // would need per-leaf boundary handling in the DPI wrapper that is not
+    // implemented yet, so reject them here rather than mis-wiring them later.
+    if (resolved.external) {
+        if (!unresolved.interfacePorts.empty()) {
+            throw CompilerError(std::format(
+                "External module '{}': interface ports are not supported",
+                resolved.name));
+        }
+        forEachNamedValueNode(resolved, [&](const ModuleNode& port) {
+            if (!port.type.unpacked_dims.empty()) {
+                throw CompilerError(std::format(
+                    "External module '{}': port '{}' has unpacked dimensions, which are "
+                    "not supported", resolved.name, port.name));
+            }
+            if (port.type.isStruct()) {
+                throw CompilerError(std::format(
+                    "External module '{}': port '{}' has a struct type, which is not "
+                    "supported", resolved.name, port.name));
+            }
+        });
     }
 
     // Interface-typed ports: lower each member to a ModuleNode
@@ -3705,12 +3733,14 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
     // Pre-populate module INPUTS (ports only)
     forEachInputNode(resolved, [&](ModuleNode& input) {
-        prePopulateInput(graph, input);
+        if (resolved.external) prePopulateExternalInput(graph, input);
+        else prePopulateInput(graph, input);
     });
 
     // Pre-populate module OUTPUTS (ports only, no driver yet)
     forEachOutputNode(resolved, [&](ModuleNode& output) {
-        prePopulateOutput(graph, output);
+        if (resolved.external) prePopulateExternalOutput(graph, output);
+        else prePopulateOutput(graph, output);
     });
 
     // Pre-populate FLOP .d/.q DFG nodes directly from resolved.flops

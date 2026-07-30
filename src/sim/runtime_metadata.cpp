@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <format>
+#include <functional>
 #include <set>
 #include <stdexcept>
 #include <unordered_set>
@@ -403,6 +404,120 @@ const RuntimeOutputLeafMetadata* MateIRRuntimeMetadata::findOutput(std::string_v
     return &output_leaves.at(it->second.value);
 }
 
+// DFG leaves of top-level clock and reset input ports. An external module port
+// driven directly by one of these is a pass-through: the generated wrapper
+// wires it straight to the real clock/reset net, so it must NOT become a DPI
+// model output (an NBA-delayed clock would shift the edge by a delta cycle).
+std::set<const DFGNode*> topClockResetLeafNodes(const MateIR& ir) {
+    std::set<const DFGNode*> nodes;
+    forEachInputNode(ir.top, [&](const ModuleNode& input) {
+        if (!std::holds_alternative<ClockSignal>(input.sync_type) &&
+                !std::holds_alternative<ResetSignal>(input.sync_type)) {
+            return;
+        }
+        for (const auto* leaf : moduleNodeLeaves(input)) nodes.insert(leaf);
+    });
+    return nodes;
+}
+
+// The single driver of an external module's input-port sink, or nullptr.
+const DFGNode* externalSinkDriver(const DFGNode* sink) {
+    const DFGNode* driver = nullptr;
+    DFGTraversal::forEachInput(sink, [&](size_t, const DFGOutput& input) {
+        if (!driver) driver = input.node;
+    });
+    return driver;
+}
+
+// Register the boundary leaves of every external module instance as ordinary
+// model I/O, direction-reversed: the instance's output ports are producer-less
+// sources, so they are model INPUTS; its input ports are sinks driven by mate,
+// so they are model OUTPUTS. Leaf names are scoped by instance path
+// ("u_ram.rdata"), which keeps them distinct from top port leaves.
+void collectExternalBoundaryMetadata(const MateIR& ir, MateIRRuntimeMetadata& metadata) {
+    const std::set<const DFGNode*> clockResetLeaves = topClockResetLeafNodes(ir);
+
+    std::function<void(const Module&, const std::string&)> walk =
+        [&](const Module& module, const std::string& path) {
+            if (module.external) {
+                forEachOutputNode(module, [&](const ModuleNode& output) {
+                    RuntimeInputKind kind = inputKind(output);
+                    std::optional<ClockId> clock_domain;
+                    if (const auto* sync = std::get_if<SyncSignal>(&output.sync_type)) {
+                        validateClockId(ir, sync->clock_domain,
+                                        std::format("external output '{}.{}'", path, output.name));
+                        clock_domain = sync->clock_domain;
+                    }
+                    for (const auto& leaf : moduleNodeLeafRefs(output)) {
+                        std::string leaf_name = path + "." + leaf.leaf_name;
+                        Type type = checkedLeafType(
+                            std::format("external output '{}'", leaf_name), output.type, leaf.node);
+                        RuntimeInputLeafMetadata runtime_input{
+                            .id = RuntimeInputId{metadata.input_leaves.size()},
+                            .port_name = path + "." + output.name,
+                            .leaf_name = leaf_name,
+                            .leaf_index = leaf.leaf_index,
+                            .type = type,
+                            .node = leaf.node,
+                            .kind = kind,
+                            .clock_domain = clock_domain,
+                            .reset_domain = std::nullopt,
+                        };
+                        if (metadata.input_by_leaf_name.contains(leaf_name)) {
+                            throw CompilerError(std::format(
+                                "Simulator metadata: duplicate external boundary input leaf '{}'",
+                                leaf_name));
+                        }
+                        metadata.input_by_leaf_name[leaf_name] = runtime_input.id;
+                        RuntimeInputId input_id = runtime_input.id;
+                        metadata.input_leaves.push_back(std::move(runtime_input));
+                        addObservable(metadata, RuntimeObservableKind::Input, "", leaf_name,
+                                      type, leaf.node, input_id, std::nullopt, std::nullopt,
+                                      leaf.leaf_index);
+                    }
+                });
+
+                forEachInputNode(module, [&](const ModuleNode& input) {
+                    for (const auto& leaf : moduleNodeLeafRefs(input)) {
+                        // Pass-through clock/reset ports are wired directly in
+                        // the generated wrapper, never driven through the DPI.
+                        if (clockResetLeaves.contains(externalSinkDriver(leaf.node))) continue;
+
+                        std::string leaf_name = path + "." + leaf.leaf_name;
+                        Type type = checkedLeafType(
+                            std::format("external input '{}'", leaf_name), input.type, leaf.node);
+                        RuntimeOutputLeafMetadata runtime_output{
+                            .id = RuntimeOutputId{metadata.output_leaves.size()},
+                            .port_name = path + "." + input.name,
+                            .leaf_name = leaf_name,
+                            .leaf_index = leaf.leaf_index,
+                            .type = type,
+                            .node = leaf.node,
+                        };
+                        if (metadata.output_by_leaf_name.contains(leaf_name)) {
+                            throw CompilerError(std::format(
+                                "Simulator metadata: duplicate external boundary output leaf '{}'",
+                                leaf_name));
+                        }
+                        metadata.output_by_leaf_name[leaf_name] = runtime_output.id;
+                        RuntimeOutputId output_id = runtime_output.id;
+                        metadata.output_leaves.push_back(std::move(runtime_output));
+                        addObservable(metadata, RuntimeObservableKind::Output, "", leaf_name,
+                                      type, leaf.node, std::nullopt, output_id, std::nullopt,
+                                      leaf.leaf_index);
+                    }
+                });
+            }
+
+            for (const auto& sub : module.hierarchyInstantiation) {
+                walk(sub, path.empty() ? sub.instance_name
+                                       : path + "." + sub.instance_name);
+            }
+        };
+
+    walk(ir.top, "");
+}
+
 MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
     if (!ir.top.dfg) {
         throw CompilerError("Simulator metadata: module has no DFG");
@@ -519,6 +634,8 @@ MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
         metadata.reset_top_input_by_id[reset.id] = leaf_name;
         metadata.resets.push_back(std::move(runtime_reset));
     }
+
+    collectExternalBoundaryMetadata(ir, metadata);
 
     collectModuleMetadata(ir, ir.top, "", metadata);
 

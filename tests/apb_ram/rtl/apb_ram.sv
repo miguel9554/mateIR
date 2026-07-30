@@ -51,9 +51,7 @@ module apb_ram #(
     // (sync-reset only), exercising the non-async-reset flop requirement.
     logic [31:0] access_count;
     always_ff @(posedge PCLK) begin
-        if (!PRESETn) begin
-            access_count <= 32'h0;
-        end else if (PSEL & PENABLE) begin
+        if (PSEL & PENABLE) begin
             access_count <= access_count + 32'h1;
         end
     end

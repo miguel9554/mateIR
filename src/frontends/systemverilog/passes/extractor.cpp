@@ -254,7 +254,15 @@ public:
     UnresolvedModule* currentModule = nullptr;
     UnresolvedPackage* currentPackage = nullptr;
 
-    explicit IRBuilderVisitor(const slang::SourceManager& sm) : sm(sm) {}
+    const std::set<std::string>* externalModules = nullptr;
+
+    explicit IRBuilderVisitor(const slang::SourceManager& sm,
+                              const std::set<std::string>& externalModules)
+        : sm(sm), externalModules(&externalModules) {}
+
+    bool isExternalModule(const std::string& name) const {
+        return externalModules->contains(name);
+    }
 
     // Module members we support and will visit
     static constexpr SyntaxKind allowedMembers[] = {
@@ -331,6 +339,16 @@ public:
         module->outputs = std::move(headerInfo.outputs);
         module->interfacePorts = std::move(headerInfo.interfacePorts);
         module->headerImports = std::move(headerInfo.headerImports);
+
+        // External modules are extracted header-only: the body is never visited
+        // and no flops are discovered. This is required, not merely an
+        // optimization -- `allowedMembers` rejects the initial/final blocks and
+        // other constructs that realistic external models are written with.
+        if (isExternalModule(module->name)) {
+            module->is_external = true;
+            modules.push_back(std::move(module));
+            return;
+        }
 
         // Set current module context
         currentModule = module.get();
@@ -710,8 +728,8 @@ std::optional<std::string> externalPortTypeName(
     return std::nullopt;
 }
 
-ExtractedIR buildIR(const SyntaxTree& tree) {
-    IRBuilderVisitor visitor(tree.sourceManager());
+ExtractedIR buildIR(const SyntaxTree& tree, const std::set<std::string>& externalModules) {
+    IRBuilderVisitor visitor(tree.sourceManager(), externalModules);
     tree.root().visit(visitor);
     return ExtractedIR{
         std::move(visitor.modules),

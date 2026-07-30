@@ -15,6 +15,9 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
 
 void prePopulateInput(DFG& graph, ModuleNode& sig);
 void prePopulateOutput(DFG& graph, ModuleNode& sig);
+// External modules reverse port direction: see hierarchy_elaboration.cpp.
+void prePopulateExternalInput(DFG& graph, ModuleNode& sig);
+void prePopulateExternalOutput(DFG& graph, ModuleNode& sig);
 void prePopulateModuleNode(DFG& graph, ModuleNode& sig);
 void prePopulateFlopNodes(DFG& graph, FlopInfo& flop);
 

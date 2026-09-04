@@ -11,3 +11,21 @@ clock_domains:
     - c
     - d
     - sel
+    - grouped_unique_arst
+    - grouped_unique_norst
+    - overlap_arst
+    - overlap_norst
+    - partial_unique_arst
+    - partial_unique_norst
+    - retained_arst
+    - retained_norst
+    - unique_default_arst
+    - unique_default_carry_arst
+    - unique_default_carry_norst
+    - unique_default_norst
+    - unique_overlap_arst
+    - unique_overlap_norst
+    - variable_unique_arst
+    - variable_unique_norst
+    - zero_case_arst
+    - zero_case_norst

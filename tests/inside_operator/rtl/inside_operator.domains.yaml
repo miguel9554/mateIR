@@ -1,13 +1,18 @@
 module_name: inside_operator
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
     inputs_outputs:
-      - val_i
-      - sval_i
-      - nibble_i
+    - val_i
+    - sval_i
+    - nibble_i
+    - match_both_o
+    - match_mixed_o
+    - match_multi_range_o
+    - match_nibble_set_o
+    - match_range_o
+    - match_scalars_o
+    - match_signed_range_o

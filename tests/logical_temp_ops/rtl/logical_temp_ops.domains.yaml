@@ -1,9 +1,7 @@
 module_name: logical_temp_ops
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
@@ -11,3 +9,11 @@ clock_domains:
     - flag
     - vec_a
     - vec_b
+    - and_out
+    - case_out
+    - ne_out
+    - nested_not_out
+    - not_flag_out
+    - not_vec_out
+    - or_out
+    - plus_out

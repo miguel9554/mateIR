@@ -1,13 +1,15 @@
 module_name: struct_array_field_access
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
     inputs_outputs:
-      - in0
-      - in1
-      - v1
+    - in0
+    - in1
+    - v1
+    - out0_arst
+    - out0_norst
+    - out1_arst
+    - out1_norst

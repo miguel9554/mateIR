@@ -9,3 +9,25 @@ clock_domains:
     - i_data
     - i_idx
     - i_base
+    - o_concat_case_arst
+    - o_concat_case_norst
+    - o_const_slice_case_arst
+    - o_const_slice_case_norst
+    - o_dynamic_bit_nonpow2_arst
+    - o_dynamic_bit_nonpow2_norst
+    - o_dynamic_bit_pow2_arst
+    - o_dynamic_bit_pow2_norst
+    - o_dynamic_part_case_arst
+    - o_dynamic_part_case_norst
+    - o_multi_item_case_arst
+    - o_multi_item_case_norst
+    - o_named_arg_func_arst
+    - o_named_arg_func_norst
+    - o_nzb_arith_norst
+    - o_nzb_lower_arst
+    - o_nzb_range_arst
+    - o_nzb_upper_norst
+    - o_unpacked_const_case_arst
+    - o_unpacked_const_case_norst
+    - o_unpacked_dynamic_case_arst
+    - o_unpacked_dynamic_case_norst

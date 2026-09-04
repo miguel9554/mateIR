@@ -26,7 +26,41 @@ std::vector<std::string> topInputOrder(const Module& module) {
     forEachInputNode(module, [&](const ModuleNode& input) {
         names.push_back(input.name);
     });
+    forEachOutputNode(module, [&](const ModuleNode& output) {
+        names.push_back(output.name);
+    });
     return names;
+}
+
+// Output ports are derived, not inferred: by emission time propagation has
+// already resolved each one's sync_type, so record that. An output whose domain
+// is not determinable from the design alone -- a purely combinational function
+// of inputs, say -- propagates to Async, which is the honest answer to emit and
+// the one the designer then promotes by hand.
+TopInputDomainFacts withOutputPortFacts(const Module& module, TopInputDomainFacts topInputs) {
+    std::map<ClockId, std::string> domainNameById;
+    for (const auto& [domainName, resolved] : topInputs.resolved_clocks)
+        domainNameById[resolved.clock_domain] = domainName;
+
+    forEachOutputNode(module, [&](const ModuleNode& output) {
+        if (const auto* clock = std::get_if<ClockSignal>(&output.sync_type)) {
+            if (auto it = domainNameById.find(clock->clock_domain); it != domainNameById.end()) {
+                topInputs.clocks[it->second].outputed_at.push_back(output.name);
+                return;
+            }
+        } else if (const auto* sync = std::get_if<SyncSignal>(&output.sync_type)) {
+            if (auto it = domainNameById.find(sync->clock_domain); it != domainNameById.end()) {
+                topInputs.sync_inputs[output.name] = TopSyncInputFact{
+                    .port_name = output.name,
+                    .clock_domain_name = it->second,
+                    .synced_into_domain_synchronizer_flops = {},
+                };
+                return;
+            }
+        }
+        topInputs.async_inputs.insert(output.name);
+    });
+    return topInputs;
 }
 
 template<typename Fact, typename Fn>
@@ -187,7 +221,7 @@ void emitInferredTopDomainsYaml(const Module& module,
                                 const FrontendDomainFacts& domainFacts,
                                 const std::string& outputPath) {
     validateTopInputFactsForEmission(module, domainFacts);
-    const auto& topInputs = *domainFacts.top_inputs;
+    const auto topInputs = withOutputPortFacts(module, *domainFacts.top_inputs);
     const auto portOrder = topInputOrder(module);
 
     const auto orderedClockNames = orderedNamesByTopPort(
@@ -220,6 +254,12 @@ void emitInferredTopDomainsYaml(const Module& module,
                 yaml << "    input_name: " << clock.input_port << "\n";
             }
             yaml << "    polarity: " << clockPolarityName(clock.edge) << "\n";
+            if (!clock.outputed_at.empty()) {
+                yaml << "    outputed_at:\n";
+                for (const auto& portName : clock.outputed_at) {
+                    yaml << "      - " << portName << "\n";
+                }
+            }
             yaml << "    inputs_outputs:\n";
             for (const auto& portName : orderedSyncInputsForDomain(portOrder, topInputs, domainName)) {
                 yaml << "      - " << portName << "\n";

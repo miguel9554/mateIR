@@ -9,3 +9,8 @@ clock_domains:
     - a
     - b
     - sel
+    - accum_out
+    - div_out
+    - mix_out
+    - mod_out
+    - pow_out

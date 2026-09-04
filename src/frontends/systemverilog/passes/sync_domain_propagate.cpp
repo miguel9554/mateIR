@@ -2,6 +2,7 @@
 
 #include "util/source_loc.h"
 
+#include <algorithm>
 #include <format>
 #include <functional>
 #include <map>
@@ -225,7 +226,13 @@ std::optional<SyncType> topPortSyncType(
     if (!facts.top_inputs) return std::nullopt;
 
     for (const auto& [domainName, clock] : facts.top_inputs->clocks) {
-        if (clock.input_port == port_node.name) {
+        // The port the clock arrives on, or any port it is driven out of: both
+        // carry the clock itself.
+        const bool carriesClock =
+            clock.input_port == port_node.name ||
+            std::find(clock.outputed_at.begin(), clock.outputed_at.end(), port_node.name) !=
+                clock.outputed_at.end();
+        if (carriesClock) {
             return ClockSignal{
                 requireResolvedTopClock(ir, facts, domainName, port_node.name),
             };

@@ -14,3 +14,11 @@ clock_domains:
     - shape_in
     - weight_in
     - data_in
+    - alu_flag_out
+    - dir_out
+    - opp_dir_out
+    - phase_out
+    - prio_out
+    - result_out
+    - score_out
+    - valid_out

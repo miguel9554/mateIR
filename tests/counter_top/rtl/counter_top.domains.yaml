@@ -5,4 +5,5 @@ resets:
 clock_domains:
   clk:
     polarity: posedge
-    inputs_outputs: []
+    inputs_outputs:
+    - count

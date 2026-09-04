@@ -1,13 +1,19 @@
 module_name: struct_typedef_collection
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
     inputs_outputs:
-      - plain_in
-      - packed_in
-      - nested_in
+    - plain_in
+    - packed_in
+    - nested_in
+    - nested_out_arst
+    - nested_out_norst
+    - out_bit_arst
+    - out_bit_norst
+    - packed_out_arst
+    - packed_out_norst
+    - plain_out_arst
+    - plain_out_norst

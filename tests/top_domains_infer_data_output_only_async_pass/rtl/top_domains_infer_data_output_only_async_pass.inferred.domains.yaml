@@ -6,5 +6,7 @@ clock_domains:
   clk:
     polarity: posedge
     inputs_outputs:
+      - q
 async_domain:
   - passthrough_in
+  - out_only

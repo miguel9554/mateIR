@@ -9,3 +9,9 @@ clock_domains:
     - start
     - angle_in
     - random_val
+    - cos_out
+    - done
+    - sin_out
+    - test
+async_domain:
+- test_2

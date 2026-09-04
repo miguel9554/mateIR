@@ -1,9 +1,7 @@
 module_name: arithmetic_ops
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
@@ -17,3 +15,24 @@ clock_domains:
     - sa
     - sb
     - acc
+    - add16_carry_o
+    - add8_carry_o
+    - mac_full_o
+    - mac_ibex_o
+    - mixed_sadd_o
+    - mixed_sign_mul_o
+    - mul16x16_32_o
+    - mul8x16_24_o
+    - mul8x8_16_o
+    - mul8x8_17_o
+    - mulsum32_o
+    - sadd8_carry_o
+    - sadd8_wide_o
+    - sext8_o
+    - smul16x16_34_o
+    - smul17x17_35_o
+    - smul8x8_16_o
+    - smul8x8_17_o
+    - smulsum34_o
+    - ssub16_o
+    - udiff8_o

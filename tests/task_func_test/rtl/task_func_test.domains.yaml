@@ -10,3 +10,9 @@ clock_domains:
     - b
     - c
     - sel
+    - diff_out
+    - max_out
+    - min_out
+    - mux_out
+    - pop_out
+    - result_out

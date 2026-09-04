@@ -8,3 +8,6 @@ outputs:
     kind: Sync
   direct_out:
     kind: Sync
+async_domain:
+- direct_out
+- out_bus

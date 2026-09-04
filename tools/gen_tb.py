@@ -559,21 +559,23 @@ def validate(module: ModuleInfo, domains: DomainConfig):
                 raise ValueError(f"Signal '{sig}' appears in multiple clock domains")
             domain_signals.add(sig)
 
+    # The domains file specifies the whole interface, so every port -- input and
+    # output -- must be classified. An interface container port carries no
+    # direction of its own (its members are separate ports, classified
+    # individually as '<port>.<member>'), so it is not a data port itself.
     for port in module.ports:
-        if port.direction != 'input':
+        if port.direction not in ('input', 'output'):
             continue
         if port.name not in special_signals and port.name not in domain_signals:
             raise ValueError(
-                f"Input port '{port.name}' is not in any clock domain, reset, or async_domain"
+                f"Port '{port.name}' is not in any clock domain, reset, or async_domain"
             )
 
-    # All domain signals must be actual top-level input ports.
+    # All domain signals must be actual ports; either direction is allowed.
     for clk, sigs in domains.clock_domains.items():
         for sig in sigs:
             if sig not in port_names:
                 raise ValueError(f"Domain signal '{sig}' is not a port of module '{module.name}'")
-            if port_dirs[sig] != 'input':
-                raise ValueError(f"Domain signal '{sig}' must be an input port")
 
 
 def gen_uut_if(module: ModuleInfo) -> str:

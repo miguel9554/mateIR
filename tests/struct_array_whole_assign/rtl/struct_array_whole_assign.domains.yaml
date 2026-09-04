@@ -1,14 +1,20 @@
 module_name: struct_array_whole_assign
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
     inputs_outputs:
-      - in0_d
-      - in0_v
-      - in1_d
-      - in1_v
+    - in0_d
+    - in0_v
+    - in1_d
+    - in1_v
+    - out0_d_arst
+    - out0_d_norst
+    - out0_v_arst
+    - out0_v_norst
+    - out1_d_arst
+    - out1_d_norst
+    - out1_v_arst
+    - out1_v_norst

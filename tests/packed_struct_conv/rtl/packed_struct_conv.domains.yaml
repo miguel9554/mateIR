@@ -1,16 +1,71 @@
 module_name: packed_struct_conv
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
     inputs_outputs:
-      - rgb_in_i
-      - exc_in_i
-      - wide_in_i
-      - smag_in_i
-      - nested_in_i
-      - flag_in_i
+    - rgb_in_i
+    - exc_in_i
+    - wide_in_i
+    - smag_in_i
+    - nested_in_i
+    - flag_in_i
+    - addr_o
+    - b_o
+    - exc_out_o
+    - exc_reg_o
+    - expr_add_o
+    - expr_and_o
+    - expr_cat_struct_o
+    - expr_eq_o
+    - expr_gt_o
+    - expr_lt_o
+    - expr_ne_o
+    - expr_not_o
+    - expr_or_o
+    - expr_rep_o
+    - expr_shl_o
+    - expr_shr_o
+    - expr_sub_lhs_o
+    - expr_sub_rhs_o
+    - expr_xor_o
+    - flags_o
+    - g_o
+    - irq_ext_o
+    - irq_int_o
+    - lower_cause_o
+    - nested_hdr_o
+    - nested_hdr_r_o
+    - nested_out_o
+    - nested_pay_o
+    - nested_reg_o
+    - r_o
+    - rgb_out_o
+    - rgb_reg_o
+    - smag_mag_o
+    - smag_out_o
+    - smag_reg_o
+    - smag_sign_o
+    - wide_out_o
+    - wide_reg_o
+async_domain:
+- expr_cat_scalar_o
+- flag_out_o
+- param_black_o
+- param_blue_o
+- param_exc_all_one_o
+- param_exc_all_zero_o
+- param_exc_fault_o
+- param_exc_irq_soft_o
+- param_exc_irq_timer_o
+- param_green_o
+- param_red_o
+- param_smag_neg_o
+- param_smag_pos_o
+- param_smag_zero_o
+- param_white_o
+- param_wide_default_o
+- param_wide_max_o
+- param_wide_zero_o

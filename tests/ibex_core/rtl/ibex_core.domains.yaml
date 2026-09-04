@@ -6,26 +6,56 @@ clock_domains:
   clk_i:
     polarity: posedge
     inputs_outputs:
-      - boot_addr_i
-      - data_err_i
-      - data_gnt_i
-      - data_rdata_i
-      - data_rvalid_i
-      - debug_req_i
-      - fetch_enable_i
-      - hart_id_i
-      - instr_err_i
-      - instr_gnt_i
-      - instr_rdata_i
-      - instr_rvalid_i
-      - irq_external_i
-      - irq_fast_i
-      - irq_nm_i
-      - irq_software_i
-      - irq_timer_i
-      - rf_rdata_a_ecc_i
-      - rf_rdata_b_ecc_i
+    - boot_addr_i
+    - data_err_i
+    - data_gnt_i
+    - data_rdata_i
+    - data_rvalid_i
+    - debug_req_i
+    - fetch_enable_i
+    - hart_id_i
+    - instr_err_i
+    - instr_gnt_i
+    - instr_rdata_i
+    - instr_rvalid_i
+    - irq_external_i
+    - irq_fast_i
+    - irq_nm_i
+    - irq_software_i
+    - irq_timer_i
+    - rf_rdata_a_ecc_i
+    - rf_rdata_b_ecc_i
+    - alert_major_bus_o
+    - core_busy_o
+    - crash_dump_o
+    - data_addr_o
+    - data_be_o
+    - data_req_o
+    - data_wdata_o
+    - data_we_o
+    - double_fault_seen_o
+    - instr_addr_o
+    - instr_req_o
+    - irq_pending_o
+    - rf_raddr_a_o
+    - rf_raddr_b_o
+    - rf_waddr_wb_o
+    - rf_wdata_wb_ecc_o
+    - rf_we_wb_o
 async_domain:
-  - ic_data_rdata_i
-  - ic_scr_key_valid_i
-  - ic_tag_rdata_i
+- ic_data_rdata_i
+- ic_scr_key_valid_i
+- ic_tag_rdata_i
+- alert_major_internal_o
+- alert_minor_o
+- dummy_instr_id_o
+- dummy_instr_wb_o
+- ic_data_addr_o
+- ic_data_req_o
+- ic_data_wdata_o
+- ic_data_write_o
+- ic_scr_key_req_o
+- ic_tag_addr_o
+- ic_tag_req_o
+- ic_tag_wdata_o
+- ic_tag_write_o

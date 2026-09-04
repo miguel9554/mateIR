@@ -80,11 +80,15 @@ void loadTopIODomains(Module& module,
             yamlModuleName, module.name));
     }
 
-    // Top-level domains YAML classifies only top-level inputs.
+    // The domains YAML is the timing half of the module's interface spec, so it
+    // classifies every port -- inputs and outputs alike.
     std::set<std::string> inputPortNames;
     std::set<std::string> outputPortNames;
+    std::set<std::string> allPortNames;
     forEachInputNode(module, [&](const ModuleNode& sig) { inputPortNames.insert(sig.name); });
     forEachOutputNode(module, [&](const ModuleNode& sig) { outputPortNames.insert(sig.name); });
+    allPortNames.insert(inputPortNames.begin(), inputPortNames.end());
+    allPortNames.insert(outputPortNames.begin(), outputPortNames.end());
 
     // 3c. Build port classification
     std::map<std::string, PortClassification> portClassMap;
@@ -94,6 +98,7 @@ void loadTopIODomains(Module& module,
         std::string input_port; // actual clock input port name
         std::string polarity;   // "posedge" or "negedge"
         std::vector<std::string> matched_ports;
+        std::vector<std::string> outputed_at;  // output ports carrying this clock
     };
     std::map<std::string, ClockDomainInfo> clockDomains;
 
@@ -118,22 +123,41 @@ void loadTopIODomains(Module& module,
             }
             portClassMap[info.input_port] = {PortClass::Clock, domainName};
 
+            // Ports on which this clock leaves the module. These ARE the clock,
+            // not data synchronous to it, so they are classified Clock.
+            auto outputedAt = domainNode["outputed_at"];
+            if (outputedAt && outputedAt.IsSequence()) {
+                for (const auto& entry : outputedAt) {
+                    auto ref = parseSignalRef(entry);
+                    auto matches = expandPattern(ref, outputPortNames);
+                    if (matches.empty()) {
+                        throw CompilerError(std::format(
+                            "io_domains_set: '{}' in outputed_at of clock domain '{}' matches no "
+                            "output port in module '{}'",
+                            ref, domainName, module.name));
+                    }
+                    for (const auto& name : matches) {
+                        if (portClassMap.contains(name)) {
+                            throw CompilerError(std::format(
+                                "io_domains_set: module '{}': port '{}' classified in multiple domains",
+                                module.name, name));
+                        }
+                        portClassMap[name] = {PortClass::Clock, domainName};
+                        info.outputed_at.push_back(name);
+                    }
+                }
+            }
+
             // Expand inputs_outputs entries
             auto ioList = domainNode["inputs_outputs"];
             if (ioList && ioList.IsSequence()) {
                 for (const auto& entry : ioList) {
                     auto ref = parseSignalRef(entry);
-                    auto matches = expandPattern(ref, inputPortNames);
+                    auto matches = expandPattern(ref, allPortNames);
                     if (matches.empty()) {
-                        if (!ref.ends_with('*') && outputPortNames.contains(ref)) {
-                            throw CompilerError(std::format(
-                                "io_domains_set: classified port '{}' is not a top-level input "
-                                "in module '{}'",
-                                ref, module.name));
-                        }
                         throw CompilerError(std::format(
-                            "io_domains_set: wildcard '{}' in clock domain '{}' "
-                            "matches no top-level input ports in module '{}'",
+                            "io_domains_set: '{}' in clock domain '{}' "
+                            "matches no port in module '{}'",
                             ref, domainName, module.name));
                     }
                     for (const auto& name : matches) {
@@ -160,6 +184,7 @@ void loadTopIODomains(Module& module,
                 .domain_name = domainName,
                 .input_port = stored.input_port,
                 .edge = clockEdge,
+                .outputed_at = stored.outputed_at,
             };
         }
     }
@@ -209,17 +234,10 @@ void loadTopIODomains(Module& module,
     if (asyncNode && asyncNode.IsSequence()) {
         for (const auto& entry : asyncNode) {
             auto ref = parseSignalRef(entry);
-            auto matches = expandPattern(ref, inputPortNames);
+            auto matches = expandPattern(ref, allPortNames);
             if (matches.empty()) {
-                if (!ref.ends_with('*') && outputPortNames.contains(ref)) {
-                    throw CompilerError(std::format(
-                        "io_domains_set: classified port '{}' is not a top-level input "
-                        "in module '{}'",
-                        ref, module.name));
-                }
                 throw CompilerError(std::format(
-                    "io_domains_set: wildcard '{}' in async_domain "
-                    "matches no top-level input ports in module '{}'",
+                    "io_domains_set: '{}' in async_domain matches no port in module '{}'",
                     ref, module.name));
             }
             for (const auto& name : matches) {
@@ -236,11 +254,11 @@ void loadTopIODomains(Module& module,
 
     // 3d. Structural validation
 
-    // Every classified port must be a top-level input.
+    // Every classified name must be an actual port of the module.
     for (const auto& [portName, cls] : portClassMap) {
-        if (!inputPortNames.contains(portName)) {
+        if (!allPortNames.contains(portName)) {
             throw CompilerError(std::format(
-                "io_domains_set: classified port '{}' is not a top-level input in module '{}'",
+                "io_domains_set: classified port '{}' is not a port of module '{}'",
                 portName, module.name));
         }
     }
@@ -263,12 +281,12 @@ void loadTopIODomains(Module& module,
         }
     }
 
-    // Every top-level input must be classified.
-    for (const auto& portName : inputPortNames) {
+    // Every port must be classified: the file specifies the whole interface.
+    for (const auto& portName : allPortNames) {
         if (!portClassMap.contains(portName)) {
             throw CompilerError(std::format(
-                "io_domains_set: top-level input '{}' in module '{}' is not classified "
-                "in any clock domain, reset, or async_domain",
+                "io_domains_set: port '{}' in module '{}' is not classified in any clock "
+                "domain, reset, async_domain, or outputed_at",
                 portName, module.name));
         }
     }
@@ -308,6 +326,10 @@ void loadTopIODomains(Module& module,
         for (const auto& portName : info.matched_ports) {
             auto portIt = privateFacts.ports.find(portName);
             if (portIt != privateFacts.ports.end()) portIt->second.edge = edge;
+        }
+        for (const auto& portName : info.outputed_at) {
+            auto outIt = privateFacts.ports.find(portName);
+            if (outIt != privateFacts.ports.end()) outIt->second.edge = edge;
         }
         auto portIt = privateFacts.ports.find(info.input_port);
         if (portIt != privateFacts.ports.end()) portIt->second.edge = edge;

@@ -11,3 +11,8 @@ clock_domains:
     - prio_in
     - data_a
     - data_b
+    - color_out
+    - result_out
+    - state_out
+    - status_out
+    - valid_out

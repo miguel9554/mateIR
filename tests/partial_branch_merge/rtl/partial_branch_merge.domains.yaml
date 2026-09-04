@@ -10,3 +10,5 @@ clock_domains:
     - base
     - lo
     - hi
+    - y_arst
+    - y_norst

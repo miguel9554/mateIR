@@ -44,6 +44,9 @@ struct TopClockInputFact {
     std::string domain_name;
     std::string input_port;
     edge_t edge;
+    // Output ports on which this clock leaves the module. These ports ARE the
+    // clock, not data synchronous to it.
+    std::vector<std::string> outputed_at;
 };
 
 struct TopResetInputFact {

@@ -1,9 +1,7 @@
 module_name: apb_ram
-
 resets:
   PRESETn:
     polarity: negative
-
 clock_domains:
   PCLK:
     polarity: posedge
@@ -13,3 +11,5 @@ clock_domains:
     - PWRITE
     - PADDR
     - PWDATA
+    - PRDATA
+    - PREADY

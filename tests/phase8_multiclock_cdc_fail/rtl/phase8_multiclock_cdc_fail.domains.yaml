@@ -4,6 +4,7 @@ clock_domains:
     polarity: posedge
     inputs_outputs:
     - a
+    - q
   clk_b:
     polarity: posedge
     inputs_outputs:

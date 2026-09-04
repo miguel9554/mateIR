@@ -1,12 +1,15 @@
 module_name: iface_params
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
     inputs_outputs:
-      - seed
-      - gain
+    - seed
+    - gain
+    - d12
+    - d16
+    - seed_dly
+    - snap
+    - snap_valid

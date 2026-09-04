@@ -23,7 +23,7 @@ counter_top PASS
 cross_module_async_to_sync_fail FAIL samples Async input without a declared synchronizer
 domains_synchronized_into_reject_fail FAIL synchronized_into is no longer supported
 domains_internal_yaml_reject_fail FAIL main domains YAML is only supported for top module
-domains_output_classification_fail FAIL is not a top-level input
+domains_output_classification_fail FAIL is not classified in any clock
 enum_local_test PASS
 enum_top_test PASS
 enum_cast_width_fail FAIL cast width mismatch

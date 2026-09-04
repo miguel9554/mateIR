@@ -1,9 +1,7 @@
 module_name: shift_operator_matrix
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
     polarity: posedge
@@ -14,3 +12,11 @@ clock_domains:
     - shamt_i
     - sign_i
     - sel_i
+    - cmp_o
+    - direct_sar_o
+    - nested_o
+    - no_reset_o
+    - sal_o
+    - sar_o
+    - shl_o
+    - shr_o

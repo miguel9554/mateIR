@@ -8,3 +8,8 @@ clock_domains:
     inputs_outputs:
     - stim
     - sel
+    - dst_elem_const
+    - dst_flat
+    - src_flat
+async_domain:
+- dst_elem_var

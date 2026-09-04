@@ -8,3 +8,5 @@ clock_domains:
     inputs_outputs:
     - a
     - b
+    - y0
+    - y1

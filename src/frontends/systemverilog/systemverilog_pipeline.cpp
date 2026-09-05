@@ -115,6 +115,50 @@ std::map<std::string, std::string> loadCdcPathsByModule(
                                     {".cdc.yaml", ".cdc.yml"}, "CDC");
 }
 
+// Every module's domains sidecar, keyed by module name. Only external modules
+// are looked up here -- the top module's own file arrives via --domains -- but
+// discovery cannot tell them apart, so it collects all of them.
+std::map<std::string, std::string> loadDomainPathsByModule(
+        const std::vector<std::string>& sourceFiles,
+        const std::vector<std::string>& domainFiles) {
+    return discoverSidecarsByModule(sourceFiles, domainFiles,
+                                    {".domains.yaml", ".domains.yml"}, "domains");
+}
+
+std::string instancePathString(const InstancePath& path) {
+    std::string out;
+    for (const auto& elem : path.elems) {
+        if (!out.empty()) out += ".";
+        out += elem;
+    }
+    return out.empty() ? "<top>" : out;
+}
+
+// An external module's body is never elaborated, so the domain of each of its
+// ports is knowable only from its sidecar. There is no inference to fall back
+// on: a missing file is an error, not a reason to guess.
+void loadExternalModuleDomains(
+        Module& module,
+        const InstancePath& path,
+        const std::map<std::string, std::string>& domainPathsByModule,
+        FrontendDomainFacts& domainFacts) {
+    for (auto& sub : module.hierarchyInstantiation) {
+        InstancePath subPath = path;
+        subPath.elems.push_back(sub.instance_name);
+        if (sub.external) {
+            auto it = domainPathsByModule.find(sub.name);
+            if (it == domainPathsByModule.end()) {
+                throw CompilerError(std::format(
+                    "external module '{}' (instance '{}') has no '{}.domains.yaml' sidecar; "
+                    "mate never sees its body, so every port's clock domain must be declared",
+                    sub.name, instancePathString(subPath), sub.name));
+            }
+            loadExternalIODomains(sub, subPath, it->second, domainFacts);
+        }
+        loadExternalModuleDomains(sub, subPath, domainPathsByModule, domainFacts);
+    }
+}
+
 bool debugPathMatches(const std::string& currentPath,
                       const std::string& modulePath) {
     return modulePath.empty() ||
@@ -172,6 +216,7 @@ void runMateIRPipeline(MateIR& ir,
                        const std::optional<std::string>& emitInferredDomainsPath,
                        const std::optional<std::string>& emitInferredSynchronizersDir,
                        const std::map<std::string, std::string>& cdcPathsByModule,
+                       const std::map<std::string, std::string>& domainPathsByModule,
                        FrontendDomainFacts& domainFacts,
                        const std::vector<DebugNodeSpec>& debugSpecs,
                        bool dumpPasses) {
@@ -306,10 +351,12 @@ void runMateIRPipeline(MateIR& ir,
         if (topDomainMode == TopDomainMode::Yaml) {
             runPass(9, "load_top_io_domains", [&]{
                 loadTopIODomains(module, *topDomainPath, domainFacts);
+                loadExternalModuleDomains(module, {}, domainPathsByModule, domainFacts);
             });
         } else {
             runPass(9, "infer_top_clock_reset_domains", [&]{
                 inferTopClockResetDomains(module, domainFacts);
+                loadExternalModuleDomains(module, {}, domainPathsByModule, domainFacts);
             });
         }
         runPass(10, "cdc_annotations", [&]{
@@ -494,12 +541,14 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
         topDomainPath = loadTopDomainPath(options.domain_files, ir.top.name);
     }
     auto cdcPathsByModule = loadCdcPathsByModule(options.source_files, options.domain_files);
+    auto domainPathsByModule =
+        loadDomainPathsByModule(options.source_files, options.domain_files);
     runMateIRPipeline(ir, std::move(langMeta), topDomainPath, options.top_domain_mode,
                       options.infer_synchronizers,
                       options.emit_inferred_domains_path,
                       options.emit_inferred_synchronizers_dir,
-                      cdcPathsByModule, domainFacts, options.debug_dfg_nodes,
-                      options.dump_passes);
+                      cdcPathsByModule, domainPathsByModule, domainFacts,
+                      options.debug_dfg_nodes, options.dump_passes);
 
     return ir;
 }

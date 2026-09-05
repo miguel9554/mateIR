@@ -55,15 +55,19 @@ std::vector<std::string> expandPattern(
 
 } // anonymous namespace
 
-void loadTopIODomains(Module& module,
-                      const std::string& yamlPath,
-                      FrontendDomainFacts& domainFacts) {
-    ModuleDomainFacts& privateFacts = domainFacts.getOrCreate({{}, module.name});
+// Shared loader for both callers below. `topInputs` is null when the module is
+// not the top: an external module's ports are internal nets of its parent, so
+// they are classified into the module's own facts but are not top-level IO.
+static void loadModuleIODomains(Module& module,
+                                const std::string& yamlPath,
+                                const InstancePath& path,
+                                FrontendDomainFacts& domainFacts,
+                                TopInputDomainFacts* topInputs) {
+    ModuleDomainFacts& privateFacts = domainFacts.getOrCreate({path, module.name});
     privateFacts.ports.clear();
     privateFacts.yaml_clocks.clear();
     privateFacts.yaml_resets.clear();
     privateFacts.resolved_input_domains.clear();
-    domainFacts.top_inputs = TopInputDomainFacts{};
 
     // 3a. Load & parse YAML
     YAML::Node config = YAML::LoadFile(yamlPath);
@@ -180,7 +184,7 @@ void loadTopIODomains(Module& module,
                 .edge = clockEdge,
                 .matched_ports = stored.matched_ports,
             };
-            domainFacts.top_inputs->clocks[domainName] = TopClockInputFact{
+            if (topInputs) topInputs->clocks[domainName] = TopClockInputFact{
                 .domain_name = domainName,
                 .input_port = stored.input_port,
                 .edge = clockEdge,
@@ -222,7 +226,7 @@ void loadTopIODomains(Module& module,
                 .signal_name = stored.signal_name,
                 .active_edge = resetEdge,
             };
-            domainFacts.top_inputs->resets[resetName] = TopResetInputFact{
+            if (topInputs) topInputs->resets[resetName] = TopResetInputFact{
                 .reset_name = resetName,
                 .signal_name = stored.signal_name,
                 .active_edge = resetEdge,
@@ -247,7 +251,7 @@ void loadTopIODomains(Module& module,
                         module.name, name));
                 }
                 portClassMap[name] = {PortClass::Async, ""};
-                domainFacts.top_inputs->async_inputs.insert(name);
+                if (topInputs) topInputs->async_inputs.insert(name);
             }
         }
     }
@@ -310,7 +314,7 @@ void loadTopIODomains(Module& module,
             .edge = std::nullopt,
         };
         if (cls.cls == PortClass::Sync) {
-            domainFacts.top_inputs->sync_inputs[portName] = TopSyncInputFact{
+            if (topInputs) topInputs->sync_inputs[portName] = TopSyncInputFact{
                 .port_name = portName,
                 .clock_domain_name = cls.clock_name,
                 .synced_into_domain_synchronizer_flops = {},
@@ -341,6 +345,20 @@ void loadTopIODomains(Module& module,
         auto portIt = privateFacts.ports.find(info.signal_name);
         if (portIt != privateFacts.ports.end()) portIt->second.edge = edge;
     }
+}
+
+void loadTopIODomains(Module& module,
+                      const std::string& yamlPath,
+                      FrontendDomainFacts& domainFacts) {
+    domainFacts.top_inputs = TopInputDomainFacts{};
+    loadModuleIODomains(module, yamlPath, {}, domainFacts, &*domainFacts.top_inputs);
+}
+
+void loadExternalIODomains(Module& module,
+                           const InstancePath& path,
+                           const std::string& yamlPath,
+                           FrontendDomainFacts& domainFacts) {
+    loadModuleIODomains(module, yamlPath, path, domainFacts, nullptr);
 }
 
 } // namespace mate

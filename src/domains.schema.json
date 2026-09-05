@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "RTL Interface Domain Configuration",
-  "description": "Full timing specification of a module's interface. Verilog gives the structural half (port directions, widths); this file gives the timing half: which port carries each clock and reset, and which clock domain every data port belongs to. Every port of the module, input and output, must be classified.",
+  "description": "Full timing specification of a module's interface. Verilog gives the structural half (port directions, widths); this file gives the timing half: which port carries each clock and reset, and which clock domain every data port belongs to. Every port of the module, input and output, must be classified. Used for the top module (via --domains) and, as a required '<module>.domains.yaml' sidecar, for every external module: mate never elaborates an external body, so its ports' domains are knowable only from this file.",
   "type": "object",
 
   "required": ["module_name"],

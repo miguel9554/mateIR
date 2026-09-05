@@ -24,6 +24,9 @@ void printUsage(const char* progName) {
               << "  --frontend <name>         HDL frontend: systemverilog (default)\n"
               << "  --top <module>            Top module name (required for multi-file designs)\n"
               << "  --domains <file>          Top-level domain YAML file\n"
+              << "  --external <module>[,<module>...]\n"
+              << "                            Treat these modules as black boxes (infer mode only;\n"
+              << "                            otherwise a '<module>.external.yaml' sidecar declares it)\n"
               << "  --infer-top-domains       Infer top-level clocks/resets instead of loading --domains\n"
               << "  --infer-synchronizers     Infer CDC synchronizer flops instead of loading .cdc.yaml sidecars\n"
               << "  --emit-inferred-domains <file>\n"
@@ -161,6 +164,7 @@ int main(int argc, char** argv) {
     std::string cxxPath = "c++";
     std::string arPath = "ar";
     std::vector<std::string> domainFiles;
+    std::vector<std::string> externalModules;
     std::vector<std::string> sourceFiles;
     TopDomainMode topDomainMode = TopDomainMode::Yaml;
     bool inferSynchronizers = false;
@@ -233,6 +237,27 @@ int main(int argc, char** argv) {
             else if (opt == "--dpi-cxx-flags") dpiCxxFlagsStr = value;
             else if (opt == "--cxx") cxxPath = value;
             else if (opt == "--ar") arPath = value;
+        } else if (std::strcmp(argv[i], "--external") == 0) {
+            if (i + 1 >= argc) {
+                std::cerr << "ERROR: --external requires at least one module name\n";
+                printUsage(argv[0]);
+                return 1;
+            }
+            std::string_view names(argv[++i]);
+            size_t start = 0;
+            while (start <= names.size()) {
+                size_t comma = names.find(',', start);
+                std::string_view name = names.substr(
+                    start, comma == std::string_view::npos ? std::string_view::npos : comma - start);
+                if (!name.empty()) externalModules.emplace_back(name);
+                if (comma == std::string_view::npos) break;
+                start = comma + 1;
+            }
+            if (externalModules.empty()) {
+                std::cerr << "ERROR: --external requires at least one module name\n";
+                printUsage(argv[0]);
+                return 1;
+            }
         } else if (std::strcmp(argv[i], "--domains") == 0) {
             while (i + 1 < argc && argv[i + 1][0] != '-') {
                 std::string_view arg(argv[i + 1]);
@@ -282,6 +307,11 @@ int main(int argc, char** argv) {
         if (topDomainMode == TopDomainMode::Infer && !domainFiles.empty()) {
             throw CompilerError("--infer-top-domains cannot be used with --domains");
         }
+        if (!externalModules.empty() && topDomainMode != TopDomainMode::Infer) {
+            throw CompilerError(
+                "--external requires --infer-top-domains; without it a black box is declared "
+                "by its '<module>.external.yaml' sidecar");
+        }
         if (!emitInferredDomainsPath.empty() && topDomainMode != TopDomainMode::Infer) {
             throw CompilerError("--emit-inferred-domains requires --infer-top-domains");
         }
@@ -305,6 +335,7 @@ int main(int argc, char** argv) {
         frontendOptions.infer_synchronizers = inferSynchronizers;
         if (!topModule.empty()) frontendOptions.top_module = topModule;
         frontendOptions.domain_files = domainFiles;
+        frontendOptions.external_modules = externalModules;
         frontendOptions.top_domain_mode = topDomainMode;
         if (!emitInferredDomainsPath.empty()) {
             frontendOptions.emit_inferred_domains_path = emitInferredDomainsPath;

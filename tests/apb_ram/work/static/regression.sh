@@ -3,11 +3,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# Infer mode reads no domains sidecar, for an external module any more than for
-# the top. behavioral_ram's rdata is a model-boundary source -- a signal whose
-# driver mate cannot see, exactly like a top input -- so its domain is inferred
-# from the flops it reaches rather than declared.
+# Infer mode reads no sidecars at all, so behavioral_ram is named as a black box
+# on the command line rather than by its '.external.yaml'. Its rdata is then a
+# model-boundary source -- a signal whose driver mate cannot see, exactly like a
+# top input -- so its domain is inferred from the flops it reaches.
 make analyze INFER_TOP_DOMAINS=1 \
+    EXTRA_ARGS="--external behavioral_ram" \
     INFERRED_DOMAINS_YAML="$PWD/apb_ram.inferred.domains.yaml" 2>&1 | tee infer.log
 
 python3 - <<'PY'

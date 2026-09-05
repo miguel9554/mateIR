@@ -53,19 +53,28 @@ MateIR SystemVerilogFrontend::compile(const FrontendOptions& options) const {
         throw CompilerError("Syntax errors found: " + std::to_string(diagnostics.size()) + " diagnostic(s)");
     }
 
-    auto externalModules = loadExternalModuleNames(options.source_files, options.domain_files);
+    // The two ways of naming a black box belong to the two modes and do not mix.
+    // Infer mode reads no sidecar of any kind -- that is the point of it -- so
+    // externality comes from --external there; YAML mode takes it from the
+    // '<module>.external.yaml' sidecars, alongside every other sidecar it reads.
+    std::set<std::string> externalModules;
+    if (options.top_domain_mode == TopDomainMode::Infer) {
+        externalModules.insert(options.external_modules.begin(), options.external_modules.end());
+    } else {
+        externalModules = loadExternalModuleNames(options.source_files, options.domain_files);
+    }
 
     auto extracted = buildIR(*tree, externalModules);
 
-    // A sidecar for a module the source set never declares is a typo, not a
-    // black box: fail loudly rather than silently having no effect.
+    // Naming a module the source set never declares is a typo, not a black box:
+    // fail loudly rather than silently having no effect.
     std::set<std::string> extractedNames;
     for (const auto& module : extracted.modules) extractedNames.insert(module->name);
     for (const auto& name : externalModules) {
         if (!extractedNames.contains(name)) {
             throw CompilerError(std::format(
-                "External-module sidecar names module '{}', which is not declared in any "
-                "source file", name));
+                "Module '{}' is declared external, but is not declared in any source file",
+                name));
         }
     }
     if (options.top_module && externalModules.contains(*options.top_module)) {

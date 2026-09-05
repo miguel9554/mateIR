@@ -354,9 +354,12 @@ void runMateIRPipeline(MateIR& ir,
                 loadExternalModuleDomains(module, {}, domainPathsByModule, domainFacts);
             });
         } else {
+            // No sidecar is read in infer mode, for external modules any more
+            // than for the top: an external module's ports are model-boundary
+            // IOs, so its outputs are inferred from where they sink and its
+            // inputs from what drives them, exactly as the top's are.
             runPass(9, "infer_top_clock_reset_domains", [&]{
                 inferTopClockResetDomains(module, domainFacts);
-                loadExternalModuleDomains(module, {}, domainPathsByModule, domainFacts);
             });
         }
         runPass(10, "cdc_annotations", [&]{

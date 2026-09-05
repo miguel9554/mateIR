@@ -153,6 +153,13 @@ struct ModuleCdcFacts {
 
 struct ModuleDomainFacts {
     std::map<std::string, LocalPortDomainFact> ports;
+    // Boundary port domains inferred in --infer-top-domains mode for an
+    // external module, whose ports are model-boundary IOs just like the top's.
+    // Held as resolved SyncTypes rather than as `ports` entries because there is
+    // no local clock-domain name for them to be resolved through later: the
+    // inference already works in global ClockIds. Empty in YAML mode, where the
+    // module's own domains sidecar is authoritative.
+    std::map<std::string, SyncType> inferred_boundary_ports;
     std::map<std::string, YamlClockDomainFact> yaml_clocks;
     std::map<std::string, YamlResetDomainFact> yaml_resets;
     std::map<std::string, FlopTriggerFact> flop_triggers;

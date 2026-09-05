@@ -50,9 +50,9 @@ clock_domains:
     - smag_sign_o
     - wide_out_o
     - wide_reg_o
+    - expr_cat_scalar_o
+    - flag_out_o
 async_domain:
-- expr_cat_scalar_o
-- flag_out_o
 - param_black_o
 - param_blue_o
 - param_exc_all_one_o

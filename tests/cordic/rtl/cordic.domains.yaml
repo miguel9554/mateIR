@@ -13,5 +13,4 @@ clock_domains:
     - done
     - sin_out
     - test
-async_domain:
-- test_2
+    - test_2

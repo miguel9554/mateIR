@@ -12,5 +12,4 @@ clock_domains:
     - en_b
     - flag_q
     - one_hot_comb
-async_domain:
-- two_write_comb
+    - two_write_comb

@@ -8,6 +8,5 @@ clock_domains:
     inputs_outputs:
     - in_x
     - in_y
-async_domain:
-- out_x
-- out_y
+    - out_x
+    - out_y

@@ -7,5 +7,4 @@ clock_domains:
     polarity: posedge
     inputs_outputs:
     - a
-async_domain:
-- y
+    - y

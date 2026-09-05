@@ -652,6 +652,50 @@ SyncType syncTypeForModuleNodeLeaves(
     return syncTypeForLeaves(moduleNodeLeaves(module_node), nodeSync);
 }
 
+// Whether two sync types make the same timing claim. Only the domain identity
+// is compared: a declared SyncSignal carries no reset domains (the YAML does
+// not name them), those are derived from the design, so full equality would
+// report a difference that is not one.
+bool sameTimingClaim(const SyncType& a, const SyncType& b) {
+    if (a.index() != b.index()) return false;
+    if (const auto* sync = std::get_if<SyncSignal>(&a))
+        return sync->clock_domain == std::get<SyncSignal>(b).clock_domain;
+    if (const auto* clock = std::get_if<ClockSignal>(&a))
+        return clock->clock_domain == std::get<ClockSignal>(b).clock_domain;
+    if (const auto* reset = std::get_if<ResetSignal>(&a))
+        return reset->reset_domain == std::get<ResetSignal>(b).reset_domain;
+    return true;  // Async and Static name no domain.
+}
+
+// The design shows no timing for this node: a purely combinational function of
+// inputs, or a compile-time constant. A declaration then has nothing to
+// contradict, so the designer's claim stands.
+bool carriesNoTiming(const SyncType& sync_type) {
+    return std::holds_alternative<AsyncSignal>(sync_type) ||
+           std::holds_alternative<StaticSignal>(sync_type);
+}
+
+std::string clockLabel(const MateIR& ir, ClockId id) {
+    return id.value < ir.clocks.size() ? ir.clocks[id.value].display_name
+                                       : std::format("<clock {}>", id.value);
+}
+
+std::string resetLabel(const MateIR& ir, ResetId id) {
+    return id.value < ir.resets.size() ? ir.resets[id.value].display_name
+                                       : std::format("<reset {}>", id.value);
+}
+
+std::string syncTypeDescription(const MateIR& ir, const SyncType& sync_type) {
+    if (const auto* sync = std::get_if<SyncSignal>(&sync_type))
+        return std::format("sync to clock domain '{}'", clockLabel(ir, sync->clock_domain));
+    if (const auto* clock = std::get_if<ClockSignal>(&sync_type))
+        return std::format("clock domain '{}'", clockLabel(ir, clock->clock_domain));
+    if (const auto* reset = std::get_if<ResetSignal>(&sync_type))
+        return std::format("reset domain '{}'", resetLabel(ir, reset->reset_domain));
+    if (std::holds_alternative<StaticSignal>(sync_type)) return "static";
+    return "async";
+}
+
 void assignModuleNodeSyncTypes(
         Module& module,
         const InstancePath& path,
@@ -683,8 +727,23 @@ void assignModuleNodeSyncTypes(
                 module, path, ir, facts, moduleFacts, module_node);
             if (std::holds_alternative<AsyncSignal>(propagated) &&
                     !std::holds_alternative<AsyncSignal>(expected)) {
+                // The design cannot show this port's domain, so the declaration
+                // stands: the designer knows what the design alone does not say.
                 module_node.sync_type = std::move(expected);
             } else {
+                // At the top the YAML is the complete interface spec, so a
+                // declaration the design contradicts is a bug in the spec, not
+                // something to discard silently. Ports the design has no timing
+                // for are handled above and are never a contradiction.
+                if (path.elems.empty() && !carriesNoTiming(propagated) &&
+                        !sameTimingClaim(propagated, expected)) {
+                    throw CompilerError(std::format(
+                        "domains_propagate_and_check: port '{}' of module '{}' is declared {} "
+                        "in the domains YAML, but the design makes it {}",
+                        module_node.name, module.name,
+                        syncTypeDescription(ir, expected),
+                        syncTypeDescription(ir, propagated)));
+                }
                 module_node.sync_type = std::move(propagated);
             }
         } else {

@@ -9,6 +9,5 @@ clock_domains:
     - data_i
     - sel_i
     - toggle_i
-async_domain:
-- meta_o
-- out_o
+    - meta_o
+    - out_o

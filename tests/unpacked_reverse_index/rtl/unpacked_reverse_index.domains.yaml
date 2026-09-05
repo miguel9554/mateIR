@@ -13,5 +13,4 @@ clock_domains:
     - rev_idx1
     - rev_idx2
     - rev_idx3
-async_domain:
-- rev_var
+    - rev_var

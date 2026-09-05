@@ -29,5 +29,4 @@ clock_domains:
     - ex_valid_o
     - imd_val_d_o
     - imd_val_we_o
-async_domain:
-- result_ex_o
+    - result_ex_o

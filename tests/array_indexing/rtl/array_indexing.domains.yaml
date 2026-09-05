@@ -56,9 +56,8 @@ clock_domains:
     - signed_sum
     - unpacked_elem_const
     - unpacked_flat_q
-async_domain:
-- grid_elem_var
-- mixed_leaf_var
-- packed_slice_minus
-- packed_slice_plus
-- unpacked_elem_var
+    - grid_elem_var
+    - mixed_leaf_var
+    - packed_slice_minus
+    - packed_slice_plus
+    - unpacked_elem_var

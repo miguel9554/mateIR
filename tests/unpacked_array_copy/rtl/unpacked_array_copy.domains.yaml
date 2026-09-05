@@ -11,5 +11,4 @@ clock_domains:
     - dst_elem_const
     - dst_flat
     - src_flat
-async_domain:
-- dst_elem_var
+    - dst_elem_var

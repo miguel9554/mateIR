@@ -7,7 +7,7 @@ clock_domains:
     polarity: posedge
     inputs_outputs:
     - in_s
+    - out_s
 async_domain:
 - _my_modport_if.my_value
 - m_my_if.my_value
-- out_s

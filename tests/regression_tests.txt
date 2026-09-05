@@ -164,3 +164,4 @@ apb_ram PASS
 external_unconnected_port_fail FAIL port 'din' is not connected
 external_unpacked_port_fail FAIL port 'dout' has unpacked dimensions
 external_sidecar_unknown_module_fail FAIL which is not declared in any source file
+domains_output_domain_mismatch_fail FAIL is declared async in the domains YAML, but the design makes it

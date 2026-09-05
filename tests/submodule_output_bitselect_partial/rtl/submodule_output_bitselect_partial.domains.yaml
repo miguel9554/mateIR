@@ -4,8 +4,7 @@ clock_domains:
     polarity: posedge
     inputs_outputs:
     - in_bus
+    - out_bus
 outputs:
   out_bus:
     kind: Sync
-async_domain:
-- out_bus

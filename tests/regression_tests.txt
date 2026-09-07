@@ -167,3 +167,5 @@ external_sidecar_unknown_module_fail FAIL is not declared in any source file
 domains_output_domain_mismatch_fail FAIL is declared async in the domains YAML, but the design makes it
 external_missing_domains_fail FAIL has no 'ext_nodomains.domains.yaml' sidecar
 external_declared_async_fail FAIL samples Async input without a declared synchronizer
+domains_clock_as_data_fail FAIL operates on clock domain 'clk' as data
+domains_async_poison_fail FAIL samples Async input without a declared synchronizer

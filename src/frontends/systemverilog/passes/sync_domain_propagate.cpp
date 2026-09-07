@@ -35,6 +35,16 @@ std::string pathString(const InstancePath& path) {
     return out.empty() ? "<top>" : out;
 }
 
+std::string clockLabel(const MateIR& ir, ClockId id) {
+    return id.value < ir.clocks.size() ? ir.clocks[id.value].display_name
+                                       : std::format("<clock {}>", id.value);
+}
+
+std::string resetLabel(const MateIR& ir, ResetId id) {
+    return id.value < ir.resets.size() ? ir.resets[id.value].display_name
+                                       : std::format("<reset {}>", id.value);
+}
+
 const ModuleDomainFacts& requireFacts(
         const Module& module,
         const InstancePath& path,
@@ -315,20 +325,39 @@ SyncType expectedPortSyncType(
     return AsyncSignal{};
 }
 
+// Ops that only move a value: a clock reaching one of these is being wired, not
+// operated on. The DFG groups them as identity ops. Every other op consumes its
+// inputs as data, which for a clock or reset is an error, not a demotion.
+bool isIdentityOp(DFGOp op) {
+    return op == DFGOp::INPUT || op == DFGOp::OUTPUT || op == DFGOp::SIGNAL ||
+           op == DFGOp::CONST || op == DFGOp::X;
+}
+
 SyncType mergeSyncTypes(const std::vector<SyncType>& inputs) {
     std::optional<ClockId> clock;
     ResetDomains resets;
     bool sawSync = false;
     bool sawStatic = false;
+    bool sawAsync = false;
+    std::set<ClockId> clockSignals;
 
     for (const SyncType& input : inputs) {
         if (std::holds_alternative<StaticSignal>(input)) {
             sawStatic = true;
             continue;
         }
-        if (std::holds_alternative<AsyncSignal>(input) ||
-                std::holds_alternative<ClockSignal>(input) ||
-                std::holds_alternative<ResetSignal>(input)) {
+        if (std::holds_alternative<AsyncSignal>(input)) {
+            sawAsync = true;
+            continue;
+        }
+        if (const auto* clockSignal = std::get_if<ClockSignal>(&input)) {
+            clockSignals.insert(clockSignal->clock_domain);
+            continue;
+        }
+        // A reset is legitimately sampled as data -- that is what a reset
+        // synchronizer does -- and Async is the answer that makes the CDC check
+        // demand a declared synchronizer for it. Only clocks are special here.
+        if (std::holds_alternative<ResetSignal>(input)) {
             return AsyncSignal{};
         }
 
@@ -343,6 +372,19 @@ SyncType mergeSyncTypes(const std::vector<SyncType>& inputs) {
             resets.insert(resetId);
         sawSync = true;
     }
+
+    // A clock carried through wiring keeps its identity: connecting a clock is
+    // not using it as data. Nodes that would actually operate on it are rejected
+    // by the caller, so anything reaching here is a pass-through.
+    if (!clockSignals.empty()) {
+        if (clockSignals.size() == 1 && !sawSync && !sawAsync)
+            return ClockSignal{.clock_domain = *clockSignals.begin()};
+        return AsyncSignal{};
+    }
+
+    // An asynchronous input poisons the result: a value derived from something
+    // with no clock relationship is itself asynchronous, whatever else fed it.
+    if (sawAsync) return AsyncSignal{};
 
     if (!sawSync || !clock) {
         return sawStatic ? SyncType{StaticSignal{}} : SyncType{AsyncSignal{}};
@@ -458,6 +500,7 @@ void seedFlopSyncTypes(
 }
 
 std::map<const DFGNode*, SyncType> propagateNodeSyncTypes(
+        const MateIR& ir,
         const DFG& dfg,
         std::map<const DFGNode*, SyncType> nodeSync) {
     bool changed;
@@ -482,6 +525,22 @@ std::map<const DFGNode*, SyncType> propagateNodeSyncTypes(
 
             if (missingInput) continue;
             if (!hasNonConstInput && nodeSync.contains(node)) continue;
+
+            // Operating on a clock is not a domain to be inferred, it is a
+            // design error: report it rather than quietly calling the result
+            // asynchronous, which would let every CDC check over it pass.
+            if (!isIdentityOp(node->kind())) {
+                for (const SyncType& input : inputs) {
+                    if (const auto* clock = std::get_if<ClockSignal>(&input)) {
+                        throw CompilerError(std::format(
+                            "domains_propagate_and_check: {} operates on clock domain '{}' as "
+                            "data; a clock may be connected but not used in an expression",
+                            to_string(node->kind()), clockLabel(ir, clock->clock_domain)),
+                            node);
+                    }
+                }
+            }
+
             SyncType computed = hasNonConstInput ? mergeSyncTypes(inputs) : StaticSignal{};
 
             auto it = nodeSync.find(node);
@@ -625,16 +684,6 @@ bool carriesNoTiming(const SyncType& sync_type) {
            std::holds_alternative<StaticSignal>(sync_type);
 }
 
-std::string clockLabel(const MateIR& ir, ClockId id) {
-    return id.value < ir.clocks.size() ? ir.clocks[id.value].display_name
-                                       : std::format("<clock {}>", id.value);
-}
-
-std::string resetLabel(const MateIR& ir, ResetId id) {
-    return id.value < ir.resets.size() ? ir.resets[id.value].display_name
-                                       : std::format("<reset {}>", id.value);
-}
-
 std::string syncTypeDescription(const MateIR& ir, const SyncType& sync_type) {
     if (const auto* sync = std::get_if<SyncSignal>(&sync_type))
         return std::format("sync to clock domain '{}'", clockLabel(ir, sync->clock_domain));
@@ -735,7 +784,7 @@ SyncDomainAnalysis propagateSyncDomains(
     // this needs no propagation round and no fixpoint.
     seedExternalSourceSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
 
-    analysis.node_sync = propagateNodeSyncTypes(*module.dfg, std::move(analysis.node_sync));
+    analysis.node_sync = propagateNodeSyncTypes(ir, *module.dfg, std::move(analysis.node_sync));
 
     assignModuleNodeSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
     collectFlopDSyncTypes(module, analysis.node_sync, analysis.flop_d_domains);

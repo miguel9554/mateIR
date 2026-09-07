@@ -217,6 +217,125 @@ void writeAtomically(const std::string& outputPath, const std::string& contents)
     }
 }
 
+// An external module's ports are model-boundary IOs, so infer mode classifies
+// them like the top's own and the same file format describes them -- keyed on
+// the module's own port names, since a black box has no name for the top's.
+//
+// Everything needed is already on the ports by emission time: a clock pin
+// carries ClockSignal (it keeps its identity through the wiring that reaches
+// it), a reset pin ResetSignal, and data ports the domain propagation derived
+// or inference assigned.
+std::string externalModuleDomainsYaml(const Module& module,
+                                      const FrontendDomainFacts& domainFacts) {
+    std::map<ClockId, edge_t> clockEdges;
+    std::map<ResetId, edge_t> resetEdges;
+    if (domainFacts.top_inputs) {
+        for (const auto& [name, clock] : domainFacts.top_inputs->resolved_clocks) {
+            (void)name;
+            clockEdges[clock.clock_domain] = clock.edge;
+        }
+        for (const auto& [name, reset] : domainFacts.top_inputs->resolved_resets) {
+            (void)name;
+            resetEdges[reset.reset_domain] = reset.active_edge;
+        }
+    }
+
+    // The module's own port that carries each domain: without one there is no
+    // way to name the domain in this module's file.
+    std::map<ClockId, std::string> clockPortByDomain;
+    std::map<ResetId, std::string> resetPortByDomain;
+    std::vector<std::string> portOrder;
+    forEachInputNode(module, [&](const ModuleNode& port) {
+        portOrder.push_back(port.name);
+        if (const auto* clock = std::get_if<ClockSignal>(&port.sync_type))
+            clockPortByDomain.emplace(clock->clock_domain, port.name);
+        else if (const auto* reset = std::get_if<ResetSignal>(&port.sync_type))
+            resetPortByDomain.emplace(reset->reset_domain, port.name);
+    });
+    forEachOutputNode(module, [&](const ModuleNode& port) {
+        portOrder.push_back(port.name);
+        if (const auto* clock = std::get_if<ClockSignal>(&port.sync_type))
+            clockPortByDomain.emplace(clock->clock_domain, port.name);
+    });
+
+    std::map<std::string, std::vector<std::string>> syncPortsByClockPort;
+    std::vector<std::string> asyncPorts;
+    std::map<std::string, std::vector<std::string>> outputedAtByClockPort;
+
+    auto classify = [&](const ModuleNode& port) {
+        if (const auto* clock = std::get_if<ClockSignal>(&port.sync_type)) {
+            const std::string& clockPort = clockPortByDomain.at(clock->clock_domain);
+            // A second port carrying the same clock is one it is driven out on.
+            if (clockPort != port.name) outputedAtByClockPort[clockPort].push_back(port.name);
+            return;
+        }
+        if (std::holds_alternative<ResetSignal>(port.sync_type)) return;
+        if (const auto* sync = std::get_if<SyncSignal>(&port.sync_type)) {
+            auto it = clockPortByDomain.find(sync->clock_domain);
+            if (it == clockPortByDomain.end()) {
+                throw CompilerError(std::format(
+                    "top_io_domains_emit: external module '{}' port '{}' is synchronous to a "
+                    "clock domain that reaches no port of the module, so it cannot be named in "
+                    "the module's own interface file; wire that clock to '{}' or write "
+                    "'{}.domains.yaml' by hand",
+                    module.name, port.name, module.name, module.name));
+            }
+            syncPortsByClockPort[it->second].push_back(port.name);
+            return;
+        }
+        asyncPorts.push_back(port.name);
+    };
+    forEachInputNode(module, classify);
+    forEachOutputNode(module, classify);
+
+    std::ostringstream yaml;
+    yaml << "module_name: " << module.name << "\n";
+
+    if (!resetPortByDomain.empty()) {
+        yaml << "resets:\n";
+        for (const auto& [domain, portName] : resetPortByDomain) {
+            yaml << "  " << portName << ":\n";
+            auto edge = resetEdges.find(domain);
+            yaml << "    polarity: "
+                 << resetPolarityName(edge == resetEdges.end() ? POSEDGE : edge->second) << "\n";
+        }
+    }
+
+    if (!clockPortByDomain.empty()) {
+        yaml << "clock_domains:\n";
+        for (const auto& [domain, portName] : clockPortByDomain) {
+            yaml << "  " << portName << ":\n";
+            auto edge = clockEdges.find(domain);
+            yaml << "    polarity: "
+                 << clockPolarityName(edge == clockEdges.end() ? POSEDGE : edge->second) << "\n";
+            auto outputed = outputedAtByClockPort.find(portName);
+            if (outputed != outputedAtByClockPort.end()) {
+                yaml << "    outputed_at:\n";
+                for (const auto& name : outputed->second) yaml << "      - " << name << "\n";
+            }
+            yaml << "    inputs_outputs:\n";
+            for (const auto& name : syncPortsByClockPort[portName])
+                yaml << "      - " << name << "\n";
+        }
+    }
+
+    if (!asyncPorts.empty()) {
+        yaml << "async_domain:\n";
+        for (const auto& name : asyncPorts) yaml << "  - " << name << "\n";
+    }
+    return yaml.str();
+}
+
+void collectExternalModules(const Module& module,
+                            std::map<std::string, const Module*>& byType) {
+    for (const auto& sub : module.hierarchyInstantiation) {
+        // Occurrences that disagree are rejected during inference, so the first
+        // of each type speaks for the type -- which is what the sidecar is.
+        if (sub.external) byType.emplace(sub.name, &sub);
+        collectExternalModules(sub, byType);
+    }
+}
+
 void emitInferredTopDomainsYaml(const Module& module,
                                 const FrontendDomainFacts& domainFacts,
                                 const std::string& outputPath) {
@@ -275,6 +394,22 @@ void emitInferredTopDomainsYaml(const Module& module,
     }
 
     writeAtomically(outputPath, yaml.str());
+
+    // One sidecar per external module type, beside the top's file, so a design
+    // that was bootstrapped with --external ends up with every file it needs to
+    // run in YAML mode.
+    std::map<std::string, const Module*> externalByType;
+    collectExternalModules(module, externalByType);
+    const auto outputDir = std::filesystem::path(outputPath).parent_path();
+    for (const auto& [moduleName, external] : externalByType) {
+        writeAtomically((outputDir / std::format("{}.domains.yaml", moduleName)).string(),
+                        externalModuleDomainsYaml(*external, domainFacts));
+        // The externality itself was named with --external, which is infer-mode
+        // only. Emit its sidecar too, so the bootstrapped design carries every
+        // file YAML mode needs and the flag can be dropped.
+        writeAtomically((outputDir / std::format("{}.external.yaml", moduleName)).string(),
+                        std::format("module_name: {}\n", moduleName));
+    }
 }
 
 } // namespace mate

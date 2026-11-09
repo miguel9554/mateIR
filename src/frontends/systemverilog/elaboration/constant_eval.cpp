@@ -1291,6 +1291,62 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 }
                 return ConstantValue::array(expectedType, std::move(values));
             }
+            if (expectedType.kind == TypeKind::Integer && !expectedType.packed_dims.empty()) {
+                // Packed array, e.g. `logic [15:0][3:0] P = '{a, b, ...}`: one
+                // item per element of the outermost packed dimension, first
+                // item in the most significant slot. That is bit-for-bit the
+                // concatenation {a, b, ...} at the element width.
+                const auto dim = expectedType.packed_dims.front();
+                const int count = dim.size();
+                if (count <= 0 || expectedType.width % count != 0) {
+                    throw CompilerError(
+                        "Packed array width is not a multiple of its outer dimension",
+                        resolveSourceLoc(*expr, sm));
+                }
+                Type elementType = expectedType;
+                elementType.width = expectedType.width / count;
+                elementType.packed_dims.erase(elementType.packed_dims.begin());
+                std::vector<ConstantValue> values;
+                if (assignment.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
+                    // '{default: <expr>}: replicate across the outer dimension.
+                    // IEEE 1800 10.9.1 only descends into structs and unpacked
+                    // arrays, so a nested packed element takes the value whole,
+                    // at its full width: [2:0][1:0][3:0] '{default: 4'h5} makes
+                    // every 8-bit element 8'h05, not 8'h55.
+                    const auto& pattern =
+                        assignment.pattern->as<StructuredAssignmentPatternSyntax>();
+                    if (pattern.items.size() != 1 ||
+                        pattern.items[0]->key->kind != SyntaxKind::DefaultPatternKeyExpression) {
+                        throw CompilerError(
+                            "Only a single default key is supported in packed array "
+                            "assignment patterns for constants",
+                            resolveSourceLoc(*expr, sm));
+                    }
+                    ConstantValue element = evaluateConstantValue(
+                        pattern.items[0]->expr, elementType, ctx,
+                        pkgRegistry, namedTypeRegistry, sm);
+                    values.assign(static_cast<size_t>(count), element);
+                } else if (assignment.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
+                    const auto& pattern = assignment.pattern->as<SimpleAssignmentPatternSyntax>();
+                    if (pattern.items.size() != static_cast<size_t>(count)) {
+                        throw CompilerError(
+                            std::format("Packed array assignment pattern has {} items, "
+                                        "expected {}", pattern.items.size(), count),
+                            resolveSourceLoc(*expr, sm));
+                    }
+                    values.reserve(pattern.items.size());
+                    for (const auto* item : pattern.items) {
+                        values.push_back(evaluateConstantValue(
+                            item, elementType, ctx, pkgRegistry, namedTypeRegistry, sm));
+                    }
+                } else {
+                    throw CompilerError(
+                        "Only ordered or default packed array assignment patterns are "
+                        "supported for package constants",
+                        resolveSourceLoc(*expr, sm));
+                }
+                return ConstantValue::concatenate(expectedType, values);
+            }
             if (!expectedType.isStruct()) {
                 throw CompilerError(
                     "Assignment pattern requires an aggregate package constant type",

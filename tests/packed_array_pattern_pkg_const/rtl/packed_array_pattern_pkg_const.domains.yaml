@@ -1,0 +1,18 @@
+module_name: packed_array_pattern_pkg_const
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - shift_q
+    - shift_cat_q
+    - asc_q
+    - nested_q
+    - filled_q
+    - filled_nested_q
+    - same_q

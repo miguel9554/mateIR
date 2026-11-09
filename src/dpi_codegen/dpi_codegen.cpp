@@ -68,6 +68,14 @@ struct ExternalPortNet {
     // are wired with a continuous assign and never routed through the DPI: an
     // NBA-delayed clock would shift the edge by a delta cycle.
     std::optional<std::string> passthrough_source;
+    // Set when this leaf is one field of a packed-struct port. The instance
+    // port is then connected once, to the packed `bundle_net` of
+    // `bundle_width` bits, and this leaf net is assigned to/from its
+    // [bundle_high:bundle_low] range.
+    std::optional<std::string> bundle_net;
+    int bundle_width = 0;
+    int bundle_high = 0;
+    int bundle_low = 0;
 };
 
 struct ExternalInstance {
@@ -419,6 +427,48 @@ std::optional<std::string> svTypeNameForPort(const PortTypeNames& port_type_name
     return it->second;
 }
 
+// Bit range [high, low] of each leaf of an external packed-struct port. Leaves
+// are flattened in declaration order, which in a packed struct is MSB-first,
+// so the ranges follow from the leaf widths alone. Scalar and vector ports
+// have no ranges (they connect leaf-for-port).
+std::vector<std::pair<int, int>> externalPortLeafRanges(const ModuleNode& node,
+                                                        const std::string& path) {
+    if (!node.type.isStruct()) return {};
+    if (!node.type.isPackedStruct()) {
+        throw CompilerError(std::format(
+            "mate-dpi-codegen: external instance '{}' port '{}' is an unpacked struct",
+            path, node.name));
+    }
+    std::vector<std::pair<int, int>> ranges;
+    int high = node.type.width - 1;
+    for (const auto& leaf : node.binding.aggregate_leaves) {
+        const int width = leaf.leaf_type.width;
+        if (width <= 0) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: external instance '{}' port '{}' leaf '{}' has no width",
+                path, node.name, leaf.name));
+        }
+        ranges.emplace_back(high, high - width + 1);
+        high -= width;
+    }
+    if (high != -1) {
+        throw CompilerError(std::format(
+            "mate-dpi-codegen: external instance '{}' port '{}': leaf widths do not add up "
+            "to the port width {}", path, node.name, node.type.width));
+    }
+    return ranges;
+}
+
+// Point a leaf net at its range of the port's packed bundle net.
+void bundleExternalNet(ExternalPortNet& net, const ModuleNode& node, const std::string& path,
+                       const std::vector<std::pair<int, int>>& ranges, size_t leaf_index) {
+    if (ranges.empty()) return;
+    net.bundle_net = leafIdentifier(path + "." + node.name);
+    net.bundle_width = node.type.width;
+    net.bundle_high = ranges[leaf_index].first;
+    net.bundle_low = ranges[leaf_index].second;
+}
+
 // Append synthetic ports for every external module instance, and record how the
 // generated wrapper must instantiate and wire each one.
 //
@@ -479,7 +529,10 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
                         .reset_domain = std::nullopt,
                         .external = true,
                     };
-                    for (const auto& leaf : node.binding.aggregate_leaves) {
+                    const auto ranges = externalPortLeafRanges(node, path);
+                    for (size_t leaf_pos = 0; leaf_pos < node.binding.aggregate_leaves.size();
+                         ++leaf_pos) {
+                        const auto& leaf = node.binding.aggregate_leaves[leaf_pos];
                         const std::string leaf_name = path + "." + leaf.name;
                         const auto* input = metadata.findInput(leaf_name);
                         if (!input) {
@@ -515,6 +568,7 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
                             .is_input = false,
                             .passthrough_source = std::nullopt,
                         });
+                        bundleExternalNet(instance.ports.back(), node, path, ranges, leaf_pos);
                     }
                     ports.inputs.push_back(std::move(port));
                 });
@@ -531,7 +585,10 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
                         .reset_domain = std::nullopt,
                         .external = true,
                     };
-                    for (const auto& leaf : node.binding.aggregate_leaves) {
+                    const auto ranges = externalPortLeafRanges(node, path);
+                    for (size_t leaf_pos = 0; leaf_pos < node.binding.aggregate_leaves.size();
+                         ++leaf_pos) {
+                        const auto& leaf = node.binding.aggregate_leaves[leaf_pos];
                         const std::string leaf_name = path + "." + leaf.name;
                         const std::string net_name = leafIdentifier(leaf_name);
 
@@ -544,6 +601,8 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
                                 .is_input = true,
                                 .passthrough_source = passthrough->second,
                             });
+                            bundleExternalNet(instance.ports.back(), node, path, ranges,
+                                              leaf_pos);
                             continue;
                         }
 
@@ -571,6 +630,7 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
                             .is_input = true,
                             .passthrough_source = std::nullopt,
                         });
+                        bundleExternalNet(instance.ports.back(), node, path, ranges, leaf_pos);
                     }
                     if (!port.leaves.empty()) ports.outputs.push_back(std::move(port));
                 });
@@ -1695,9 +1755,37 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             out << "    logic " << svRange(net.type) << net.net_name << ";\n";
         }
         out << "    /* verilator lint_on MULTIDRIVEN */\n";
+        // Packed-struct ports: one packed net per port, connected to the
+        // instance; each field leaf net maps to its bit range.
+        std::set<std::string> declared_bundles;
+        for (const auto& net : instance.ports) {
+            if (!net.bundle_net || !declared_bundles.insert(*net.bundle_net).second) continue;
+            out << "    logic [" << (net.bundle_width - 1) << ":0] " << *net.bundle_net << ";\n";
+        }
         for (const auto& net : instance.ports) {
             if (!net.passthrough_source) continue;
             out << "    assign " << net.net_name << " = " << *net.passthrough_source << ";\n";
+        }
+        for (const auto& net : instance.ports) {
+            if (!net.bundle_net) continue;
+            const std::string range =
+                std::format("{}[{}:{}]", *net.bundle_net, net.bundle_high, net.bundle_low);
+            if (net.is_input) {
+                out << "    assign " << range << " = " << net.net_name << ";\n";
+            } else {
+                out << "    assign " << net.net_name << " = " << range << ";\n";
+            }
+        }
+        // One connection per instance port: leaf nets for scalar/vector
+        // ports, the bundle net once for a packed-struct port.
+        std::vector<std::pair<std::string, std::string>> connections;
+        std::set<std::string> connected_bundles;
+        for (const auto& net : instance.ports) {
+            if (!net.bundle_net) {
+                connections.emplace_back(net.port_name, net.net_name);
+            } else if (connected_bundles.insert(*net.bundle_net).second) {
+                connections.emplace_back(net.port_name, *net.bundle_net);
+            }
         }
         out << "    " << instance.module_type;
         if (!instance.parameters.empty()) {
@@ -1710,10 +1798,9 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             out << "    )";
         }
         out << " " << instance.sv_instance_name << " (\n";
-        for (size_t i = 0; i < instance.ports.size(); ++i) {
-            out << "        ." << instance.ports[i].port_name << "("
-                << instance.ports[i].net_name << ")"
-                << (i + 1 == instance.ports.size() ? "\n" : ",\n");
+        for (size_t i = 0; i < connections.size(); ++i) {
+            out << "        ." << connections[i].first << "(" << connections[i].second << ")"
+                << (i + 1 == connections.size() ? "\n" : ",\n");
         }
         out << "    );\n\n";
     }

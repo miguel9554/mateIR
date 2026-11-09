@@ -3323,9 +3323,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             output, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager));
     }
 
-    // v1 external modules carry packed scalar/vector ports only. Aggregates
-    // would need per-leaf boundary handling in the DPI wrapper that is not
-    // implemented yet, so reject them here rather than mis-wiring them later.
+    // External modules carry packed ports: scalars, vectors and packed
+    // structs (the DPI wrapper connects a packed struct as one packed net and
+    // maps each field leaf to its bit range). Unpacked aggregates would need
+    // their own boundary handling, so reject them rather than mis-wire them.
     if (resolved.external) {
         if (!unresolved.interfacePorts.empty()) {
             throw CompilerError(std::format(
@@ -3338,10 +3339,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                     "External module '{}': port '{}' has unpacked dimensions, which are "
                     "not supported", resolved.name, port.name));
             }
-            if (port.type.isStruct()) {
+            if (port.type.isStruct() && !port.type.isPackedStruct()) {
                 throw CompilerError(std::format(
-                    "External module '{}': port '{}' has a struct type, which is not "
-                    "supported", resolved.name, port.name));
+                    "External module '{}': port '{}' has an unpacked struct type, which is "
+                    "not supported", resolved.name, port.name));
             }
         });
     }

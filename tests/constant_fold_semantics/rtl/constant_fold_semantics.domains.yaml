@@ -8,3 +8,8 @@ clock_domains:
     inputs_outputs:
     - x
     - a
+    - flags_out
+    - cat_out
+    - shift_out
+    - mul_out
+    - wide_out

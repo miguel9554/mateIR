@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mateir/types.h"
+#include "util/bit_vector_value.h"
 #include "util/source_loc.h"
 
 #include <algorithm>
@@ -174,7 +175,22 @@ struct DFGMuxArm {
 struct DFGInputPayload {};
 struct DFGOutputPayload { std::optional<DFGOutput> driver; };
 struct DFGSignalPayload { std::optional<DFGOutput> driver; };
-struct DFGConstPayload { int64_t value; };
+// CONST bits, at least 64 wide. constValue() reads them at the node's type:
+// truncated or zero-extended to its width. Values narrower than 64 bits are
+// stored sign-extended to 64 when signed, so retyping a CONST to a wider type
+// up to 64 bits behaves as the historical int64 payload did.
+struct DFGConstPayload {
+    BitVectorValue bits;
+
+    static DFGConstPayload of(int64_t value) {
+        return {BitVectorValue::fromI64(value, 64, false)};
+    }
+    static DFGConstPayload of(const BitVectorValue& value) {
+        if (value.isAggregate()) throw CompilerError("CONST payload cannot be an aggregate");
+        const int width = std::max(64, value.width());
+        return {value.resized(width, value.isSigned()).resized(width, false)};
+    }
+};
 struct DFGXPayload {};
 struct DFGUnaryPayload { DFGOp op; DFGOutput operand; };
 struct DFGBinaryPayload { DFGOp op; DFGOutput lhs; DFGOutput rhs; };
@@ -362,7 +378,15 @@ public:
         return std::get<DFGConcatPayload>(payload_).parts;
     }
 
-    int64_t constValue() const { return std::get<DFGConstPayload>(payload_).value; }
+    // The constant's value at this node's type (stored bits truncated or
+    // zero-extended to type->width, with its signedness); the stored bits
+    // when the node is untyped. Callers that need a plain integer use
+    // constValue().toInt64(context), which throws when it does not fit.
+    BitVectorValue constValue() const {
+        const auto& bits = std::get<DFGConstPayload>(payload_).bits;
+        if (!type || type->width <= 0) return bits;
+        return bits.resized(type->width, false).resized(type->width, type->isSigned());
+    }
 
     const std::vector<int64_t>& muxValues() const {
         mux_value_cache_.clear();
@@ -441,8 +465,8 @@ public:
         throw CompilerError(std::format("clearDriver: target {} is not OUTPUT or SIGNAL", str()), this);
     }
 
-    void rewriteToConst(int64_t value) {
-        payload_ = DFGConstPayload{value};
+    void rewriteToConst(const BitVectorValue& value) {
+        payload_ = DFGConstPayload::of(value);
         name.clear();
     }
 
@@ -510,7 +534,7 @@ public:
         std::string result = to_string(opValue());
         if (!instance_path.empty()) result += "@" + instance_path;
         if (!name.empty()) result += "(" + name + ")";
-        if (opValue() == DFGOp::CONST) result += "[" + std::to_string(constValue()) + "]";
+        if (opValue() == DFGOp::CONST) result += "['h" + constValue().toHexString() + "]";
         result += "#" + std::to_string(debug_id);
         return result;
     }
@@ -736,7 +760,11 @@ public:
         return nodes.back().get();
     }
     DFGNode* named_constant(int64_t v, const std::string& instance_path, const std::string& name) {
-        nodes.push_back(makeNode(DFGConstPayload{v}, name));
+        return named_constant(BitVectorValue::fromI64(v, 64, false), instance_path, name);
+    }
+    DFGNode* named_constant(const BitVectorValue& v, const std::string& instance_path,
+                            const std::string& name) {
+        nodes.push_back(makeNode(DFGConstPayload::of(v), name));
         nodes.back()->instance_path = instance_path;
         nodes.back()->type = Type::makeInteger(32, false);
         constants[nodeKey(instance_path, name)] = nodes.back().get();
@@ -744,7 +772,10 @@ public:
     }
 
     DFGNode* constant(int64_t v) {
-        nodes.push_back(makeNode(DFGConstPayload{v}));
+        return constant(BitVectorValue::fromI64(v, 64, false));
+    }
+    DFGNode* constant(const BitVectorValue& v) {
+        nodes.push_back(makeNode(DFGConstPayload::of(v)));
         nodes.back()->type = Type::makeInteger(32, false);
         return nodes.back().get();
     }
@@ -802,7 +833,8 @@ public:
         if (!high || high->kind() != DFGOp::CONST || !low || low->kind() != DFGOp::CONST) {
             throw CompilerError("slice: high/low must be CONST nodes", source);
         }
-        return slice(source, high->constValue(), low->constValue(), name);
+        return slice(source, high->constValue().toInt64("slice high bound"),
+                     low->constValue().toInt64("slice low bound"), name);
     }
 
     // Create a CONCAT node: concatenation of parts, MSB-first

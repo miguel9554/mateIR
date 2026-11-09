@@ -63,7 +63,9 @@ int64_t maskForWidth(int width) {
 
 std::optional<int64_t> constantValueOfNode(const DFGNode* node) {
     if (node->kind() == DFGOp::CONST) {
-        return node->constValue();
+        // FlopInfo::reset_value is an int64; a wider reset constant is
+        // rejected here rather than reported as a non-constant reset.
+        return node->constValue().toInt64("flop reset value " + node->str());
     }
     if (node->kind() == DFGOp::SLICE) {
         auto src = constantValueOfNode(node->sliceSource().node);

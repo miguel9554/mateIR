@@ -27,9 +27,8 @@ namespace mate {
 // enum) with no unpacked dimensions and positive width.
 bool isEvaluableBitVectorType(const Type& type);
 
-// Value of a CONST node as the generated model materializes it
-// (FixedValue::fromI64): the payload's two's-complement bits in the low word,
-// zero above bit 63, truncated to the node's width.
+// Value of a CONST node at its type (DFGNode::constValue), after checking
+// the type is an evaluable bit vector.
 BitVectorValue constNodeValue(const DFGNode& node);
 
 using DFGOperandValueFn = std::function<BitVectorValue(const DFGNode*)>;
@@ -40,11 +39,5 @@ using DFGOperandValueFn = std::function<BitVectorValue(const DFGNode*)>;
 // defining computation and throw, as does any node or operand whose type is
 // missing or not an evaluable bit vector.
 BitVectorValue evaluateDFGNode(const DFGNode& node, const DFGOperandValueFn& operandValue);
-
-// CONST payload that constNodeValue decodes back to exactly `value` at
-// `type`, or nullopt when `value` has bits set at or above bit 64 (the
-// payload cannot hold them). Signed types narrower than 64 bits use the
-// sign-extended payload form; everything else stores the raw low word.
-std::optional<int64_t> constPayloadFor(const BitVectorValue& value, const Type& type);
 
 } // namespace mate

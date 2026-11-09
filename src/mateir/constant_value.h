@@ -3,6 +3,7 @@
 // Typed elaboration-time constants shared by frontend resolution and MateIR metadata.
 
 #include "mateir/types.h"
+#include "util/bit_vector_value.h"
 #include "util/source_loc.h"
 
 #include <cstdint>
@@ -66,6 +67,10 @@ public:
     // Recursively flattens a packed-struct aggregate into a ConstantBitVector.
     // Returns *this unchanged if already bits. Throws for unpacked aggregates.
     ConstantValue flattenToBits() const;
+
+    // The bits of a bit-vector constant (packed structs flattened), at its
+    // full width and signedness. Throws for reals and unpacked aggregates.
+    BitVectorValue toBitVectorValue() const;
 
     std::optional<int64_t> asInt64() const;
     int64_t requireInt64(std::string_view context,

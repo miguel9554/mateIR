@@ -70,12 +70,13 @@ static std::pair<DFGNode*, DFGNode*> binaryNodes(const DFGNode* n) {
 }
 
 // Rewrite typed `n` in place to the CONST holding `value` at n's type.
-// Returns false, leaving `n` untouched, when the value does not fit a CONST
-// payload.
+// Always succeeds; returns true so callers can report the change.
 static bool rewriteToConstValue(DFGNode* n, const BitVectorValue& value) {
-    auto payload = constPayloadFor(value, *n->type);
-    if (!payload) return false;
-    n->rewriteToConst(*payload);
+    if (value.width() != n->type->width) {
+        throw CompilerError(std::format("constant_fold: value width {} does not match {}",
+                                        value.width(), n->str()), n);
+    }
+    n->rewriteToConst(value);
     return true;
 }
 
@@ -328,16 +329,16 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
                 const int selWidth = sel->type->width;
                 if (selWidth > 0 && selWidth < 63 &&
                     node->muxArmCount() == (uint64_t{1} << selWidth)) {
-                    using ArmKey = std::tuple<const DFGNode*, int64_t, int, bool>;
+                    using ArmKey = std::tuple<const DFGNode*, std::string, int, bool>;
                     std::map<ArmKey, size_t> arm_count_for_key;
                     std::map<ArmKey, size_t> first_arm_for_key;
                     for (size_t i = 0; i < node->muxArmCount(); ++i) {
                         const DFGNode* data = node->muxArmData(i).node;
                         ArmKey key = isConst(data)
-                            ? ArmKey{nullptr, data->constValue(),
+                            ? ArmKey{nullptr, data->constValue().toHexString(),
                                      data->hasType() ? data->type->width : -1,
                                      data->hasType() && data->type->isSigned()}
-                            : ArmKey{data, 0, 0, false};
+                            : ArmKey{data, std::string(), 0, false};
                         if (arm_count_for_key[key]++ == 0) first_arm_for_key[key] = i;
                     }
                     if (arm_count_for_key.size() == 2) {
@@ -349,11 +350,9 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
                             const ArmKey& majority_key = count_a == 1 ? key_b : key_a;
                             const size_t minority_arm = first_arm_for_key.at(minority_key);
                             const size_t majority_arm = first_arm_for_key.at(majority_key);
-                            auto code = constPayloadFor(
+                            DFGNode* code_const = graph.constant(
                                 BitVectorValue::fromI64(node->muxArmValue(minority_arm), selWidth,
-                                                  sel->type->isSigned()),
-                                *sel->type);
-                            DFGNode* code_const = graph.constant(*code);
+                                                        sel->type->isSigned()));
                             code_const->type = sel->type;
                             code_const->loc = node->loc;
                             DFGNode* is_code = graph.eq(sel, code_const);

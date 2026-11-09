@@ -324,8 +324,7 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
         std::vector<AggregatePath> leafPaths;
         leafPaths.reserve(plan.size());
         for (size_t i = 0; i < plan.size(); ++i) {
-            auto* n = graph.constant(
-                fieldLeafValues[i]->requireInt64("Parameter field '" + plan[i].name + "'", loc));
+            auto* n = graph.constant(fieldLeafValues[i]->toBitVectorValue());
             n->type = plan[i].leaf_type;
             if (loc) n->loc = *loc;
             leaves.push_back(n);
@@ -338,7 +337,7 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
             .leaf_paths = leafPaths,
         };
     }
-    auto* n = graph.constant(cv.requireBitPatternInt64("DFG parameter '" + baseName + "'", loc));
+    auto* n = graph.constant(cv.toBitVectorValue());
     n->type = type;
     if (loc) n->loc = *loc;
     return ExprValue{.type = *n->type, .scalar = n, .leaves = {}, .leaf_paths = {}};
@@ -2114,6 +2113,20 @@ DFGNode* buildExprScalarImpl(
 
         case SyntaxKind::IntegerVectorExpression: {
             auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
+            const std::string sizeText(vecExpr.size.rawText());
+            if (!sizeText.empty() && std::stoi(sizeText) > 64) {
+                // Sized literal wider than the int64 literal parser handles.
+                const std::string baseText(vecExpr.base.rawText());
+                const bool isSigned = baseText.find_first_of("sS") != std::string::npos;
+                const Type type = Type::makeInteger(std::stoi(sizeText), isSigned);
+                auto* node = ctx.graph.constant(
+                    ConstantValue::vectorLiteral(type, sizeText, baseText,
+                                                 vecExpr.value.rawText())
+                        .toBitVectorValue());
+                node->type = type;
+                node->loc = resolveSourceLoc(*expr, ctx.sm);
+                return node;
+            }
             const auto lit = parseIntegerVectorExpression(vecExpr);
             auto* node = ctx.graph.constant(lit.value);
             node->type = Type::makeInteger(lit.width, lit.is_signed);

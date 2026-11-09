@@ -4,6 +4,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mate {
@@ -110,6 +111,12 @@ public:
     const BitVectorValue& element(size_t index) const;
     bool isZero() const;
     uint64_t lowU64() const;
+    // The value as an int64 for callers that need a plain integer (indices,
+    // selector codes, reset values). Bits above 63 must be zero; a signed
+    // value narrower than 64 bits is sign-extended, otherwise the low 64 bits
+    // are returned as a two's-complement pattern. Throws CompilerError naming
+    // `context` when the value does not fit.
+    int64_t toInt64(std::string_view context) const;
 
     bool getBit(int bit) const;
     void setBit(int bit, bool value);
@@ -139,6 +146,9 @@ public:
     bool reductionXor() const;
 
     std::string toBinaryString() const;
+    // Lowercase hex digits of the bits, MSB first, no prefix and no leading
+    // zeros beyond one digit ("0" for zero).
+    std::string toHexString() const;
 
 private:
     int width_ = 0;

@@ -112,7 +112,7 @@ std::string DFG::renderDot(const std::string& graphName,
             case DFGOp::CONST:
                 ss << "CONST\\n";
                 if (!node->name.empty()) ss << node->name << "\\n";
-                ss << node->constValue();
+                ss << "'h" << node->constValue().toHexString();
                 break;
             case DFGOp::X:
                 ss << "X";
@@ -274,7 +274,18 @@ std::string DFG::renderJson(int indent, const std::set<const DFGNode*>* filter) 
         }
         // Add data field based on variant type
         if (node->kind() == DFGOp::CONST) {
-            ss << indentStr(indent + 3) << "\"value\": " << node->constValue() << ",\n";
+            // Integer when the value fits int64 (as it always did); wider
+            // constants are a "'h<hex>" string.
+            const BitVectorValue value = node->constValue();
+            bool fits = true;
+            for (int bit = 64; bit < value.width(); ++bit) fits = fits && !value.getBit(bit);
+            if (fits) {
+                ss << indentStr(indent + 3) << "\"value\": "
+                   << value.toInt64("DFG json value") << ",\n";
+            } else {
+                ss << indentStr(indent + 3) << "\"value\": \"'h" << value.toHexString()
+                   << "\",\n";
+            }
         }
         // Add type info if available
         if (node->hasType()) {

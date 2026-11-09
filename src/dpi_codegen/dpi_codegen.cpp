@@ -275,6 +275,28 @@ std::string fixedValueFromTypeExpr(int64_t value, const Type& type) {
     return std::format("{}::fromI64({})", fixedValueType(type), value);
 }
 
+// A CONST's value (at `type`, as DFGNode::constValue returns it). Values up to
+// 64 bits keep the fromI64 form; wider ones are built from their words.
+std::string fixedValueFromTypeExpr(const BitVectorValue& value, const Type& type) {
+    if (value.width() != type.width) {
+        throw CompilerError(std::format(
+            "mate-dpi-codegen: constant width {} does not match type width {}",
+            value.width(), type.width));
+    }
+    if (type.width <= 64) {
+        return fixedValueFromTypeExpr(value.toInt64("mate-dpi-codegen constant"), type);
+    }
+    const int nwords = (type.width + 63) / 64;
+    std::string words;
+    for (int i = 0; i < nwords; ++i) {
+        const int low = 64 * i;
+        const int high = std::min(low + 63, type.width - 1);
+        words += std::format("{}0x{:x}ULL", i ? ", " : "", value.slice(high, low).lowU64());
+    }
+    return std::format("{}::fromWords(std::array<uint64_t, {}>{{{}}}.data(), {})",
+                       fixedValueType(type), nwords, words, nwords);
+}
+
 std::string boolLiteral(bool value) {
     return value ? "true" : "false";
 }
@@ -2109,16 +2131,16 @@ struct MuxEmissionPlan {
 };
 
 MuxEmissionPlan muxEmissionPlan(const DFGNode* node) {
-    using ArmKey = std::tuple<const DFGNode*, int64_t, int, bool>;
+    using ArmKey = std::tuple<const DFGNode*, std::string, int, bool>;
     MuxEmissionPlan plan;
     std::map<ArmKey, size_t> group_for_key;
     for (size_t i = 0; i < node->muxArmCount(); ++i) {
         const DFGNode* data = node->muxArmData(i).node;
         ArmKey key = data->kind() == DFGOp::CONST
-            ? ArmKey{nullptr, data->constValue(),
+            ? ArmKey{nullptr, data->constValue().toHexString(),
                      data->type ? data->type->width : -1,
                      data->type && data->type->isSigned()}
-            : ArmKey{data, 0, 0, false};
+            : ArmKey{data, std::string(), 0, false};
         auto [it, inserted] = group_for_key.try_emplace(key, plan.groups.size());
         if (inserted) plan.groups.push_back({i, {}});
         plan.groups[it->second].selector_codes.push_back(node->muxArmValue(i));

@@ -85,6 +85,7 @@ phase8_multiclock_cdc_fail FAIL samples Async input without a declared synchroni
 phase8_same_clock_merge PASS
 pkg_scope_test PASS
 packed_array_pattern_pkg_const PASS
+wide_constants PASS
 ref_arg_fail FAIL ref ports not supported
 same_origin_partial_overwrite PASS
 static_func_fail FAIL Only 'automatic' functions/tasks are supported

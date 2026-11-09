@@ -1,4 +1,5 @@
 #include "util/bit_vector_value.h"
+#include "util/source_loc.h"
 #include "util/word_ops.h"
 
 #include <algorithm>
@@ -157,6 +158,23 @@ bool BitVectorValue::isZero() const {
 uint64_t BitVectorValue::lowU64() const {
     if (aggregate_) return elements_.empty() ? 0 : elements_.front().lowU64();
     return words_.empty() ? 0 : words_[0];
+}
+
+int64_t BitVectorValue::toInt64(std::string_view context) const {
+    if (aggregate_) {
+        throw CompilerError(std::string(context) + ": aggregate value is not an integer");
+    }
+    for (int bit = 64; bit < width_; ++bit) {
+        if (getBit(bit)) {
+            throw CompilerError(std::string(context) + ": value 'h" + toHexString() +
+                                " does not fit in 64 bits");
+        }
+    }
+    uint64_t raw = lowU64();
+    if (signed_ && width_ > 0 && width_ < 64 && getBit(width_ - 1)) {
+        raw |= ~uint64_t{0} << width_;
+    }
+    return static_cast<int64_t>(raw);
 }
 
 bool BitVectorValue::getBit(int bit) const {
@@ -344,6 +362,23 @@ bool BitVectorValue::reductionOr() const {
 
 bool BitVectorValue::reductionXor() const {
     return wordops::reductionXor(words_.data(), words_.size(), width_);
+}
+
+std::string BitVectorValue::toHexString() const {
+    if (aggregate_) {
+        throw CompilerError("toHexString: aggregate value");
+    }
+    std::string result;
+    for (int low = ((width_ - 1) / 4) * 4; low >= 0; low -= 4) {
+        int digit = 0;
+        for (int i = 3; i >= 0; --i) {
+            const int bit = low + i;
+            digit = (digit << 1) | (bit < width_ && getBit(bit) ? 1 : 0);
+        }
+        if (result.empty() && digit == 0 && low > 0) continue;
+        result.push_back("0123456789abcdef"[digit]);
+    }
+    return result.empty() ? "0" : result;
 }
 
 std::string BitVectorValue::toBinaryString() const {

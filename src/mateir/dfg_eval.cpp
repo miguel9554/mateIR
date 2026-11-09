@@ -190,28 +190,13 @@ BitVectorValue constNodeValue(const DFGNode& node) {
     if (node.kind() != DFGOp::CONST) {
         throw CompilerError(std::format("constNodeValue: {} is not CONST", node.str()), &node);
     }
-    const Type& type = evaluableType(&node);
-    return BitVectorValue::fromI64(node.constValue(), type.width, type.isSigned());
+    evaluableType(&node);
+    return node.constValue();
 }
 
 BitVectorValue evaluateDFGNode(const DFGNode& node, const DFGOperandValueFn& operandValue) {
     const Type& type = evaluableType(&node);
     return evaluateOp(node, operandValue).resized(type.width, type.isSigned());
-}
-
-std::optional<int64_t> constPayloadFor(const BitVectorValue& value, const Type& type) {
-    if (!isEvaluableBitVectorType(type) || value.isAggregate() ||
-        value.width() != type.width) {
-        throw CompilerError("constPayloadFor: value does not match its type");
-    }
-    for (int b = 64; b < type.width; ++b) {
-        if (value.getBit(b)) return std::nullopt;
-    }
-    uint64_t raw = value.lowU64();
-    if (type.isSigned() && type.width < 64 && value.getBit(type.width - 1)) {
-        raw |= ~uint64_t{0} << type.width;
-    }
-    return static_cast<int64_t>(raw);
 }
 
 } // namespace mate

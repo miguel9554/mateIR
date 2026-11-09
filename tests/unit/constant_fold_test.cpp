@@ -192,18 +192,14 @@ void muxSignedConstSelector() {
     requireFoldsTo(g, output(g, "y", m), u(13, 8));
 }
 
-void wideResultThatDoesNotFitStaysUnfolded() {
-    // 128'hFFFF_FFFF_FFFF_FFFF + 1 == 2**64: not representable as a CONST
-    // payload, so the ADD must stay and still compute 2**64.
+void wideResultAboveBit64Folds() {
+    // 128'hFFFF_FFFF_FFFF_FFFF + 1 == 2**64: CONSTs hold any width, so the
+    // ADD folds to a constant with only bit 64 set.
     DFG g;
     auto* sum = typed(g.add(constant(g, -1, 128, false), constant(g, 1, 128, false)), 128, false);
-    auto* out = output(g, "y", sum);
-    constantFold(g);
-    g.validate();
-    require(out->driver()->node->kind() == DFGOp::ADD, "wide ADD must not be folded");
     BitVectorValue expected = BitVectorValue::zero(128, false);
     expected.setBit(64, true);
-    requireSameValue(evaluate(out, {}), expected, "wide ADD value");
+    requireFoldsTo(g, output(g, "y", sum), expected);
 }
 
 void wideResultThatFitsFolds() {
@@ -511,7 +507,7 @@ int main() {
         {"concat_signed_part_keeps_high_bits_clear", concatSignedPartKeepsHighBitsClear},
         {"shift_by_at_least_64", shiftByAtLeast64},
         {"mux_signed_const_selector", muxSignedConstSelector},
-        {"wide_result_that_does_not_fit_stays_unfolded", wideResultThatDoesNotFitStaysUnfolded},
+        {"wide_result_above_bit_64_folds", wideResultAboveBit64Folds},
         {"wide_result_that_fits_folds", wideResultThatFitsFolds},
         {"mul_by_minus_one_that_widens_is_not_negation", mulByMinusOneThatWidensIsNotNegation},
         {"add_zero_that_changes_type_is_not_redirected", addZeroThatChangesTypeIsNotRedirected},

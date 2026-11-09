@@ -211,6 +211,19 @@ ConstantValue ConstantValue::concatenate(Type type, const std::vector<ConstantVa
     return bitWords(std::move(type), std::move(words));
 }
 
+BitVectorValue ConstantValue::toBitVectorValue() const {
+    const ConstantValue flat = flattenToBits();
+    if (!flat.isBits()) {
+        throw CompilerError("Constant is not a bit vector: " + debugString());
+    }
+    const auto& bits = flat.asBits();
+    BitVectorValue result = BitVectorValue::zero(bits.width, bits.is_signed);
+    for (int bit = 0; bit < bits.width; ++bit) {
+        if ((bits.words[static_cast<size_t>(bit / 64)] >> (bit % 64)) & 1) result.setBit(bit, true);
+    }
+    return result;
+}
+
 ConstantValue ConstantValue::fill(const Type& type, bool one) {
     return bits(type, one ? -1 : 0);
 }

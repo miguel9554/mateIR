@@ -3708,10 +3708,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if ((parameter.type.isStruct() || !parameter.type.unpacked_dims.empty())) {
             continue;
         }
-        if (auto scalar = parameter.value.asInt64()) {
-            parameter.dfg_node = graph.named_constant(*scalar, "", parameter.name);
-            parameter.dfg_node->type = parameter.type;
-        }
+        if (!parameter.value.isBits()) continue;  // e.g. real-valued
+        parameter.dfg_node =
+            graph.named_constant(parameter.value.toBitVectorValue(), "", parameter.name);
+        parameter.dfg_node->type = parameter.type;
     }
 
     // Pre-populate module LOCALPARAMS
@@ -3721,13 +3721,15 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if (parameter.type.isStruct() || !parameter.type.unpacked_dims.empty()) {
             continue;
         }
-        auto scalar = parameter.value.asInt64();
-        if (!scalar) continue;
-        auto* node = graph.named_constant(*scalar, "", parameter.name);
+        if (!parameter.value.isBits()) continue;  // e.g. real-valued
+        auto* node =
+            graph.named_constant(parameter.value.toBitVectorValue(), "", parameter.name);
         parameter.dfg_node = node;
         node->type = parameter.type;
         if (parameter.type.isEnum()) {
-            enumMemberValues[parameter.name] = {*scalar, parameter.type};
+            enumMemberValues[parameter.name] = {
+                parameter.value.requireInt64("Enum localparam '" + parameter.name + "'"),
+                parameter.type};
         }
     }
 

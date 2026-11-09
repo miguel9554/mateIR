@@ -27,6 +27,20 @@ void adoptIdentity(DFGNode* fresh, const DFGNode* original) {
     fresh->instance_path = original->instance_path;
 }
 
+// Unsigned value of CONST lanes packed lane i at the bits above lanes 0..i-1.
+// Each lane contributes `lane_width` bits (truncated or zero-extended), or
+// its own type width when lane_width is 0.
+BitVectorValue packConstLanes(const std::vector<DFGNode*>& lanes, int lane_width) {
+    std::vector<BitVectorValue> parts;  // MSB-first for concat
+    parts.reserve(lanes.size());
+    for (size_t i = lanes.size(); i-- > 0;) {
+        const int w = lane_width > 0 ? lane_width : typedWidth(lanes[i]);
+        if (w <= 0) throw CompilerError("vectorize: untyped CONST lane " + lanes[i]->str(), lanes[i]);
+        parts.push_back(lanes[i]->constValue().resized(w, false));
+    }
+    return BitVectorValue::concat(parts);
+}
+
 // Build one node carrying the lane values as a packed vector (lane i at bits
 // [w*(i+1)-1 : w*i]). Materialized CONCATs are picked up again by the
 // fixpoint, which is how deeper cone levels vectorize.
@@ -55,14 +69,8 @@ DFGNode* materializeVector(DFG& graph, const std::vector<DFGNode*>& lanes,
         return replicated;
     }
 
-    if (all_const && total <= 63) {
-        int64_t value = 0;
-        for (size_t i = lanes.size(); i-- > 0;) {
-            const uint64_t lane_mask = (uint64_t{1} << lane_width) - 1;
-            value = (value << lane_width) |
-                    static_cast<int64_t>(static_cast<uint64_t>(lanes[i]->constValue()) & lane_mask);
-        }
-        DFGNode* packed = graph.constant(value);
+    if (all_const) {
+        DFGNode* packed = graph.constant(packConstLanes(lanes, lane_width));
         packed->type = Type::makeInteger(total, false);
         adoptIdentity(packed, site);
         return packed;
@@ -112,7 +120,7 @@ DFGNode* buildSliceMerge(DFG& graph, const std::vector<DFGNode*>& lanes, const D
     return fused;
 }
 
-// CONST run: pack the lane values into one constant (int64 storage limit).
+// CONST run: pack the lane values into one constant.
 DFGNode* buildConstPack(DFG& graph, const std::vector<DFGNode*>& lanes, const DFGNode* site) {
     int total = 0;
     for (DFGNode* lane : lanes) {
@@ -120,15 +128,7 @@ DFGNode* buildConstPack(DFG& graph, const std::vector<DFGNode*>& lanes, const DF
         if (w <= 0) return nullptr;
         total += w;
     }
-    if (total > 63) return nullptr;
-    int64_t value = 0;
-    for (size_t i = lanes.size(); i-- > 0;) {
-        const int w = typedWidth(lanes[i]);
-        const uint64_t lane_mask = (uint64_t{1} << w) - 1;
-        value = (value << w) |
-                static_cast<int64_t>(static_cast<uint64_t>(lanes[i]->constValue()) & lane_mask);
-    }
-    DFGNode* packed = graph.constant(value);
+    DFGNode* packed = graph.constant(packConstLanes(lanes, 0));
     packed->type = Type::makeInteger(total, false);
     adoptIdentity(packed, site);
     return packed;

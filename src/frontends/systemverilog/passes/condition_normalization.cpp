@@ -15,8 +15,16 @@ static bool isConst(const DFGNode* n) {
     return n->kind() == DFGOp::CONST;
 }
 
-static int64_t getConst(const DFGNode* n) {
-    return n->constValue();
+// The CONST is the integer 0 / 1 at its own type (a signed 1-bit set bit is
+// -1, not 1). Works at any width.
+static bool constIsZero(const DFGNode* n) {
+    return n->constValue().isZero();
+}
+
+static bool constIsOne(const DFGNode* n) {
+    const BitVectorValue v = n->constValue();
+    if (v.width() < 1 || (v.isSigned() && v.width() == 1) || !v.getBit(0)) return false;
+    return v.width() == 1 || v.slice(v.width() - 1, 1).isZero();
 }
 
 // ---------------------------------------------------------------------------
@@ -62,13 +70,12 @@ static bool tryNormalize(DFG& graph, DFGNode* node) {
         auto* rhs = binary.rhs.node;
 
         if (isConst(rhs) && lhs->hasType() && lhs->type->width == 1) {
-            int64_t val = getConst(rhs);
-            if (val == 0) {
+            if (constIsZero(rhs)) {
                 // EQ(x, 0) -> BITWISE_NOT(x)
                 node->rewriteToUnary(DFGOp::BITWISE_NOT, DFGOutput(lhs));
                 return true;
             }
-            if (val == 1) {
+            if (constIsOne(rhs)) {
                 // EQ(x, 1) -> x
                 graph.redirectConsumers(node, lhs);
                 return true;
@@ -76,13 +83,12 @@ static bool tryNormalize(DFG& graph, DFGNode* node) {
         }
 
         if (isConst(lhs) && rhs->hasType() && rhs->type->width == 1) {
-            int64_t val = getConst(lhs);
-            if (val == 0) {
+            if (constIsZero(lhs)) {
                 // EQ(0, x) -> BITWISE_NOT(x)
                 node->rewriteToUnary(DFGOp::BITWISE_NOT, DFGOutput(rhs));
                 return true;
             }
-            if (val == 1) {
+            if (constIsOne(lhs)) {
                 // EQ(1, x) -> x
                 graph.redirectConsumers(node, rhs);
                 return true;

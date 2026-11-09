@@ -57,7 +57,7 @@ std::string nodeKey(const DFGNode* node,
             // Hash-cons integer constants by value + type. Non-integer types
             // (enum/struct payloads) carry metadata the key doesn't cover.
             if (node->hasType() && node->type->kind != TypeKind::Integer) return {};
-            std::string key = std::format("C{}", node->constValue());
+            std::string key = std::format("C{}", node->constValue().toHexString());
             appendTypeSignature(key, node);
             return key;
         }

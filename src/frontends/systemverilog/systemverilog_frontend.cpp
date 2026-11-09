@@ -53,16 +53,8 @@ MateIR SystemVerilogFrontend::compile(const FrontendOptions& options) const {
         throw CompilerError("Syntax errors found: " + std::to_string(diagnostics.size()) + " diagnostic(s)");
     }
 
-    // The two ways of naming a black box belong to the two modes and do not mix.
-    // Infer mode reads no sidecar of any kind -- that is the point of it -- so
-    // externality comes from --external there; YAML mode takes it from the
-    // '<module>.external.yaml' sidecars, alongside every other sidecar it reads.
-    std::set<std::string> externalModules;
-    if (options.top_domain_mode == TopDomainMode::Infer) {
-        externalModules.insert(options.external_modules.begin(), options.external_modules.end());
-    } else {
-        externalModules = loadExternalModuleNames(options.source_files, options.domain_files);
-    }
+    std::set<std::string> externalModules = loadExternalModuleNames(
+        options.source_files, options.domain_files);
 
     auto extracted = buildIR(*tree, externalModules);
 

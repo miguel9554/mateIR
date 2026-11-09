@@ -20,11 +20,6 @@ struct FrontendOptions {
     std::optional<std::string> top_module;
     std::map<std::string, int64_t> parameters;
     std::vector<std::string> domain_files;
-    // Modules to treat as black boxes. Infer mode only, where it is the sole
-    // source of externality: that mode reads no sidecars at all, so a design can
-    // be bootstrapped before any sidecar exists. YAML mode uses the
-    // '<module>.external.yaml' sidecars instead and rejects this.
-    std::vector<std::string> external_modules;
     TopDomainMode top_domain_mode = TopDomainMode::Yaml;
     bool infer_synchronizers = false;
     std::optional<std::string> emit_inferred_domains_path;

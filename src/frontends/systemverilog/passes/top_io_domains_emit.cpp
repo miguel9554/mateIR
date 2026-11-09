@@ -395,20 +395,15 @@ void emitInferredTopDomainsYaml(const Module& module,
 
     writeAtomically(outputPath, yaml.str());
 
-    // One sidecar per external module type, beside the top's file, so a design
-    // that was bootstrapped with --external ends up with every file it needs to
-    // run in YAML mode.
+    // One timing sidecar per external module type, beside the top's file, so a
+    // design bootstrapped in infer mode ends up with every timing file it needs
+    // to run in YAML mode.
     std::map<std::string, const Module*> externalByType;
     collectExternalModules(module, externalByType);
     const auto outputDir = std::filesystem::path(outputPath).parent_path();
     for (const auto& [moduleName, external] : externalByType) {
-        writeAtomically((outputDir / std::format("{}.domains.yaml", moduleName)).string(),
+        writeAtomically((outputDir / std::format("{}.inferred.domains.yaml", moduleName)).string(),
                         externalModuleDomainsYaml(*external, domainFacts));
-        // The externality itself was named with --external, which is infer-mode
-        // only. Emit its sidecar too, so the bootstrapped design carries every
-        // file YAML mode needs and the flag can be dropped.
-        writeAtomically((outputDir / std::format("{}.external.yaml", moduleName)).string(),
-                        std::format("module_name: {}\n", moduleName));
     }
 }
 

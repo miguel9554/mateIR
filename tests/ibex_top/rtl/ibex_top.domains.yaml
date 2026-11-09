@@ -1,0 +1,64 @@
+module_name: ibex_top
+
+resets:
+  rst_ni:
+    polarity: negative
+
+clock_domains:
+  clk_i:
+    polarity: posedge
+    inputs_outputs:
+    - hart_id_i
+    - boot_addr_i
+    - instr_req_o
+    - instr_gnt_i
+    - instr_rvalid_i
+    - instr_addr_o
+    - instr_rdata_i
+    - instr_rdata_intg_i
+    - instr_err_i
+    - data_req_o
+    - data_gnt_i
+    - data_rvalid_i
+    - data_we_o
+    - data_be_o
+    - data_addr_o
+    - data_wdata_o
+    - data_wdata_intg_o
+    - data_rdata_i
+    - data_rdata_intg_i
+    - data_err_i
+    - irq_software_i
+    - irq_timer_i
+    - irq_external_i
+    - irq_fast_i
+    - irq_nm_i
+    - scramble_key_valid_i
+    - scramble_key_i
+    - scramble_nonce_i
+    - scramble_req_o
+    - debug_req_i
+    - crash_dump_o
+    - double_fault_seen_o
+    - fetch_enable_i
+    - core_sleep_o
+    - lockstep_cmp_en_o
+    - data_req_shadow_o
+    - data_we_shadow_o
+    - data_be_shadow_o
+    - data_addr_shadow_o
+    - data_wdata_shadow_o
+    - data_wdata_intg_shadow_o
+    - instr_req_shadow_o
+    - instr_addr_shadow_o
+
+async_domain:
+- test_en_i
+- ram_cfg_icache_tag_i
+- ram_cfg_rsp_icache_tag_o
+- ram_cfg_icache_data_i
+- ram_cfg_rsp_icache_data_o
+- alert_minor_o
+- alert_major_internal_o
+- alert_major_bus_o
+- scan_rst_ni

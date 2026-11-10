@@ -69,7 +69,7 @@ std::vector<uint64_t> parseDigits(std::string_view text, int base, int width) {
 }
 
 size_t aggregateElementCount(const Type& type) {
-    if (!type.unpacked_dims.empty()) return type.unpacked_dims.front().size();
+    if (type.hasElementLeaves()) return type.outerDim().size();
     if (type.isStruct()) return type.structInfo().fields.size();
     throw CompilerError("Expected aggregate constant type");
 }
@@ -115,6 +115,18 @@ ConstantValue ConstantValue::bitWords(Type type, std::vector<uint64_t> words) {
     const int width = integralWidth(type);
     words.resize(wordCount(width), 0);
     maskHighBits(words, width);
+    if (type.isPackedStruct() && !type.packed_dims.empty()) {
+        // Packed array of packed structs: split into elements, MSB first.
+        const Type elementType = type.elementType();
+        const int count = type.outerDim().size();
+        std::vector<ConstantValue> elements;
+        elements.reserve(static_cast<size_t>(count));
+        for (int i = count; i-- > 0;) {
+            elements.push_back(bitWords(
+                elementType, sliceWords(words, i * elementType.width, elementType.width)));
+        }
+        return aggregate(std::move(type), std::move(elements));
+    }
     if (type.isPackedStruct()) {
         std::vector<ConstantValue> reversedElements;
         reversedElements.reserve(type.structInfo().fields.size());
@@ -151,7 +163,7 @@ ConstantValue ConstantValue::aggregate(Type type, std::vector<ConstantValue> ele
 }
 
 ConstantValue ConstantValue::orderedStruct(Type type, std::vector<ConstantValue> fields) {
-    if (!type.isStruct() || !type.unpacked_dims.empty()) {
+    if (!type.isSingleStruct()) {
         throw CompilerError("Ordered struct constant requires a struct type");
     }
     if (fields.size() != type.structInfo().fields.size()) {
@@ -164,7 +176,7 @@ ConstantValue ConstantValue::orderedStruct(Type type, std::vector<ConstantValue>
 }
 
 ConstantValue ConstantValue::namedStruct(Type type, std::map<std::string, ConstantValue> fields) {
-    if (!type.isStruct() || !type.unpacked_dims.empty()) {
+    if (!type.isSingleStruct()) {
         throw CompilerError("Named struct constant requires a struct type");
     }
     std::vector<ConstantValue> orderedFields;
@@ -185,11 +197,11 @@ ConstantValue ConstantValue::namedStruct(Type type, std::map<std::string, Consta
 }
 
 ConstantValue ConstantValue::array(Type type, std::vector<ConstantValue> elements) {
-    if (type.unpacked_dims.empty()) {
-        throw CompilerError("Array constant requires an unpacked array type");
+    if (!type.hasElementLeaves()) {
+        throw CompilerError(
+            "Array constant requires an unpacked array or packed array of structs type");
     }
-    Type elementType = type;
-    elementType.unpacked_dims.erase(elementType.unpacked_dims.begin());
+    const Type elementType = type.elementType();
     for (const auto& element : elements) {
         validateElementType(elementType, element);
     }
@@ -201,7 +213,11 @@ ConstantValue ConstantValue::concatenate(Type type, const std::vector<ConstantVa
     std::vector<uint64_t> words(wordCount(width), 0);
     size_t outputBit = 0;
     for (auto it = elements.rbegin(); it != elements.rend(); ++it) {
-        const auto& input = it->asBits();
+        if (!it->type().unpacked_dims.empty()) {
+            throw CompilerError("Cannot concatenate an unpacked array constant");
+        }
+        const ConstantValue flatInput = it->flattenToBits();
+        const auto& input = flatInput.asBits();
         for (int inputBit = 0; inputBit < input.width && outputBit < static_cast<size_t>(width);
              ++inputBit, ++outputBit) {
             const bool set = ((input.words[inputBit / 64] >> (inputBit % 64)) & 1) != 0;
@@ -273,7 +289,7 @@ const ConstantAggregate& ConstantValue::asAggregate() const {
 }
 
 const ConstantValue& ConstantValue::field(std::string_view name) const {
-    if (!type_.isStruct() || !type_.unpacked_dims.empty()) {
+    if (!type_.isSingleStruct()) {
         throw CompilerError("Field selection requires a struct constant");
     }
     const auto& fields = type_.structInfo().fields;

@@ -41,9 +41,9 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const ConstantValue& cv,
                                             const std::optional<SourceLoc>& loc,
                                             DFG& graph);
-static ExprValue selectStaticUnpacked(const ExprValue& value, int64_t idx);
+static ExprValue selectStaticElement(const ExprValue& value, int64_t idx);
 static DFGNode* zeroScalarForType(DFG& graph, const Type& type);
-static ExprValue selectDynamicUnpacked(const ExprValue& value,
+static ExprValue selectDynamicElement(const ExprValue& value,
                                        DFGNode* selectorExprNode,
                                        ResolutionContext& ctx,
                                        const std::optional<SourceLoc>& loc);
@@ -396,13 +396,13 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
     return ExprValue{.type = *node->type, .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
 
-static ExprValue selectStaticUnpacked(const ExprValue& value, int64_t idx) {
-    if (value.type.unpacked_dims.empty()) {
-        throw CompilerError("Static unpacked index on non-array expression");
+static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
+    if (!value.type.hasElementLeaves()) {
+        throw CompilerError("Static element index on non-array expression");
     }
-    const auto& dim = value.type.unpacked_dims.front();
+    const Dimension dim = value.type.outerDim();
     size_t pos = linearUnpackedIndex({dim}, {idx});
-    Type childType = dropFirstUnpackedDim(value.type);
+    Type childType = value.type.elementType();
     size_t groupSize = aggregateValueLeafCount(childType);
     size_t start = pos * groupSize;
     if (start + groupSize > value.leaves.size()) {
@@ -433,19 +433,19 @@ static DFGNode* zeroScalarForType(DFG& graph, const Type& type) {
     return zero;
 }
 
-static ExprValue selectDynamicUnpacked(const ExprValue& value,
+static ExprValue selectDynamicElement(const ExprValue& value,
                                        DFGNode* selectorExprNode,
                                        ResolutionContext& ctx,
                                        const std::optional<SourceLoc>& loc) {
-    if (value.type.unpacked_dims.empty()) {
-        throw CompilerError("Dynamic unpacked index on non-array expression", loc);
+    if (!value.type.hasElementLeaves()) {
+        throw CompilerError("Dynamic element index on non-array expression", loc);
     }
 
-    const auto& dim = value.type.unpacked_dims.front();
+    const Dimension dim = value.type.outerDim();
     int64_t lo = std::min<int64_t>(dim.left, dim.right);
     int64_t hi = std::max<int64_t>(dim.left, dim.right);
     int64_t N = hi - lo + 1;
-    Type childType = dropFirstUnpackedDim(value.type);
+    Type childType = value.type.elementType();
     size_t groupSize = aggregateValueLeafCount(childType);
 
     DFGNode* adjustedSel = selectorExprNode;
@@ -619,14 +619,19 @@ static ExprValue applySelector(const ExprValue& input,
     ExprValue value = input;
     if (selector.kind == SyntaxKind::BitSelect) {
         const auto& bitSelect = selector.as<BitSelectSyntax>();
-        if (!value.type.unpacked_dims.empty()) {
+        if (value.type.hasElementLeaves()) {
+            std::optional<int64_t> constIdx;
             try {
-                int64_t idx = evaluateConstantExpr(bitSelect.expr, ctx.params);
-                return selectStaticUnpacked(value, idx);
+                constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params);
             } catch (const std::runtime_error&) {
-                auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
-                return selectDynamicUnpacked(value, selectorExprNode, ctx, loc);
+                // Not a constant index: dynamic select below.
             }
+            if (constIdx) {
+                // A constant index that is out of range throws here.
+                return selectStaticElement(value, *constIdx);
+            }
+            auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
+            return selectDynamicElement(value, selectorExprNode, ctx, loc);
         }
 
         if (!value.scalar) {
@@ -655,6 +660,13 @@ static ExprValue applySelector(const ExprValue& input,
             }
             throw CompilerError("Dynamic bit-select on packed vector is not yet supported", loc);
         }
+    } else if (value.type.isStruct() && !value.type.packed_dims.empty() &&
+               value.type.unpacked_dims.empty() &&
+               (selector.kind == SyntaxKind::SimpleRangeSelect ||
+                selector.kind == SyntaxKind::AscendingRangeSelect ||
+                selector.kind == SyntaxKind::DescendingRangeSelect)) {
+        throw CompilerError(
+            "Range-select on a packed array of structs is not supported", loc);
     } else if (selector.kind == SyntaxKind::SimpleRangeSelect) {
         if (!value.scalar || !value.type.unpacked_dims.empty() || value.type.isStruct()) {
             throw CompilerError("Range-select on unpacked array is not supported", loc);
@@ -815,10 +827,10 @@ bool typeContainsStructValue(const Type& type) {
 }
 
 bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs) {
-    if (!lhs.unpacked_dims.empty() || !rhs.unpacked_dims.empty()) {
-        if (lhs.unpacked_dims.empty() || rhs.unpacked_dims.empty()) return false;
-        if (lhs.unpacked_dims.front() != rhs.unpacked_dims.front()) return false;
-        return sameAggregateStructTypedefShape(dropFirstUnpackedDim(lhs), dropFirstUnpackedDim(rhs));
+    if (lhs.hasElementLeaves() || rhs.hasElementLeaves()) {
+        if (!lhs.hasElementLeaves() || !rhs.hasElementLeaves()) return false;
+        if (lhs.outerDim() != rhs.outerDim()) return false;
+        return sameAggregateStructTypedefShape(lhs.elementType(), rhs.elementType());
     }
     if (lhs.isStruct() || rhs.isStruct()) {
         if (!lhs.isStruct() || !rhs.isStruct()) return false;
@@ -1442,7 +1454,7 @@ ExprValue buildExprValue(
             }
             value = applySelector(value, *elemSelect->selector, ctx, resolveSourceLoc(*expr, ctx.sm));
         }
-        if (!value.type.unpacked_dims.empty() && value.leaves.empty()) {
+        if (value.type.hasElementLeaves() && value.leaves.empty()) {
             throw CompilerError("Array expression has no leaf binding", resolveSourceLoc(*expr, ctx.sm));
         }
         return value;
@@ -1679,7 +1691,7 @@ static ExprValue buildStructLiteralExprValue(const AssignmentPatternExpressionSy
                                              const Type& structType,
                                              ResolutionContext& ctx,
                                              const std::optional<SourceLoc>& loc) {
-    if (!structType.isStruct() || !structType.unpacked_dims.empty()) {
+    if (!structType.isSingleStruct()) {
         throw CompilerError("Struct literal target type is invalid", loc);
     }
 
@@ -1877,6 +1889,15 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             if (rhsStructAggregate) {
                 throw CompilerError("whole-struct assignment requires matching typedef names", loc);
             }
+            if (targetType.isStruct() && targetType.unpacked_dims.empty() &&
+                !targetType.packed_dims.empty() && value.scalar && value.leaves.empty() &&
+                !value.type.isAggregate()) {
+                // Packed array of structs (e.g. a struct field): an integral
+                // value is the whole array value, not broadcast per leaf.
+                ExprValue coerced = coerceAssignmentExprToWidth(
+                    ctx, std::move(value), Type::makeInteger(targetType.width, false), loc);
+                return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
+            }
             if (allowAggregateScalarBroadcast && targetType.isStruct() && targetType.unpacked_dims.empty()) {
                 return buildBroadcastValueFromScalar(value, targetType, ctx, loc);
             }
@@ -1999,7 +2020,7 @@ ExprValue buildAssignmentPatternExprValueForTarget(
         }
     }
 
-    if (targetType.isStruct() && targetType.unpacked_dims.empty()) {
+    if (targetType.isSingleStruct()) {
         return buildStructLiteralExprValue(patternExpr, targetType, ctx, loc);
     }
 
@@ -2007,15 +2028,32 @@ ExprValue buildAssignmentPatternExprValueForTarget(
         return buildPackedArrayPatternExprValue(patternExpr, targetType, ctx, loc);
     }
 
-    if (!targetType.unpacked_dims.empty()) {
-        // Unpacked array target: one pattern item per outer element (ordered),
-        // or a single '{default: <expr>} replicated across the dimension.
-        // Each element is built recursively so struct and nested-array
-        // elements work.
-        Type elementType = targetType;
-        const auto dim = elementType.unpacked_dims.front();
-        elementType.unpacked_dims.erase(elementType.unpacked_dims.begin());
+    if (targetType.hasElementLeaves()) {
+        // Unpacked array or packed array of structs: one pattern item per
+        // outer element (ordered, first item = first/MSB element), or a single
+        // '{default: <expr>} replicated across the dimension. Each element is
+        // built recursively so struct and nested-array elements work.
+        const Dimension dim = targetType.outerDim();
+        const Type elementType = targetType.elementType();
         const size_t count = static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
+
+        // Packed array of structs: an item that is not itself an aggregate is
+        // an integral value for the whole element (not broadcast per field),
+        // and a default is likewise applied to the whole element.
+        const bool packedStructArray = targetType.unpacked_dims.empty();
+        auto buildElement = [&](const ExpressionSyntax* item) -> ExprValue {
+            if (!packedStructArray || !elementType.isSingleStruct() ||
+                item->kind == SyntaxKind::AssignmentPatternExpression) {
+                return buildValueForTargetType(item, elementType, ctx, loc, false);
+            }
+            ExprValue value = buildExprValue(item, ctx);
+            if (value.scalar && value.leaves.empty() && !value.type.isAggregate()) {
+                ExprValue coerced = coerceAssignmentExprToWidth(
+                    ctx, std::move(value), Type::makeInteger(elementType.width, false), loc);
+                return buildAggregateLeavesFromScalar(coerced, elementType, ctx, loc);
+            }
+            return buildValueForTargetType(item, elementType, ctx, loc, false);
+        };
 
         std::vector<ExprValue> elements;
         if (patternExpr.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
@@ -2028,8 +2066,7 @@ ExprValue buildAssignmentPatternExprValueForTarget(
             }
             elements.reserve(count);
             for (const auto* item : pattern.items) {
-                elements.push_back(
-                    buildValueForTargetType(item, elementType, ctx, loc, false));
+                elements.push_back(buildElement(item));
             }
         } else if (patternExpr.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
             const auto& pattern = patternExpr.pattern->as<StructuredAssignmentPatternSyntax>();
@@ -2040,9 +2077,17 @@ ExprValue buildAssignmentPatternExprValueForTarget(
                     "assignment patterns with struct elements",
                     loc);
             }
-            ExprValue element = elementType.isAggregate()
+            // From an unpacked level, a packed-array-of-structs element takes
+            // the default expression as its whole value (not re-applied as a
+            // pattern one level down).
+            const bool wholePackedElement =
+                !packedStructArray && elementType.isStruct() &&
+                !elementType.packed_dims.empty() && elementType.unpacked_dims.empty();
+            ExprValue element = wholePackedElement
+                ? buildValueForTargetType(pattern.items[0]->expr, elementType, ctx, loc, false)
+                : (elementType.isAggregate() && !packedStructArray)
                 ? buildValueForTargetType(&patternExpr, elementType, ctx, loc, false)
-                : buildValueForTargetType(pattern.items[0]->expr, elementType, ctx, loc, false);
+                : buildElement(pattern.items[0]->expr);
             elements.assign(count, element);
         } else {
             throw CompilerError("Replicated assignment patterns are not yet supported", loc);
@@ -2241,6 +2286,13 @@ DFGNode* buildExprScalarImpl(
             auto& name = expr->as<IdentifierSelectNameSyntax>();
             std::string baseName(name.identifier.valueText());
             if (ctx.params.values.contains(baseName)) {
+                return buildScalarExprValue(expr, ctx).scalar;
+            }
+            if (const auto* structArrayType = lookupDeclaredType(baseName, ctx);
+                structArrayType && structArrayType->isStruct() &&
+                !structArrayType->packed_dims.empty()) {
+                // Packed array of structs: element selects go through the
+                // leaf-based value path.
                 return buildScalarExprValue(expr, ctx).scalar;
             }
             DFGNode* node = nullptr;
@@ -3066,7 +3118,35 @@ ExprValue buildBroadcastValueFromScalar(
     const Type& targetType,
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc) {
-    if (targetType.isStruct() && targetType.unpacked_dims.empty()) {
+    if (targetType.isStruct() && targetType.unpacked_dims.empty() &&
+        !targetType.packed_dims.empty()) {
+        // Packed array of structs: broadcast into every element.
+        const Type elementType = targetType.elementType();
+        const int count = targetType.outerDim().size();
+        std::vector<DFGNode*> leaves;
+        std::vector<AggregatePath> leafPaths;
+        std::vector<AggregateLeafBinding> plan;
+        collectAggregateLeafPlan(targetType, "", {}, plan);
+        for (int i = 0; i < count; ++i) {
+            ExprValue elementValue =
+                buildBroadcastValueFromScalar(scalarValue, elementType, ctx, loc);
+            if (elementValue.leaves.empty()) {
+                throw CompilerError("Struct broadcast element did not produce aggregate leaves", loc);
+            }
+            leaves.insert(leaves.end(), elementValue.leaves.begin(), elementValue.leaves.end());
+        }
+        if (plan.size() != leaves.size()) {
+            throw CompilerError("Struct broadcast leaf shape mismatch", loc);
+        }
+        for (const auto& leaf : plan) leafPaths.push_back(leaf.path);
+        return ExprValue{
+            .type = targetType,
+            .scalar = nullptr,
+            .leaves = std::move(leaves),
+            .leaf_paths = std::move(leafPaths),
+        };
+    }
+    if (targetType.isSingleStruct()) {
         std::vector<DFGNode*> leaves;
         const auto& fields = targetType.structInfo().fields;
         for (const auto& field : fields) {

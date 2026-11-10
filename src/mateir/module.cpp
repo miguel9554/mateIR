@@ -31,9 +31,7 @@ Type scalarLeafType(Type type) {
 bool typeContainsStruct(const Type& type) {
     if (type.isStruct()) return true;
     if (!type.unpacked_dims.empty()) {
-        Type elem = type;
-        elem.unpacked_dims.erase(elem.unpacked_dims.begin());
-        return typeContainsStruct(elem);
+        return typeContainsStruct(type.elementType());
     }
     return false;
 }
@@ -44,10 +42,10 @@ void collectAggregateLeafPlan(const Type& type,
                               const std::string& base_name,
                               const AggregatePath& path,
                               std::vector<AggregateLeafBinding>& out) {
-    if (!type.unpacked_dims.empty()) {
-        Type elem = type;
-        const auto dim = elem.unpacked_dims.front();
-        elem.unpacked_dims.erase(elem.unpacked_dims.begin());
+    if (type.hasElementLeaves()) {
+        // Unpacked dims first, then packed dims of a packed array of structs.
+        const Dimension dim = type.outerDim();
+        const Type elem = type.elementType();
         int step = dim.left <= dim.right ? 1 : -1;
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step) {
             AggregatePath child_path = path;

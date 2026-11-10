@@ -1725,6 +1725,16 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 throw CompilerError("Empty selector not allowed.",
                                     resolveSourceLoc(assignExpr, ctx.sm));
             }
+            if (currentSelectedType && currentSelectedType->isStruct() &&
+                !currentSelectedType->packed_dims.empty() &&
+                currentSelectedType->unpacked_dims.empty() &&
+                (elemSelect->selector->kind == SyntaxKind::SimpleRangeSelect ||
+                 elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect ||
+                 elemSelect->selector->kind == SyntaxKind::DescendingRangeSelect)) {
+                throw CompilerError(
+                    "Range-select on a packed array of structs is not supported",
+                    resolveSourceLoc(assignExpr, ctx.sm));
+            }
             if (elemSelect->selector->kind == SyntaxKind::BitSelect) {
                 const auto& bitSelect = elemSelect->selector->as<BitSelectSyntax>();
                 const auto& selectorExpr = bitSelect.expr;
@@ -1733,9 +1743,9 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 try {
                     int64_t idx = evaluateConstantExpr(selectorExpr, ctx.params);
 
-                    if (currentSelectedType && !currentSelectedType->unpacked_dims.empty()) {
+                    if (currentSelectedType && currentSelectedType->hasElementLeaves()) {
                         indexSuffix += "[" + std::to_string(idx) + "]";
-                        currentSelectedType = dropFirstUnpackedDim(*currentSelectedType);
+                        currentSelectedType = currentSelectedType->elementType();
                     } else if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
                         const auto& dim = currentSelectedType->packed_dims.front();
                         int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);

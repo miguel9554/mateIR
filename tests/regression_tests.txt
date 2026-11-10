@@ -175,3 +175,7 @@ domains_clock_as_data_fail FAIL operates on clock domain 'clk' as data
 domains_async_poison_fail FAIL samples Async input without a declared synchronizer
 packed_array_named_types PASS
 packed_array_named_types_unpacked_fail FAIL packed dimensions cannot be applied to a type that has unpacked dimensions
+packed_array_of_structs PASS
+packed_array_of_structs_oob_fail FAIL out of bounds
+packed_array_of_structs_range_fail FAIL Range-select on a packed array of structs is not supported
+packed_array_of_structs_unpacked_concat_fail FAIL Cannot concatenate an unpacked array constant

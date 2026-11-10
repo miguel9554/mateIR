@@ -445,7 +445,19 @@ int constantExprWidth(const ExpressionSyntax* expr,
             const auto& sel = expr->as<IdentifierSelectNameSyntax>();
             if (sel.selectors.size() != 1 || !sel.selectors[0]->selector) break;
             const auto* selector = sel.selectors[0]->selector;
-            if (selector->kind == SyntaxKind::BitSelect) return 1;
+            if (selector->kind == SyntaxKind::BitSelect) {
+                if (paramCtx) {
+                    auto it = paramCtx->values.find(
+                        std::string(sel.identifier.valueText()));
+                    if (it != paramCtx->values.end() && it->second.type().isStruct() &&
+                        !it->second.type().packed_dims.empty() &&
+                        it->second.type().unpacked_dims.empty()) {
+                        // Element select on a packed array of structs.
+                        return it->second.type().elementType().width;
+                    }
+                }
+                return 1;
+            }
             if (selector->kind == SyntaxKind::SimpleRangeSelect && paramCtx) {
                 const auto& range = selector->as<RangeSelectSyntax>();
                 const int64_t left =
@@ -494,6 +506,9 @@ int64_t bitstreamWidth(const Type& type) {
     if (type.isStruct()) {
         for (const auto& field : type.structInfo().fields) {
             width += bitstreamWidth(*field.type);
+        }
+        for (const auto& dim : type.packed_dims) {
+            width *= static_cast<int64_t>(dim.size());
         }
     } else {
         width = type.width;
@@ -756,6 +771,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                     sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
             }
             int64_t value = it->second.requireInt64("Parameter '" + paramName + "'");
+            Type selectedType = it->second.type();
             for (const auto* elementSelect : sel.selectors) {
                 if (!elementSelect->selector) {
                     throw CompilerError(
@@ -766,6 +782,37 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                     const auto& bit = elementSelect->selector->as<BitSelectSyntax>();
                     const int64_t index =
                         evaluateConstantExpr(bit.expr, ctx, pkgRegistry, namedTypeRegistry, sm);
+                    if (selectedType.isStruct() && !selectedType.packed_dims.empty() &&
+                        selectedType.unpacked_dims.empty()) {
+                        // Element select on a packed array of structs.
+                        const Dimension dim = selectedType.packed_dims.front();
+                        const int64_t lo = std::min(dim.left, dim.right);
+                        const int64_t hi = std::max(dim.left, dim.right);
+                        const std::optional<SourceLoc> eloc =
+                            sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm))
+                               : std::nullopt;
+                        if (index < lo || index > hi) {
+                            throw CompilerError(
+                                std::format("Constant element index {} out of bounds [{}:{}]",
+                                            index, dim.left, dim.right),
+                                eloc);
+                        }
+                        const Type elemType = selectedType.elementType();
+                        if (selectedType.width > 64) {
+                            throw CompilerError(
+                                "Constant element select on a packed struct array wider than "
+                                "64 bits is not supported", eloc);
+                        }
+                        const int64_t offset =
+                            std::llabs(index - dim.right) * elemType.width;
+                        const uint64_t emask = elemType.width >= 64
+                            ? ~uint64_t{0}
+                            : ((uint64_t{1} << elemType.width) - 1);
+                        value = static_cast<int64_t>(
+                            (static_cast<uint64_t>(value) >> offset) & emask);
+                        selectedType = elemType;
+                        continue;
+                    }
                     if (index < 0 || index > 63) {
                         throw CompilerError(
                             "Constant bit-select index out of supported range",
@@ -1248,10 +1295,11 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         }
         case SyntaxKind::AssignmentPatternExpression: {
             const auto& assignment = expr->as<AssignmentPatternExpressionSyntax>();
-            if (!expectedType.unpacked_dims.empty()) {
-                Type elementType = expectedType;
-                const auto dim = elementType.unpacked_dims.front();
-                elementType.unpacked_dims.erase(elementType.unpacked_dims.begin());
+            if (expectedType.hasElementLeaves()) {
+                // Unpacked array, or packed array of structs (elements are
+                // struct constants, first item in the most significant slot).
+                const Type elementType = expectedType.elementType();
+                const auto dim = expectedType.outerDim();
                 if (assignment.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
                     // '{default: <expr>}: replicate the default value across
                     // every element of this dimension.
@@ -1266,7 +1314,16 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     }
                     // The default applies recursively: for aggregate element
                     // types, re-apply the whole pattern one dimension down.
-                    ConstantValue element = elementType.isAggregate()
+                    // A packed array of structs takes the default whole, at
+                    // element width (same as the packed-array rule below).
+                    // From an unpacked level the default is the whole value of a
+                    // packed-array-of-structs element (not re-applied as a pattern).
+                    const bool packedStructElement =
+                        elementType.isStruct() && !elementType.packed_dims.empty() &&
+                        elementType.unpacked_dims.empty();
+                    const bool descend = elementType.isAggregate() &&
+                        !expectedType.unpacked_dims.empty() && !packedStructElement;
+                    ConstantValue element = descend
                         ? evaluateConstantValue(expr, elementType, ctx,
                                                 pkgRegistry, namedTypeRegistry, sm)
                         : evaluateConstantValue(pattern.items[0]->expr,
@@ -1475,12 +1532,17 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
                                const Type& type,
                                const std::optional<SourceLoc>& loc,
                                std::vector<int64_t>& out) {
-    if (!type.unpacked_dims.empty()) {
-        Type elem = type;
-        const auto dim = elem.unpacked_dims.front();
-        elem.unpacked_dims.erase(elem.unpacked_dims.begin());
+    if (type.hasElementLeaves()) {
+        const Type elem = type.elementType();
+        const auto dim = type.outerDim();
         const size_t count =
             static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
+        if (value.isBits() && type.isPackedStruct() && type.unpacked_dims.empty()) {
+            // Packed array of packed structs held as flat bits: split it.
+            flattenConstantLeavesImpl(
+                ConstantValue::bitWords(type, value.asBits().words), type, loc, out);
+            return;
+        }
         if (!value.isAggregate() || value.asAggregate().elements.size() != count) {
             throw CompilerError(std::format(
                 "Constant element count does not match unpacked dimension "

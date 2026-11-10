@@ -1,0 +1,19 @@
+module_name: packed_struct_array_port_conn
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - sel
+    - whole_q
+    - pick_q
+    - code_q
+    - one_q
+    - arr_q
+    - aout_q
+    - aone_q

@@ -1,3 +1,4 @@
+#include <sstream>
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
@@ -265,19 +266,15 @@ static void connectOutputPortLeaves(DFG& graph,
                                     ModuleInstanceBinding& binding,
                                     const ModuleNode& outputPort,
                                     const std::string& parentBaseName,
+                                    const Type& parentType,
                                     ResolutionContext& ctx,
                                     const std::optional<SourceLoc>& loc) {
-    const Type* parentType = lookupDeclaredType(parentBaseName, ctx);
-    if (!parentType) {
-        throw CompilerError(
-            "Cannot find signal '" + parentBaseName + "' for output port connection", loc);
-    }
-    if (!sameAggregateStructTypedefShape(*parentType, outputPort.type)) {
+    if (!sameAggregateStructTypedefShape(parentType, outputPort.type)) {
         throw CompilerError("whole-struct assignment requires matching typedef names", loc);
     }
 
     std::vector<AggregateLeafBinding> parentPlan;
-    collectAggregateLeafPlan(*parentType, parentBaseName, {}, parentPlan);
+    collectAggregateLeafPlan(parentType, parentBaseName, {}, parentPlan);
     if (parentPlan.size() != outputPort.binding.aggregate_leaves.size()) {
         throw CompilerError("Output port connection leaf count mismatch", loc);
     }
@@ -543,7 +540,12 @@ static void resolveInterfacePortConnection(
                 }
             }
             if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
-                connectOutputPortLeaves(graph, binding, *outputPort, parentName, ctx, loc);
+                const Type* parentType = lookupDeclaredType(parentName, ctx);
+                if (!parentType) {
+                    throw CompilerError(
+                        "Cannot find signal '" + parentName + "' for output port connection", loc);
+                }
+                connectOutputPortLeaves(graph, binding, *outputPort, parentName, *parentType, ctx, loc);
             } else {
                 auto* placeholder = getOrCreateOutputPlaceholder(
                     graph, binding, childNodeName, childNodeName, {}, outputPort->type);
@@ -667,7 +669,12 @@ void resolveNamedPortConnection(
             if (!outputPort) throw CompilerError("Output port '" + portName + "' not found");
             auto loc = resolveSourceLoc(named, ctx.sm);
             if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
-                connectOutputPortLeaves(graph, binding, *outputPort, portName, ctx, loc);
+                const Type* parentType = lookupDeclaredType(portName, ctx);
+                if (!parentType) {
+                    throw CompilerError(
+                        "Cannot find signal '" + portName + "' for output port connection", loc);
+                }
+                connectOutputPortLeaves(graph, binding, *outputPort, portName, *parentType, ctx, loc);
                 return;
             }
             auto* placeholder = getOrCreateOutputPlaceholder(
@@ -685,7 +692,13 @@ void resolveNamedPortConnection(
         if ((outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) &&
             expr->kind == SyntaxKind::IdentifierName) {
             connectName = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
-            connectOutputPortLeaves(graph, binding, *outputPort, connectName, ctx, resolveSourceLoc(*expr, ctx.sm));
+            auto eloc = resolveSourceLoc(*expr, ctx.sm);
+            const Type* parentType = lookupDeclaredType(connectName, ctx);
+            if (!parentType) {
+                throw CompilerError(
+                    "Cannot find signal '" + connectName + "' for output port connection", eloc);
+            }
+            connectOutputPortLeaves(graph, binding, *outputPort, connectName, *parentType, ctx, eloc);
             return;
         } else if (expr->kind == SyntaxKind::IdentifierName) {
             connectName = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
@@ -725,14 +738,60 @@ void resolveNamedPortConnection(
         } else if (expr->kind == SyntaxKind::IdentifierSelectName) {
             auto& isel = expr->as<IdentifierSelectNameSyntax>();
             std::string baseName(isel.identifier.valueText());
-            if (isel.selectors.size() != 1 || !isel.selectors[0]->selector ||
-                    isel.selectors[0]->selector->kind != SyntaxKind::BitSelect)
+            auto eloc = resolveSourceLoc(*expr, ctx.sm);
+            if (isel.selectors.empty())
+                throw CompilerError("Empty select on output port connection", eloc);
+            std::vector<int64_t> indices;
+            for (const auto* sel : isel.selectors) {
+                if (!sel->selector || sel->selector->kind != SyntaxKind::BitSelect)
+                    throw CompilerError(
+                        "Only bit-select supported for output port connections", eloc);
+                const auto& bitExpr = sel->selector->as<BitSelectSyntax>().expr;
+                try {
+                    indices.push_back(evaluateConstantExpr(bitExpr, ctx.params, ctx.sm, *sel));
+                } catch (const CompilerError& e) {
+                    throw CompilerError(
+                        "Output port connection '" + portName + "' to '" + baseName +
+                        "' requires constant select indices: " + e.what(), eloc);
+                }
+            }
+
+            // Selecting an element of a parent that has element leaves (packed array of
+            // structs, unpacked array): if the element is a struct or itself has element
+            // leaves, connect all of its leaves.
+            if (const Type* declared = lookupDeclaredType(baseName, ctx);
+                declared && declared->hasElementLeaves()) {
+                Type elem = *declared;
+                std::string elemBase = baseName;
+                bool ok = true;
+                for (int64_t i : indices) {
+                    if (!elem.hasElementLeaves()) { ok = false; break; }
+                    const Dimension& dim = elem.outerDim();
+                    const int64_t lo = std::min(dim.left, dim.right);
+                    const int64_t hi = std::max(dim.left, dim.right);
+                    if (i < lo || i > hi)
+                        throw CompilerError(
+                            "Select index " + std::to_string(i) + " on '" + baseName +
+                            "' is out of bounds [" + std::to_string(dim.left) + ":" +
+                            std::to_string(dim.right) + "]", eloc);
+                    elem = elem.elementType();
+                    elemBase += "[" + std::to_string(i) + "]";
+                }
+                if (ok && (elem.isSingleStruct() || elem.hasElementLeaves())) {
+                    if (!outputPort->type.isStruct() && outputPort->type.unpacked_dims.empty() &&
+                            !elem.isPackedStruct())
+                        throw CompilerError(
+                            "Output port '" + portName + "' is not an aggregate but '" +
+                            elemBase + "' is", eloc);
+                    connectOutputPortLeaves(graph, binding, *outputPort, elemBase, elem, ctx, eloc);
+                    return;
+                }
+            }
+
+            if (indices.size() != 1)
                 throw CompilerError(
-                    "Only single-dimension bit-select supported for output port connections",
-                    resolveSourceLoc(*expr, ctx.sm));
-            int64_t idx = evaluateConstantExpr(
-                isel.selectors[0]->selector->as<BitSelectSyntax>().expr,
-                ctx.params, ctx.sm, *isel.selectors[0]);
+                    "Only single-dimension bit-select supported for output port connections", eloc);
+            const int64_t idx = indices[0];
             std::string elemName = baseName + "[" + std::to_string(idx) + "]";
             // Qualify if the element lives in the current generate scope
             if (ctx.local_nodes.count(elemName) && !ctx.instance_path.empty())
@@ -759,11 +818,17 @@ void resolveNamedPortConnection(
                 if (!ctx.instance_path.empty() && ctx.local_nodes.count(baseName)) {
                     packedTargetName = ctx.instance_path + "." + baseName;
                 }
-                if (!lookupTargetNode(ctx, packedTargetName))
+                if (!lookupTargetNode(ctx, packedTargetName)) {
+                    const Type* dt = lookupDeclaredType(baseName, ctx);
+                    std::ostringstream typeText;
+                    if (dt) dt->print(typeText);
                     throw CompilerError(
-                        "Cannot find signal '" + baseName +
-                        "' for bit-select output port connection",
+                        "Cannot find signal '" + baseName + "' for bit-select output port "
+                        "connection; its declared type is " +
+                        (dt ? typeText.str() : std::string("unknown")) +
+                        " (only packed vectors and arrays of structs can be selected)",
                         resolveSourceLoc(*expr, ctx.sm));
+                }
 
                 auto oldOrigin = ctx.current_write_origin;
                 ctx.current_write_origin = std::format(
@@ -831,7 +896,12 @@ void resolveWildcardPortConnection(
     forEachOutputNode(resolvedSub, [&](const ModuleNode& out) {
         const std::string& name = out.name;
         if (out.type.isStruct() || !out.type.unpacked_dims.empty()) {
-            connectOutputPortLeaves(graph, binding, out, name, ctx, binding.loc);
+            const Type* parentType = lookupDeclaredType(name, ctx);
+            if (!parentType) {
+                throw CompilerError(
+                    "Cannot find signal '" + name + "' for output port connection", binding.loc);
+            }
+            connectOutputPortLeaves(graph, binding, out, name, *parentType, ctx, binding.loc);
             return;
         }
         auto* placeholder = getOrCreateOutputPlaceholder(graph, binding, name, name, {}, out.type);

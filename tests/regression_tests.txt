@@ -179,3 +179,4 @@ packed_array_of_structs PASS
 packed_array_of_structs_oob_fail FAIL out of bounds
 packed_array_of_structs_range_fail FAIL Range-select on a packed array of structs is not supported
 packed_array_of_structs_unpacked_concat_fail FAIL Cannot concatenate an unpacked array constant
+packed_struct_array_port_conn PASS

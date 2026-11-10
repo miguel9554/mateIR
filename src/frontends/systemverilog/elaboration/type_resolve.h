@@ -8,6 +8,7 @@
 #include "mateir/module.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,15 @@ namespace mate {
 // TypeReference
 // VirtualInterfaceType
 // ImplicitType
+
+// Compose a declaration `T [packedDims] id [unpackedDims]` onto an already
+// resolved `T`: packed dims are prepended to T's packed dims (width scaled),
+// unpacked dims are prepended to T's unpacked dims. Throws if packed dims are
+// applied to a type with unpacked dims or to an unpacked struct.
+Type composeType(Type t,
+                 const std::vector<Dimension>& packedDims,
+                 const std::vector<Dimension>& unpackedDims,
+                 const std::optional<SourceLoc>& loc = std::nullopt);
 
 Type resolveType(
     const slang::syntax::DataTypeSyntax& syntax,

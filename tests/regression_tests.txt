@@ -173,3 +173,5 @@ external_missing_domains_fail FAIL has no 'ext_nodomains.domains.yaml' sidecar
 external_declared_async_fail FAIL samples Async input without a declared synchronizer
 domains_clock_as_data_fail FAIL operates on clock domain 'clk' as data
 domains_async_poison_fail FAIL samples Async input without a declared synchronizer
+packed_array_named_types PASS
+packed_array_named_types_unpacked_fail FAIL packed dimensions cannot be applied to a type that has unpacked dimensions

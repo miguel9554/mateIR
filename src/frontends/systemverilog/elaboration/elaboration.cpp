@@ -68,6 +68,15 @@ static ModuleNode resolveInterfaceMemberNode(
 // Resolution functions
 // ============================================================================
 
+// Unpacked dimensions carried by a typedef (`typedef T name [N];`).
+static std::vector<Dimension> typedefUnpackedDims(
+        const UnresolvedTypedef& td, const ParameterContext& ctx,
+        const PackageRegistry& pkgRegistry, const slang::SourceManager& sm,
+        const NamedTypeRegistry& registry) {
+    if (!td.dimensions || td.dimensions->empty()) return {};
+    return ResolveDimensions(*td.dimensions, ctx, &pkgRegistry, &sm, &registry);
+}
+
 // Forward declaration (defined after the anonymous namespace)
 Module resolveModule(const UnresolvedModule& unresolved,
                                     const ParameterContext& topCtx,
@@ -2462,7 +2471,7 @@ DFGNode* inlineSubroutineCall(
                     auto unpacked = ResolveDimensions(d->dimensions, sub.params, &sub.pkgRegistry, &sub.sm, &sub.namedTypeRegistry);
                     if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
                         unpacked.clear();
-                    declaredType.unpacked_dims = unpacked;
+                    declaredType = composeType(std::move(declaredType), {}, unpacked);
                     std::string localName(d->name.valueText());
                     sub.subroutine_locals.insert(localName);
                     sub.local_declared_types[localName] = declaredType;
@@ -2906,7 +2915,7 @@ void resolveSequentialBlockStatementInPlace(
                 auto unpacked = ResolveDimensions(decl->dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, &ctx.namedTypeRegistry);
                 if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
                     unpacked.clear();
-                declaredType.unpacked_dims = unpacked;
+                declaredType = composeType(std::move(declaredType), {}, unpacked);
                 std::string localName(decl->name.valueText());
                 ctx.subroutine_locals.insert(localName);
                 ctx.local_declared_types[localName] = declaredType;
@@ -3252,7 +3261,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             nextValue = val + 1;
         }
         Type enumType = Type::makeEnum(td.name, width, members);
-        namedTypeRegistry[td.name] = enumType;
+        namedTypeRegistry[td.name] = composeType(
+            enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, namedTypeRegistry));
         for (const auto& member : members) {
             localCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
             enumMemberValues[member.name] = {member.value, enumType};
@@ -3263,8 +3273,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             throw CompilerError(
                 "Duplicate compilation-unit typedef: " + td.name);
         }
-        namedTypeRegistry[td.name] = resolveStructTypedef(
-            td, *localCtx, namedTypeRegistry, "$unit::" + td.name, &pkgRegistry);
+        namedTypeRegistry[td.name] = composeType(
+            resolveStructTypedef(
+                td, *localCtx, namedTypeRegistry, "$unit::" + td.name, &pkgRegistry),
+            {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, namedTypeRegistry));
     }
 
     // Resolve header parameters before body imports and body-local typedefs.
@@ -3473,7 +3485,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
 
         Type enumType = Type::makeEnum(typeName, width, members);
-        namedTypeRegistry[typeName] = enumType;
+        namedTypeRegistry[typeName] = composeType(
+            enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, namedTypeRegistry));
 
         // Inject member names as integer constants (for evaluateConstantExpr in localparams)
         // and as typed entries (for buildExprDFG)
@@ -3487,8 +3500,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if (namedTypeRegistry.contains(td.name)) {
             throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + td.name);
         }
-        namedTypeRegistry[td.name] = resolveStructTypedef(
-            td, *localCtx, namedTypeRegistry, unresolved.name + "::" + td.name, &pkgRegistry);
+        namedTypeRegistry[td.name] = composeType(
+            resolveStructTypedef(
+                td, *localCtx, namedTypeRegistry, unresolved.name + "::" + td.name, &pkgRegistry),
+            {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, namedTypeRegistry));
     }
     // Resolve localparams (cannot be overridden by instantiation context)
     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled

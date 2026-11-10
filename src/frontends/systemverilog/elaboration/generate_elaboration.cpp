@@ -226,7 +226,7 @@ static void resolveGenerateScopeDecls(
         // ResolveDimensions returns [{0,0}] for empty dims — clear it for scalars
         if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
             unpacked.clear();
-        type.unpacked_dims = unpacked;
+        type = composeType(std::move(type), {}, unpacked);
 
         if (isFlop) {
             if (!type.unpacked_dims.empty())
@@ -387,6 +387,13 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
                 resolveSourceLoc(syntax, ctx.sm));
         }
 
+        const auto typedefUnpackedDims = [&]() -> std::vector<Dimension> {
+            if (syntax.dimensions.empty()) return {};
+            return ResolveDimensions(
+                syntax.dimensions, scopeParams, &ctx.pkgRegistry, &ctx.sm, &namedTypeRegistry);
+        };
+        const auto typedefLoc = std::optional<SourceLoc>(resolveSourceLoc(syntax, ctx.sm));
+
         if (syntax.type->kind == SyntaxKind::EnumType) {
             const auto& enumSyntax = syntax.type->as<EnumTypeSyntax>();
             int width = 32;
@@ -408,7 +415,8 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
             }
 
             Type enumType = Type::makeEnum(typeName, width, members);
-            namedTypeRegistry[typeName] = enumType;
+            namedTypeRegistry[typeName] =
+                composeType(enumType, {}, typedefUnpackedDims(), typedefLoc);
             for (const auto& enumMember : members) {
                 scopeParams.values[enumMember.name] =
                     ConstantValue::bits(enumType, enumMember.value);
@@ -448,12 +456,14 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
                 }
             }
 
-            namedTypeRegistry[typeName] = Type::makeStruct(
-                typeName,
-                std::format("{}::{}", ctx.instance_path.empty() ? ctx.thisModule->name : ctx.instance_path,
-                            typeName),
-                !structSyntax.packed.isMissing(),
-                std::move(fields));
+            namedTypeRegistry[typeName] = composeType(
+                Type::makeStruct(
+                    typeName,
+                    std::format("{}::{}", ctx.instance_path.empty() ? ctx.thisModule->name : ctx.instance_path,
+                                typeName),
+                    !structSyntax.packed.isMissing(),
+                    std::move(fields)),
+                {}, typedefUnpackedDims(), typedefLoc);
             continue;
         }
 

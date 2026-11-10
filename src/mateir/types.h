@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ostream>
+#include <stdexcept>
 #include <memory>
 #include <string>
 #include <variant>
@@ -96,9 +97,48 @@ struct Type {
         return false;
     }
 
-    bool isEnum() const { return kind == TypeKind::Enum; }
+    // A packed array of enums (`state_e [3:0]`) is an integral vector, not an
+    // enum value; it keeps kind Enum so selecting an element yields the enum.
+    bool isEnum() const { return kind == TypeKind::Enum && packed_dims.empty(); }
     bool isStruct() const { return kind == TypeKind::Struct; }
     bool isPackedStruct() const { return isStruct() && structInfo().is_packed; }
+    // Struct with no packed and no unpacked dimensions.
+    bool isSingleStruct() const {
+        return isStruct() && packed_dims.empty() && unpacked_dims.empty();
+    }
+    // True when the type is an array whose elements are separate leaves:
+    // any unpacked array, or a packed array of structs.
+    bool hasElementLeaves() const {
+        return !unpacked_dims.empty() || (isStruct() && !packed_dims.empty());
+    }
+    // The outermost array dimension: first unpacked dim if any, else first
+    // packed dim.
+    const Dimension& outerDim() const {
+        if (!unpacked_dims.empty()) return unpacked_dims.front();
+        if (!packed_dims.empty()) return packed_dims.front();
+        throw std::logic_error("Type::outerDim: type has no dimensions");
+    }
+    // The type with its outermost array dimension stripped. Stripping a
+    // packed dim divides the width by that dim's size.
+    Type elementType() const {
+        Type elem = *this;
+        if (!unpacked_dims.empty()) {
+            elem.unpacked_dims.erase(elem.unpacked_dims.begin());
+            return elem;
+        }
+        if (!packed_dims.empty()) {
+            const int count = packed_dims.front().size();
+            if (count <= 0 || width % count != 0) {
+                throw std::logic_error(
+                    "Type::elementType: width is not a multiple of the outer packed dimension");
+            }
+            elem.width = width / count;
+            elem.packed_dims.erase(elem.packed_dims.begin());
+            return elem;
+        }
+        throw std::logic_error("Type::elementType: type has no dimensions");
+    }
+
     bool isAggregate() const { return isStruct() || !unpacked_dims.empty(); }
 
     const EnumInfo& enumInfo() const {

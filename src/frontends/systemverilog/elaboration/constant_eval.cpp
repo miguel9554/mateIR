@@ -1291,7 +1291,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 }
                 return ConstantValue::array(expectedType, std::move(values));
             }
-            if (expectedType.kind == TypeKind::Integer && !expectedType.packed_dims.empty()) {
+            if (!expectedType.isStruct() && !expectedType.packed_dims.empty()) {
                 // Packed array, e.g. `logic [15:0][3:0] P = '{a, b, ...}`: one
                 // item per element of the outermost packed dimension, first
                 // item in the most significant slot. That is bit-for-bit the

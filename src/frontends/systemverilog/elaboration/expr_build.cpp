@@ -209,11 +209,17 @@ int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx) {
 }
 
 int64_t packedSuffixWidth(const Type& type, size_t fromDim) {
-    int64_t width = 1;
-    for (size_t i = fromDim; i < type.packed_dims.size(); ++i) {
-        width *= type.packed_dims[i].size();
+    // Width of the packed dims from `fromDim` inward, times the base width:
+    // type.width divided by the sizes of the stripped leading dims.
+    int64_t stripped = 1;
+    const size_t end = std::min(fromDim, type.packed_dims.size());
+    for (size_t i = 0; i < end; ++i) {
+        stripped *= type.packed_dims[i].size();
     }
-    return width;
+    if (stripped <= 0 || type.width % stripped != 0) {
+        throw CompilerError("Packed type width is not a multiple of its packed dimensions");
+    }
+    return type.width / stripped;
 }
 
 static bool isFlopBaseName(const ResolutionContext& ctx, const std::string& baseName) {

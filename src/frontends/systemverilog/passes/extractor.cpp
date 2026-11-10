@@ -516,7 +516,7 @@ public:
         const bool fileScope = !currentModule && !currentPackage;
         const std::string typeName(node.name.valueText());
         if (node.type->kind == SyntaxKind::EnumType) {
-            UnresolvedTypedef td{.name = typeName, .syntax = node.type};
+            UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
             if (currentPackage) {
                 currentPackage->enumTypedefs.push_back(td);
             } else if (currentModule) {
@@ -527,7 +527,7 @@ public:
             return;
         }
         if (node.type->kind == SyntaxKind::StructType) {
-            UnresolvedTypedef td{.name = typeName, .syntax = node.type};
+            UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
             if (currentPackage) {
                 currentPackage->structTypedefs.push_back(td);
             } else if (currentModule) {

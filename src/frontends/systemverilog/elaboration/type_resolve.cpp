@@ -28,6 +28,31 @@ namespace mate {
 // VirtualInterfaceType
 // ImplicitType
 
+// Evaluate one `[N]` / `[a:b]` selector as a dimension. A bare `[N]` is
+// `[0:N-1]`.
+static Dimension resolveSelectorDimension(
+        const SelectorSyntax& selector,
+        const ParameterContext& ctx,
+        const PackageRegistry* pkgRegistry,
+        const slang::SourceManager* sm,
+        const NamedTypeRegistry* namedTypeRegistry) {
+    if (selector.kind == SyntaxKind::BitSelect) {
+        auto& bitSelect = selector.as<BitSelectSyntax>();
+        int64_t size = evaluateConstantExpr(bitSelect.expr, ctx, pkgRegistry, namedTypeRegistry, sm);
+        return Dimension{.left = 0, .right = static_cast<int>(size - 1)};
+    }
+    if (selector.kind == SyntaxKind::SimpleRangeSelect) {
+        auto& rangeSelect = selector.as<RangeSelectSyntax>();
+        int64_t left = evaluateConstantExpr(rangeSelect.left, ctx, pkgRegistry, namedTypeRegistry, sm);
+        int64_t right = evaluateConstantExpr(rangeSelect.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+        return Dimension{.left = static_cast<int>(left), .right = static_cast<int>(right)};
+    }
+    throw CompilerError(
+        "Only simple range select supported, got: " +
+        std::string(toString(selector.kind)),
+        sm ? std::optional<SourceLoc>(resolveSourceLoc(selector, *sm)) : std::nullopt);
+}
+
 std::vector<Dimension> ResolveDimensions(
         const SyntaxList<VariableDimensionSyntax>& dimensionsSyntaxList,
         const ParameterContext& ctx,
@@ -51,34 +76,55 @@ std::vector<Dimension> ResolveDimensions(
 
             auto& rangeSpec = dimSyntax->specifier->as<RangeDimensionSpecifierSyntax>();
 
-            if (rangeSpec.selector->kind == SyntaxKind::BitSelect) {
-                // [N] in a declaration means an unpacked array of N elements: [0:N-1]
-                auto& bitSelect = rangeSpec.selector->as<BitSelectSyntax>();
-                int64_t size = evaluateConstantExpr(bitSelect.expr, ctx, pkgRegistry, namedTypeRegistry, sm);
-                resolvedDimensions.push_back(Dimension{
-                    .left = 0,
-                    .right = static_cast<int>(size - 1)
-                });
-            } else if (rangeSpec.selector->kind == SyntaxKind::SimpleRangeSelect) {
-                auto& rangeSelect = rangeSpec.selector->as<RangeSelectSyntax>();
-                int64_t left = evaluateConstantExpr(rangeSelect.left, ctx, pkgRegistry, namedTypeRegistry, sm);
-                int64_t right = evaluateConstantExpr(rangeSelect.right, ctx, pkgRegistry, namedTypeRegistry, sm);
-                resolvedDimensions.push_back(Dimension{
-                    .left = static_cast<int>(left),
-                    .right = static_cast<int>(right)
-                });
-            } else {
-                throw CompilerError(
-                    "Only simple range select supported, got: " +
-                    std::string(toString(rangeSpec.selector->kind)),
-                    sm ? std::optional<SourceLoc>(resolveSourceLoc(*rangeSpec.selector, *sm)) : std::nullopt);
-            }
+            resolvedDimensions.push_back(resolveSelectorDimension(
+                *rangeSpec.selector, ctx, pkgRegistry, sm, namedTypeRegistry));
         }
     } else {
         // No dimension syntax - default to single bit [0:0]
         resolvedDimensions.push_back(Dimension{.left = 0, .right = 0});
     }
     return resolvedDimensions;
+}
+
+Type composeType(Type t,
+                 const std::vector<Dimension>& packedDims,
+                 const std::vector<Dimension>& unpackedDims,
+                 const std::optional<SourceLoc>& loc) {
+    if (!packedDims.empty()) {
+        if (!t.unpacked_dims.empty()) {
+            throw CompilerError(
+                "packed dimensions cannot be applied to a type that has unpacked dimensions",
+                loc);
+        }
+        if (t.isStruct() && !t.structInfo().is_packed) {
+            throw CompilerError(
+                "packed dimensions cannot be applied to an unpacked struct", loc);
+        }
+        int64_t width = t.width;
+        for (const auto& dim : packedDims) width *= dim.size();
+        t.width = static_cast<int>(width);
+        std::vector<Dimension> merged = packedDims;
+        merged.insert(merged.end(), t.packed_dims.begin(), t.packed_dims.end());
+        t.packed_dims = std::move(merged);
+    }
+    if (!unpackedDims.empty()) {
+        std::vector<Dimension> merged = unpackedDims;
+        merged.insert(merged.end(), t.unpacked_dims.begin(), t.unpacked_dims.end());
+        t.unpacked_dims = std::move(merged);
+    }
+    return t;
+}
+
+// Dimensions of a typedef/declarator list. Unlike ResolveDimensions, an empty
+// list yields no dimensions.
+static std::vector<Dimension> resolveOptionalDimensions(
+        const SyntaxList<VariableDimensionSyntax>& dims,
+        const ParameterContext& ctx,
+        const PackageRegistry* pkgRegistry,
+        const slang::SourceManager* sm,
+        const NamedTypeRegistry* namedTypeRegistry) {
+    if (dims.empty()) return {};
+    return ResolveDimensions(dims, ctx, pkgRegistry, sm, namedTypeRegistry);
 }
 
 // Resolve type and dimensions from syntax
@@ -96,24 +142,60 @@ Type resolveType(
     if (syntax.kind == SyntaxKind::NamedType) {
         auto& named = syntax.as<NamedTypeSyntax>();
 
-        // Handle qualified type: pkg::type_name
-        if (named.name->kind == SyntaxKind::ScopedName) {
-            auto& scoped = named.name->as<ScopedNameSyntax>();
-            std::string pkgName  = std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-            std::string typeName = std::string(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+        // The name is `T`, `T [p...]`, `pkg::T` or `pkg::T [p...]`; the
+        // selectors are packed dimensions applied on top of the named type.
+        const NameSyntax* nameNode = named.name;
+        const NameSyntax* pkgNode = nullptr;
+        if (nameNode->kind == SyntaxKind::ScopedName) {
+            auto& scoped = nameNode->as<ScopedNameSyntax>();
+            pkgNode = scoped.left;
+            nameNode = scoped.right;
+        }
+        std::string typeName;
+        const SyntaxList<ElementSelectSyntax>* selectors = nullptr;
+        if (nameNode->kind == SyntaxKind::IdentifierName) {
+            typeName = std::string(nameNode->as<IdentifierNameSyntax>().identifier.valueText());
+        } else if (nameNode->kind == SyntaxKind::IdentifierSelectName) {
+            auto& sel = nameNode->as<IdentifierSelectNameSyntax>();
+            typeName = std::string(sel.identifier.valueText());
+            selectors = &sel.selectors;
+        } else {
+            throw CompilerError(
+                "Unsupported type name: " + std::string(toString(nameNode->kind)), typeLoc);
+        }
+
+        Type base;
+        if (pkgNode) {
+            if (pkgNode->kind != SyntaxKind::IdentifierName) {
+                throw CompilerError(
+                    "Unsupported package name in type: " + std::string(toString(pkgNode->kind)),
+                    typeLoc);
+            }
+            std::string pkgName(pkgNode->as<IdentifierNameSyntax>().identifier.valueText());
             if (!pkgRegistry) throw CompilerError("No package registry available for qualified type: " + pkgName + "::" + typeName, typeLoc);
             auto pkgIt = pkgRegistry->find(pkgName);
             if (pkgIt == pkgRegistry->end()) throw CompilerError("Unknown package: " + pkgName, typeLoc);
             auto it = pkgIt->second.namedTypes.find(typeName);
             if (it == pkgIt->second.namedTypes.end()) throw CompilerError("Unknown type: " + pkgName + "::" + typeName, typeLoc);
-            return it->second;
+            base = it->second;
+        } else {
+            auto it = namedTypeRegistry.find(typeName);
+            if (it == namedTypeRegistry.end())
+                throw CompilerError("Unknown type: " + typeName, typeLoc);
+            base = it->second;
         }
 
-        std::string typeName(named.name->as<IdentifierNameSyntax>().identifier.valueText());
-        auto it = namedTypeRegistry.find(typeName);
-        if (it == namedTypeRegistry.end())
-            throw CompilerError("Unknown type: " + typeName, typeLoc);
-        return it->second;
+        std::vector<Dimension> packedDims;
+        if (selectors) {
+            for (const auto* elem : *selectors) {
+                if (!elem->selector) {
+                    throw CompilerError("Empty packed dimension on type " + typeName, typeLoc);
+                }
+                packedDims.push_back(resolveSelectorDimension(
+                    *elem->selector, ctx, pkgRegistry, sm, &namedTypeRegistry));
+            }
+        }
+        return composeType(std::move(base), packedDims, {}, typeLoc);
     }
 
     // Inline enum type: resolve directly, generating an anonymous name from the syntax pointer
@@ -228,8 +310,9 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
             sm);
 
     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
-        resolved.type.unpacked_dims =
-            ResolveDimensions(*param.dimensions.syntax, localCtx, pkgRegistry, sm);
+        resolved.type = composeType(
+            std::move(resolved.type), {},
+            ResolveDimensions(*param.dimensions.syntax, localCtx, pkgRegistry, sm));
     }
 
     // Localparams cannot be overridden by instantiation context
@@ -371,8 +454,9 @@ PackageRegistry resolvePackages(
                         ? Type::makeInteger(32, false)
                         : resolveType(*param.type.syntax, packageCtx, entry.namedTypes, &registry);
                     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
-                        type.unpacked_dims =
-                            ResolveDimensions(*param.dimensions.syntax, packageCtx, &registry, &sourceManager);
+                        type = composeType(
+                            std::move(type), {},
+                            ResolveDimensions(*param.dimensions.syntax, packageCtx, &registry, &sourceManager));
                     }
                     ConstantValue value = [&]() {
                         try {
@@ -399,6 +483,13 @@ PackageRegistry resolvePackages(
                     .name = std::string(syntax.name.valueText()),
                     .syntax = syntax.type,
                 };
+                const auto typedefLoc =
+                    std::optional<SourceLoc>(resolveSourceLoc(syntax, sourceManager));
+                auto typedefUnpackedDims = [&]() {
+                    return resolveOptionalDimensions(
+                        syntax.dimensions, packageCtx, &registry, &sourceManager,
+                        &entry.namedTypes);
+                };
                 if (entry.namedTypes.contains(td.name)) {
                     throw CompilerError("Duplicate typedef in package '" + pkg->name + "': " + td.name);
                 }
@@ -417,7 +508,8 @@ PackageRegistry resolvePackages(
                         nextValue = value + 1;
                     }
                     Type enumType = Type::makeEnum(td.name, width, members);
-                    entry.namedTypes[td.name] = enumType;
+                    entry.namedTypes[td.name] = composeType(
+                        enumType, {}, typedefUnpackedDims(), typedefLoc);
                     for (const auto& enumMember : members) {
                         entry.enumMembers[enumMember.name] = {enumMember.value, enumType};
                         packageCtx.values[enumMember.name] =
@@ -426,12 +518,15 @@ PackageRegistry resolvePackages(
                     continue;
                 }
                 if (td.syntax->kind == SyntaxKind::StructType) {
-                    entry.namedTypes[td.name] = resolveStructTypedef(
-                        td, packageCtx, entry.namedTypes, pkg->name + "::" + td.name, &registry);
+                    entry.namedTypes[td.name] = composeType(
+                        resolveStructTypedef(
+                            td, packageCtx, entry.namedTypes, pkg->name + "::" + td.name, &registry),
+                        {}, typedefUnpackedDims(), typedefLoc);
                     continue;
                 }
-                entry.namedTypes[td.name] =
-                    resolveType(*td.syntax, packageCtx, entry.namedTypes, &registry);
+                entry.namedTypes[td.name] = composeType(
+                    resolveType(*td.syntax, packageCtx, entry.namedTypes, &registry, &sourceManager),
+                    {}, typedefUnpackedDims(), typedefLoc);
                 continue;
             }
             if (member->kind == SyntaxKind::FunctionDeclaration) {

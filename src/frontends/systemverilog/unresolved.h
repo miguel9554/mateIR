@@ -23,6 +23,8 @@ struct ImportSpec {
 struct UnresolvedTypedef {
     std::string name;
     const slang::syntax::DataTypeSyntax* syntax = nullptr;
+    // Unpacked dimensions on the typedef (`typedef T name [N];`); null if absent.
+    const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>* dimensions = nullptr;
 };
 
 // ============================================================================

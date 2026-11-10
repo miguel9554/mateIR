@@ -38,11 +38,13 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
         pkgRegistry,
         sm);
 
-    if (signal.dimensions.syntax) resolved.type.unpacked_dims = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, &namedTypeRegistry);
-
-    // For some reason getting 1 dimension of [0:0]
-    if(resolved.type.unpacked_dims.size() == 1 && resolved.type.unpacked_dims[0].left == 0 && resolved.type.unpacked_dims[0].right == 0){
-        resolved.type.unpacked_dims = {};
+    if (signal.dimensions.syntax) {
+        auto unpacked = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, &namedTypeRegistry);
+        // ResolveDimensions returns [{0,0}] for empty dims; clear it for scalars
+        if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0) {
+            unpacked.clear();
+        }
+        resolved.type = composeType(std::move(resolved.type), {}, unpacked);
     }
 
     return resolved;

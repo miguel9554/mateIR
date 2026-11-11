@@ -157,9 +157,18 @@ std::string svUnpackedDims(const Type& type) {
     return out.str();
 }
 
+std::string svPackedDims(const Type& type) {
+    std::ostringstream out;
+    for (const auto& dim : type.packed_dims) {
+        out << " [" << dim.left << ":" << dim.right << "]";
+    }
+    return out.str();
+}
+
 std::string svPortDecl(std::string_view direction, const Port& port) {
     if (port.sv_type_name) {
-        return std::format("    {} {} {}{}", direction, *port.sv_type_name, port.name,
+        return std::format("    {} {}{} {}{}", direction, *port.sv_type_name,
+                           svPackedDims(port.type), port.name,
                            svUnpackedDims(port.type));
     }
     return std::format("    {} logic {}{}{}", direction, svRange(port.type), port.name,
@@ -227,7 +236,11 @@ std::string svDpiInputSignal(const Port& port, const PortLeaf& leaf) {
 
 std::string svOutputLeafValueExpr(const Port& port, const PortLeaf& leaf) {
     if (!port.sv_type_name) return nextOutputLeafName(leaf);
-    if (leaf.path.empty()) return std::format("{}'({})", *port.sv_type_name, nextOutputLeafName(leaf));
+    // A packed array of enums is one vector of the elements' enum type, which
+    // cannot be a cast target; it takes the raw bits.
+    if (leaf.path.empty() && port.type.packed_dims.empty()) {
+        return std::format("{}'({})", *port.sv_type_name, nextOutputLeafName(leaf));
+    }
     return nextOutputLeafName(leaf);
 }
 

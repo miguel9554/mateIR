@@ -28,7 +28,11 @@ class Port:
     named_struct_type: str  # preserved named type text for struct ports
     struct_leaves: list[tuple[str, str]]  # [("field.sub", "logic [N:0]"), ...]
     unpacked_dims: str = ""  # unpacked dimensions on the declarator, e.g. "[IC_NUM_WAYS]"
+    # Packed dims written after a struct type name (`rsp_t [1:0] x`); other
+    # named types fold them into param_dims.
+    struct_packed_dims: str = ""
     resolved_unpacked_dims: str = ""  # unpacked dims with params substituted
+    resolved_struct_packed_dims: str = ""  # struct_packed_dims with params substituted
     interface_type: str = ""  # interface type for interface ports, e.g. "my_if"
     interface_modport: str = ""  # optional modport on interface ports, e.g. "master"
     # True for pseudo-ports representing interface-port members ("bus.data"),
@@ -231,7 +235,19 @@ def parse_module(filepath: Path) -> ModuleInfo:
                     type_name = str(dt.name).strip()
                 except AttributeError:
                     type_name = ''
+                # Packed dims after the type name (`T [3:0] p`) arrive as
+                # selectors on the name; split them from the type name.
+                name_match = re.fullmatch(
+                    r'([A-Za-z_$][\w$]*(?:\s*::\s*[A-Za-z_$][\w$]*)*)\s*((?:\[.*\])?)',
+                    type_name, re.DOTALL)
+                if name_match is None:
+                    raise ValueError(
+                        f"Cannot parse type name '{type_name}' of port '{port_name}'")
+                type_name = re.sub(r'\s+', '', name_match.group(1))
+                named_packed_dims = ' '.join(
+                    re.findall(r'\[[^\]]*\]', name_match.group(2)))
                 named_struct_type = ""
+                struct_packed_dims = ""
                 struct_leaves: list[tuple[str, str]] = []
                 unqualified_name = type_name.split("::")[-1]
                 lookup_name = type_name if type_name in typedef_map else unqualified_name
@@ -239,7 +255,12 @@ def parse_module(filepath: Path) -> ModuleInfo:
                     td_kind, is_signed, param_dims = typedef_map[lookup_name]
                     if 'StructType' in td_kind:
                         named_struct_type = type_name
+                        struct_packed_dims = named_packed_dims
                         struct_leaves = struct_leaves_map.get(lookup_name, [])
+                    elif named_packed_dims:
+                        # Port dims are the outer (leftmost) packed dims.
+                        param_dims = ' '.join(
+                            d for d in (named_packed_dims, param_dims) if d)
                     interface_type = ""
                     interface_modport = ""
                 elif not direction:
@@ -272,6 +293,7 @@ def parse_module(filepath: Path) -> ModuleInfo:
                 param_dims = ' '.join(dim_parts)
                 resolved_dims = resolve_dims(param_dims)
                 named_struct_type = ""
+                struct_packed_dims = ""
                 struct_leaves = []
                 interface_type = ""
                 interface_modport = ""
@@ -290,6 +312,8 @@ def parse_module(filepath: Path) -> ModuleInfo:
                 param_dims=param_dims,
                 resolved_dims=resolved_dims,
                 named_struct_type=named_struct_type,
+                struct_packed_dims=struct_packed_dims,
+                resolved_struct_packed_dims=resolve_dims(struct_packed_dims),
                 struct_leaves=struct_leaves,
                 unpacked_dims=port_unpacked_dims,
                 resolved_unpacked_dims=resolve_dims(port_unpacked_dims),
@@ -392,6 +416,9 @@ def port_type_str(port: Port, use_resolved: bool = False) -> str:
             return f'{port.interface_type}.{port.interface_modport}'
         return port.interface_type
     if port.named_struct_type:
+        dims = port.resolved_struct_packed_dims if use_resolved else port.struct_packed_dims
+        if dims:
+            return f'{port.named_struct_type} {dims}'
         return port.named_struct_type
     parts = ['logic']
     if port.is_signed:
@@ -810,6 +837,28 @@ def gen_dpi_checker(module: ModuleInfo, domains: DomainConfig) -> str:
     for port in module.ports:
         if port.direction != 'output':
             continue
+        if port.struct_leaves and port.struct_packed_dims:
+            # Packed array of structs: leaves are per element, like unpacked dims.
+            packed_suffixes = unpacked_index_suffixes(
+                port.resolved_struct_packed_dims or port.struct_packed_dims)
+            if not packed_suffixes:
+                raise ValueError(
+                    f"checker_dpi: cannot enumerate packed dims "
+                    f"'{port.struct_packed_dims}' of output port '{port.name}'")
+            outer = ['']
+            if port.unpacked_dims:
+                outer = unpacked_index_suffixes(
+                    port.resolved_unpacked_dims or port.unpacked_dims)
+                if not outer:
+                    raise ValueError(
+                        f"checker_dpi: cannot enumerate unpacked dims "
+                        f"'{port.unpacked_dims}' of output port '{port.name}'")
+            for outer_suffix in outer:
+                for packed_suffix in packed_suffixes:
+                    for leaf_name, leaf_type in port.struct_leaves:
+                        entries.append(
+                            (port, f'{outer_suffix}{packed_suffix}.{leaf_name}', leaf_type))
+            continue
         if port.unpacked_dims:
             suffixes = unpacked_index_suffixes(
                 port.resolved_unpacked_dims or port.unpacked_dims)
@@ -937,6 +986,8 @@ def gen_recorder(module: ModuleInfo, domains: DomainConfig) -> str:
     # Async recorders (clocks first, then resets, then async_domain)
     # Skip ports with struct leaves + unpacked dims or multi-dim unpacked arrays.
     def recordable(port):
+        if port.struct_leaves and port.struct_packed_dims:
+            return False
         if not port.unpacked_dims:
             return True
         return port.unpacked_dims.count('[') == 1 and not port.struct_leaves

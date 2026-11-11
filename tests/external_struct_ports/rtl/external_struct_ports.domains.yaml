@@ -11,3 +11,5 @@ clock_domains:
     - code_q
     - tag_q
     - mix_q
+    - arr1_q
+    - arr0_q

@@ -6,3 +6,5 @@ clock_domains:
     - cfg_i
     - d
     - rsp_o
+    - arr_i
+    - arr_o

@@ -9,7 +9,9 @@ module ext_box
     input  wire        clk,
     input  cfg2_t      cfg_i,
     input  wire  [3:0] d,
-    output rsp_t       rsp_o
+    output rsp_t       rsp_o,
+    input  rsp_t [1:0] arr_i,
+    output rsp_t [1:0] arr_o
 );
 
   rsp_t rsp_q;
@@ -22,5 +24,19 @@ module ext_box
   end
 
   assign rsp_o = rsp_q;
+
+  // Packed array of structs: element 1 mixes both input elements' fields, so
+  // an element or field wired to the wrong bit range changes the outputs.
+  rsp_t [1:0] arr_q;
+  initial arr_q = '0;
+
+  always @(posedge clk) begin
+    arr_q[1].done <= arr_i[0].done ^ d[2];
+    arr_q[1].code <= arr_i[0].code ^ arr_i[1].code;
+    arr_q[1].tag  <= arr_i[1].tag ^ arr_i[0].tag;
+    arr_q[0]      <= arr_i[1];
+  end
+
+  assign arr_o = arr_q;
 
 endmodule

@@ -696,24 +696,34 @@ std::optional<std::string> externalPortTypeName(
     }
 
     const auto& named = signal.type.syntax->as<NamedTypeSyntax>();
+    // Packed dimensions after a type name (`T [3:0] p`) parse as selectors on
+    // the final name component; the type name is the bare identifier.
+    auto identifierText = [](const NameSyntax& name) -> std::optional<std::string> {
+        if (name.kind == SyntaxKind::IdentifierName) {
+            return std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+        }
+        if (name.kind == SyntaxKind::IdentifierSelectName) {
+            return std::string(name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+        }
+        return std::nullopt;
+    };
     if (named.name->kind == SyntaxKind::ScopedName) {
         const auto& scoped = named.name->as<ScopedNameSyntax>();
-        if (scoped.left->kind != SyntaxKind::IdentifierName ||
-            scoped.right->kind != SyntaxKind::IdentifierName) {
+        if (scoped.left->kind != SyntaxKind::IdentifierName) {
             return std::nullopt;
         }
+        const auto type_name = identifierText(*scoped.right);
+        if (!type_name) return std::nullopt;
         const std::string package_name(
             scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-        const std::string type_name(
-            scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-        return package_name + "::" + type_name;
+        return package_name + "::" + *type_name;
     }
 
-    if (named.name->kind != SyntaxKind::IdentifierName) {
+    const auto bare_name = identifierText(*named.name);
+    if (!bare_name) {
         return std::nullopt;
     }
-    const std::string type_name(
-        named.name->as<IdentifierNameSyntax>().identifier.valueText());
+    const std::string type_name = *bare_name;
     auto imported = resolveImportedTypeName(type_name, global_imports, header_imports, packages);
     if (imported) return imported;
     // Compilation-unit ($unit) scope typedefs are referenceable by their bare

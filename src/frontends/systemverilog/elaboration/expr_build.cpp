@@ -1826,6 +1826,21 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         wider->type = Type::makeInteger(targetType.width, false);
         wider->loc = loc;
         sourceScalar = wider;
+    } else if (sourceScalar->kind() != DFGOp::CONST && sourceScalar->hasType() &&
+               sourceScalar->type->width > 0 && sourceScalar->type->width < targetType.width) {
+        // Non-constant narrower value: zero-extend so field SLICEs are in-bounds.
+        if (sourceScalar->type->isSigned()) {
+            throw CompilerError(
+                "Sign extension of a narrower signed value into a packed struct is not supported",
+                loc);
+        }
+        auto* pad = ctx.graph.constant(0);
+        pad->type = Type::makeInteger(targetType.width - sourceScalar->type->width, false);
+        pad->loc = loc;
+        auto* wider = ctx.graph.concat(std::vector<DFGNode*>{pad, sourceScalar});
+        wider->type = Type::makeInteger(targetType.width, false);
+        wider->loc = loc;
+        sourceScalar = wider;
     }
 
     std::vector<AggregateLeafBinding> plan;
@@ -1889,11 +1904,14 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             if (rhsStructAggregate) {
                 throw CompilerError("whole-struct assignment requires matching typedef names", loc);
             }
-            if (targetType.isStruct() && targetType.unpacked_dims.empty() &&
-                !targetType.packed_dims.empty() && value.scalar && value.leaves.empty() &&
-                !value.type.isAggregate()) {
-                // Packed array of structs (e.g. a struct field): an integral
-                // value is the whole array value, not broadcast per leaf.
+            if (targetType.isPackedStruct() && targetType.unpacked_dims.empty() &&
+                (allowAggregateScalarBroadcast || !targetType.packed_dims.empty()) &&
+                value.scalar && value.leaves.empty() && !value.type.isAggregate()) {
+                // Packed aggregate (packed struct or packed array of structs):
+                // an integral value is the whole member value, coerced to its
+                // width, never broadcast per leaf. The flag marks an assignment
+                // pattern item context; a plain scalar assigned to a packed
+                // struct (e.g. a port connection) is still rejected below.
                 ExprValue coerced = coerceAssignmentExprToWidth(
                     ctx, std::move(value), Type::makeInteger(targetType.width, false), loc);
                 return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
@@ -2037,22 +2055,11 @@ ExprValue buildAssignmentPatternExprValueForTarget(
         const Type elementType = targetType.elementType();
         const size_t count = static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
 
-        // Packed array of structs: an item that is not itself an aggregate is
-        // an integral value for the whole element (not broadcast per field),
-        // and a default is likewise applied to the whole element.
-        const bool packedStructArray = targetType.unpacked_dims.empty();
+        // An item targeting a packed element (packed struct) is that element's
+        // whole value; buildValueForTargetType applies that rule.
         auto buildElement = [&](const ExpressionSyntax* item) -> ExprValue {
-            if (!packedStructArray || !elementType.isSingleStruct() ||
-                item->kind == SyntaxKind::AssignmentPatternExpression) {
-                return buildValueForTargetType(item, elementType, ctx, loc, false);
-            }
-            ExprValue value = buildExprValue(item, ctx);
-            if (value.scalar && value.leaves.empty() && !value.type.isAggregate()) {
-                ExprValue coerced = coerceAssignmentExprToWidth(
-                    ctx, std::move(value), Type::makeInteger(elementType.width, false), loc);
-                return buildAggregateLeavesFromScalar(coerced, elementType, ctx, loc);
-            }
-            return buildValueForTargetType(item, elementType, ctx, loc, false);
+            return buildValueForTargetType(item, elementType, ctx, loc,
+                                           elementType.isPackedStruct());
         };
 
         std::vector<ExprValue> elements;
@@ -2077,17 +2084,18 @@ ExprValue buildAssignmentPatternExprValueForTarget(
                     "assignment patterns with struct elements",
                     loc);
             }
-            // From an unpacked level, a packed-array-of-structs element takes
-            // the default expression as its whole value (not re-applied as a
-            // pattern one level down).
-            const bool wholePackedElement =
-                !packedStructArray && elementType.isStruct() &&
-                !elementType.packed_dims.empty() && elementType.unpacked_dims.empty();
-            ExprValue element = wholePackedElement
-                ? buildValueForTargetType(pattern.items[0]->expr, elementType, ctx, loc, false)
-                : (elementType.isAggregate() && !packedStructArray)
+            // '{default: <expr>} descends only into unpacked aggregates; a
+            // packed element (integral, packed struct, packed array of
+            // structs) takes the default expression as its whole value.
+            const bool descend = !elementType.unpacked_dims.empty() ||
+                (elementType.isStruct() && !elementType.isPackedStruct());
+            // An item that is itself a pattern is already the pattern for the
+            // next level; a non-pattern default is re-applied one level down.
+            const ExpressionSyntax* defaultItem = pattern.items[0]->expr;
+            const bool itemIsPattern = defaultItem->kind == SyntaxKind::AssignmentPatternExpression;
+            ExprValue element = (descend && !itemIsPattern)
                 ? buildValueForTargetType(&patternExpr, elementType, ctx, loc, false)
-                : buildElement(pattern.items[0]->expr);
+                : buildElement(defaultItem);
             elements.assign(count, element);
         } else {
             throw CompilerError("Replicated assignment patterns are not yet supported", loc);
@@ -3118,40 +3126,22 @@ ExprValue buildBroadcastValueFromScalar(
     const Type& targetType,
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc) {
-    if (targetType.isStruct() && targetType.unpacked_dims.empty() &&
-        !targetType.packed_dims.empty()) {
-        // Packed array of structs: broadcast into every element.
-        const Type elementType = targetType.elementType();
-        const int count = targetType.outerDim().size();
-        std::vector<DFGNode*> leaves;
-        std::vector<AggregatePath> leafPaths;
-        std::vector<AggregateLeafBinding> plan;
-        collectAggregateLeafPlan(targetType, "", {}, plan);
-        for (int i = 0; i < count; ++i) {
-            ExprValue elementValue =
-                buildBroadcastValueFromScalar(scalarValue, elementType, ctx, loc);
-            if (elementValue.leaves.empty()) {
-                throw CompilerError("Struct broadcast element did not produce aggregate leaves", loc);
-            }
-            leaves.insert(leaves.end(), elementValue.leaves.begin(), elementValue.leaves.end());
-        }
-        if (plan.size() != leaves.size()) {
-            throw CompilerError("Struct broadcast leaf shape mismatch", loc);
-        }
-        for (const auto& leaf : plan) leafPaths.push_back(leaf.path);
-        return ExprValue{
-            .type = targetType,
-            .scalar = nullptr,
-            .leaves = std::move(leaves),
-            .leaf_paths = std::move(leafPaths),
-        };
-    }
     if (targetType.isSingleStruct()) {
         std::vector<DFGNode*> leaves;
         const auto& fields = targetType.structInfo().fields;
         for (const auto& field : fields) {
-            ExprValue fieldValue = buildBroadcastValueFromScalar(
-                scalarValue, *field.type, ctx, loc);
+            // A packed member (packed struct / packed array of structs) takes
+            // the scalar as its whole value; only unpacked structs are descended.
+            ExprValue fieldValue;
+            if (field.type->isPackedStruct() && field.type->unpacked_dims.empty() &&
+                scalarValue.scalar && scalarValue.leaves.empty()) {
+                ExprValue scalarCopy = scalarValue;
+                ExprValue coerced = coerceAssignmentExprToWidth(
+                    ctx, std::move(scalarCopy), Type::makeInteger(field.type->width, false), loc);
+                fieldValue = buildAggregateLeavesFromScalar(coerced, *field.type, ctx, loc);
+            } else {
+                fieldValue = buildBroadcastValueFromScalar(scalarValue, *field.type, ctx, loc);
+            }
             if (field.type->isStruct() || !field.type->unpacked_dims.empty()) {
                 if (fieldValue.leaves.empty()) {
                     throw CompilerError("Struct literal field expression did not produce aggregate leaves", loc);

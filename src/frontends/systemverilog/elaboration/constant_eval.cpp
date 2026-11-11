@@ -1312,18 +1312,19 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                             "assignment patterns for constants",
                             resolveSourceLoc(*expr, sm));
                     }
-                    // The default applies recursively: for aggregate element
-                    // types, re-apply the whole pattern one dimension down.
-                    // A packed array of structs takes the default whole, at
-                    // element width (same as the packed-array rule below).
-                    // From an unpacked level the default is the whole value of a
-                    // packed-array-of-structs element (not re-applied as a pattern).
-                    const bool packedStructElement =
-                        elementType.isStruct() && !elementType.packed_dims.empty() &&
-                        elementType.unpacked_dims.empty();
-                    const bool descend = elementType.isAggregate() &&
-                        !expectedType.unpacked_dims.empty() && !packedStructElement;
-                    ConstantValue element = descend
+                    // '{default: <expr>} descends only into unpacked aggregates
+                    // (unpacked arrays and unpacked structs), re-applying the
+                    // pattern one dimension down. A packed element (integral,
+                    // packed struct, packed array of structs) takes the default
+                    // expression as its whole value, coerced to its width.
+                    const bool descend = !elementType.unpacked_dims.empty() ||
+                        (elementType.isStruct() && !elementType.isPackedStruct());
+                    // An item that is itself a pattern is already the pattern
+                    // for the next level; only a non-pattern default is
+                    // re-applied one dimension down.
+                    const bool itemIsPattern = pattern.items[0]->expr->kind ==
+                                               SyntaxKind::AssignmentPatternExpression;
+                    ConstantValue element = (descend && !itemIsPattern)
                         ? evaluateConstantValue(expr, elementType, ctx,
                                                 pkgRegistry, namedTypeRegistry, sm)
                         : evaluateConstantValue(pattern.items[0]->expr,

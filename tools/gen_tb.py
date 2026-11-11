@@ -429,48 +429,6 @@ def port_type_str(port: Port, use_resolved: bool = False) -> str:
     return ' '.join(parts)
 
 
-def _eval_dim_expr(text: str) -> int | None:
-    """Evaluate a dimension bound: an integer expression over + - * / ( )."""
-    text = text.strip()
-    if not re.fullmatch(r"[\d\s()+\-*/]+", text):
-        return None
-    try:
-        return int(eval(compile(text, "<dim>", "eval"), {"__builtins__": {}}, {}))
-    except Exception:
-        return None
-
-
-def unpacked_index_suffixes(unpacked_dims: str) -> list[str]:
-    """Declaration-order index suffixes for (possibly multi-dim) unpacked
-    ranges, e.g. "[0:1][0:1]" -> ["[0][0]", "[0][1]", "[1][0]", "[1][1]"].
-    Bounds may be integer arithmetic (params already substituted). Empty list
-    when any dimension cannot be evaluated."""
-    if not unpacked_dims:
-        return []
-    bodies = re.findall(r"\[([^\]]*)\]", unpacked_dims)
-    if not bodies:
-        return []
-    per_dim: list[list[int]] = []
-    for body in bodies:
-        if ':' in body:
-            left_text, right_text = body.split(':', 1)
-            left = _eval_dim_expr(left_text)
-            right = _eval_dim_expr(right_text)
-            if left is None or right is None:
-                return []
-            step = 1 if left <= right else -1
-            per_dim.append(list(range(left, right + step, step)))
-        else:
-            count = _eval_dim_expr(body)
-            if count is None:
-                return []
-            per_dim.append(list(range(count)))
-    suffixes = ['']
-    for indices in per_dim:
-        suffixes = [s + f'[{i}]' for s in suffixes for i in indices]
-    return suffixes
-
-
 def single_unpacked_indices(unpacked_dims: str) -> list[int]:
     """Return declaration-order indices for a simple one-dimensional unpacked range."""
     if not unpacked_dims or unpacked_dims.count('[') != 1:
@@ -497,6 +455,8 @@ class DomainConfig:
     module_name: str
     resets: list[str]                    # actual reset port names
     clock_domains: dict[str, list[str]]  # clock_port -> [signal_names] (wildcards expanded)
+    # (clock_port, polarity) -> [signal_names]; a clock domain is the pair.
+    clock_edge_domains: dict[tuple[str, str], list[str]]
     async_domain: list[str]              # async port names (wildcards expanded)
 
 
@@ -545,11 +505,18 @@ def load_domains(filepath: Path, port_names: set[str]) -> DomainConfig:
     # clock port via input_name; merge their signal lists rather than letting
     # a later entry silently overwrite an earlier one under the same key.
     clock_domains = {}
+    clock_edge_domains: dict[tuple[str, str], list[str]] = {}
     for domain_name, domain_cfg in (data.get('clock_domains') or {}).items():
         clock_port = domain_cfg.get('input_name', domain_name)
         raw_signals = domain_cfg.get('inputs_outputs') or []
         clock_domains.setdefault(clock_port, [])
-        clock_domains[clock_port].extend(_expand_patterns(raw_signals, port_names))
+        expanded = _expand_patterns(raw_signals, port_names)
+        clock_domains[clock_port].extend(expanded)
+        polarity = domain_cfg['polarity']
+        if polarity not in ('posedge', 'negedge'):
+            raise ValueError(
+                f"Clock domain '{domain_name}': invalid polarity {polarity!r}")
+        clock_edge_domains.setdefault((clock_port, polarity), []).extend(expanded)
 
     # async_domain: list of names/wildcards
     raw_async = data.get('async_domain') or []
@@ -559,6 +526,7 @@ def load_domains(filepath: Path, port_names: set[str]) -> DomainConfig:
         module_name=module_name,
         resets=resets,
         clock_domains=clock_domains,
+        clock_edge_domains=clock_edge_domains,
         async_domain=async_domain,
     )
 
@@ -830,58 +798,19 @@ def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = Fal
 
 def gen_dpi_checker(module: ModuleInfo, domains: DomainConfig) -> str:
     lines = []
-    primary_clk = list(domains.clock_domains.keys())[0]
 
-    # Build checker entries: (port, leaf_name_or_None, leaf_type_or_None)
-    entries: list[tuple[Port, str | None, str | None]] = []
-    for port in module.ports:
-        if port.direction != 'output':
-            continue
-        if port.struct_leaves and port.struct_packed_dims:
-            # Packed array of structs: leaves are per element, like unpacked dims.
-            packed_suffixes = unpacked_index_suffixes(
-                port.resolved_struct_packed_dims or port.struct_packed_dims)
-            if not packed_suffixes:
-                raise ValueError(
-                    f"checker_dpi: cannot enumerate packed dims "
-                    f"'{port.struct_packed_dims}' of output port '{port.name}'")
-            outer = ['']
-            if port.unpacked_dims:
-                outer = unpacked_index_suffixes(
-                    port.resolved_unpacked_dims or port.unpacked_dims)
-                if not outer:
-                    raise ValueError(
-                        f"checker_dpi: cannot enumerate unpacked dims "
-                        f"'{port.unpacked_dims}' of output port '{port.name}'")
-            for outer_suffix in outer:
-                for packed_suffix in packed_suffixes:
-                    for leaf_name, leaf_type in port.struct_leaves:
-                        entries.append(
-                            (port, f'{outer_suffix}{packed_suffix}.{leaf_name}', leaf_type))
-            continue
-        if port.unpacked_dims:
-            suffixes = unpacked_index_suffixes(
-                port.resolved_unpacked_dims or port.unpacked_dims)
-            if not suffixes:
-                raise ValueError(
-                    f"checker_dpi: cannot enumerate unpacked dims "
-                    f"'{port.unpacked_dims}' of output port '{port.name}'")
-            if port.struct_leaves:
-                for suffix in suffixes:
-                    for leaf_name, leaf_type in port.struct_leaves:
-                        entries.append((port, f'{suffix}.{leaf_name}', leaf_type))
-            else:
-                type_str = port_type_str(port, use_resolved=True)
-                for suffix in suffixes:
-                    entries.append((port, suffix, type_str))
-            continue
-        if port.struct_leaves:
-            for leaf_name, leaf_type in port.struct_leaves:
-                entries.append((port, leaf_name, leaf_type))
-        else:
-            entries.append((port, None, None))
-
-    n = len(entries)
+    # Each output port is compared as a whole value through the interface
+    # ports, so no dimension or type text is needed.
+    out_names = [p.name for p in module.ports if p.direction == 'output']
+    async_outs = [n for n in out_names if n in set(domains.async_domain)]
+    sync_by_domain: dict[tuple[str, str], list[str]] = {}
+    for key, sigs in domains.clock_edge_domains.items():
+        sync_by_domain[key] = [n for n in out_names if n in set(sigs)]
+    for n in out_names:
+        if n not in set(domains.async_domain) and not any(
+                n in sigs for sigs in sync_by_domain.values()):
+            raise ValueError(
+                f"checker_dpi: output port '{n}' is in no clock domain or async_domain")
 
     all_imports = ['import tb_pkg::*;'] + list(module.imports)
 
@@ -898,40 +827,41 @@ def gen_dpi_checker(module: ModuleInfo, domains: DomainConfig) -> str:
         lines.append('    uut_if.master dpi_if,')
         lines.append('    uut_if.master rtl_if')
     lines.append(');')
-    lines.append(f'    localparam int N = {n};')
-    lines.append('    int fails[N];')
+
+    def ident(name: str) -> str:
+        return re.sub(r'\W', '_', name)
+
+    for name in out_names:
+        lines.append(f'    int pass_{ident(name)} = 0;')
+        lines.append(f'    int fail_{ident(name)} = 0;')
     lines.append('')
 
-    for i, (port, leaf_name, leaf_type) in enumerate(entries):
-        if leaf_name is not None:
-            leaf_suffix = (
-                leaf_name.replace('.', '_')
-                .replace('[', '_')
-                .replace(']', '')
-                .replace(':', '_')
-                .strip('_')
-            )
-            if leaf_name.startswith('['):
-                sig_name = f'{port.name}{leaf_name}'
-            else:
-                sig_name = f'{port.name}.{leaf_name}'
-            inst = f'u_{port.name}_{leaf_suffix}'
-            type_str = leaf_type
-        else:
-            sig_name = port.name
-            inst = f"u_{port.name.replace('.', '_')}"
-            type_str = port_type_str(port, use_resolved=True)
-        lines.append(
-            f'    signal_checker #(.TYPE({type_str}), .NAME("{sig_name}")) {inst}'
-            f' (.clk(rtl_if.{primary_clk}), .a(dpi_if.{sig_name}), .b(rtl_if.{sig_name}),'
-            f' .fail_count(fails[{i}]));'
-        )
+    for (clock_port, polarity), sigs in sync_by_domain.items():
+        checked = sigs + [n for n in async_outs if n not in sigs]
+        if not checked:
+            continue
+        lines.append(f'    always @({polarity} rtl_if.{clock_port}) begin')
+        for name in checked:
+            i = ident(name)
+            lines.append(f'        if (dpi_if.{name} !== rtl_if.{name}) begin')
+            lines.append(f'            fail_{i}++;')
+            lines.append(
+                f'            $display("[%0t]   {name}: %s mismatch a=%p b=%p", '
+                f'$realtime, red("MISMATCH"), dpi_if.{name}, rtl_if.{name});')
+            lines.append('        end')
+            lines.append(f'        else pass_{i}++;')
+        lines.append('    end')
+        lines.append('')
 
-    lines.append('')
     lines.append('    final begin')
     lines.append('        int total_fail;')
     lines.append('        total_fail = 0;')
-    lines.append('        foreach (fails[i]) total_fail += fails[i];')
+    for name in out_names:
+        i = ident(name)
+        lines.append(f'        total_fail += fail_{i};')
+        lines.append(
+            f'        $display("[%0t]   {name}: %s pass=%0d fail=%0d", $realtime, '
+            f'(fail_{i} == 0) ? green("PASS") : red("FAIL"), pass_{i}, fail_{i});')
     lines.append('        if (total_fail != 0) begin')
     lines.append('            $display("[%0t] %s", $realtime, red($sformatf("FAIL: DPI and RTL mismatched (%0d total failures)", total_fail)));')
     lines.append('            $fatal(1);')

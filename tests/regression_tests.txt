@@ -201,3 +201,4 @@ flop_slices_reset_unwritten_bits_fail FAIL not written by any reset block
 flop_slices_different_reset_edge_fail FAIL is written from blocks with different reset behavior
 flop_slices_cross_block_overlap_fail FAIL Overlapping partial writes
 flop_slices_scope_and_generate PASS
+ansi_port_inherit PASS

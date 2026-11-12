@@ -280,8 +280,14 @@ def parse_module(filepath: Path) -> ModuleInfo:
                     interface_modport = ""
                 resolved_dims = resolve_dims(param_dims)
             else:
+                inherit_prev = None
                 if not direction:
-                    raise ValueError(f"Unsupported directionless port '{port_name}'")
+                    # IEEE 1800-2023 23.2.2.3: inherit direction (and type if
+                    # none is given) from the previous ANSI port.
+                    if not ports or not ports[-1].direction:
+                        raise ValueError(f"Unsupported directionless port '{port_name}'")
+                    inherit_prev = ports[-1]
+                    direction = inherit_prev.direction
                 # Standard integer / implicit / logic type
                 try:
                     is_signed = (dt.signing.kind == pyslang.TokenKind.SignedKeyword)
@@ -291,6 +297,10 @@ def parse_module(filepath: Path) -> ModuleInfo:
                 for dim in dt.dimensions:
                     dim_parts.append(str(dim).strip())
                 param_dims = ' '.join(dim_parts)
+                if inherit_prev is not None and not is_signed and not param_dims \
+                        and 'ImplicitType' in kind_name:
+                    is_signed = inherit_prev.is_signed
+                    param_dims = inherit_prev.param_dims
                 resolved_dims = resolve_dims(param_dims)
                 named_struct_type = ""
                 struct_packed_dims = ""

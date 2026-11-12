@@ -156,6 +156,11 @@ void recordFullWrite(ResolutionContext& ctx,
     if (state.full_origin && *state.full_origin != origin) {
         throwWriteConflict(targetName, "Multiple drivers", writeLoc, state.full_loc);
     }
+    for (const auto& slice : state.committed_slices) {
+        if (slice.origin && *slice.origin != origin) {
+            throwWriteConflict(targetName, "Multiple drivers", writeLoc, slice.loc);
+        }
+    }
     if (auto it = ctx.partial_drivers.find(targetName); it != ctx.partial_drivers.end()) {
         for (const auto& slice : it->second.slices) {
             if (slice.origin && *slice.origin != origin) {
@@ -167,6 +172,11 @@ void recordFullWrite(ResolutionContext& ctx,
     if (!state.full_origin) {
         state.full_origin = origin;
         state.full_loc = writeLoc;
+    }
+    // A whole write inside a sequential block writes every bit of the flop;
+    // clamped to the flop width when the block's slices are combined.
+    if (ctx.is_sequential && ctx.in_procedural_block && targetName.ends_with(".d")) {
+        state.block_written.push_back({0, std::numeric_limits<int64_t>::max(), writeLoc});
     }
 }
 
@@ -321,6 +331,14 @@ void connectDriver(ResolutionContext& ctx, const std::string& name, DFGNode* dri
     }
 }
 
+// A flop next-state target ("x.d") written inside a sequential procedural block.
+// Each such block computes next-state only from its own writes over the q
+// baseline; other blocks' committed drivers on the shared .d node are not
+// part of its view (see combineSequentialFlopWrites).
+static bool isSequentialFlopWrite(const ResolutionContext& ctx, const std::string& name) {
+    return ctx.is_sequential && ctx.in_procedural_block && name.ends_with(".d");
+}
+
 // Current driver for a target as seen at this point of the block: the block
 // environment first, then whatever is already committed on the bound node.
 static DFGNode* envDriver(ResolutionContext& ctx, const std::string& name) {
@@ -329,6 +347,7 @@ static DFGNode* envDriver(ResolutionContext& ctx, const std::string& name) {
             return it->second;
         }
     }
+    if (isSequentialFlopWrite(ctx, name)) return nullptr;
     if (auto* node = lookupTargetNode(ctx, name)) {
         if (auto driver = maybeDriver(node)) return driver->node;
     }
@@ -342,6 +361,87 @@ static void commitBlockDrivers(ResolutionContext& ctx) {
         if (driver) connectDriver(ctx, name, driver);
     }
     ctx.block_drivers.clear();
+}
+
+static void sortSlices(PartialTargetState& state);
+static DFGNode* materializePartialTarget(ResolutionContext& ctx,
+                                         const std::string& targetName,
+                                         PartialTargetState& state,
+                                         const std::optional<SourceLoc>& loc);
+static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
+                                       const PartialSliceDriver& slice,
+                                       int64_t subLow,
+                                       int64_t subHigh,
+                                       const std::optional<SourceLoc>& loc);
+static DFGNode* lookupSequentialQNode(ResolutionContext& ctx, const std::string& targetName);
+static std::string qNameForTarget(const std::string& targetName);
+
+// At the end of a sequential block, fold the bits this block actually wrote
+// into the flop's per-origin written-slice list, then rebuild the flop's
+// next-state driver as: every block's written slices, q.q for the rest.
+// The block's partial state (which also carries q.q hold slices) is dropped,
+// so the next block starts again from the q baseline.
+static void combineSequentialFlopWrites(ResolutionContext& ctx) {
+    std::vector<std::string> names;
+    for (const auto& [name, state] : ctx.partial_drivers) {
+        if (!name.ends_with(".d")) continue;
+        auto it = ctx.write_states.find(canonicalTargetKey(ctx, name));
+        if (it == ctx.write_states.end() || it->second.block_written.empty()) continue;
+        names.push_back(name);
+    }
+    for (const auto& name : names) {
+        auto& ws = ctx.write_states[canonicalTargetKey(ctx, name)];
+        PartialTargetState state = ctx.partial_drivers.at(name);
+
+        auto written = ws.block_written;
+        ws.block_written.clear();
+        std::sort(written.begin(), written.end(),
+                  [](const auto& a, const auto& b) { return a.low < b.low; });
+        std::vector<ResolutionContext::WrittenRange> merged;
+        for (const auto& range : written) {
+            if (!merged.empty() && range.low - 1 <= merged.back().high) {
+                merged.back().high = std::max(merged.back().high, range.high);
+            } else {
+                merged.push_back(range);
+            }
+        }
+
+        for (const auto& slice : state.slices) {
+            for (const auto& range : merged) {
+                int64_t lo = std::max(slice.low, range.low);
+                int64_t hi = std::min(slice.high, range.high);
+                if (lo > hi) continue;
+                ws.committed_slices.push_back({lo, hi, buildRelativeSliceExpr(ctx, slice, lo, hi, range.loc),
+                                               ctx.current_write_origin, range.loc});
+            }
+        }
+
+        PartialTargetState out;
+        out.type = state.type;
+        out.slices = ws.committed_slices;
+        std::sort(out.slices.begin(), out.slices.end(),
+                  [](const auto& a, const auto& b) { return a.high > b.high; });
+        DFGNode* qNode = lookupSequentialQNode(ctx, name);
+        if (!qNode) {
+            throw CompilerError("Could not find .q signal: " + qNameForTarget(name), merged.front().loc);
+        }
+        std::vector<PartialSliceDriver> holds;
+        int64_t nextHigh = out.type.width - 1;
+        auto addHold = [&](int64_t lo, int64_t hi) {
+            auto* held = ctx.graph.slice(qNode, ctx.graph.constant(hi), ctx.graph.constant(lo));
+            held->type = Type::makeInteger(static_cast<int>(hi - lo + 1), out.type.isSigned());
+            if (merged.front().loc) held->loc = *merged.front().loc;
+            holds.push_back({lo, hi, held, std::nullopt, std::nullopt});
+        };
+        for (const auto& slice : out.slices) {
+            if (slice.high < nextHigh) addHold(slice.high + 1, nextHigh);
+            nextHigh = slice.low - 1;
+        }
+        if (nextHigh >= 0) addHold(0, nextHigh);
+        out.slices.insert(out.slices.end(), holds.begin(), holds.end());
+        materializePartialTarget(ctx, name, out, merged.front().loc);
+        ctx.partial_drivers.erase(name);
+    }
 }
 
 static void sortSlices(PartialTargetState& state) {
@@ -583,7 +683,7 @@ static DFGNode* getRetainedDriver(ResolutionContext& ctx,
         if (auto it = baseline.blockDrivers.find(targetName); it != baseline.blockDrivers.end()) {
             if (it->second) return it->second;
         }
-        if (!ctx.is_subroutine_scope) {
+        if (!ctx.is_subroutine_scope && !isSequentialFlopWrite(ctx, targetName)) {
             if (auto* node = lookupTargetNode(ctx, targetName)) {
                 if (auto driver = maybeDriver(node)) return driver->node;
             }
@@ -1178,6 +1278,16 @@ static void setPartialSlice(ResolutionContext& ctx,
                             int64_t high,
                             DFGNode* expr,
                             const std::optional<SourceLoc>& loc) {
+    auto& writeState = ctx.write_states[canonicalTargetKey(ctx, targetName)];
+    for (const auto& committed : writeState.committed_slices) {
+        if (committed.high < low || committed.low > high) continue;
+        if (committed.origin && *committed.origin != ctx.current_write_origin) {
+            throwWriteConflict(targetName, "Overlapping partial writes", loc, committed.loc);
+        }
+    }
+    if (isSequentialFlopWrite(ctx, targetName)) {
+        writeState.block_written.push_back({low, high, loc});
+    }
     std::vector<PartialSliceDriver> updated;
     updated.reserve(state.slices.size() + 2);
     for (const auto& slice : state.slices) {
@@ -1254,6 +1364,10 @@ static void writeWholeTargetAsPartial(ResolutionContext& ctx,
         throw CompilerError("No partial state for whole write to '" + targetName + "'", loc);
     }
     auto& state = it->second;
+    if (isSequentialFlopWrite(ctx, targetName)) {
+        ctx.write_states[canonicalTargetKey(ctx, targetName)].block_written.push_back(
+            {0, state.type.width - 1, loc});
+    }
     state.slices.clear();
     state.slices.push_back({0, state.type.width - 1, expr, ctx.current_write_origin, loc});
     materializePartialTarget(ctx, targetName, state, loc);
@@ -3140,6 +3254,14 @@ void resolveStatementInPlace(
     }
 }
 
+// Unique per block instance: the syntax node alone is shared by every
+// iteration of a generate loop, so the instance path is part of the origin.
+static std::string proceduralBlockOrigin(const ResolutionContext& ctx, const void* node) {
+    std::string origin = std::format("procedural-block:{}", reinterpret_cast<uintptr_t>(node));
+    if (!ctx.instance_path.empty()) origin += "@" + ctx.instance_path;
+    return origin;
+}
+
 // Resolve procedural combo block in-place on shared DFG
 void resolveProceduralComboInPlace(
         const UnresolvedTypes::ProceduralCombo& statement,
@@ -3153,8 +3275,7 @@ void resolveProceduralComboInPlace(
     // always_comb is not sequential
     ctx.is_sequential = false;
     ctx.combDrivers.clear();
-    ctx.current_write_origin = std::format("procedural-block:{}",
-                                           reinterpret_cast<uintptr_t>(statement));
+    ctx.current_write_origin = proceduralBlockOrigin(ctx, statement);
     ctx.in_procedural_block = true;
     ctx.block_drivers.clear();
     resolveStatementInPlace(statement, ctx);
@@ -3265,11 +3386,11 @@ void resolveProceduralTimingInPlace(
 
     }
     ctx.triggers = std::move(triggerFacts);
-    ctx.current_write_origin = std::format("procedural-block:{}",
-                                           reinterpret_cast<uintptr_t>(timingStatement));
+    ctx.current_write_origin = proceduralBlockOrigin(ctx, timingStatement);
     ctx.in_procedural_block = true;
     ctx.block_drivers.clear();
     resolveStatementInPlace(statement, ctx);
+    if (ctx.is_sequential) combineSequentialFlopWrites(ctx);
     commitBlockDrivers(ctx);
 }
 

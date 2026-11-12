@@ -141,9 +141,21 @@ struct ResolutionContext {
     // Each target keeps disjoint slice drivers and is materialized as a single CONCAT.
     PartialDriverMap partial_drivers;
 
+    struct WrittenRange {
+        int64_t low;
+        int64_t high;
+        std::optional<SourceLoc> loc;
+    };
+
     struct TargetWriteState {
         std::optional<std::string> full_origin;
         std::optional<SourceLoc> full_loc;
+        // Sequential flop targets: bits written by the block being elaborated
+        // (union over all branches), consumed at block end.
+        std::vector<WrittenRange> block_written;
+        // Slices written by finished sequential blocks, stamped with each
+        // block's origin. Only bits actually written; holds are not recorded.
+        std::vector<PartialSliceDriver> committed_slices;
     };
 
     // Elaborated target key -> user-visible write state accumulated so far.

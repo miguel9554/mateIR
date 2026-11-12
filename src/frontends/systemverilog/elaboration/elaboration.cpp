@@ -1235,12 +1235,15 @@ static void writeWholeTargetAsPartial(ResolutionContext& ctx,
 // Build DFG node directly from slang expression syntax
 // For sequential blocks (is_sequential=true), flop references on RHS use .q suffix
 
-void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
+// Shared assignment lowering. `left` is the LHS syntax; when it is null,
+// `netTarget` names a whole-signal target instead (net declaration assignment,
+// `wire x = expr;`, which is a continuous assign to the plain identifier).
+static void resolveAssignImpl(const ExpressionSyntax* left,
+        const ExpressionSyntax* right,
+        const SourceLoc& assignLoc,
         ResolutionContext& ctx,
-        DFGNode* prebuiltRhs = nullptr){
-    const auto& left = assignExpr.left;
-    const auto& right = assignExpr.right;
-    const auto assignLoc = resolveSourceLoc(assignExpr, ctx.sm);
+        DFGNode* prebuiltRhs,
+        const std::string* netTarget){
 
     // Helper: is this name a flop (module-level or generate-scope)?
     auto isFlopName = [&](const std::string& name) -> bool {
@@ -1340,13 +1343,15 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
     };
 
     if (right->kind == SyntaxKind::AssignmentPatternExpression) {
-        if (left->kind != SyntaxKind::IdentifierName) {
+        if (left && left->kind != SyntaxKind::IdentifierName) {
             throw CompilerError(
                 "Assignment patterns are only supported for whole-array assignments",
                 assignLoc);
         }
 
-        std::string baseName(left->as<IdentifierNameSyntax>().identifier.valueText());
+        std::string baseName = left
+            ? std::string(left->as<IdentifierNameSyntax>().identifier.valueText())
+            : *netTarget;
         const auto* declaredType = lookupDeclaredType(baseName, ctx);
         if (!declaredType || declaredType->unpacked_dims.empty() || typeContainsStructValue(*declaredType)) {
             // Struct-literal assignment patterns are handled below after full LHS normalization.
@@ -1472,7 +1477,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
     // LHS concatenation: {elem_n, ..., elem_0} = RHS
     // Decompose RHS into slices and assign each to the corresponding element.
-    if (left->kind == SyntaxKind::ConcatenationExpression) {
+    if (left && left->kind == SyntaxKind::ConcatenationExpression) {
         if (rhsNeedsAssignmentPatternContext) {
             RHSvalue = buildExprValue(right, ctx);
             RHSexprNode = RHSvalue.scalar;
@@ -1490,7 +1495,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 throw CompilerError(
                     "LHS concat elements must be plain identifiers, got: " +
                     std::string(toString(elemExpr->kind)),
-                    resolveSourceLoc(assignExpr, ctx.sm));
+                    assignLoc);
             }
             std::string name(elemExpr->as<IdentifierNameSyntax>().identifier.valueText());
 
@@ -1509,7 +1514,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             if (!node || !node->hasType()) {
                 throw CompilerError(
                     "Cannot determine width of LHS concat element: " + name,
-                    resolveSourceLoc(assignExpr, ctx.sm));
+                    assignLoc);
             }
             elements.push_back({name, node->type->width});
             totalWidth += node->type->width;
@@ -1523,11 +1528,11 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             int low  = bitOffset;
 
             auto* highConst = ctx.graph.constant(high);
-            highConst->loc = resolveSourceLoc(assignExpr, ctx.sm);
+            highConst->loc = assignLoc;
             auto* lowConst = ctx.graph.constant(low);
-            lowConst->loc = resolveSourceLoc(assignExpr, ctx.sm);
+            lowConst->loc = assignLoc;
             auto* sliceNode = ctx.graph.slice(RHSexprNode, highConst, lowConst);
-            sliceNode->loc = resolveSourceLoc(assignExpr, ctx.sm);
+            sliceNode->loc = assignLoc;
 
             writeTarget(seqWriteName(elem.baseName, ""), sliceNode);
         }
@@ -1633,7 +1638,8 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                     assignLoc);
         }
     };
-    parseLhs(left);
+    if (left) parseLhs(left);
+    else baseName = *netTarget;
 
     if (selectors.empty()) {
         if (const auto* declaredType = lookupDeclaredType(baseName, ctx);
@@ -1723,7 +1729,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         for (const auto* elemSelect : selectors) {
             if (!elemSelect->selector) {
                 throw CompilerError("Empty selector not allowed.",
-                                    resolveSourceLoc(assignExpr, ctx.sm));
+                                    assignLoc);
             }
             if (currentSelectedType && currentSelectedType->isStruct() &&
                 !currentSelectedType->packed_dims.empty() &&
@@ -1733,7 +1739,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                  elemSelect->selector->kind == SyntaxKind::DescendingRangeSelect)) {
                 throw CompilerError(
                     "Range-select on a packed array of structs is not supported",
-                    resolveSourceLoc(assignExpr, ctx.sm));
+                    assignLoc);
             }
             if (elemSelect->selector->kind == SyntaxKind::BitSelect) {
                 const auto& bitSelect = elemSelect->selector->as<BitSelectSyntax>();
@@ -1770,12 +1776,12 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                     if (!currentSelectedType || currentSelectedType->packed_dims.empty()) {
                         throw CompilerError(
                             "Dynamic index on LHS not supported for: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     if (packedSuffixWidth(*currentSelectedType, 1) != 1) {
                         throw CompilerError(
                             "Dynamic index on LHS only supported for single-bit elements: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     hasDynamicBitSelect = true;
                     dynamicBitSelectorNode = buildExprDFG(selectorExpr, ctx);
@@ -1808,7 +1814,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 } catch (const std::runtime_error&) {
                     throw CompilerError(
                         "Dynamic range on LHS not supported for: " + baseName,
-                        resolveSourceLoc(assignExpr, ctx.sm));
+                        assignLoc);
                 }
                 hasRangeSelect = true;
             } else if (elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect ||
@@ -1839,41 +1845,41 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                     } catch (const std::runtime_error&) {
                         throw CompilerError(
                             "Dynamic range on LHS requires a constant width: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     if (!currentSelectedType || currentSelectedType->isStruct() ||
                         !currentSelectedType->unpacked_dims.empty() ||
                         currentSelectedType->packed_dims.empty()) {
                         throw CompilerError(
                             "Dynamic range on LHS only supported on packed integer targets: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     if (packedSuffixWidth(*currentSelectedType, 1) != 1) {
                         throw CompilerError(
                             "Dynamic range on LHS only supported for single-bit elements: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     if (hasRangeSelect) {
                         throw CompilerError(
                             "Dynamic range on LHS after a static range select is not supported: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     if (elemSelect != selectors.back()) {
                         throw CompilerError(
                             "Dynamic range on LHS must be the last selector: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     if (width <= 0 || width > currentSelectedType->width) {
                         throw CompilerError(
                             std::format("Dynamic range on LHS has invalid width {} for {}-bit target: {}",
                                         width, currentSelectedType->width, baseName),
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     const auto& dim = currentSelectedType->packed_dims.front();
                     if (dim.left < dim.right) {
                         throw CompilerError(
                             "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
+                            assignLoc);
                     }
                     hasDynamicRangeSelect = true;
                     dynamicRangeIsAscending = isAscending;
@@ -1890,7 +1896,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 throw CompilerError(
                     "Unsupported selector kind on LHS: " +
                     std::string(toString(elemSelect->selector->kind)),
-                    resolveSourceLoc(assignExpr, ctx.sm));
+                    assignLoc);
             }
         }
     }
@@ -1963,7 +1969,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         if (ctx.is_sequential && !isFlopName(baseName)) {
             throw CompilerError(
                 std::format("{} NOT a flop and assigned on seq. block", baseName),
-                resolveSourceLoc(assignExpr, ctx.sm));
+                assignLoc);
         }
         std::vector<AggregateLeafBinding> lhsPlan;
         std::string lhsBase = baseName + indexSuffix;
@@ -2253,6 +2259,25 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
     if (ctx.is_sequential) {
         recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
     }
+}
+
+void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
+        ResolutionContext& ctx,
+        DFGNode* prebuiltRhs = nullptr){
+    resolveAssignImpl(assignExpr.left, assignExpr.right,
+                      resolveSourceLoc(assignExpr, ctx.sm), ctx, prebuiltRhs, nullptr);
+}
+
+// Net declaration assignment (`wire [3:0] x = expr;`): equivalent to
+// `assign x = expr;` (IEEE 1800-2023 6.7.1 / 10.3.1).
+static void resolveNetDeclAssign(const std::string& netName,
+        const ExpressionSyntax* rhs,
+        ResolutionContext& ctx){
+    if (!rhs) throw CompilerError("Null net declaration initializer");
+    const auto loc = resolveSourceLoc(*rhs, ctx.sm);
+    ctx.is_sequential = false;
+    ctx.current_write_origin = std::format("net-decl-assign:{}", loc.str());
+    resolveAssignImpl(nullptr, rhs, loc, ctx, nullptr, &netName);
 }
 
 // Resolve a continuous assignment in-place on the shared DFG
@@ -3856,6 +3881,13 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     for (const auto& assign : unresolved.assignStatements) {
         resCtx.combDrivers.clear();  // each assign statement is independent
         resolveAssignInPlace(assign, resCtx);
+    }
+
+    // Net declaration assignments are continuous assigns to the declared net.
+    for (const auto& signal : unresolved.signals) {
+        if (!signal.netInitializer) continue;
+        resCtx.combDrivers.clear();
+        resolveNetDeclAssign(signal.name, signal.netInitializer, resCtx);
     }
 
     for (const auto& genBlock : unresolved.generateBlocks) {

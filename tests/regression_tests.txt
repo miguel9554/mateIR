@@ -185,3 +185,7 @@ packed_array_top_ports PASS
 zero_replication_concat PASS
 zero_replication_standalone_fail FAIL Zero replication is only legal inside a concatenation
 zero_replication_all_zero_fail FAIL Concatenation has no positive-size operands
+net_decl_initializer PASS
+net_decl_initializer_multi_driver_fail FAIL Multiple drivers for target 'x'
+net_decl_initializer_partial_multi_driver_fail FAIL Multiple drivers for target 'x'
+variable_initializer_non_flop_fail FAIL Initializer on variable declaration 'x'

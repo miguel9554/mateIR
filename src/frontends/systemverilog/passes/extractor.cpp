@@ -440,6 +440,9 @@ public:
                     .name = std::string(declarator->name.valueText()),
                     .type = type,
                     .dimensions = {&(declarator->dimensions)},
+                    .netInitializer = declarator->initializer
+                        ? declarator->initializer->expr.get()
+                        : nullptr,
                 });
         }
         std::move(signals.begin(), signals.end(),

@@ -64,6 +64,10 @@ struct UnresolvedSignal {
     // Only supported on signals that resolve to flops; validated during
     // elaboration once flop-ness is known.
     const slang::syntax::ExpressionSyntax* initializer = nullptr;
+    // Net declaration assignment (e.g. `wire [3:0] x = a ^ b;`). Equivalent
+    // to a continuous assign to the net; kept separate from `initializer`,
+    // which is a one-time variable initial value.
+    const slang::syntax::ExpressionSyntax* netInitializer = nullptr;
 
     void print(std::ostream& os) const;
 };

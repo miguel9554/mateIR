@@ -1,0 +1,19 @@
+module_name: net_decl_initializer
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - a
+    - b
+    - q_rst
+    - q
+    - y_direct
+    - y_chain
+    - y_ext
+    - y_trunc
+    - y_multi

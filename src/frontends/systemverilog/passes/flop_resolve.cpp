@@ -110,6 +110,32 @@ bool extract_reset_from_concat(
             dNodeDriver->loc);
     }
 
+    // Bits written by no reset block hold q.q instead of being a reset MUX: they
+    // have no reset value (a partial reset, which is unsupported). The gap-filling
+    // happens per block in elaboration, where a later block may still write the
+    // bits, so the complete picture is only visible here.
+    {
+        std::string missing;
+        int64_t high = dNodeDriver->type ? dNodeDriver->type->width - 1 : -1;
+        bool widthsKnown = high >= 0;
+        for (const auto& input : dNodeDriver->concatParts()) {
+            if (!input.node->type) { widthsKnown = false; break; }
+            int64_t w = input.node->type->width;
+            if (input.node->kind() != DFGOp::MUX) {
+                if (!missing.empty()) missing += ", ";
+                missing += w == 1 ? std::format("[{}]", high)
+                                  : std::format("[{}:{}]", high, high - w + 1);
+            }
+            high -= w;
+        }
+        if (widthsKnown && !missing.empty()) {
+            throw CompilerError(
+                std::format("Flop '{}' has bits {} not written by any reset block; "
+                            "partial resets are not supported", flop_name, missing),
+                dNodeDriver->loc);
+        }
+    }
+
     const DFGNode* firstMux = dNodeDriver->concatParts().front().node;
     if (firstMux->kind() != DFGOp::MUX) {
         throw CompilerError(

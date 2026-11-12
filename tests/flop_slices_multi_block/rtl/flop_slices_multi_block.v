@@ -6,7 +6,8 @@ module flop_slices_multi_block (
     output reg  [15:0] qa,
     output reg  [15:0] qb,
     output reg  [19:0] qc,
-    output reg  [15:0] r_mix
+    output reg  [15:0] r_mix,
+    output reg  [15:0] qd
 );
     // Two blocks, same async reset, different reset values per slice.
     always @(posedge clk or negedge rst_n) begin
@@ -45,5 +46,15 @@ module flop_slices_multi_block (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) r_mix <= 16'h0;
         else r_mix <= qa ^ {qb[7:0], qb[15:8]} ^ {qc[19:16], qc[11:0]};
+    end
+
+    // No-reset flop with bits [15:12] written by no block: they hold the
+    // initial value (0) forever. (A reset flop with unwritten bits is
+    // rejected by flop_resolve: "reset CONCAT input is not a MUX".)
+    always @(posedge clk) begin
+        if (en[1]) qd[7:0] <= d[7:0];
+    end
+    always @(posedge clk) begin
+        qd[11:8] <= d[11:8];
     end
 endmodule

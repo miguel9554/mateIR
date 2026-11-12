@@ -1,0 +1,14 @@
+module_name: flop_slices_scope_and_generate
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - en
+    - d
+    - q_rst
+    - q_nr

@@ -190,7 +190,14 @@ net_decl_initializer_multi_driver_fail FAIL Multiple drivers for target 'x'
 net_decl_initializer_partial_multi_driver_fail FAIL Multiple drivers for target 'x'
 variable_initializer_non_flop_fail FAIL Initializer on variable declaration 'x'
 unpacked_flop_element_partial_write PASS
-flop_slices_different_clocks_fail FAIL is written from blocks with different clocks/resets
+flop_slices_different_clocks_fail FAIL is written from blocks with different clocks
 flop_slices_multi_block PASS
 flop_slices_generate_blocks PASS
 flop_slices_generate_overlap_fail FAIL Overlapping partial writes
+flop_slices_mixed_reset_fail FAIL is written from blocks with different reset behavior
+flop_slices_mixed_reset_rev_fail FAIL is written from blocks with different reset behavior
+flop_slices_mixed_reset_order_fail FAIL is written from blocks with different reset behavior
+flop_slices_reset_unwritten_bits_fail FAIL not written by any reset block
+flop_slices_different_reset_edge_fail FAIL is written from blocks with different reset behavior
+flop_slices_cross_block_overlap_fail FAIL Overlapping partial writes
+flop_slices_scope_and_generate PASS

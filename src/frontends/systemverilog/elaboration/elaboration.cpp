@@ -115,17 +115,50 @@ static void recordFlopTriggerFact(ResolutionContext& ctx,
     auto& facts = ctx.domain_facts->getOrCreate(ctx.occurrence);
     auto prev = facts.flop_triggers.find(flopKey);
     if (prev != facts.flop_triggers.end()) {
+        using Trig = std::pair<std::string, int>;
         auto asSet = [](const std::vector<EventTriggerFact>& v) {
-            std::set<std::pair<std::string, int>> out;
+            std::set<Trig> out;
             for (const auto& t : v) out.emplace(t.local_signal_name, static_cast<int>(t.edge));
             return out;
         };
-        if (asSet(prev->second.triggers) != asSet(ctx.triggers)) {
+        auto describe = [](const std::set<Trig>& s) {
+            if (s.empty()) return std::string("none");
+            std::string out;
+            for (const auto& [name, e] : s) {
+                if (!out.empty()) out += ", ";
+                out += std::format("{} '{}'", e == POSEDGE ? "posedge" : "negedge", name);
+            }
+            return out;
+        };
+        const auto prevSet = asSet(prev->second.triggers);
+        const auto curSet = asSet(ctx.triggers);
+        if (prevSet != curSet) {
+            // Order-independent: triggers shared by both blocks are the clock; what
+            // each block has beyond them is its reset set.
+            std::set<Trig> prevOnly, curOnly;
+            bool shared = false;
+            for (const auto& t : prevSet) {
+                if (curSet.contains(t)) shared = true; else prevOnly.insert(t);
+            }
+            for (const auto& t : curSet) {
+                if (!prevSet.contains(t)) curOnly.insert(t);
+            }
+            if (!shared) {
+                throw CompilerError(
+                    std::format("Flop '{}' is written from blocks with different clocks "
+                                "(block at {} uses {}, block at {} uses {})",
+                                flopKey, formatLocOrUnknown(prev->second.assignment_loc),
+                                describe(prevSet), formatLocOrUnknown(assignmentLoc),
+                                describe(curSet)),
+                    assignmentLoc);
+            }
             throw CompilerError(
-                std::format("Flop '{}' is written from blocks with different clocks/resets "
-                            "(first at {}, now at {})",
+                std::format("Flop '{}' is written from blocks with different reset behavior "
+                            "(block at {} has reset {}, block at {} has reset {}); "
+                            "partial resets are not supported",
                             flopKey, formatLocOrUnknown(prev->second.assignment_loc),
-                            formatLocOrUnknown(assignmentLoc)),
+                            describe(prevOnly), formatLocOrUnknown(assignmentLoc),
+                            describe(curOnly)),
                 assignmentLoc);
         }
     }
@@ -442,6 +475,9 @@ static void combineSequentialFlopWrites(ResolutionContext& ctx) {
         materializePartialTarget(ctx, name, out, merged.front().loc);
         ctx.partial_drivers.erase(name);
     }
+    // Whole-only writes record {0, INT64_MAX} without a partial state; drop them
+    // so no block state outlives the block.
+    for (auto& [key, ws] : ctx.write_states) ws.block_written.clear();
 }
 
 static void sortSlices(PartialTargetState& state) {

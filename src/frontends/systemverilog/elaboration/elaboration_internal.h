@@ -276,6 +276,7 @@ void recordFullWrite(ResolutionContext& ctx,
 DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name);
 void writePartialTargetSlice(ResolutionContext& ctx,
                              const std::string& targetName,
+                             const Type& targetType,
                              int64_t high,
                              int64_t low,
                              DFGNode* expr,

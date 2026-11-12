@@ -616,9 +616,35 @@ static const Type& lookupTargetTypeOrThrow(const std::string& targetName,
     throw CompilerError("Could not find declared type for target '" + targetName + "'", loc);
 }
 
+// Type of a partial-merge target, taken from partial state that a write
+// already created (baseline, an arm, or the fallback). A partial merge
+// target always has such state (see isPartialMergeTarget).
+static const Type& partialMergeTargetType(
+        const std::string& targetName,
+        const std::vector<const BranchDelta*>& deltas,
+        const std::optional<PartialDriverMap>& fallbackPartialBranch,
+        const DriverSnapshot& baseline,
+        const std::optional<SourceLoc>& loc) {
+    if (auto it = baseline.partialDrivers.find(targetName); it != baseline.partialDrivers.end()) {
+        return it->second.type;
+    }
+    for (const auto* delta : deltas) {
+        if (auto it = delta->partials.find(targetName); it != delta->partials.end()) {
+            return it->second.type;
+        }
+    }
+    if (fallbackPartialBranch) {
+        if (auto it = fallbackPartialBranch->find(targetName); it != fallbackPartialBranch->end()) {
+            return it->second.type;
+        }
+    }
+    throw CompilerError("No partial state carrying a type for target '" + targetName + "'", loc);
+}
+
 static std::optional<PartialTargetState> getRetainedPartialState(
         ResolutionContext& ctx,
         const std::string& targetName,
+        const Type& targetType,
         const DriverSnapshot& baseline,
         const std::optional<SourceLoc>& loc) {
     if (auto it = baseline.partialDrivers.find(targetName); it != baseline.partialDrivers.end()) {
@@ -626,20 +652,21 @@ static std::optional<PartialTargetState> getRetainedPartialState(
     }
     DFGNode* retained = getRetainedDriver(ctx, targetName, baseline, loc);
     if (!retained) return std::nullopt;
-    return makeWholeDriverState(lookupTargetTypeOrThrow(targetName, ctx, loc), retained);
+    return makeWholeDriverState(targetType, retained);
 }
 
 static std::optional<PartialTargetState> buildXPartialState(ResolutionContext& ctx,
-                                                            const std::string& targetName,
+                                                            const Type& targetType,
                                                             const std::optional<SourceLoc>& loc) {
-    return makeWholeDriverState(
-        lookupTargetTypeOrThrow(targetName, ctx, loc),
-        buildXValueForTarget(ctx, targetName, loc));
+    auto* x = ctx.graph.x(targetType);
+    if (loc) x->loc = *loc;
+    return makeWholeDriverState(targetType, x);
 }
 
 static std::optional<PartialTargetState> branchPartialStateValue(
         ResolutionContext& ctx,
         const std::string& targetName,
+        const Type& targetType,
         const BranchDelta& delta,
         const std::optional<PartialTargetState>& retained,
         const std::optional<SourceLoc>& loc) {
@@ -647,7 +674,7 @@ static std::optional<PartialTargetState> branchPartialStateValue(
         return it->second;
     }
     if (auto it = delta.drivers.find(targetName); it != delta.drivers.end()) {
-        return makeWholeDriverState(lookupTargetTypeOrThrow(targetName, ctx, loc), it->second);
+        return makeWholeDriverState(targetType, it->second);
     }
     return retained;
 }
@@ -655,6 +682,7 @@ static std::optional<PartialTargetState> branchPartialStateValue(
 static std::optional<PartialTargetState> fallbackPartialStateValue(
         ResolutionContext& ctx,
         const std::string& targetName,
+        const Type& targetType,
         const std::optional<DriverMap>& fallbackBranch,
         const std::optional<PartialDriverMap>& fallbackPartialBranch,
         const std::optional<PartialTargetState>& retained,
@@ -666,7 +694,7 @@ static std::optional<PartialTargetState> fallbackPartialStateValue(
     }
     if (fallbackBranch) {
         if (auto it = fallbackBranch->find(targetName); it != fallbackBranch->end()) {
-            return makeWholeDriverState(lookupTargetTypeOrThrow(targetName, ctx, loc), it->second);
+            return makeWholeDriverState(targetType, it->second);
         }
     }
     return retained;
@@ -717,14 +745,19 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
         const std::optional<PartialDriverMap>& fallbackPartialBranch,
         const DriverSnapshot& baseline,
         const std::optional<SourceLoc>& loc) {
-    auto retained = getRetainedPartialState(ctx, targetName, baseline, loc);
+    std::vector<const BranchDelta*> deltas;
+    deltas.reserve(branches.size());
+    for (const auto& branch : branches) deltas.push_back(&branch.delta);
+    const Type& targetType =
+        partialMergeTargetType(targetName, deltas, fallbackPartialBranch, baseline, loc);
+    auto retained = getRetainedPartialState(ctx, targetName, targetType, baseline, loc);
     auto defaultState = fallbackPartialStateValue(
-        ctx, targetName, fallbackBranch, fallbackPartialBranch, retained, loc);
+        ctx, targetName, targetType, fallbackBranch, fallbackPartialBranch, retained, loc);
 
     std::vector<std::optional<PartialTargetState>> states;
     states.push_back(defaultState);
     for (const auto& branch : branches) {
-        states.push_back(branchPartialStateValue(ctx, targetName, branch.delta, retained, loc));
+        states.push_back(branchPartialStateValue(ctx, targetName, targetType, branch.delta, retained, loc));
     }
 
     auto intervals = computeSlicePartition(states);
@@ -733,12 +766,12 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
     PartialTargetState merged;
     if (defaultState) merged.type = defaultState->type;
     else if (retained) merged.type = retained->type;
-    else merged.type = lookupTargetTypeOrThrow(targetName, ctx, loc);
+    else merged.type = targetType;
 
     for (const auto& [low, high] : intervals) {
         DFGNode* result = defaultState ? exprForSliceInterval(ctx, *defaultState, low, high, loc) : nullptr;
         for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
-            auto selectedState = branchPartialStateValue(ctx, targetName, it->delta, retained, loc);
+            auto selectedState = branchPartialStateValue(ctx, targetName, targetType, it->delta, retained, loc);
             DFGNode* selected = selectedState ? exprForSliceInterval(ctx, *selectedState, low, high, loc) : nullptr;
             if (!selected && !result) continue;
             if (!selected || !result) {
@@ -939,15 +972,17 @@ static void mergeCaseBranches(ResolutionContext& ctx,
 
     auto mergePartial = [&](const std::string& signalName)
             -> std::optional<PartialTargetState> {
-        auto retained = getRetainedPartialState(ctx, signalName, baseline, loc);
+        const Type& targetType =
+            partialMergeTargetType(signalName, deltas, fallbackPartialBranch, baseline, loc);
+        auto retained = getRetainedPartialState(ctx, signalName, targetType, baseline, loc);
         auto defaultValue = fallbackPartialStateValue(
-            ctx, signalName, fallbackBranch, fallbackPartialBranch, retained, loc);
+            ctx, signalName, targetType, fallbackBranch, fallbackPartialBranch, retained, loc);
         if (!defaultValue && uncoveredToX) {
-            defaultValue = buildXPartialState(ctx, signalName, loc);
+            defaultValue = buildXPartialState(ctx, targetType, loc);
         }
         auto xState = xSelectorValues.empty()
             ? std::optional<PartialTargetState>{}
-            : buildXPartialState(ctx, signalName, loc);
+            : buildXPartialState(ctx, targetType, loc);
         std::vector<std::optional<PartialTargetState>> states(static_cast<size_t>(numValues), defaultValue);
         std::vector<bool> assigned(static_cast<size_t>(numValues), false);
         for (int64_t selectorValue : xSelectorValues) {
@@ -957,7 +992,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         }
         for (const auto& branch : branches) {
             auto branchState = branchPartialStateValue(
-                ctx, signalName, branch.delta, retained, loc);
+                ctx, signalName, targetType, branch.delta, retained, loc);
             for (int64_t selectorValue : branch.selectorValues) {
                 size_t index = static_cast<size_t>(selectorValue);
                 if (assigned[index]) continue;
@@ -969,7 +1004,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         PartialTargetState merged;
         if (defaultValue) merged.type = defaultValue->type;
         else if (retained) merged.type = retained->type;
-        else merged.type = lookupTargetTypeOrThrow(signalName, ctx, loc);
+        else merged.type = targetType;
 
         for (const auto& [low, high] : intervals) {
             std::vector<int64_t> selectorValues;
@@ -1163,12 +1198,13 @@ static void setPartialSlice(ResolutionContext& ctx,
 
 static PartialTargetState& ensurePartialTargetState(ResolutionContext& ctx,
                                                     const std::string& targetName,
+                                                    const Type& targetType,
                                                     const std::optional<SourceLoc>& loc) {
     auto it = ctx.partial_drivers.find(targetName);
     if (it != ctx.partial_drivers.end()) return it->second;
 
     PartialTargetState state;
-    state.type = lookupTargetTypeOrThrow(targetName, ctx, loc);
+    state.type = targetType;
     if (DFGNode* driver = currentWholeDriverForTarget(ctx, targetName, loc)) {
         state.slices.push_back({0, state.type.width - 1, driver, std::nullopt, std::nullopt});
     }
@@ -1178,6 +1214,7 @@ static PartialTargetState& ensurePartialTargetState(ResolutionContext& ctx,
 
 void writePartialTargetSlice(ResolutionContext& ctx,
                                     const std::string& targetName,
+                                    const Type& targetType,
                                     int64_t high,
                                     int64_t low,
                                     DFGNode* expr,
@@ -1186,7 +1223,7 @@ void writePartialTargetSlice(ResolutionContext& ctx,
     if (writeState.full_origin && *writeState.full_origin != ctx.current_write_origin) {
         throwWriteConflict(targetName, "Multiple drivers", loc, writeState.full_loc);
     }
-    auto& state = ensurePartialTargetState(ctx, targetName, loc);
+    auto& state = ensurePartialTargetState(ctx, targetName, targetType, loc);
     if (high < low) std::swap(high, low);
     setPartialSlice(ctx, targetName, state, low, high, expr, loc);
     materializePartialTarget(ctx, targetName, state, loc);
@@ -1196,7 +1233,11 @@ static void writeWholeTargetAsPartial(ResolutionContext& ctx,
                                       const std::string& targetName,
                                       DFGNode* expr,
                                       const std::optional<SourceLoc>& loc) {
-    auto& state = ensurePartialTargetState(ctx, targetName, loc);
+    auto it = ctx.partial_drivers.find(targetName);
+    if (it == ctx.partial_drivers.end()) {
+        throw CompilerError("No partial state for whole write to '" + targetName + "'", loc);
+    }
+    auto& state = it->second;
     state.slices.clear();
     state.slices.push_back({0, state.type.width - 1, expr, ctx.current_write_origin, loc});
     materializePartialTarget(ctx, targetName, state, loc);
@@ -1709,9 +1750,13 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     bool hasRangeSelect = false;
     int64_t rangeHigh = 0, rangeLow = 0;
     std::optional<Type> currentSelectedType;
+    // Type of the indexed target (baseName + indexSuffix); rangeLow/rangeHigh
+    // are offsets within it. Not narrowed by packed bit/range selects.
+    std::optional<Type> indexedTargetType;
     const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx);
     if (targetDeclaredType) {
         currentSelectedType = *targetDeclaredType;
+        indexedTargetType = *targetDeclaredType;
     }
 
     bool hasDynamicBitSelect = false;
@@ -1752,6 +1797,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     if (currentSelectedType && currentSelectedType->hasElementLeaves()) {
                         indexSuffix += "[" + std::to_string(idx) + "]";
                         currentSelectedType = currentSelectedType->elementType();
+                        indexedTargetType = currentSelectedType;
                     } else if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
                         const auto& dim = currentSelectedType->packed_dims.front();
                         int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
@@ -1768,8 +1814,10 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                         indexSuffix += "[" + std::to_string(idx) + "]";
                         if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx)) {
                             currentSelectedType = *indexedType;
+                            indexedTargetType = *indexedType;
                         } else {
                             currentSelectedType.reset();
+                            indexedTargetType.reset();
                         }
                     }
                 } catch (const std::runtime_error&) {
@@ -1924,6 +1972,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
         indexSuffix += "." + field;
         currentSelectedType = *fieldType;
+        indexedTargetType = *fieldType;
     }
 
     std::optional<Type> assignmentTargetType;
@@ -2245,7 +2294,12 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     if (hasRangeSelect) {
         const std::string outputName = seqWriteName(baseName, indexSuffix);
 
-        writePartialTargetSlice(ctx, outputName, rangeHigh, rangeLow, RHSexprNode, assignLoc);
+        if (!indexedTargetType) {
+            throw CompilerError(
+                "Could not resolve declared type for range-select target '" +
+                baseName + indexSuffix + "'", assignLoc);
+        }
+        writePartialTargetSlice(ctx, outputName, *indexedTargetType, rangeHigh, rangeLow, RHSexprNode, assignLoc);
 
         if (!ctx.is_sequential) {
             if (auto* driver = envDriver(ctx, outputName)) ctx.combDrivers[outputName] = driver;

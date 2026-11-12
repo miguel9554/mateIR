@@ -837,8 +837,14 @@ void resolveNamedPortConnection(
                     auto* outBit = getOrCreateOutputPlaceholder(
                         graph, binding, portName, portName, {}, outputPort->type);
                     outBit->loc = resolveSourceLoc(*expr, ctx.sm);
+                    const Type* packedTargetType = lookupDeclaredType(packedTargetName, ctx);
+                    if (!packedTargetType) {
+                        throw CompilerError(
+                            "Could not find declared type for target '" + packedTargetName + "'",
+                            resolveSourceLoc(*expr, ctx.sm));
+                    }
                     writePartialTargetSlice(
-                        ctx, packedTargetName, idx, idx,
+                        ctx, packedTargetName, *packedTargetType, idx, idx,
                         outBit,
                         resolveSourceLoc(*expr, ctx.sm));
                 } catch (...) {

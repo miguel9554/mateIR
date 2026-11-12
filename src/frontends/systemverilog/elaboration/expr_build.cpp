@@ -28,6 +28,14 @@ namespace mate {
 
 // Forward declarations for file-local helpers (definitions below, original order).
 static bool isFlopBaseName(const ResolutionContext& ctx, const std::string& baseName);
+
+// True for `{0{...}}`; evaluates only the multiplier, never the operand.
+static bool isZeroReplication(const ExpressionSyntax* e, ResolutionContext& ctx) {
+    if (e->kind != SyntaxKind::MultipleConcatenationExpression) return false;
+    auto& rep = e->as<MultipleConcatenationExpressionSyntax>();
+    return evaluateConstantExpr(rep.expression, ctx.params, ctx.sm, *e,
+                                &ctx.pkgRegistry, &ctx.namedTypeRegistry) == 0;
+}
 static DFGNode* lookupLeafNode(ResolutionContext& ctx, const std::string& name);
 static const ModuleNodeBinding* lookupAggregateBinding(const ResolutionContext& ctx,
                                                        const std::string& baseName);
@@ -2701,8 +2709,15 @@ DFGNode* buildExprScalarImpl(
             auto& concat = expr->as<ConcatenationExpressionSyntax>();
             std::vector<DFGNode*> parts;
             for (const auto* elemExpr : concat.expressions) {
+                // IEEE 1800-2023 11.4.12.1: a zero-multiplier replication has size zero and is
+                // ignored inside a concatenation. Skip it without building its operand
+                // (operands are pure in the DFG).
+                if (isZeroReplication(elemExpr, ctx)) continue;
                 parts.push_back(buildExprDFG(elemExpr, ctx));
             }
+            if (parts.empty())
+                throw CompilerError("Concatenation has no positive-size operands (all operands are zero replications)",
+                                    resolveSourceLoc(*expr, ctx.sm));
             auto* node = ctx.graph.concat(parts);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
             return node;
@@ -2713,15 +2728,25 @@ DFGNode* buildExprScalarImpl(
             auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             int64_t N = evaluateConstantExpr(multiConcat.expression, ctx.params, ctx.sm, *expr,
                                              &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-            std::vector<DFGNode*> parts;
-            parts.reserve(static_cast<size_t>(N) * multiConcat.concatenation->expressions.size());
-            for (int64_t i = 0; i < N; i++) {
-                for (const auto* elemExpr : multiConcat.concatenation->expressions) {
-                    parts.push_back(buildExprDFG(elemExpr, ctx));
-                }
+            if (N < 0)
+                throw CompilerError("Negative multiple concatenation count", resolveSourceLoc(*expr, ctx.sm));
+            if (N == 0)
+                throw CompilerError("Zero replication is only legal inside a concatenation with a positive-size operand",
+                                    resolveSourceLoc(*expr, ctx.sm));
+            // Build each operand once and reuse the node N times (DAG fan-out).
+            std::vector<DFGNode*> operand;
+            for (const auto* elemExpr : multiConcat.concatenation->expressions) {
+                if (isZeroReplication(elemExpr, ctx)) continue;
+                operand.push_back(buildExprDFG(elemExpr, ctx));
             }
-            if (parts.empty())
-                throw CompilerError("Empty multiple concatenation", resolveSourceLoc(*expr, ctx.sm));
+            if (operand.empty())
+                throw CompilerError("Replicated concatenation has no positive-size operands",
+                                    resolveSourceLoc(*expr, ctx.sm));
+            std::vector<DFGNode*> parts;
+            parts.reserve(static_cast<size_t>(N) * operand.size());
+            for (int64_t i = 0; i < N; i++) {
+                parts.insert(parts.end(), operand.begin(), operand.end());
+            }
             if (parts.size() == 1) return parts[0];
             auto* node = ctx.graph.concat(parts);
             node->loc = resolveSourceLoc(*expr, ctx.sm);

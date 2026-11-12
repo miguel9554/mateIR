@@ -182,3 +182,6 @@ packed_array_of_structs_unpacked_concat_fail FAIL Cannot concatenate an unpacked
 packed_struct_array_port_conn PASS
 packed_member_pattern_items PASS
 packed_array_top_ports PASS
+zero_replication_concat PASS
+zero_replication_standalone_fail FAIL Zero replication is only legal inside a concatenation
+zero_replication_all_zero_fail FAIL Concatenation has no positive-size operands

@@ -113,6 +113,22 @@ static void recordFlopTriggerFact(ResolutionContext& ctx,
                                   std::optional<SourceLoc> assignmentLoc) {
     if (!ctx.domain_facts) return;
     auto& facts = ctx.domain_facts->getOrCreate(ctx.occurrence);
+    auto prev = facts.flop_triggers.find(flopKey);
+    if (prev != facts.flop_triggers.end()) {
+        auto asSet = [](const std::vector<EventTriggerFact>& v) {
+            std::set<std::pair<std::string, int>> out;
+            for (const auto& t : v) out.emplace(t.local_signal_name, static_cast<int>(t.edge));
+            return out;
+        };
+        if (asSet(prev->second.triggers) != asSet(ctx.triggers)) {
+            throw CompilerError(
+                std::format("Flop '{}' is written from blocks with different clocks/resets "
+                            "(first at {}, now at {})",
+                            flopKey, formatLocOrUnknown(prev->second.assignment_loc),
+                            formatLocOrUnknown(assignmentLoc)),
+                assignmentLoc);
+        }
+    }
     facts.flop_triggers[flopKey] = FlopTriggerFact{
         .flop_name = flopKey,
         .triggers = ctx.triggers,

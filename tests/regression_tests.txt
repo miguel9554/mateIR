@@ -190,3 +190,4 @@ net_decl_initializer_multi_driver_fail FAIL Multiple drivers for target 'x'
 net_decl_initializer_partial_multi_driver_fail FAIL Multiple drivers for target 'x'
 variable_initializer_non_flop_fail FAIL Initializer on variable declaration 'x'
 unpacked_flop_element_partial_write PASS
+flop_slices_different_clocks_fail FAIL is written from blocks with different clocks/resets

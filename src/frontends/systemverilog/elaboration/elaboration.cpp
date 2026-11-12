@@ -1929,6 +1929,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     DFGNode* dynamicBitSelectorNode = nullptr;
     Dimension dynamicBitDim;
     Type dynamicBitTargetType;
+    int64_t dynamicBitBase = 0;
 
     bool hasDynamicRangeSelect = false;
     bool dynamicRangeIsAscending = true;
@@ -2000,10 +2001,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     hasDynamicBitSelect = true;
                     dynamicBitSelectorNode = buildExprDFG(selectorExpr, ctx);
                     dynamicBitDim = currentSelectedType->packed_dims.front();
-                    dynamicBitTargetType = *currentSelectedType;
+                    // Window position inside the full indexed target: the
+                    // running static base of any earlier selects.
+                    dynamicBitBase = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
+                    dynamicBitTargetType = indexedTargetType ? *indexedTargetType : *currentSelectedType;
                 }
             } else if (elemSelect->selector->kind == SyntaxKind::SimpleRangeSelect) {
                 const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
+                bool staticSelectStarted = false;
                 try {
                     int64_t left = evaluateConstantExpr(rangeSelect.left, ctx.params,
                                                         ctx.sm, *rangeSelect.left,
@@ -2011,21 +2016,20 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params,
                                                          ctx.sm, *rangeSelect.right,
                                                          &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                    staticSelectStarted = true;
                     if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                        const auto& dim = currentSelectedType->packed_dims.front();
-                        int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
-                        int64_t leftOffset = packedIndexOffsetFromLsb(dim, left);
-                        int64_t rightOffset = packedIndexOffsetFromLsb(dim, right);
-                        int64_t lowOffset = std::min(leftOffset, rightOffset);
-                        int64_t highOffset = std::max(leftOffset, rightOffset);
+                        const PackedSelect sel = packedStaticSelect(
+                            *currentSelectedType, PackedSelectKind::Range, left, right);
                         int64_t baseLow = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
-                        rangeLow = baseLow + lowOffset * elemWidth;
-                        rangeHigh = baseLow + (highOffset + 1) * elemWidth - 1;
+                        rangeLow = baseLow + sel.lowOffset;
+                        rangeHigh = rangeLow + sel.width - 1;
+                        currentSelectedType = sel.narrowed;
                     } else {
                         rangeHigh = left;
                         rangeLow = right;
                     }
                 } catch (const std::runtime_error&) {
+                    if (staticSelectStarted) throw;
                     throw CompilerError(
                         "Dynamic range on LHS not supported for: " + baseName,
                         assignLoc);
@@ -2038,6 +2042,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 const bool isAscending =
                     elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect;
                 const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
+                bool staticSelectStarted = false;
                 try {
                     int64_t base  = evaluateConstantExpr(rangeSelect.left, ctx.params,
                                                          ctx.sm, *rangeSelect.left,
@@ -2045,10 +2050,23 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
                                                          ctx.sm, *rangeSelect.right,
                                                          &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    rangeLow  = isAscending ? base : base - width + 1;
-                    rangeHigh = isAscending ? base + width - 1 : base;
+                    staticSelectStarted = true;
+                    if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
+                        const PackedSelect sel = packedStaticSelect(
+                            *currentSelectedType,
+                            isAscending ? PackedSelectKind::IndexedUp : PackedSelectKind::IndexedDown,
+                            base, width);
+                        int64_t baseLow = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
+                        rangeLow = baseLow + sel.lowOffset;
+                        rangeHigh = rangeLow + sel.width - 1;
+                        currentSelectedType = sel.narrowed;
+                    } else {
+                        rangeLow  = isAscending ? base : base - width + 1;
+                        rangeHigh = isAscending ? base + width - 1 : base;
+                    }
                     hasRangeSelect = true;
                 } catch (const std::runtime_error&) {
+                    if (staticSelectStarted) throw;
                     // Dynamic base: lower to per-bit muxes over the previous
                     // value. The width must still be constant.
                     int64_t width = 0;
@@ -2302,7 +2320,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         // Build per-bit MUX nodes indexed by LSB offset.
         std::vector<DFGNode*> bitDrivers(static_cast<size_t>(totalWidth));
         for (int64_t k = lo; k <= hi; ++k) {
-            int64_t offset = packedIndexOffsetFromLsb(dynamicBitDim, k);
+            int64_t offset = dynamicBitBase + packedIndexOffsetFromLsb(dynamicBitDim, k);
 
             auto* condNode = ctx.graph.eq(dynamicBitSelectorNode, ctx.graph.constant(k));
             condNode->type = Type::makeInteger(1, false);
@@ -2318,6 +2336,16 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             newBit->loc = assignLoc;
 
             bitDrivers[static_cast<size_t>(offset)] = newBit;
+        }
+
+        // Bits outside the dynamic window keep their previous value.
+        for (int64_t b = 0; b < totalWidth; ++b) {
+            if (bitDrivers[static_cast<size_t>(b)]) continue;
+            auto* keepBit = ctx.graph.slice(
+                currentDriver, ctx.graph.constant(b), ctx.graph.constant(b));
+            keepBit->type = bitType;
+            keepBit->loc = assignLoc;
+            bitDrivers[static_cast<size_t>(b)] = keepBit;
         }
 
         // CONCAT MSB-first to reassemble the full-width value.

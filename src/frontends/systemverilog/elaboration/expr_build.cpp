@@ -230,6 +230,61 @@ int64_t packedSuffixWidth(const Type& type, size_t fromDim) {
     return type.width / stripped;
 }
 
+PackedSelect packedStaticSelect(const Type& type, PackedSelectKind kind, int64_t a, int64_t b,
+                                bool lenientVector) {
+    // A type without packed dims is a plain [width-1:0] vector.
+    const Dimension dim = type.packed_dims.empty()
+        ? Dimension{type.width - 1, 0}
+        : type.packed_dims.front();
+    const int64_t elemWidth = type.packed_dims.empty() ? 1 : packedSuffixWidth(type, 1);
+
+    int64_t idxA = a;
+    int64_t idxB = a;
+    switch (kind) {
+        case PackedSelectKind::Range:
+            idxA = a;
+            idxB = b;
+            break;
+        case PackedSelectKind::IndexedUp:
+            if (b <= 0) throw CompilerError("Indexed part-select width must be positive");
+            idxB = a + b - 1;
+            break;
+        case PackedSelectKind::IndexedDown:
+            if (b <= 0) throw CompilerError("Indexed part-select width must be positive");
+            idxB = a - b + 1;
+            break;
+    }
+    if (lenientVector && type.packed_dims.size() <= 1 && dim.right == 0) {
+        const int64_t lowIdx = std::min(idxA, idxB);
+        const int64_t w = std::llabs(idxA - idxB) + 1;
+        Type plain = Type::makeInteger(static_cast<int>(w), type.isSigned());
+        return PackedSelect{.lowOffset = lowIdx, .width = w, .narrowed = plain, .rebased = plain};
+    }
+    const int64_t offA = packedIndexOffsetFromLsb(dim, idxA);
+    const int64_t offB = packedIndexOffsetFromLsb(dim, idxB);
+    const int64_t lowIdx = std::min(idxA, idxB);
+    const int64_t highIdx = std::max(idxA, idxB);
+
+    PackedSelect result{
+        .lowOffset = std::min(offA, offB) * elemWidth,
+        .width = (std::llabs(offA - offB) + 1) * elemWidth,
+        .narrowed = type,
+        .rebased = type,
+    };
+    result.narrowed.width = static_cast<int>(result.width);
+    result.rebased = result.narrowed;
+    if (!type.packed_dims.empty()) {
+        result.narrowed.packed_dims.front() = dim.left >= dim.right
+            ? Dimension{static_cast<int>(highIdx), static_cast<int>(lowIdx)}
+            : Dimension{static_cast<int>(lowIdx), static_cast<int>(highIdx)};
+        const int n = static_cast<int>(highIdx - lowIdx);
+        result.rebased.packed_dims.front() = dim.left >= dim.right
+            ? Dimension{n, 0}
+            : Dimension{0, n};
+    }
+    return result;
+}
+
 static bool isFlopBaseName(const ResolutionContext& ctx, const std::string& baseName) {
     return ctx.flopNames.contains(baseName) || ctx.local_flop_names.count(baseName) > 0;
 }
@@ -684,18 +739,12 @@ static ExprValue applySelector(const ExprValue& input,
                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
         int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params, ctx.sm, *rangeSelect.right,
                                              &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-        if (!value.type.packed_dims.empty() && value.type.packed_dims.front().right != 0) {
-            const auto& dim = value.type.packed_dims.front();
-            left = packedIndexOffsetFromLsb(dim, left);
-            right = packedIndexOffsetFromLsb(dim, right);
-        }
-        auto* leftNode = ctx.graph.constant(left);
-        auto* rightNode = ctx.graph.constant(right);
+        const PackedSelect sel = packedStaticSelect(value.type, PackedSelectKind::Range, left, right, true);
+        auto* leftNode = ctx.graph.constant(sel.lowOffset + sel.width - 1);
+        auto* rightNode = ctx.graph.constant(sel.lowOffset);
         auto* sliceNode = ctx.graph.slice(value.scalar, leftNode, rightNode);
         sliceNode->loc = loc;
-        Type sliceType = Type::makeInteger(
-            static_cast<int>(std::llabs(left - right) + 1),
-            value.type.isSigned());
+        Type sliceType = sel.rebased;
         sliceNode->type = sliceType;
         return ExprValue{.type = sliceType, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
     } else if (selector.kind == SyntaxKind::AscendingRangeSelect ||
@@ -708,19 +757,22 @@ static ExprValue applySelector(const ExprValue& input,
         int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params, ctx.sm, *rangeSelect.right,
                                              &ctx.pkgRegistry, &ctx.namedTypeRegistry);
         DFGNode* sliceNode = nullptr;
+        std::optional<Type> selectedType;
         bool isAscending = selector.kind == SyntaxKind::AscendingRangeSelect;
+        bool staticSelectStarted = false;
         try {
             int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params, ctx.sm, *rangeSelect.left,
                                                 &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-            if (!value.type.packed_dims.empty() && value.type.packed_dims.front().right != 0) {
-                const auto& dim = value.type.packed_dims.front();
-                base = packedIndexOffsetFromLsb(dim, base);
-            }
-            int64_t high = isAscending ? base + width - 1 : base;
-            int64_t low = isAscending ? base : base - width + 1;
-            sliceNode = ctx.graph.slice(value.scalar, ctx.graph.constant(high), ctx.graph.constant(low));
+            staticSelectStarted = true;
+            const PackedSelect sel = packedStaticSelect(
+                value.type, isAscending ? PackedSelectKind::IndexedUp : PackedSelectKind::IndexedDown,
+                base, width, true);
+            sliceNode = ctx.graph.slice(value.scalar, ctx.graph.constant(sel.lowOffset + sel.width - 1),
+                                        ctx.graph.constant(sel.lowOffset));
             sliceNode->loc = loc;
+            selectedType = sel.rebased;
         } catch (const std::runtime_error&) {
+            if (staticSelectStarted) throw;
             int64_t sourceWidth = value.type.width;
             int selBits = 0;
             while ((1LL << selBits) < sourceWidth) ++selBits;
@@ -763,7 +815,8 @@ static ExprValue applySelector(const ExprValue& input,
             sliceNode = ctx.graph.mux(truncSel, armValues, armData);
             sliceNode->loc = loc;
         }
-        Type sliceType = Type::makeInteger(static_cast<int>(width), value.type.isSigned());
+        Type sliceType = selectedType ? *selectedType
+            : Type::makeInteger(static_cast<int>(width), value.type.isSigned());
         sliceNode->type = sliceType;
         return ExprValue{.type = sliceType, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
     }
@@ -2517,19 +2570,13 @@ DFGNode* buildExprScalarImpl(
                         int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params,
                                                              ctx.sm, *rangeSelect.right,
                                                              &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        if (!currentSelectedType->packed_dims.empty() &&
-                                currentSelectedType->packed_dims.front().right != 0) {
-                            const auto& dim = currentSelectedType->packed_dims.front();
-                            left = packedIndexOffsetFromLsb(dim, left);
-                            right = packedIndexOffsetFromLsb(dim, right);
-                        }
-                        auto* leftNode = ctx.graph.constant(left);
-                        auto* rightNode = ctx.graph.constant(right);
+                        const PackedSelect sel = packedStaticSelect(
+                            *currentSelectedType, PackedSelectKind::Range, left, right, true);
+                        auto* leftNode = ctx.graph.constant(sel.lowOffset + sel.width - 1);
+                        auto* rightNode = ctx.graph.constant(sel.lowOffset);
                         indexedSignalNode = ctx.graph.slice(indexedSignalNode, leftNode, rightNode);
                         indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        Type narrowed = Type::makeInteger(
-                            static_cast<int>(std::llabs(left - right) + 1),
-                            currentSelectedType->isSigned());
+                        Type narrowed = sel.rebased;
                         indexedSignalNode->type = narrowed;
                         currentSelectedType = narrowed;
                     } else if (elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect) {
@@ -2537,6 +2584,8 @@ DFGNode* buildExprScalarImpl(
                         // Per SV spec, width must be constant; base may be dynamic.
                         const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
                         auto* baseNode  = buildExprDFG(rangeSelect.left,  ctx);
+                        std::optional<Type> staticSelectedType;
+                        bool staticSelectStarted = false;
                         int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
                                                              ctx.sm, *rangeSelect.right,
                                                              &ctx.pkgRegistry, &ctx.namedTypeRegistry);
@@ -2544,16 +2593,22 @@ DFGNode* buildExprScalarImpl(
                             int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params,
                                                                 ctx.sm, *rangeSelect.left,
                                                                 &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                            if (currentSelectedType && !currentSelectedType->packed_dims.empty() &&
-                                    currentSelectedType->packed_dims.front().right != 0) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                base = packedIndexOffsetFromLsb(dim, base);
+                            staticSelectStarted = true;
+                            int64_t selHigh = base + width - 1;
+                            int64_t selLow = base;
+                            if (currentSelectedType) {
+                                const PackedSelect sel = packedStaticSelect(
+                                    *currentSelectedType, PackedSelectKind::IndexedUp, base, width, true);
+                                selHigh = sel.lowOffset + sel.width - 1;
+                                selLow = sel.lowOffset;
+                                staticSelectedType = sel.rebased;
                             }
-                            auto* high = ctx.graph.constant(base + width - 1);
-                            auto* low  = ctx.graph.constant(base);
+                            auto* high = ctx.graph.constant(selHigh);
+                            auto* low  = ctx.graph.constant(selLow);
                             indexedSignalNode = ctx.graph.slice(indexedSignalNode, high, low);
                             indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
                         } catch (const std::runtime_error&) {
+                            if (staticSelectStarted) throw;
                             if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty()) {
                                 throw CompilerError(
                                     "Indexed part-select [base +: width] requires a packed source",
@@ -2607,14 +2662,17 @@ DFGNode* buildExprScalarImpl(
                             indexedSignalNode = ctx.graph.mux(truncSel, armValues, armData);
                             indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
                         }
-                        currentSelectedType = Type::makeInteger(
-                            static_cast<int>(width),
-                            currentSelectedType ? currentSelectedType->isSigned() : false);
+                        currentSelectedType = staticSelectedType ? *staticSelectedType
+                            : Type::makeInteger(
+                                static_cast<int>(width),
+                                currentSelectedType ? currentSelectedType->isSigned() : false);
                         indexedSignalNode->type = *currentSelectedType;
                     } else if (elemSelect->selector->kind == SyntaxKind::DescendingRangeSelect) {
                         // [base -: width] → [base : base-width+1]
                         const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
                         auto* baseNode  = buildExprDFG(rangeSelect.left,  ctx);
+                        std::optional<Type> staticSelectedType;
+                        bool staticSelectStarted = false;
                         int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
                                                              ctx.sm, *rangeSelect.right,
                                                              &ctx.pkgRegistry, &ctx.namedTypeRegistry);
@@ -2622,16 +2680,22 @@ DFGNode* buildExprScalarImpl(
                             int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params,
                                                                 ctx.sm, *rangeSelect.left,
                                                                 &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                            if (currentSelectedType && !currentSelectedType->packed_dims.empty() &&
-                                    currentSelectedType->packed_dims.front().right != 0) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                base = packedIndexOffsetFromLsb(dim, base);
+                            staticSelectStarted = true;
+                            int64_t selHigh = base;
+                            int64_t selLow = base - width + 1;
+                            if (currentSelectedType) {
+                                const PackedSelect sel = packedStaticSelect(
+                                    *currentSelectedType, PackedSelectKind::IndexedDown, base, width, true);
+                                selHigh = sel.lowOffset + sel.width - 1;
+                                selLow = sel.lowOffset;
+                                staticSelectedType = sel.rebased;
                             }
-                            auto* high = ctx.graph.constant(base);
-                            auto* low  = ctx.graph.constant(base - width + 1);
+                            auto* high = ctx.graph.constant(selHigh);
+                            auto* low  = ctx.graph.constant(selLow);
                             indexedSignalNode = ctx.graph.slice(indexedSignalNode, high, low);
                             indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
                         } catch (const std::runtime_error&) {
+                            if (staticSelectStarted) throw;
                             if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty()) {
                                 throw CompilerError(
                                     "Indexed part-select [base -: width] requires a packed source",
@@ -2684,9 +2748,10 @@ DFGNode* buildExprScalarImpl(
                             indexedSignalNode = ctx.graph.mux(truncSel, armValues, armData);
                             indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
                         }
-                        currentSelectedType = Type::makeInteger(
-                            static_cast<int>(width),
-                            currentSelectedType ? currentSelectedType->isSigned() : false);
+                        currentSelectedType = staticSelectedType ? *staticSelectedType
+                            : Type::makeInteger(
+                                static_cast<int>(width),
+                                currentSelectedType ? currentSelectedType->isSigned() : false);
                         indexedSignalNode->type = *currentSelectedType;
                     } else {
                         throw CompilerError(

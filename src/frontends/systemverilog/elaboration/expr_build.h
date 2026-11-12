@@ -39,6 +39,23 @@ int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx);
 
 int64_t packedSuffixWidth(const Type& type, size_t fromDim);
 
+// One constant selector over the outermost packed dim of `type`.
+// Range: a = left, b = right. IndexedUp: [a +: b]. IndexedDown: [a -: b].
+// (+:/-: always walk increasing/decreasing index values, whatever the dim direction.)
+enum class PackedSelectKind { Range, IndexedUp, IndexedDown };
+
+struct PackedSelect {
+    int64_t lowOffset;  // flat bit offset from the LSB of `type`
+    int64_t width;      // flat width in bits
+    Type narrowed;      // selected value type; outer dim keeps the selected index range (for chained LHS selects)
+    Type rebased;       // same, outer dim renumbered from 0 (type of a standalone value)
+};
+
+// lenientVector: RHS-only legacy behaviour for a plain zero-based vector (or dim-less
+// value such as a genvar/parameter): indices are used as bit offsets without bounds checks.
+PackedSelect packedStaticSelect(const Type& type, PackedSelectKind kind, int64_t a, int64_t b,
+                                bool lenientVector = false);
+
 ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,
                                          ResolutionContext& ctx);

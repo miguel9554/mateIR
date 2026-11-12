@@ -202,3 +202,5 @@ flop_slices_different_reset_edge_fail FAIL is written from blocks with different
 flop_slices_cross_block_overlap_fail FAIL Overlapping partial writes
 flop_slices_scope_and_generate PASS
 ansi_port_inherit PASS
+packed_nd_select_write PASS
+packed_nd_select_read PASS

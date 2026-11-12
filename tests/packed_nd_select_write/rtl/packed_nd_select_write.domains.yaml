@@ -1,0 +1,10 @@
+module_name: packed_nd_select_write
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a, w, idx, o_up_hi, o_down_hi, o_two, o_3d, o_off, o_off_outer, o_asc, o_asc_dn, o_asc2, o_dyn, o_free]

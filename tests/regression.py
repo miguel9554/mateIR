@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -107,6 +108,78 @@ def filter_cases_by_name(cases, names):
         raise RuntimeError(f"unknown test name(s): {', '.join(missing)}")
     return selected
 
+# Per-test guards: a runaway simulation once grew to ~25 GB and hung the host.
+# Configured from --timeout / --mem-limit-gb in main(). Limits apply to every
+# child process tree started via run_guarded (inside the container when run
+# through scripts/docker-run.sh, since this script itself runs there).
+GUARD = {"timeout": 300.0, "mem_bytes": 4 << 30}
+MEMORY_ERROR_MARKERS = (
+    "std::bad_alloc",
+    "Cannot allocate memory",
+    "virtual memory exhausted",
+    "out of memory",
+    "Out of memory",
+    "MemoryError",
+)
+
+
+def _capped(cmd):
+    """Prefix cmd with prlimit so the cap is applied by exec, not preexec_fn
+    (preexec_fn in a forked child is deadlock-prone with live pool threads)."""
+    if not GUARD["mem_bytes"]:
+        return cmd
+    prlimit = shutil.which("prlimit")
+    if prlimit is None:
+        raise RuntimeError("prlimit not found; cannot apply --mem-limit-gb")
+    return [prlimit, f"--as={GUARD['mem_bytes']}", "--", *cmd]
+
+
+def run_guarded(cmd, **kwargs):
+    """subprocess.run replacement with wall-clock timeout and memory cap.
+
+    The child runs in its own session; on timeout the whole process group is
+    killed. Returns a CompletedProcess (stdout/stderr as text). Timeout gives
+    returncode -999 and a "[regression] TIMEOUT" line; hitting the address
+    space cap (detected from allocation-failure messages) appends
+    "[regression] MEMORY". RLIMIT_AS is skipped when GUARD["mem_bytes"] is 0
+    (set for --build sanitized: ASan reserves terabytes of virtual memory).
+    """
+    proc = subprocess.Popen(
+        _capped(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        **kwargs,
+    )
+    try:
+        out, err = proc.communicate(timeout=GUARD["timeout"])
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", "[regression] pipes still held by a grandchild after kill\n"
+        err = (err or "") + (
+            f"\n[regression] TIMEOUT: killed after {GUARD['timeout']:.0f} s\n"
+        )
+        return subprocess.CompletedProcess(cmd, -999, out, err)
+    # Reap any stragglers left in the group.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if proc.returncode != 0 and GUARD["mem_bytes"]:
+        text = (out or "") + (err or "")
+        if any(m in text for m in MEMORY_ERROR_MARKERS):
+            err = (err or "") + (
+                f"\n[regression] MEMORY: child failed under the "
+                f"{GUARD['mem_bytes'] >> 30} GB address-space cap\n"
+            )
+        elif proc.returncode == -signal.SIGSEGV:
+            err = (err or "") + "\n[regression] CRASH: child died with SIGSEGV\n"
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
 
 def run_clean(name):
     """Run make clean for a test case in its verilator work dir."""
@@ -137,11 +210,9 @@ def run_static_check(name, build_target):
     # The tree is built once upfront; avoid racing cmake in parallel tests.
     env["STATIC_BUILD_TARGET"] = "noop"
     env.setdefault("STATIC_BUILD_PRESET", build_target)
-    result = subprocess.run(
+    result = run_guarded(
         ["bash", str(regression_script)],
         cwd=static_work_dir,
-        capture_output=True,
-        text=True,
         env=env,
     )
     output = result.stdout + result.stderr
@@ -155,7 +226,7 @@ def run_simulate(name, build_target):
     # cmake on the shared build directory, which would race when tests run in
     # parallel; the tree is built once upfront. DPI_BUILD_PRESET still selects
     # which prebuilt build dir (dev or sanitized) the test uses.
-    result = subprocess.run(
+    result = run_guarded(
         [
             "make",
             "simulate",
@@ -164,8 +235,6 @@ def run_simulate(name, build_target):
             f"DPI_BUILD_PRESET={build_target}",
         ],
         cwd=work_dir,
-        capture_output=True,
-        text=True,
     )
     output = result.stdout + result.stderr
     # The Verilator DPI harness reports a value mismatch via $fatal(1) in a
@@ -294,11 +363,9 @@ def run_expected_failure(name, expected, mate_binary, build_target):
     env = os.environ.copy()
     if build_target == "sanitized":
         env.update(SANITIZER_ENV)
-    result = subprocess.run(
+    result = run_guarded(
         cmd,
         cwd=test_dir,
-        capture_output=True,
-        text=True,
         env=env,
     )
     output = result.stdout + result.stderr
@@ -376,7 +443,23 @@ def main():
         dest="tests",
         help="Run only the named manifest test. May be passed more than once.",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Per-subprocess wall-clock timeout in seconds (default: 300)",
+    )
+    parser.add_argument(
+        "--mem-limit-gb",
+        type=float,
+        default=4.0,
+        help="Per-subprocess address-space cap in GB, 0 disables "
+        "(default: 4; always disabled for --build sanitized, ASan reserves "
+        "huge virtual memory)",
+    )
     args = parser.parse_args()
+    GUARD["timeout"] = args.timeout
+    GUARD["mem_bytes"] = 0 if args.build == "sanitized" else int(args.mem_limit_gb * (1 << 30))
     mate_binary = REPO_ROOT / "build" / args.build / "mate"
     run_logs_dir = make_run_logs_dir(args.build)
     test_logs_dir = run_logs_dir / "tests"

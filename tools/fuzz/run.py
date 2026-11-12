@@ -18,6 +18,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from collections import defaultdict
@@ -70,14 +71,33 @@ def scaffold(seed, disabled):
     return name, d
 
 
+MEM_LIMIT = {"bytes": 4 << 30}
+
+
 def sh(cmd, cwd, timeout):
+    # Own session so a timeout kills the whole tree (a runaway simulation is a
+    # grandchild of make), plus an address-space cap against memory blowups.
+    if MEM_LIMIT["bytes"]:  # prlimit applies the cap via exec; no preexec_fn (thread-unsafe)
+        prlimit = shutil.which("prlimit")
+        if prlimit is None:
+            raise RuntimeError("prlimit not found; cannot apply --mem-limit-gb")
+        cmd = [prlimit, f"--as={MEM_LIMIT['bytes']}", "--", *cmd]
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, start_new_session=True)
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout + p.stderr
-    except subprocess.TimeoutExpired as e:
-        out = (e.stdout or b"")
-        out = out.decode() if isinstance(out, bytes) else out
-        return -999, out + "\nTIMEOUT"
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        try:
+            out, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", "pipes still held after kill"
+        return -999, (out or "") + (err or "") + "\nTIMEOUT"
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return p.returncode, out + err
 
 
 def first_line(out, pats):
@@ -155,8 +175,11 @@ def main():
                     "(see gen.py --list-features)")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=600, help="per-step timeout, seconds")
+    ap.add_argument("--mem-limit-gb", type=float, default=4.0,
+                    help="per-subprocess address-space cap, GB (0 disables)")
     ap.add_argument("--keep-pass", action="store_true")
     args = ap.parse_args()
+    MEM_LIMIT["bytes"] = int(args.mem_limit_gb * (1 << 30))
     disabled = [x for x in args.disable.split(",") if x]
     bad = [x for x in disabled if x not in gen.FEATURES]
     if bad:

@@ -96,54 +96,62 @@ static std::set<std::string> collectNBATargets(const SyntaxList<MemberSyntax>& m
 void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                                                 const ParameterContext& ctx,
                                                 const slang::SourceManager& sm,
+                                                const PackageRegistry& pkgRegistry,
+                                                const NamedTypeRegistry& namedTypeRegistry,
                                                 std::set<std::string>& out);
 
 static void collectGenerateNBATargetsFromMembers(const SyntaxList<MemberSyntax>& members,
                                                  const ParameterContext& ctx,
                                                  const slang::SourceManager& sm,
+                                                 const PackageRegistry& pkgRegistry,
+                                                 const NamedTypeRegistry& namedTypeRegistry,
                                                  std::set<std::string>& out) {
     auto directTargets = collectNBATargets(members);
     out.insert(directTargets.begin(), directTargets.end());
     for (const auto* member : members) {
-        collectGenerateNBATargetsFromMember(member, ctx, sm, out);
+        collectGenerateNBATargetsFromMember(member, ctx, sm, pkgRegistry, namedTypeRegistry, out);
     }
 }
 
 static void collectGenerateNBATargetsFromSelectedBlock(const MemberSyntax* block,
                                                        const ParameterContext& ctx,
                                                        const slang::SourceManager& sm,
+                                                       const PackageRegistry& pkgRegistry,
+                                                       const NamedTypeRegistry& namedTypeRegistry,
                                                        std::set<std::string>& out) {
     if (!block) return;
     if (block->kind == SyntaxKind::GenerateBlock) {
         collectGenerateNBATargetsFromMembers(
-            block->as<GenerateBlockSyntax>().members, ctx, sm, out);
+            block->as<GenerateBlockSyntax>().members, ctx, sm, pkgRegistry, namedTypeRegistry, out);
     } else {
-        collectGenerateNBATargetsFromMember(block, ctx, sm, out);
+        collectGenerateNBATargetsFromMember(block, ctx, sm, pkgRegistry, namedTypeRegistry, out);
     }
 }
 
 void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                                                 const ParameterContext& ctx,
                                                 const slang::SourceManager& sm,
+                                                const PackageRegistry& pkgRegistry,
+                                                const NamedTypeRegistry& namedTypeRegistry,
                                                 std::set<std::string>& out) {
     switch (member->kind) {
         case SyntaxKind::GenerateRegion: {
             collectGenerateNBATargetsFromMembers(
-                member->as<GenerateRegionSyntax>().members, ctx, sm, out);
+                member->as<GenerateRegionSyntax>().members, ctx, sm, pkgRegistry, namedTypeRegistry, out);
             break;
         }
         case SyntaxKind::GenerateBlock: {
             collectGenerateNBATargetsFromMembers(
-                member->as<GenerateBlockSyntax>().members, ctx, sm, out);
+                member->as<GenerateBlockSyntax>().members, ctx, sm, pkgRegistry, namedTypeRegistry, out);
             break;
         }
         case SyntaxKind::IfGenerate: {
             const auto& ifGen = member->as<IfGenerateSyntax>();
-            int64_t cond = evaluateConstantExpr(ifGen.condition, ctx, sm, ifGen);
+            int64_t cond = evaluateConstantExpr(ifGen.condition, ctx, sm, ifGen, &pkgRegistry, &namedTypeRegistry);
             const MemberSyntax* selectedBlock = cond ? ifGen.block
                 : (ifGen.elseClause
                    ? static_cast<const MemberSyntax*>(ifGen.elseClause->clause.get()) : nullptr);
-            collectGenerateNBATargetsFromSelectedBlock(selectedBlock, ctx, sm, out);
+            collectGenerateNBATargetsFromSelectedBlock(selectedBlock, ctx, sm, pkgRegistry, namedTypeRegistry, out);
             break;
         }
         case SyntaxKind::LoopGenerate: {
@@ -151,9 +159,9 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
             std::string genvarName(loopGen.identifier.valueText());
             ParameterContext iterCtx = ctx;
             iterCtx.values[genvarName] =
-                integerConstant(evaluateConstantExpr(loopGen.initialExpr, ctx, sm, loopGen));
+                integerConstant(evaluateConstantExpr(loopGen.initialExpr, ctx, sm, loopGen, &pkgRegistry, &namedTypeRegistry));
 
-            while (evaluateConstantExpr(loopGen.stopExpr, iterCtx, sm, loopGen)) {
+            while (evaluateConstantExpr(loopGen.stopExpr, iterCtx, sm, loopGen, &pkgRegistry, &namedTypeRegistry)) {
                 // Inject localparams declared in the loop body before scanning the block.
                 if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
                     for (const auto* m : loopGen.block->as<GenerateBlockSyntax>().members) {
@@ -163,19 +171,19 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                             if (param.defaultValue)
                                 iterCtx.values[param.name] =
                                     integerConstant(evaluateConstantExpr(
-                                        param.defaultValue, iterCtx, sm, *m));
+                                        param.defaultValue, iterCtx, sm, *m, &pkgRegistry, &namedTypeRegistry));
                         }
                     }
                 }
-                collectGenerateNBATargetsFromSelectedBlock(loopGen.block, iterCtx, sm, out);
+                collectGenerateNBATargetsFromSelectedBlock(loopGen.block, iterCtx, sm, pkgRegistry, namedTypeRegistry, out);
                 iterCtx.values[genvarName] =
-                    integerConstant(evaluateStepExpr(loopGen.iterationExpr, genvarName, iterCtx));
+                    integerConstant(evaluateStepExpr(loopGen.iterationExpr, genvarName, iterCtx, &pkgRegistry, &namedTypeRegistry, &sm));
             }
             break;
         }
         case SyntaxKind::CaseGenerate: {
             const auto& caseGen = member->as<CaseGenerateSyntax>();
-            int64_t selector = evaluateConstantExpr(caseGen.condition, ctx, sm, caseGen);
+            int64_t selector = evaluateConstantExpr(caseGen.condition, ctx, sm, caseGen, &pkgRegistry, &namedTypeRegistry);
 
             const MemberSyntax* selectedBlock = nullptr;
             const MemberSyntax* defaultBlock = nullptr;
@@ -188,7 +196,7 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                     const auto& stdItem = item->as<StandardCaseItemSyntax>();
                     for (size_t ei = 0; ei < stdItem.expressions.size(); ++ei) {
                         int64_t val = evaluateConstantExpr(
-                            stdItem.expressions[ei], ctx, sm, stdItem);
+                            stdItem.expressions[ei], ctx, sm, stdItem, &pkgRegistry, &namedTypeRegistry);
                         if (val == selector) {
                             selectedBlock = static_cast<const MemberSyntax*>(stdItem.clause.get());
                             break;
@@ -197,7 +205,7 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                 }
             }
             collectGenerateNBATargetsFromSelectedBlock(
-                selectedBlock ? selectedBlock : defaultBlock, ctx, sm, out);
+                selectedBlock ? selectedBlock : defaultBlock, ctx, sm, pkgRegistry, namedTypeRegistry, out);
             break;
         }
         default:
@@ -408,7 +416,7 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
             for (const auto* decl : enumSyntax.members) {
                 int64_t value = nextValue;
                 if (decl->initializer) {
-                    value = evaluateConstantExpr(decl->initializer->expr, scopeParams, &ctx.pkgRegistry, nullptr, &ctx.sm);
+                    value = evaluateConstantExpr(decl->initializer->expr, scopeParams, &ctx.pkgRegistry, &namedTypeRegistry, &ctx.sm);
                 }
                 members.push_back({std::string(decl->name.valueText()), value});
                 nextValue = value + 1;
@@ -585,7 +593,7 @@ void resolveGenerateMemberInPlace(
 
         case SyntaxKind::IfGenerate: {
             auto& ifGen = member->as<IfGenerateSyntax>();
-            int64_t cond = evaluateConstantExpr(ifGen.condition, ctx.params, ctx.sm, ifGen);
+            int64_t cond = evaluateConstantExpr(ifGen.condition, ctx.params, ctx.sm, ifGen, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
             const MemberSyntax* selectedBlock = cond ? ifGen.block
                 : (ifGen.elseClause
                    ? static_cast<const MemberSyntax*>(ifGen.elseClause->clause.get()) : nullptr);
@@ -642,9 +650,9 @@ void resolveGenerateMemberInPlace(
             // Build per-iteration context with the genvar bound
             ParameterContext iterCtx = ctx.params;
             iterCtx.values[genvarName] =
-                integerConstant(evaluateConstantExpr(loopGen.initialExpr, ctx.params, ctx.sm, loopGen));
+                integerConstant(evaluateConstantExpr(loopGen.initialExpr, ctx.params, ctx.sm, loopGen, &ctx.pkgRegistry, &ctx.namedTypeRegistry));
 
-            while (evaluateConstantExpr(loopGen.stopExpr, iterCtx, ctx.sm, loopGen)) {
+            while (evaluateConstantExpr(loopGen.stopExpr, iterCtx, ctx.sm, loopGen, &ctx.pkgRegistry, &ctx.namedTypeRegistry)) {
                 int64_t genval =
                     iterCtx.values.at(genvarName).requireInt64("Generate loop variable '" + genvarName + "'");
                 std::string childPath = (ctx.instance_path.empty() ? "" : ctx.instance_path + ".")
@@ -672,14 +680,14 @@ void resolveGenerateMemberInPlace(
                 ctx.write_states = iterResCtx.write_states;
 
                 iterCtx.values[genvarName] =
-                    integerConstant(evaluateStepExpr(loopGen.iterationExpr, genvarName, iterCtx));
+                    integerConstant(evaluateStepExpr(loopGen.iterationExpr, genvarName, iterCtx, &ctx.pkgRegistry, &ctx.namedTypeRegistry, &ctx.sm));
             }
             break;
         }
 
         case SyntaxKind::CaseGenerate: {
             auto& caseGen = member->as<CaseGenerateSyntax>();
-            int64_t selector = evaluateConstantExpr(caseGen.condition, ctx.params, ctx.sm, caseGen);
+            int64_t selector = evaluateConstantExpr(caseGen.condition, ctx.params, ctx.sm, caseGen, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
 
             const MemberSyntax* selectedBlock = nullptr;
             const MemberSyntax* defaultBlock  = nullptr;
@@ -693,7 +701,7 @@ void resolveGenerateMemberInPlace(
                     const auto& stdItem = item->as<StandardCaseItemSyntax>();
                     for (size_t ei = 0; ei < stdItem.expressions.size(); ++ei) {
                         int64_t val = evaluateConstantExpr(
-                            stdItem.expressions[ei], ctx.params, ctx.sm, stdItem);
+                            stdItem.expressions[ei], ctx.params, ctx.sm, stdItem, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
                         if (val == selector) {
                             selectedBlock = static_cast<const MemberSyntax*>(stdItem.clause.get());
                             break;

@@ -2059,7 +2059,7 @@ static ExprValue buildPackedArrayPatternExprValue(
                 continue;
             }
             int64_t idx = evaluateConstantExpr(item->key, ctx.params, ctx.sm, *item->key,
-                                               &ctx.pkgRegistry);
+                                               &ctx.pkgRegistry, &ctx.namedTypeRegistry);
             if (keyedExprs.contains(idx)) {
                 throw CompilerError(
                     std::format("Assignment pattern has multiple keys for index {}", idx), loc);

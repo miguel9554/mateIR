@@ -1,0 +1,10 @@
+module_name: output_port_package_index
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a, y, y_free]

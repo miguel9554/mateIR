@@ -116,9 +116,9 @@ CastTargetResolution resolveCastTarget(
 // Throws if a referenced parameter is not in the context
 int64_t evaluateConstantExpr(const slang::syntax::ExpressionSyntax* expr,
                              const ParameterContext& ctx,
-                             const PackageRegistry* pkgRegistry = nullptr,
-                             const NamedTypeRegistry* namedTypeRegistry = nullptr,
-                             const slang::SourceManager* sm = nullptr,
+                             const PackageRegistry* pkgRegistry,
+                             const NamedTypeRegistry* namedTypeRegistry,
+                             const slang::SourceManager* sm,
                              std::source_location caller = std::source_location::current());
 
 // Overload with source location: reports where the null/bad expression came from.
@@ -126,8 +126,8 @@ int64_t evaluateConstantExpr(const slang::syntax::ExpressionSyntax* expr,
                              const ParameterContext& ctx,
                              const slang::SourceManager& sm,
                              const slang::syntax::SyntaxNode& contextNode,
-                             const PackageRegistry* pkgRegistry = nullptr,
-                             const NamedTypeRegistry* namedTypeRegistry = nullptr);
+                             const PackageRegistry* pkgRegistry,
+                             const NamedTypeRegistry* namedTypeRegistry);
 
 ConstantValue evaluateConstantValue(const slang::syntax::ExpressionSyntax* expr,
                                     const Type& expectedType,
@@ -149,6 +149,9 @@ std::vector<int64_t> flattenConstantToLeaves(const ConstantValue& value,
 int64_t evaluateStepExpr(
     const slang::syntax::ExpressionSyntax* iterExpr,
     const std::string& genvarName,
-    const ParameterContext& ctx);
+    const ParameterContext& ctx,
+    const PackageRegistry* pkgRegistry,
+    const NamedTypeRegistry* namedTypeRegistry,
+    const slang::SourceManager* sm);
 
 } // namespace mate

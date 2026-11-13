@@ -1638,7 +1638,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     }
 
                     int64_t idx = evaluateConstantExpr(item->key, ctx.params, ctx.sm, *item->key,
-                                                       &ctx.pkgRegistry);
+                                                       &ctx.pkgRegistry, &ctx.namedTypeRegistry);
                     if (keyedDrivers.contains(idx)) {
                         throw CompilerError(
                             std::format("Assignment pattern has multiple keys for index {}", idx),
@@ -3250,12 +3250,12 @@ void resolveForLoopStatementInPlace(
             "For loop variable '" + loopVar + "' must have an initializer",
             resolveSourceLoc(*forLoop, ctx.sm));
     int64_t initVal = evaluateConstantExpr(
-        decl.declarator->initializer->expr.get(), ctx.params, ctx.sm, *forLoop);
+        decl.declarator->initializer->expr.get(), ctx.params, ctx.sm, *forLoop, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
 
     ParameterContext iterCtx = ctx.params;
     iterCtx.values[loopVar] = integerConstant(initVal);
 
-    while (evaluateConstantExpr(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop)) {
+    while (evaluateConstantExpr(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop, &ctx.pkgRegistry, &ctx.namedTypeRegistry)) {
         ResolutionContext iterBodyCtx {
             ctx.graph, ctx.thisModule, ctx.flopNames, iterCtx,
             ctx.sm, ctx.is_sequential, ctx.triggers,
@@ -3280,7 +3280,7 @@ void resolveForLoopStatementInPlace(
         ctx.block_drivers = std::move(iterBodyCtx.block_drivers);
 
         iterCtx.values[loopVar] =
-            integerConstant(evaluateStepExpr(forLoop->steps[0], loopVar, iterCtx));
+            integerConstant(evaluateStepExpr(forLoop->steps[0], loopVar, iterCtx, &ctx.pkgRegistry, &ctx.namedTypeRegistry, &ctx.sm));
     }
 }
 
@@ -3559,7 +3559,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         for (const auto* decl : enumSyntax->members) {
             int64_t val = nextValue;
             if (decl->initializer)
-                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry, nullptr, &sourceManager);
+                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry, &namedTypeRegistry, &sourceManager);
             members.push_back({std::string(decl->name.valueText()), val});
             nextValue = val + 1;
         }
@@ -3614,7 +3614,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         for (const auto* decl : enumSyntax->members) {
             int64_t value = nextValue;
             if (decl->initializer)
-                value = evaluateConstantExpr(decl->initializer->expr, *mergedCtx, &pkgRegistry, nullptr, &sourceManager);
+                value = evaluateConstantExpr(decl->initializer->expr, *mergedCtx, &pkgRegistry, &namedTypeRegistry, &sourceManager);
             members.push_back({std::string(decl->name.valueText()), value});
             nextValue = value + 1;
         }
@@ -3691,7 +3691,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             }
         }
         ParameterContext ifaceCtx =
-            resolveInterfaceParams(idef, ip.port_name, overrides, pkgRegistry);
+            resolveInterfaceParams(idef, ip.port_name, overrides, pkgRegistry, sourceManager);
 
         IfacePortView view;
         view.interface_name = ip.interface_name;
@@ -3781,7 +3781,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         for (const auto* decl : enumSyntax->members) {
             int64_t val = nextValue;
             if (decl->initializer) {
-                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry, nullptr, &sourceManager);
+                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry, &namedTypeRegistry, &sourceManager);
             }
             members.push_back({std::string(decl->name.valueText()), val});
             nextValue = val + 1;
@@ -3823,7 +3823,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     std::set<std::string> generateParentFlopNames;
     for (const auto* genBlock : unresolved.generateBlocks) {
         collectGenerateNBATargetsFromMember(
-            genBlock, *mergedCtx, sourceManager, generateParentFlopNames);
+            genBlock, *mergedCtx, sourceManager, pkgRegistry, namedTypeRegistry, generateParentFlopNames);
     }
     for (const auto& flop : unresolved.flops) {
         generateParentFlopNames.erase(flop.name);
@@ -3937,7 +3937,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                     resolveSourceLoc(*inst, sourceManager));
             }
             ParameterContext ifaceCtx =
-                resolveInterfaceParams(idef, instName, overrides, pkgRegistry);
+                resolveInterfaceParams(idef, instName, overrides, pkgRegistry, sourceManager);
 
             IfaceInstanceView view;
             view.interface_name = typeName;

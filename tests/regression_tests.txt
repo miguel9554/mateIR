@@ -214,3 +214,9 @@ const_eval_zero_repl_probe PASS
 const_index_div_zero_fail FAIL const_index_div_zero_fail.sv:5:18: Division by zero in constant expression
 const_literal_4state_fail FAIL 4-state constant '4'b10x1'
 const_eval_string_wide_fail FAIL const_eval_string_wide_fail.sv:10:13: Unsupported expression kind in DFG building: StringLiteralExpression
+output_port_package_index PASS
+implicit_port_override PASS
+implicit_port_unmatched_fail FAIL has no same-named signal in the instantiating scope
+enum_const_context PASS
+enum_package_initializer PASS
+implicit_port_unmatched_output_fail FAIL Implicit port connection '.*': output port 'z'

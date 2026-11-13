@@ -317,14 +317,15 @@ ParameterContext resolveInterfaceParams(
         const UnresolvedInterface& iface,
         const std::string& useSiteName,
         const std::map<std::string, ConstantValue>& overrides,
-        const PackageRegistry& pkgRegistry) {
+        const PackageRegistry& pkgRegistry,
+        const slang::SourceManager& sm) {
     ParameterContext ifaceCtx;
     for (const auto& p : iface.parameters) {
         if (auto it = overrides.find(p.name); it != overrides.end()) {
             ifaceCtx.values[p.name] = it->second;
         } else if (p.defaultValue) {
             ifaceCtx.values[p.name] = integerConstant(
-                evaluateConstantExpr(p.defaultValue, ifaceCtx, &pkgRegistry));
+                evaluateConstantExpr(p.defaultValue, ifaceCtx, &pkgRegistry, nullptr, &sm));
         } else {
             throw CompilerError(
                 "Interface '" + iface.name + "': parameter '" + p.name +
@@ -748,7 +749,8 @@ void resolveNamedPortConnection(
                         "Only bit-select supported for output port connections", eloc);
                 const auto& bitExpr = sel->selector->as<BitSelectSyntax>().expr;
                 try {
-                    indices.push_back(evaluateConstantExpr(bitExpr, ctx.params, ctx.sm, *sel));
+                    indices.push_back(evaluateConstantExpr(bitExpr, ctx.params, ctx.sm, *sel,
+                                                         &ctx.pkgRegistry, &ctx.namedTypeRegistry));
                 } catch (const CompilerError& e) {
                     throw CompilerError(
                         "Output port connection '" + portName + "' to '" + baseName +
@@ -868,17 +870,32 @@ void resolveNamedPortConnection(
 void resolveWildcardPortConnection(
         DFG& graph, ModuleInstanceBinding& binding,
         Module& resolvedSub,
+        const std::set<std::string>& explicitPorts,
         ResolutionContext& ctx) {
+    // IEEE 1800-2023 23.3.2.4: `.*` connects each port to the same-named signal in
+    // the instantiating scope; ports connected explicitly in the same instance
+    // keep their explicit connection. Mate has no input port defaults, so an input
+    // without a same-named signal is an error.
     forEachInputNode(resolvedSub, [&](const ModuleNode& inp) {
         const std::string& name = inp.name;
+        if (explicitPorts.contains(name)) return;
         if (inp.type.isStruct() || !inp.type.unpacked_dims.empty()) {
-            try {
-                ExprValue value = exprValueFromIdentifier(name, binding.loc, ctx);
-                bindInputPortLeaves(binding, inp, value, binding.loc);
-            } catch (const CompilerError&) {}
+            if (!lookupDeclaredType(name, ctx)) {
+                throw CompilerError(
+                    "Implicit port connection '.*': input port '" + name + "' of '" +
+                    resolvedSub.name + "' has no same-named signal in the instantiating scope",
+                    binding.loc);
+            }
+            ExprValue value = exprValueFromIdentifier(name, binding.loc, ctx);
+            bindInputPortLeaves(binding, inp, value, binding.loc);
         } else {
             auto* driver = lookupNamedNodeInModule(ctx, name);
-            if (!driver) return;
+            if (!driver) {
+                throw CompilerError(
+                    "Implicit port connection '.*': input port '" + name + "' of '" +
+                    resolvedSub.name + "' has no same-named signal in the instantiating scope",
+                    binding.loc);
+            }
             binding.inputs.push_back(ModuleInstanceInputBinding{
                 .port_name = name,
                 .leaf_name = name,
@@ -901,6 +918,7 @@ void resolveWildcardPortConnection(
     });
     forEachOutputNode(resolvedSub, [&](const ModuleNode& out) {
         const std::string& name = out.name;
+        if (explicitPorts.contains(name)) return;
         if (out.type.isStruct() || !out.type.unpacked_dims.empty()) {
             const Type* parentType = lookupDeclaredType(name, ctx);
             if (!parentType) {
@@ -910,13 +928,18 @@ void resolveWildcardPortConnection(
             connectOutputPortLeaves(graph, binding, out, name, *parentType, ctx, binding.loc);
             return;
         }
+        auto* target = lookupTargetNode(ctx, name);
+        if (!target) {
+            throw CompilerError(
+                "Implicit port connection '.*': output port '" + name + "' of '" +
+                resolvedSub.name + "' has no same-named signal in the instantiating scope",
+                binding.loc);
+        }
         auto* placeholder = getOrCreateOutputPlaceholder(graph, binding, name, name, {}, out.type);
         recordFullWrite(
             ctx, name, binding.loc,
             std::format("module-output:{}:{}", binding.instance_name, name));
-        if (auto* target = lookupTargetNode(ctx, name)) {
-            graph.connectDriver(target, DFGOutput(placeholder));
-        }
+        graph.connectDriver(target, DFGOutput(placeholder));
     });
 }
 
@@ -927,6 +950,7 @@ void resolvePortConnection(
         const std::set<std::string>& subInputNames,
         const std::set<std::string>& subOutputNames,
         const SubIfacePortMap& subIfacePorts,
+        const std::set<std::string>& explicitPorts,
         ResolutionContext& ctx) {
     switch (conn->kind) {
         case SyntaxKind::NamedPortConnection:
@@ -943,7 +967,7 @@ void resolvePortConnection(
                     "interface ports",
                     resolveSourceLoc(*conn, ctx.sm));
             }
-            resolveWildcardPortConnection(graph, binding, resolvedSub, ctx);
+            resolveWildcardPortConnection(graph, binding, resolvedSub, explicitPorts, ctx);
             break;
         default:
             throw CompilerError(
@@ -1046,10 +1070,15 @@ void instantiateSubmoduleInstance(
         .loc = resolveSourceLoc(instanceSyntax, ctx.sm),
     };
 
+    std::set<std::string> explicitPorts;
+    for (const auto* conn : instanceSyntax.connections) {
+        if (conn->kind == SyntaxKind::NamedPortConnection)
+            explicitPorts.insert(std::string(conn->as<NamedPortConnectionSyntax>().name.valueText()));
+    }
     for (const auto* conn : instanceSyntax.connections) {
         resolvePortConnection(conn, ctx.graph, binding,
                               resolvedSub, subInputNames, subOutputNames,
-                              subIfacePorts, ctx);
+                              subIfacePorts, explicitPorts, ctx);
     }
 
     // An external module's ports are the model boundary, so every one of them

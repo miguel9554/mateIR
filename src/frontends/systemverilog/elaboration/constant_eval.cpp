@@ -1618,7 +1618,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             std::string(toString(expr->kind)),
             resolveSourceLoc(*expr, sm));
     }
-    return ConstantValue::bits(expectedType, evaluateConstantExpr(expr, ctx, &pkgRegistry, namedTypeRegistry));
+    return ConstantValue::bits(expectedType, evaluateConstantExpr(expr, ctx, &pkgRegistry, namedTypeRegistry, &sm));
 }
 
 
@@ -1627,11 +1627,14 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
 int64_t evaluateStepExpr(
         const ExpressionSyntax* iterExpr,
         const std::string& loopVar,
-        const ParameterContext& ctx) {
+        const ParameterContext& ctx,
+        const PackageRegistry* pkgRegistry,
+        const NamedTypeRegistry* namedTypeRegistry,
+        const slang::SourceManager* sm) {
     switch (iterExpr->kind) {
         case SyntaxKind::AssignmentExpression: {
             auto& assign = iterExpr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(assign.right, ctx);
+            return evaluateConstantExpr(assign.right, ctx, pkgRegistry, namedTypeRegistry, sm);
         }
         case SyntaxKind::PostincrementExpression:
         case SyntaxKind::UnaryPreincrementExpression: {

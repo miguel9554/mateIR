@@ -35,7 +35,8 @@ ParameterContext resolveInterfaceParams(
         const UnresolvedInterface& iface,
         const std::string& useSiteName,
         const std::map<std::string, ConstantValue>& overrides,
-        const PackageRegistry& pkgRegistry);
+        const PackageRegistry& pkgRegistry,
+        const slang::SourceManager& sm);
 
 std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
         const slang::syntax::ParameterValueAssignmentSyntax* paramAssign,
@@ -45,25 +46,6 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
         const slang::SourceManager& sm,
         const NamedTypeRegistry& namedTypeRegistry);
 
-void resolveNamedPortConnection(
-        const slang::syntax::NamedPortConnectionSyntax& named,
-        Module& submodule,
-        ModuleInstanceBinding& binding,
-        ResolutionContext& ctx,
-        std::set<std::string>& connectedPorts);
-
-void resolveWildcardPortConnection(
-        Module& submodule,
-        ModuleInstanceBinding& binding,
-        ResolutionContext& ctx,
-        std::set<std::string>& connectedPorts);
-
-void resolvePortConnection(
-        const slang::syntax::PortConnectionSyntax* conn,
-        Module& submodule,
-        ModuleInstanceBinding& binding,
-        ResolutionContext& ctx,
-        std::set<std::string>& connectedPorts);
 
 void instantiateSubmoduleInstance(
         const UnresolvedModule& submoduleUnresolved,

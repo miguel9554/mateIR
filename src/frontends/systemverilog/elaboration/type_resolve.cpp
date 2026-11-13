@@ -214,7 +214,7 @@ Type resolveType(
         for (const auto* decl : enumSyntax.members) {
             int64_t val = nextValue;
             if (decl->initializer)
-                val = evaluateConstantExpr(decl->initializer->expr, ctx, nullptr, nullptr, sm);
+                val = evaluateConstantExpr(decl->initializer->expr, ctx, pkgRegistry, &namedTypeRegistry, sm);
             members.push_back({std::string(decl->name.valueText()), val});
             nextValue = val + 1;
         }
@@ -503,7 +503,7 @@ PackageRegistry resolvePackages(
                     for (const auto* decl : enumSyntax.members) {
                         int64_t value = nextValue;
                         if (decl->initializer)
-                            value = evaluateConstantExpr(decl->initializer->expr, packageCtx, &registry, nullptr, &sourceManager);
+                            value = evaluateConstantExpr(decl->initializer->expr, packageCtx, &registry, &entry.namedTypes, &sourceManager);
                         members.push_back({std::string(decl->name.valueText()), value});
                         nextValue = value + 1;
                     }

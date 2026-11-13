@@ -1,0 +1,10 @@
+module_name: const_eval_unsupported_dynamic
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a, s, i, o_sys, o_case, o_rep, o_wcast]

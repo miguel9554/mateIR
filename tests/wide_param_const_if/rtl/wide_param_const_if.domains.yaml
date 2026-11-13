@@ -1,0 +1,10 @@
+module_name: wide_param_const_if
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a, b, o_ne_true, o_ne_false, o_bit_true, o_bit_false, o_free]

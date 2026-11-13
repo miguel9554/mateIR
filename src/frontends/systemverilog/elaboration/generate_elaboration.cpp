@@ -408,7 +408,7 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
             for (const auto* decl : enumSyntax.members) {
                 int64_t value = nextValue;
                 if (decl->initializer) {
-                    value = evaluateConstantExpr(decl->initializer->expr, scopeParams, &ctx.pkgRegistry);
+                    value = evaluateConstantExpr(decl->initializer->expr, scopeParams, &ctx.pkgRegistry, nullptr, &ctx.sm);
                 }
                 members.push_back({std::string(decl->name.valueText()), value});
                 nextValue = value + 1;

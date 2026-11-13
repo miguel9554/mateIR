@@ -29,9 +29,9 @@ namespace {
 
 static int64_t intPowConst(int64_t base, int64_t exp) {
     if (exp < 0)
-        throw std::runtime_error("negative exponent");
+        throwUnsupported("Constant power with a negative exponent is not supported");
     if (base == 0 && exp == 0)
-        throw std::runtime_error("0**0");
+        throwUnsupported("Constant 0**0 is not supported");
     int64_t result = 1;
     for (int64_t i = 0; i < exp; i++) {
         result *= base;
@@ -41,7 +41,7 @@ static int64_t intPowConst(int64_t base, int64_t exp) {
 
 size_t constantWordCount(int width) {
     if (width <= 0) {
-        throw CompilerError("Constant bit vector must have a positive width");
+        throwConstantError("Constant bit vector must have a positive width");
     }
     return (static_cast<size_t>(width) + 63) / 64;
 }
@@ -55,12 +55,12 @@ uint8_t hexDigitValue(char ch) {
     if (ch >= '0' && ch <= '9') return static_cast<uint8_t>(ch - '0');
     if (ch >= 'a' && ch <= 'f') return static_cast<uint8_t>(10 + ch - 'a');
     if (ch >= 'A' && ch <= 'F') return static_cast<uint8_t>(10 + ch - 'A');
-    throw CompilerError("Unsupported hex digit in string literal escape");
+    throwConstantError("Unsupported hex digit in string literal escape");
 }
 
 void appendDecodedEscape(std::string_view text, size_t& index, std::vector<uint8_t>& bytes) {
     if (index >= text.size()) {
-        throw CompilerError("Unterminated escape sequence in string literal");
+        throwConstantError("Unterminated escape sequence in string literal");
     }
 
     const char ch = text[index++];
@@ -77,7 +77,7 @@ void appendDecodedEscape(std::string_view text, size_t& index, std::vector<uint8
         case '\'': bytes.push_back('\''); return;
         case 'x': {
             if (index >= text.size() || !std::isxdigit(static_cast<unsigned char>(text[index]))) {
-                throw CompilerError("Hex string literal escape requires at least one digit");
+                throwConstantError("Hex string literal escape requires at least one digit");
             }
             uint8_t value = 0;
             int digits = 0;
@@ -109,7 +109,7 @@ void appendDecodedEscape(std::string_view text, size_t& index, std::vector<uint8
         return;
     }
 
-    throw CompilerError("Unsupported escape sequence in string literal");
+    throwConstantError("Unsupported escape sequence in string literal");
 }
 
 std::vector<uint8_t> decodeFrontendStringLiteral(std::string_view text) {
@@ -123,7 +123,7 @@ std::vector<uint8_t> decodeFrontendStringLiteral(std::string_view text) {
     }
 
     if (text.size() < 2 || text.front() != '"' || text.back() != '"') {
-        throw CompilerError("Malformed string literal");
+        throwConstantError("Malformed string literal");
     }
 
     std::vector<uint8_t> bytes;
@@ -161,20 +161,20 @@ std::vector<uint64_t> lowerFrontendStringLiteralToWords(std::string_view text, i
 
 ConstantValue lowerStringLiteralConstant(std::string_view text, const Type& expectedType) {
     if (expectedType.isStruct() || !expectedType.unpacked_dims.empty()) {
-        throw CompilerError("String literal constant requires an integral destination type");
+        throwConstantError("String literal constant requires an integral destination type");
     }
     if (expectedType.packed_dims.size() > 1) {
-        throw CompilerError(
+        throwConstantError(
             "String literal constants are not supported for multidimensional packed arrays");
     }
     if (expectedType.width <= 0) {
-        throw CompilerError("Integral constant type must have a positive width");
+        throwConstantError("Integral constant type must have a positive width");
     }
     return ConstantValue::bitWords(
         expectedType, lowerFrontendStringLiteralToWords(text, expectedType.width));
 }
 
-std::optional<SourceLoc> constantExprLoc(const ExpressionSyntax* expr,
+std::optional<SourceLoc> constantExprLoc(const SyntaxNode* expr,
                                          const slang::SourceManager* sm) {
     if (!expr || !sm) return std::nullopt;
     return resolveSourceLoc(*expr, *sm);
@@ -182,31 +182,10 @@ std::optional<SourceLoc> constantExprLoc(const ExpressionSyntax* expr,
 
 uint64_t maskToWidth(uint64_t value, int width) {
     if (width <= 0 || width > 64) {
-        throw CompilerError("Constant concatenation item width is out of range");
+        throwConstantError("Constant concatenation item width is out of range");
     }
     if (width == 64) return value;
     return value & ((uint64_t(1) << width) - 1);
-}
-
-template <typename ExpressionListT>
-int concatenationItemListWidth(const ExpressionListT& expressions,
-                               const slang::SourceManager* sm,
-                               const ParameterContext* paramCtx,
-                               const NamedTypeRegistry* namedTypeRegistry,
-                               const PackageRegistry* pkgRegistry) {
-    int width = 0;
-    for (const auto* item : expressions) {
-        const int itemWidth = constantExprWidth(
-            item, sm, paramCtx, namedTypeRegistry, pkgRegistry);
-        if (itemWidth <= 0) {
-            throw CompilerError("Constant concatenation item must have a positive width");
-        }
-        if (itemWidth > std::numeric_limits<int>::max() - width) {
-            throw CompilerError("Constant concatenation width exceeds supported range");
-        }
-        width += itemWidth;
-    }
-    return width;
 }
 
 int64_t multipleConcatenationRepeatCount(const MultipleConcatenationExpressionSyntax& multiConcat,
@@ -217,30 +196,84 @@ int64_t multipleConcatenationRepeatCount(const MultipleConcatenationExpressionSy
     const int64_t repeatCount = evaluateConstantExpr(
         multiConcat.expression, ctx, pkgRegistry, namedTypeRegistry, sm);
     if (repeatCount < 0) {
-        throw CompilerError(
+        throwConstantError(
             "Constant multiple concatenation repeat count cannot be negative",
-            constantExprLoc(&multiConcat, sm));
-    }
-    if (repeatCount == 0) {
-        throw CompilerError(
-            "Constant multiple concatenation repeat count must be positive",
             constantExprLoc(&multiConcat, sm));
     }
     return repeatCount;
 }
 
+// IEEE 1800-2023 11.4.12.1: a zero-multiplier replication has size zero and is ignored inside a
+// concatenation (mirrors expr_build's isZeroReplication). Evaluates only the multiplier.
+bool isZeroReplicationItem(const ExpressionSyntax* item,
+                           const ParameterContext* ctx,
+                           const PackageRegistry* pkgRegistry,
+                           const NamedTypeRegistry* namedTypeRegistry,
+                           const slang::SourceManager* sm) {
+    // Without a parameter context the multiplier cannot be evaluated; the item's own width /
+    // value evaluation reports that limitation.
+    if (!item || !ctx || item->kind != SyntaxKind::MultipleConcatenationExpression) return false;
+    return multipleConcatenationRepeatCount(
+               item->as<MultipleConcatenationExpressionSyntax>(), *ctx, pkgRegistry,
+               namedTypeRegistry, sm) == 0;
+}
+
+// A zero replication that stands alone (not inside a concatenation) has no legal size.
+void requirePositiveStandaloneRepeat(int64_t repeatCount,
+                                     const MultipleConcatenationExpressionSyntax& multiConcat,
+                                     const slang::SourceManager* sm) {
+    if (repeatCount == 0) {
+        throwConstantError(
+            "Zero replication is only legal inside a concatenation with a positive-size operand",
+            constantExprLoc(&multiConcat, sm));
+    }
+}
+
+template <typename ExpressionListT>
+int concatenationItemListWidth(const ExpressionListT& expressions,
+                               const slang::SourceManager* sm,
+                               const ParameterContext* paramCtx,
+                               const NamedTypeRegistry* namedTypeRegistry,
+                               const PackageRegistry* pkgRegistry,
+                               const SyntaxNode* syntaxForLoc,
+                               const char* emptyMessage) {
+    int width = 0;
+    bool sawPositiveItem = false;
+    for (const auto* item : expressions) {
+        if (isZeroReplicationItem(item, paramCtx, pkgRegistry, namedTypeRegistry, sm)) continue;
+        sawPositiveItem = true;
+        const int itemWidth = constantExprWidth(
+            item, sm, paramCtx, namedTypeRegistry, pkgRegistry);
+        if (itemWidth <= 0) {
+            throwConstantError("Constant concatenation item must have a positive width");
+        }
+        if (itemWidth > std::numeric_limits<int>::max() - width) {
+            throwUnsupported("Constant concatenation width exceeds supported range");
+        }
+        width += itemWidth;
+    }
+    if (!sawPositiveItem) {
+        throwConstantError(emptyMessage, constantExprLoc(syntaxForLoc, sm));
+    }
+    return width;
+}
+
 template <typename ExpressionListT>
 uint64_t evaluateConcatenationToUint64(const ExpressionListT& expressions,
+                                       const SyntaxNode* syntaxForLoc,
                                        const ParameterContext& ctx,
                                        const PackageRegistry* pkgRegistry,
                                        const NamedTypeRegistry* namedTypeRegistry,
                                        const slang::SourceManager* sm) {
     uint64_t result = 0;
     int resultWidth = 0;
+    bool sawPositiveItem = false;
     for (const auto* item : expressions) {
+        if (isZeroReplicationItem(item, &ctx, pkgRegistry, namedTypeRegistry, sm)) continue;
+        sawPositiveItem = true;
         const int itemWidth = constantExprWidth(item, sm, &ctx, namedTypeRegistry, pkgRegistry);
         if (itemWidth > 64 || resultWidth > 64 - itemWidth) {
-            throw CompilerError("Constant concatenation does not fit in int64_t",
+            throwUnsupported("Constant concatenation does not fit in int64_t",
                                 constantExprLoc(item, sm));
         }
         const uint64_t itemValue = static_cast<uint64_t>(
@@ -250,19 +283,73 @@ uint64_t evaluateConcatenationToUint64(const ExpressionListT& expressions,
             : (result << itemWidth) | maskToWidth(itemValue, itemWidth);
         resultWidth += itemWidth;
     }
+    if (!sawPositiveItem) {
+        throwConstantError(
+            "Concatenation has no positive-size operands (all operands are zero replications)",
+            constantExprLoc(syntaxForLoc, sm));
+    }
     return result;
+}
+
+// Parse the digits of a literal token explicitly (never a prefix parse). Underscores are
+// allowed. x/z/? digits are 4-state values, which constants do not model (unsupported);
+// any other non-digit is malformed. Values above 64 bits are unsupported.
+uint64_t parseLiteralDigits(std::string_view text, int base, const std::string& literal,
+                            const std::optional<SourceLoc>& loc) {
+    uint64_t value = 0;
+    bool sawDigit = false;
+    for (const char ch : text) {
+        if (ch == '_') continue;
+        if (ch == 'x' || ch == 'X' || ch == 'z' || ch == 'Z' || ch == '?') {
+            throwUnsupported("4-state constant '" + literal +
+                                 "': x/z digits are not supported in constant expressions "
+                                 "(constants are 2-state)",
+                             loc);
+        }
+        int digit = -1;
+        if (ch >= '0' && ch <= '9') digit = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') digit = 10 + ch - 'a';
+        else if (ch >= 'A' && ch <= 'F') digit = 10 + ch - 'A';
+        if (digit < 0 || digit >= base) {
+            throwConstantError(std::format("Invalid digit '{}' in literal '{}'", ch, literal), loc);
+        }
+        sawDigit = true;
+        const uint64_t ubase = static_cast<uint64_t>(base);
+        if (value > (std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(digit)) / ubase) {
+            throwUnsupported("Integer vector literal '" + literal + "' exceeds 64 bits", loc);
+        }
+        value = value * ubase + static_cast<uint64_t>(digit);
+    }
+    if (!sawDigit) throwConstantError("Literal '" + literal + "' has no digits", loc);
+    return value;
+}
+
+// Decimal size / width / integer literal text -> int64_t (underscores allowed).
+int64_t parseDecimalLiteral(std::string_view text, const std::optional<SourceLoc>& loc) {
+    const uint64_t value = parseLiteralDigits(text, 10, std::string(text), loc);
+    if (value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        throwUnsupported("Integer literal '" + std::string(text) + "' exceeds 64 bits", loc);
+    }
+    return static_cast<int64_t>(value);
+}
+
+int parseLiteralSize(std::string_view text, const std::optional<SourceLoc>& loc) {
+    const int64_t size = parseDecimalLiteral(text, loc);
+    if (size > std::numeric_limits<int>::max()) {
+        throwUnsupported("Literal size '" + std::string(text) + "' exceeds supported width", loc);
+    }
+    return static_cast<int>(size);
 }
 
 }  // namespace
 
-IntegerVectorLiteral parseIntegerVectorExpression(const IntegerVectorExpressionSyntax& vecExpr){
+IntegerVectorLiteral parseIntegerVectorExpression(const IntegerVectorExpressionSyntax& vecExpr,
+                                                  const slang::SourceManager* sm){
+    const auto loc = constantExprLoc(&vecExpr, sm);
     std::string sizeText(vecExpr.size.rawText());
     std::string baseText(vecExpr.base.rawText());
     std::string valueText(vecExpr.value.rawText());
     std::string literal = sizeText + baseText + valueText;
-
-    // Remove underscores from value (Verilog allows 8'hFF_FF)
-    valueText.erase(std::remove(valueText.begin(), valueText.end(), '_'), valueText.end());
 
     int base = 10;
     if (baseText.find('h') != std::string::npos || baseText.find('H') != std::string::npos) {
@@ -278,11 +365,11 @@ IntegerVectorLiteral parseIntegerVectorExpression(const IntegerVectorExpressionS
     // Parse as unsigned and reinterpret: sized literals like
     // 64'hFFFF_FFFF_0000_0000 are bit patterns that exceed int64 range but
     // fit in 64 bits.
-    int64_t value = static_cast<int64_t>(std::stoull(valueText, nullptr, base));
+    const int64_t value = static_cast<int64_t>(parseLiteralDigits(valueText, base, literal, loc));
 
     int width;
     if (!sizeText.empty()) {
-        width = std::stoi(sizeText);
+        width = parseLiteralSize(sizeText, loc);
     } else {
         // Unsized literal: compute the minimum bits needed to represent the value.
         bool is_signed_for_width = baseText.find('s') != std::string::npos ||
@@ -325,7 +412,7 @@ CasezItemPattern parseCasezItemPattern(
         for (int i = static_cast<int>(valueText.size()) - 1; i >= 0; --i) {
             char c = valueText[i];
             if (bit >= 64)
-                throw CompilerError("casez binary pattern exceeds 63 bits", loc);
+                throwUnsupported("casez binary pattern exceeds 63 bits", loc);
             if (c == '1') {
                 value |= (1LL << bit);
             } else if (c == '0') {
@@ -333,10 +420,10 @@ CasezItemPattern parseCasezItemPattern(
             } else if (c == '?' || c == 'z' || c == 'Z') {
                 wildcard_mask |= (1LL << bit);
             } else if (c == 'x' || c == 'X') {
-                throw CompilerError(
+                throwConstantError(
                     "'x' bits are not supported in casez items; use '?' for don't-care", loc);
             } else {
-                throw CompilerError(
+                throwConstantError(
                     std::format("Invalid character '{}' in casez binary literal", c), loc);
             }
             ++bit;
@@ -346,25 +433,25 @@ CasezItemPattern parseCasezItemPattern(
         for (int i = static_cast<int>(valueText.size()) - 1; i >= 0; --i) {
             char c = valueText[i];
             if (bit >= 64)
-                throw CompilerError("casez hex pattern exceeds 63 bits", loc);
+                throwUnsupported("casez hex pattern exceeds 63 bits", loc);
             if (c == '?' || c == 'z' || c == 'Z') {
                 wildcard_mask |= (0xFLL << bit);
             } else if (c == 'x' || c == 'X') {
-                throw CompilerError(
+                throwConstantError(
                     "'x' bits are not supported in casez items; use '?' for don't-care", loc);
             } else {
                 int digit = 0;
                 if (c >= '0' && c <= '9') digit = c - '0';
                 else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
                 else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
-                else throw CompilerError(
+                else throwConstantError(
                     std::format("Invalid character '{}' in casez hex literal", c), loc);
                 value |= (static_cast<int64_t>(digit) << bit);
             }
             bit += 4;
         }
     } else {
-        throw CompilerError(
+        throwConstantError(
             "casez wildcard patterns are only supported in binary or hex literals", loc);
     }
 
@@ -382,7 +469,7 @@ int constantExprWidth(const ExpressionSyntax* expr,
                              const ParameterContext* paramCtx,
                              const NamedTypeRegistry* namedTypeRegistry,
                              const PackageRegistry* pkgRegistry) {
-    if (!expr) throw CompilerError("Cannot determine width of null constant expression");
+    if (!expr) throwConstantError("Cannot determine width of null constant expression");
     auto loc = sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt;
     switch (expr->kind) {
         case SyntaxKind::IntegerLiteralExpression:
@@ -390,16 +477,16 @@ int constantExprWidth(const ExpressionSyntax* expr,
         case SyntaxKind::IntegerVectorExpression: {
             const auto& literal = expr->as<IntegerVectorExpressionSyntax>();
             if (!literal.size.rawText().empty()) {
-                return std::stoi(std::string(literal.size.rawText()));
+                return parseLiteralSize(literal.size.rawText(), loc);
             }
-            return parseIntegerVectorExpression(literal).width;
+            return parseIntegerVectorExpression(literal, sm).width;
         }
         case SyntaxKind::StringLiteralExpression: {
             const auto& literal = expr->as<LiteralExpressionSyntax>();
             const auto bytes = decodeFrontendStringLiteral(literal.literal.rawText());
             if (bytes.empty()) return 0;
             if (bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max() / 8)) {
-                throw CompilerError("String literal width exceeds supported range", loc);
+                throwUnsupported("String literal width exceeds supported range", loc);
             }
             return static_cast<int>(bytes.size() * 8);
         }
@@ -409,21 +496,24 @@ int constantExprWidth(const ExpressionSyntax* expr,
         case SyntaxKind::ConcatenationExpression: {
             return concatenationItemListWidth(
                 expr->as<ConcatenationExpressionSyntax>().expressions,
-                sm, paramCtx, namedTypeRegistry, pkgRegistry);
+                sm, paramCtx, namedTypeRegistry, pkgRegistry, expr,
+                "Concatenation has no positive-size operands (all operands are zero replications)");
         }
         case SyntaxKind::MultipleConcatenationExpression: {
             if (!paramCtx) {
-                throw CompilerError("Cannot evaluate constant multiple concatenation width without parameter context",
+                throwUnsupported("Cannot evaluate constant multiple concatenation width without parameter context",
                                     loc);
             }
             const auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             const int64_t repeatCount = multipleConcatenationRepeatCount(
                 multiConcat, *paramCtx, pkgRegistry, namedTypeRegistry, sm);
+            requirePositiveStandaloneRepeat(repeatCount, multiConcat, sm);
             const int itemWidth = concatenationItemListWidth(
                 multiConcat.concatenation->expressions,
-                sm, paramCtx, namedTypeRegistry, pkgRegistry);
+                sm, paramCtx, namedTypeRegistry, pkgRegistry, expr,
+                "Replicated concatenation has no positive-size operands");
             if (repeatCount > std::numeric_limits<int>::max() / itemWidth) {
-                throw CompilerError("Constant multiple concatenation width exceeds supported range", loc);
+                throwUnsupported("Constant multiple concatenation width exceeds supported range", loc);
             }
             return static_cast<int>(repeatCount) * itemWidth;
         }
@@ -437,7 +527,7 @@ int constantExprWidth(const ExpressionSyntax* expr,
                 auto it = paramCtx->values.find(name);
                 if (it != paramCtx->values.end()) return bitstreamWidth(it->second.type());
             }
-            throw CompilerError(
+            throwUnsupported(
                 "Cannot determine width of constant expression: " + name, loc);
         }
         case SyntaxKind::IdentifierSelectName: {
@@ -484,7 +574,7 @@ int constantExprWidth(const ExpressionSyntax* expr,
         }
         case SyntaxKind::CastExpression: {
             if (!paramCtx) {
-                throw CompilerError("Cannot determine width of constant cast without parameter context", loc);
+                throwUnsupported("Cannot determine width of constant cast without parameter context", loc);
             }
             const auto& castExpr = expr->as<CastExpressionSyntax>();
             const auto target = resolveCastTarget(
@@ -496,7 +586,7 @@ int constantExprWidth(const ExpressionSyntax* expr,
         default:
             break;
     }
-    throw CompilerError(
+    throwUnsupported(
         "Cannot determine width of constant expression: " +
         std::string(toString(expr->kind)), loc);
 }
@@ -514,7 +604,7 @@ int64_t bitstreamWidth(const Type& type) {
         width = type.width;
     }
     if (width <= 0) {
-        throw CompilerError("Cannot determine bit-stream width for type");
+        throwUnsupported("Cannot determine bit-stream width for type");
     }
     for (const auto& dim : type.unpacked_dims) {
         width *= static_cast<int64_t>(dim.size());
@@ -527,7 +617,7 @@ const ExpressionSyntax* singleOrderedSystemFunctionArg(
     std::string_view functionName) {
     if (!invocation.arguments || invocation.arguments->parameters.size() != 1 ||
         invocation.arguments->parameters[0]->kind != SyntaxKind::OrderedArgument) {
-        throw CompilerError(std::string(functionName) + " requires exactly one ordered argument");
+        throwConstantError(std::string(functionName) + " requires exactly one ordered argument");
     }
     return extractPortExpr(
         *invocation.arguments->parameters[0]->as<OrderedArgumentSyntax>().expr);
@@ -538,7 +628,7 @@ std::optional<int64_t> staticBitsWidth(
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,
     const NamedTypeRegistry* namedTypeRegistry) {
-    if (!expr) throw CompilerError("$bits argument cannot be null");
+    if (!expr) throwConstantError("$bits argument cannot be null");
     if (expr->kind == SyntaxKind::IdentifierName) {
         std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
         if (namedTypeRegistry) {
@@ -578,12 +668,12 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
                                   const std::string& debugName) -> CastTargetResolution {
         int64_t widthValue = evaluateConstantExpr(&widthExpr, ctx, pkgRegistry, namedTypeRegistry, sm);
         if (widthValue <= 0) {
-            throw CompilerError(
+            throwConstantError(
                 std::format("Width cast '{}' must have positive width, got {}", debugName, widthValue),
                 loc);
         }
         if (widthValue > std::numeric_limits<int>::max()) {
-            throw CompilerError(
+            throwUnsupported(
                 std::format("Width cast '{}' exceeds supported width {}", debugName, widthValue),
                 loc);
         }
@@ -601,7 +691,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
         std::string typeName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
         auto pkgIt = pkgRegistry->find(pkgName);
         if (pkgIt == pkgRegistry->end()) {
-            throw CompilerError("Unknown package in cast: " + pkgName, loc);
+            throwConstantError("Unknown package in cast: " + pkgName, loc);
         }
         auto it = pkgIt->second.namedTypes.find(typeName);
         if (it == pkgIt->second.namedTypes.end()) return std::nullopt;
@@ -620,7 +710,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
                 if (auto resolved = tryResolvePackageNamedType(scoped)) {
                     return *resolved;
                 }
-                throw CompilerError(
+                throwConstantError(
                     "Unknown type in cast: " +
                         std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText()) +
                         "::" +
@@ -663,7 +753,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
             if (auto resolved = tryResolvePackageNamedType(scoped)) {
                 return *resolved;
             }
-            throw CompilerError(
+            throwConstantError(
                 "Unknown type in cast: " +
                     std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText()) +
                     "::" +
@@ -674,7 +764,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
         case SyntaxKind::MemberAccessExpression: {
             const auto& member = castTargetSyntax.as<MemberAccessExpressionSyntax>();
             if (member.left->kind != SyntaxKind::IdentifierName) {
-                throw CompilerError("Unsupported width-cast target expression", loc);
+                throwUnsupported("Unsupported width-cast target expression", loc);
             }
             const std::string qualified =
                 std::string(member.left->as<IdentifierNameSyntax>().identifier.valueText()) +
@@ -684,14 +774,14 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
 
         case SyntaxKind::IntegerLiteralExpression: {
             const auto& literal = castTargetSyntax.as<LiteralExpressionSyntax>();
-            int64_t widthValue = std::stoll(std::string(literal.literal.rawText()));
+            int64_t widthValue = parseDecimalLiteral(literal.literal.rawText(), loc);
             if (widthValue <= 0) {
-                throw CompilerError(
+                throwConstantError(
                     std::format("Width cast '{}' must have positive width, got {}", literal.literal.rawText(), widthValue),
                     loc);
             }
             if (widthValue > std::numeric_limits<int>::max()) {
-                throw CompilerError(
+                throwUnsupported(
                     std::format("Width cast '{}' exceeds supported width {}", literal.literal.rawText(), widthValue),
                     loc);
             }
@@ -703,8 +793,19 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
         }
 
         default:
-            throw CompilerError("Only named-type and width casts are supported", loc);
+            throwUnsupported("Only named-type and width casts are supported", loc);
     }
+}
+
+// The int64 evaluator cannot represent wider values. Report that as
+// NotConstant (not a hard error) so probe sites take the dynamic path; callers
+// that require a constant let it propagate as an error. Real wide evaluation
+// is a later plan step.
+int64_t int64OrNotConstant(const ConstantValue& value, const std::string& what,
+                           const slang::SourceManager* sm, const ExpressionSyntax* expr) {
+    if (auto v = value.asInt64()) return *v;
+    throwUnsupported(what + " exceeds 64 bits; the constant evaluator is limited to int64_t here",
+                      constantExprLoc(expr, sm));
 }
 
 // Evaluate a constant expression given a parameter context
@@ -715,7 +816,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                               const slang::SourceManager* sm,
                               std::source_location caller) {
     if (!expr) {
-        throw CompilerError(
+        throwConstantError(
             std::string("Cannot evaluate null expression (called from ") +
             caller.file_name() + ":" + std::to_string(caller.line()) + ")");
     }
@@ -727,7 +828,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             auto text = literal.literal.rawText();
             // Handle simple decimal integers for now
             // TODO: handle other bases (hex, octal, binary) and sized literals
-            return std::stoll(std::string(text));
+            return parseDecimalLiteral(text, constantExprLoc(expr, sm));
         }
         case SyntaxKind::StringLiteralExpression: {
             auto& literal = expr->as<LiteralExpressionSyntax>();
@@ -735,7 +836,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             const auto bytes = decodeFrontendStringLiteral(text);
             if (bytes.empty()) return 0;
             if (bytes.size() > 8) {
-                throw CompilerError(
+                throwUnsupported(
                     "String literal constant does not fit in int64_t",
                     sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
             }
@@ -749,14 +850,14 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             auto& name = expr->as<IdentifierNameSyntax>();
             std::string paramName(name.identifier.valueText());
             if (namedTypeRegistry && namedTypeRegistry->contains(paramName)) {
-                throw CompilerError("Type name '" + paramName + "' cannot be used as an integer constant");
+                throwConstantError("Type name '" + paramName + "' cannot be used as an integer constant");
             }
             auto it = ctx.values.find(paramName);
             if (it == ctx.values.end()) {
-                throw CompilerError(
+                throwUnsupported(
                     "Parameter '" + paramName + "' not found in context");
             }
-            return it->second.requireInt64("Parameter '" + paramName + "'");
+            return int64OrNotConstant(it->second, "Parameter '" + paramName + "'", sm, expr);
         }
 
         case SyntaxKind::IdentifierSelectName: {
@@ -766,15 +867,15 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             std::string paramName(sel.identifier.valueText());
             auto it = ctx.values.find(paramName);
             if (it == ctx.values.end()) {
-                throw CompilerError(
+                throwUnsupported(
                     "Parameter '" + paramName + "' not found in context",
                     sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
             }
-            int64_t value = it->second.requireInt64("Parameter '" + paramName + "'");
+            int64_t value = int64OrNotConstant(it->second, "Parameter '" + paramName + "'", sm, expr);
             Type selectedType = it->second.type();
             for (const auto* elementSelect : sel.selectors) {
                 if (!elementSelect->selector) {
-                    throw CompilerError(
+                    throwConstantError(
                         "Empty selector in constant expression",
                         sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
                 }
@@ -792,14 +893,14 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                             sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm))
                                : std::nullopt;
                         if (index < lo || index > hi) {
-                            throw CompilerError(
+                            throwConstantError(
                                 std::format("Constant element index {} out of bounds [{}:{}]",
                                             index, dim.left, dim.right),
                                 eloc);
                         }
                         const Type elemType = selectedType.elementType();
                         if (selectedType.width > 64) {
-                            throw CompilerError(
+                            throwUnsupported(
                                 "Constant element select on a packed struct array wider than "
                                 "64 bits is not supported", eloc);
                         }
@@ -814,7 +915,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                         continue;
                     }
                     if (index < 0 || index > 63) {
-                        throw CompilerError(
+                        throwUnsupported(
                             "Constant bit-select index out of supported range",
                             sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
                     }
@@ -831,7 +932,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                     const int64_t lo = std::min(left, right);
                     const int64_t width = hi - lo + 1;
                     if (lo < 0 || hi > 63) {
-                        throw CompilerError(
+                        throwUnsupported(
                             "Constant range-select out of supported range",
                             sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
                     }
@@ -842,7 +943,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                         (static_cast<uint64_t>(value) >> lo) & mask);
                     continue;
                 }
-                throw CompilerError(
+                throwUnsupported(
                     "Unsupported selector kind in constant expression: " +
                     std::string(toString(elementSelect->selector->kind)),
                     sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
@@ -860,11 +961,11 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                     "." + std::string(member.name.valueText());
                 auto it = ctx.values.find(qualified);
                 if (it != ctx.values.end()) {
-                    return it->second.requireInt64("Parameter '" + qualified + "'");
+                    return int64OrNotConstant(it->second, "Parameter '" + qualified + "'", sm, expr);
                 }
-                throw CompilerError("Parameter '" + qualified + "' not found in context");
+                throwUnsupported("Parameter '" + qualified + "' not found in context");
             }
-            throw CompilerError(
+            throwUnsupported(
                 "Unsupported member access in constant expression: " +
                 std::string(toString(member.left->kind)));
         }
@@ -911,7 +1012,8 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             auto& binary = expr->as<BinaryExpressionSyntax>();
             auto divisor = evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
             if (divisor == 0) {
-                throw CompilerError("Division by zero in constant expression");
+                throwConstantError("Division by zero in constant expression",
+                                   constantExprLoc(expr, sm));
             }
             return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) / divisor;
         }
@@ -920,19 +1022,20 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             auto& binary = expr->as<BinaryExpressionSyntax>();
             auto divisor = evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
             if (divisor == 0) {
-                throw CompilerError("Modulo by zero in constant expression");
+                throwConstantError("Modulo by zero in constant expression",
+                                   constantExprLoc(expr, sm));
             }
             return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) % divisor;
         }
 
         case SyntaxKind::IntegerVectorExpression: {
             auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
-            return parseIntegerVectorExpression(vecExpr).value;
+            return parseIntegerVectorExpression(vecExpr, sm).value;
         }
 
         case SyntaxKind::ConcatenationExpression: {
             return static_cast<int64_t>(evaluateConcatenationToUint64(
-                expr->as<ConcatenationExpressionSyntax>().expressions,
+                expr->as<ConcatenationExpressionSyntax>().expressions, expr,
                 ctx, pkgRegistry, namedTypeRegistry, sm));
         }
 
@@ -940,14 +1043,18 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             const auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             const int64_t repeatCount = multipleConcatenationRepeatCount(
                 multiConcat, ctx, pkgRegistry, namedTypeRegistry, sm);
+            requirePositiveStandaloneRepeat(repeatCount, multiConcat, sm);
             uint64_t result = 0;
             int resultWidth = 0;
+            bool sawPositiveItem = false;
             for (int64_t i = 0; i < repeatCount; ++i) {
                 for (const auto* item : multiConcat.concatenation->expressions) {
+                    if (isZeroReplicationItem(item, &ctx, pkgRegistry, namedTypeRegistry, sm)) continue;
+                    sawPositiveItem = true;
                     const int itemWidth = constantExprWidth(
                         item, sm, &ctx, namedTypeRegistry, pkgRegistry);
                     if (itemWidth > 64 || resultWidth > 64 - itemWidth) {
-                        throw CompilerError("Constant multiple concatenation does not fit in int64_t",
+                        throwUnsupported("Constant multiple concatenation does not fit in int64_t",
                                             constantExprLoc(expr, sm));
                     }
                     const uint64_t itemValue = static_cast<uint64_t>(
@@ -957,6 +1064,10 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                         : (result << itemWidth) | maskToWidth(itemValue, itemWidth);
                     resultWidth += itemWidth;
                 }
+            }
+            if (!sawPositiveItem) {
+                throwConstantError("Replicated concatenation has no positive-size operands",
+                                   constantExprLoc(expr, sm));
             }
             return static_cast<int64_t>(result);
         }
@@ -970,32 +1081,32 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                     std::string fieldName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
                     auto valueIt = ctx.values.find(baseName);
                     if (valueIt != ctx.values.end()) {
-                        return valueIt->second.field(fieldName).requireInt64(baseName + "." + fieldName);
+                        return int64OrNotConstant(valueIt->second.field(fieldName), baseName + "." + fieldName, sm, expr);
                     }
                     // Qualified constant, e.g. an interface port parameter
                     // stored in the context as "<port>.<param>".
                     auto qualifiedIt = ctx.values.find(baseName + "." + fieldName);
                     if (qualifiedIt != ctx.values.end()) {
-                        return qualifiedIt->second.requireInt64(baseName + "." + fieldName);
+                        return int64OrNotConstant(qualifiedIt->second, baseName + "." + fieldName, sm, expr);
                     }
                 }
-                throw CompilerError("Unsupported constant field selection");
+                throwUnsupported("Unsupported constant field selection");
             }
             if (!pkgRegistry) {
-                throw CompilerError("Package-qualified constant requires package registry");
+                throwUnsupported("Package-qualified constant requires package registry");
             }
             std::string pkgName  = std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
             std::string itemName = std::string(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
             auto pkgIt = pkgRegistry->find(pkgName);
             if (pkgIt == pkgRegistry->end()) {
-                throw CompilerError("Unknown package: " + pkgName);
+                throwConstantError("Unknown package: " + pkgName);
             }
             auto memberIt = pkgIt->second.enumMembers.find(itemName);
             if (memberIt != pkgIt->second.enumMembers.end()) return memberIt->second.first;
             auto constantIt = pkgIt->second.constants.find(itemName);
             if (constantIt != pkgIt->second.constants.end())
-                return constantIt->second.requireInt64("Package constant " + pkgName + "::" + itemName);
-            throw CompilerError("Unknown package member: " + pkgName + "::" + itemName);
+                return int64OrNotConstant(constantIt->second, "Package constant " + pkgName + "::" + itemName, sm, expr);
+            throwConstantError("Unknown package member: " + pkgName + "::" + itemName);
         }
 
         case SyntaxKind::EqualityExpression: {
@@ -1033,16 +1144,16 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         case SyntaxKind::ConditionalExpression: {
             const auto& conditional = expr->as<ConditionalExpressionSyntax>();
             if (conditional.predicate->conditions.size() != 1) {
-                throw CompilerError("Only single condition supported in constant ternary expression");
+                throwUnsupported("Only single condition supported in constant ternary expression");
             }
             if (conditional.predicate->conditions[0]->matchesClause) {
-                throw CompilerError("Matches clause not supported in constant ternary expression");
+                throwUnsupported("Matches clause not supported in constant ternary expression");
             }
             return evaluateConstantExpr(
                 evaluateConstantExpr(conditional.predicate->conditions[0]->expr, ctx, pkgRegistry, namedTypeRegistry, sm)
                     ? conditional.left
                     : conditional.right,
-                ctx, pkgRegistry, namedTypeRegistry);
+                ctx, pkgRegistry, namedTypeRegistry, sm);
         }
 
         case SyntaxKind::PowerExpression: {
@@ -1081,7 +1192,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             const char ch = text.size() > 1 ? text[1] : '0';
             if (ch == '0') return 0;
             if (ch == '1') return -1;
-            throw CompilerError(
+            throwUnsupported(
                 "Unsupported unbased unsized literal in integer constant evaluation: " +
                 std::string(text),
                 sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
@@ -1113,7 +1224,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                 *castExpr.left, ctx, pkgRegistry, namedTypeRegistry, sm);
             if (target.kind == CastTargetResolution::Kind::Width) {
                 if (target.width > 64) {
-                    throw CompilerError(
+                    throwUnsupported(
                         std::format("Constant width cast '{}' does not fit in int64_t", target.width),
                         constantExprLoc(expr, sm));
                 }
@@ -1129,7 +1240,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         case SyntaxKind::InvocationExpression: {
             const auto& invocation = expr->as<InvocationExpressionSyntax>();
             if (invocation.left->kind != SyntaxKind::SystemName) {
-                throw CompilerError("Only $clog2 is supported in constant system-function calls");
+                throwUnsupported("Only $clog2 is supported in constant system-function calls");
             }
             const std::string systemName(invocation.left->as<SystemNameSyntax>().systemIdentifier.valueText());
             if (systemName == "$bits") {
@@ -1137,17 +1248,17 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                 if (auto width = staticBitsWidth(argument, ctx, pkgRegistry, namedTypeRegistry)) {
                     return *width;
                 }
-                throw CompilerError("$bits argument is not a known type or constant expression",
+                throwUnsupported("$bits argument is not a known type or constant expression",
                                     sm ? std::optional<SourceLoc>(resolveSourceLoc(invocation, *sm))
                                        : std::nullopt);
             }
             if (systemName != "$clog2") {
-                throw CompilerError("Only $clog2 and $bits are supported in constant system-function calls");
+                throwUnsupported("Only $clog2 and $bits are supported in constant system-function calls");
             }
             const auto* argument = singleOrderedSystemFunctionArg(invocation, "$clog2");
             int64_t value = evaluateConstantExpr(argument, ctx, pkgRegistry, namedTypeRegistry, sm);
             if (value < 0) {
-                throw CompilerError("$clog2 argument must not be negative");
+                throwUnsupported("$clog2 argument must not be negative");
             }
             int64_t result = 0;
             for (int64_t remaining = value > 0 ? value - 1 : 0;
@@ -1158,7 +1269,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         }
 
         default:
-            throw CompilerError(
+            throwUnsupported(
                 "Unsupported expression kind in constant evaluation: " +
                 std::string(toString(expr->kind)),
                 sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
@@ -1172,11 +1283,14 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                               const PackageRegistry* pkgRegistry,
                               const NamedTypeRegistry* namedTypeRegistry) {
     if (!expr) {
-        throw CompilerError("Cannot evaluate null expression",
+        throwConstantError("Cannot evaluate null expression",
                             resolveSourceLoc(contextNode, sm));
     }
     try {
         return evaluateConstantExpr(expr, ctx, pkgRegistry, namedTypeRegistry, &sm);
+    } catch (const NotConstant& error) {
+        if (error.loc) throw;
+        throw NotConstant(error.what(), resolveSourceLoc(*expr, sm));
     } catch (const CompilerError& error) {
         if (error.loc) throw;
         throw CompilerError(error.what(), resolveSourceLoc(*expr, sm));
@@ -1189,13 +1303,13 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                                            const PackageRegistry& pkgRegistry,
                                            const NamedTypeRegistry* namedTypeRegistry,
                                            const slang::SourceManager& sm) {
-    if (!expr) throw CompilerError("Cannot evaluate null constant expression");
+    if (!expr) throwConstantError("Cannot evaluate null constant expression");
     switch (expr->kind) {
         case SyntaxKind::IdentifierName: {
             std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
             auto it = ctx.values.find(name);
             if (it == ctx.values.end()) {
-                throw CompilerError(
+                throwConstantError(
                     "Parameter '" + name + "' not found in context",
                     resolveSourceLoc(*expr, sm));
             }
@@ -1219,7 +1333,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                         return qualifiedIt->second;
                     }
                 }
-                throw CompilerError(
+                throwConstantError(
                     "Unsupported aggregate constant field selection",
                     resolveSourceLoc(*expr, sm));
             }
@@ -1227,7 +1341,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
             auto pkgIt = pkgRegistry.find(pkgName);
             if (pkgIt == pkgRegistry.end()) {
-                throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*expr, sm));
+                throwConstantError("Unknown package: " + pkgName, resolveSourceLoc(*expr, sm));
             }
             auto constantIt = pkgIt->second.constants.find(itemName);
             if (constantIt != pkgIt->second.constants.end()) return constantIt->second;
@@ -1235,7 +1349,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             if (enumIt != pkgIt->second.enumMembers.end()) {
                 return ConstantValue::bits(enumIt->second.second, enumIt->second.first);
             }
-            throw CompilerError(
+            throwConstantError(
                 "Unknown package member: " + pkgName + "::" + itemName,
                 resolveSourceLoc(*expr, sm));
         }
@@ -1260,9 +1374,15 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         case SyntaxKind::ConcatenationExpression: {
             std::vector<ConstantValue> values;
             for (const auto* item : expr->as<ConcatenationExpressionSyntax>().expressions) {
+                if (isZeroReplicationItem(item, &ctx, &pkgRegistry, namedTypeRegistry, &sm)) continue;
                 values.push_back(evaluateConstantValue(
                     item, Type::makeInteger(constantExprWidth(item, &sm, &ctx, namedTypeRegistry, &pkgRegistry), false),
                     ctx, pkgRegistry, namedTypeRegistry, sm));
+            }
+            if (values.empty()) {
+                throwConstantError(
+                    "Concatenation has no positive-size operands (all operands are zero replications)",
+                    resolveSourceLoc(*expr, sm));
             }
             return ConstantValue::concatenate(expectedType, values);
         }
@@ -1270,26 +1390,32 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             const auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             const int64_t repeatCount = multipleConcatenationRepeatCount(
                 multiConcat, ctx, &pkgRegistry, namedTypeRegistry, &sm);
+            requirePositiveStandaloneRepeat(repeatCount, multiConcat, &sm);
             std::vector<ConstantValue> values;
             const size_t concatItemCount = multiConcat.concatenation->expressions.size();
             if (concatItemCount == 0) {
-                throw CompilerError("Empty constant multiple concatenation",
+                throwConstantError("Empty constant multiple concatenation",
                                     resolveSourceLoc(*expr, sm));
             }
             const size_t repeatCountSize = static_cast<size_t>(repeatCount);
             if (repeatCountSize > std::numeric_limits<size_t>::max() / concatItemCount) {
-                throw CompilerError("Constant multiple concatenation element count exceeds supported range",
+                throwConstantError("Constant multiple concatenation element count exceeds supported range",
                                     resolveSourceLoc(*expr, sm));
             }
             values.reserve(repeatCountSize * concatItemCount);
             for (int64_t i = 0; i < repeatCount; ++i) {
                 for (const auto* item : multiConcat.concatenation->expressions) {
+                    if (isZeroReplicationItem(item, &ctx, &pkgRegistry, namedTypeRegistry, &sm)) continue;
                     values.push_back(evaluateConstantValue(
                         item,
                         Type::makeInteger(
                             constantExprWidth(item, &sm, &ctx, namedTypeRegistry, &pkgRegistry), false),
                         ctx, pkgRegistry, namedTypeRegistry, sm));
                 }
+            }
+            if (values.empty()) {
+                throwConstantError("Replicated concatenation has no positive-size operands",
+                                   resolveSourceLoc(*expr, sm));
             }
             return ConstantValue::concatenate(expectedType, values);
         }
@@ -1307,7 +1433,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                         assignment.pattern->as<StructuredAssignmentPatternSyntax>();
                     if (pattern.items.size() != 1 ||
                         pattern.items[0]->key->kind != SyntaxKind::DefaultPatternKeyExpression) {
-                        throw CompilerError(
+                        throwConstantError(
                             "Only a single default key is supported in array "
                             "assignment patterns for constants",
                             resolveSourceLoc(*expr, sm));
@@ -1336,7 +1462,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     return ConstantValue::array(expectedType, std::move(values));
                 }
                 if (assignment.pattern->kind != SyntaxKind::SimpleAssignmentPattern) {
-                    throw CompilerError(
+                    throwConstantError(
                         "Only ordered array assignment patterns are supported for package constants",
                         resolveSourceLoc(*expr, sm));
                 }
@@ -1357,7 +1483,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 const auto dim = expectedType.packed_dims.front();
                 const int count = dim.size();
                 if (count <= 0 || expectedType.width % count != 0) {
-                    throw CompilerError(
+                    throwConstantError(
                         "Packed array width is not a multiple of its outer dimension",
                         resolveSourceLoc(*expr, sm));
                 }
@@ -1375,7 +1501,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                         assignment.pattern->as<StructuredAssignmentPatternSyntax>();
                     if (pattern.items.size() != 1 ||
                         pattern.items[0]->key->kind != SyntaxKind::DefaultPatternKeyExpression) {
-                        throw CompilerError(
+                        throwConstantError(
                             "Only a single default key is supported in packed array "
                             "assignment patterns for constants",
                             resolveSourceLoc(*expr, sm));
@@ -1387,7 +1513,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 } else if (assignment.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
                     const auto& pattern = assignment.pattern->as<SimpleAssignmentPatternSyntax>();
                     if (pattern.items.size() != static_cast<size_t>(count)) {
-                        throw CompilerError(
+                        throwConstantError(
                             std::format("Packed array assignment pattern has {} items, "
                                         "expected {}", pattern.items.size(), count),
                             resolveSourceLoc(*expr, sm));
@@ -1398,7 +1524,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                             item, elementType, ctx, pkgRegistry, namedTypeRegistry, sm));
                     }
                 } else {
-                    throw CompilerError(
+                    throwConstantError(
                         "Only ordered or default packed array assignment patterns are "
                         "supported for package constants",
                         resolveSourceLoc(*expr, sm));
@@ -1406,7 +1532,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 return ConstantValue::concatenate(expectedType, values);
             }
             if (!expectedType.isStruct()) {
-                throw CompilerError(
+                throwConstantError(
                     "Assignment pattern requires an aggregate package constant type",
                     resolveSourceLoc(*expr, sm));
             }
@@ -1414,7 +1540,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 const auto& pattern = assignment.pattern->as<SimpleAssignmentPatternSyntax>();
                 const auto& fields = expectedType.structInfo().fields;
                 if (pattern.items.size() != fields.size()) {
-                    throw CompilerError(
+                    throwConstantError(
                         "Struct assignment pattern field count does not match its declared type",
                         resolveSourceLoc(*expr, sm));
                 }
@@ -1435,7 +1561,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                         (item->key->kind == SyntaxKind::IdentifierName &&
                          item->key->as<IdentifierNameSyntax>().identifier.valueText() == "default")) {
                         if (defaultExpr) {
-                            throw CompilerError(
+                            throwConstantError(
                                 "Struct assignment pattern has multiple default keys",
                                 resolveSourceLoc(*item, sm));
                         }
@@ -1443,13 +1569,13 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                         continue;
                     }
                     if (item->key->kind != SyntaxKind::IdentifierName) {
-                        throw CompilerError(
+                        throwConstantError(
                             "Only named fields are supported in struct assignment patterns",
                             resolveSourceLoc(*item->key, sm));
                     }
                     std::string name(item->key->as<IdentifierNameSyntax>().identifier.valueText());
                     if (!expressions.emplace(name, item->expr).second) {
-                        throw CompilerError(
+                        throwConstantError(
                             "Duplicate field in struct assignment pattern: " + name,
                             resolveSourceLoc(*item->key, sm));
                     }
@@ -1460,7 +1586,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     const ExpressionSyntax* fieldExpr =
                         it != expressions.end() ? it->second : defaultExpr;
                     if (!fieldExpr) {
-                        throw CompilerError(
+                        throwConstantError(
                             "Struct assignment pattern is missing field: " + field.name,
                             resolveSourceLoc(*expr, sm));
                     }
@@ -1470,13 +1596,13 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     if (it != expressions.end()) expressions.erase(it);
                 }
                 if (!expressions.empty()) {
-                    throw CompilerError(
+                    throwConstantError(
                         "Unknown field in struct assignment pattern: " + expressions.begin()->first,
                         resolveSourceLoc(*expr, sm));
                 }
                 return ConstantValue::namedStruct(expectedType, std::move(values));
             }
-            throw CompilerError(
+            throwConstantError(
                 "Replicated struct assignment patterns are not supported",
                 resolveSourceLoc(*expr, sm));
         }
@@ -1487,7 +1613,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             break;
     }
     if (expectedType.isAggregate()) {
-        throw CompilerError(
+        throwConstantError(
             "Unsupported aggregate package constant expression: " +
             std::string(toString(expr->kind)),
             resolveSourceLoc(*expr, sm));
@@ -1511,18 +1637,18 @@ int64_t evaluateStepExpr(
         case SyntaxKind::UnaryPreincrementExpression: {
             auto it = ctx.values.find(loopVar);
             if (it == ctx.values.end())
-                throw CompilerError("Loop variable '" + loopVar + "' not found in context during increment");
+                throwConstantError("Loop variable '" + loopVar + "' not found in context during increment");
             return it->second.requireInt64("Loop variable '" + loopVar + "'") + 1;
         }
         case SyntaxKind::PostdecrementExpression:
         case SyntaxKind::UnaryPredecrementExpression: {
             auto it = ctx.values.find(loopVar);
             if (it == ctx.values.end())
-                throw CompilerError("Loop variable '" + loopVar + "' not found in context during decrement");
+                throwConstantError("Loop variable '" + loopVar + "' not found in context during decrement");
             return it->second.requireInt64("Loop variable '" + loopVar + "'") - 1;
         }
         default:
-            throw CompilerError(
+            throwConstantError(
                 "Unsupported loop step expression: " + std::string(toString(iterExpr->kind)));
     }
 }
@@ -1545,7 +1671,7 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
             return;
         }
         if (!value.isAggregate() || value.asAggregate().elements.size() != count) {
-            throw CompilerError(std::format(
+            throwConstantError(std::format(
                 "Constant element count does not match unpacked dimension "
                 "(expected {}, got {})",
                 count,
@@ -1562,7 +1688,7 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
         if (value.isAggregate()) {
             const auto& elements = value.asAggregate().elements;
             if (elements.size() != fields.size()) {
-                throw CompilerError(
+                throwConstantError(
                     "Constant struct field count does not match its type", loc);
             }
             for (size_t i = 0; i < fields.size(); ++i) {
@@ -1578,7 +1704,7 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
             const int fieldWidth = field.type->width;
             offset -= fieldWidth;
             if (offset < 0 || fieldWidth <= 0 || fieldWidth > 64) {
-                throw CompilerError(
+                throwConstantError(
                     "Unsupported packed struct constant layout", loc);
             }
             const uint64_t mask = fieldWidth >= 64

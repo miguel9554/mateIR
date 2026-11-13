@@ -1,0 +1,10 @@
+module_name: package_const_index
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a, d, o_bit, o_lhs, o_part, o_part_w, o_free_bit]

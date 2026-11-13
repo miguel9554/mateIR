@@ -1244,7 +1244,7 @@ static std::optional<int64_t> tryEvaluateCaseConstantExpr(const ExpressionSyntax
                                                           ResolutionContext& ctx) {
     try {
         return evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-    } catch (const CompilerError&) {
+    } catch (const NotConstant&) {
         return std::nullopt;
     }
 }
@@ -1958,9 +1958,13 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 const auto& selectorExpr = bitSelect.expr;
 
                 // Try to evaluate the index statically
+                std::optional<int64_t> staticIdx;
                 try {
-                    int64_t idx = evaluateConstantExpr(selectorExpr, ctx.params);
-
+                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                } catch (const NotConstant&) {
+                }
+                if (staticIdx) {
+                    const int64_t idx = *staticIdx;
                     if (currentSelectedType && currentSelectedType->hasElementLeaves()) {
                         indexSuffix += "[" + std::to_string(idx) + "]";
                         currentSelectedType = currentSelectedType->elementType();
@@ -1968,7 +1972,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     } else if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
                         const auto& dim = currentSelectedType->packed_dims.front();
                         int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
-                        int64_t offset = packedIndexOffsetFromLsb(dim, idx) * elemWidth;
+                        int64_t offset = packedIndexOffsetFromLsb(dim, idx, assignLoc) * elemWidth;
                         int64_t baseLow = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
                         rangeLow = baseLow + offset;
                         rangeHigh = rangeLow + elemWidth - 1;
@@ -1987,7 +1991,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                             indexedTargetType.reset();
                         }
                     }
-                } catch (const std::runtime_error&) {
+                } else {
                     if (!currentSelectedType || currentSelectedType->packed_dims.empty()) {
                         throw CompilerError(
                             "Dynamic index on LHS not supported for: " + baseName,
@@ -2008,7 +2012,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 }
             } else if (elemSelect->selector->kind == SyntaxKind::SimpleRangeSelect) {
                 const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                bool staticSelectStarted = false;
+                std::optional<std::pair<int64_t, int64_t>> staticRange;
                 try {
                     int64_t left = evaluateConstantExpr(rangeSelect.left, ctx.params,
                                                         ctx.sm, *rangeSelect.left,
@@ -2016,7 +2020,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params,
                                                          ctx.sm, *rangeSelect.right,
                                                          &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    staticSelectStarted = true;
+                    staticRange = std::make_pair(left, right);
+                } catch (const NotConstant&) {
+                }
+                if (staticRange) {
+                    const auto [left, right] = *staticRange;
                     if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
                         const PackedSelect sel = packedStaticSelect(
                             *currentSelectedType, PackedSelectKind::Range, left, right);
@@ -2028,8 +2036,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                         rangeHigh = left;
                         rangeLow = right;
                     }
-                } catch (const std::runtime_error&) {
-                    if (staticSelectStarted) throw;
+                } else {
                     throw CompilerError(
                         "Dynamic range on LHS not supported for: " + baseName,
                         assignLoc);
@@ -2042,7 +2049,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 const bool isAscending =
                     elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect;
                 const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                bool staticSelectStarted = false;
+                std::optional<std::pair<int64_t, int64_t>> staticBaseWidth;
                 try {
                     int64_t base  = evaluateConstantExpr(rangeSelect.left, ctx.params,
                                                          ctx.sm, *rangeSelect.left,
@@ -2050,7 +2057,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
                                                          ctx.sm, *rangeSelect.right,
                                                          &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    staticSelectStarted = true;
+                    staticBaseWidth = std::make_pair(base, width);
+                } catch (const NotConstant&) {
+                }
+                if (staticBaseWidth) {
+                    const auto [base, width] = *staticBaseWidth;
                     if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
                         const PackedSelect sel = packedStaticSelect(
                             *currentSelectedType,
@@ -2065,8 +2076,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                         rangeHigh = isAscending ? base + width - 1 : base;
                     }
                     hasRangeSelect = true;
-                } catch (const std::runtime_error&) {
-                    if (staticSelectStarted) throw;
+                } else {
                     // Dynamic base: lower to per-bit muxes over the previous
                     // value. The width must still be constant.
                     int64_t width = 0;
@@ -2074,7 +2084,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                         width = evaluateConstantExpr(rangeSelect.right, ctx.params,
                                                      ctx.sm, *rangeSelect.right,
                                                      &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    } catch (const std::runtime_error&) {
+                    } catch (const NotConstant&) {
                         throw CompilerError(
                             "Dynamic range on LHS requires a constant width: " + baseName,
                             assignLoc);
@@ -2879,11 +2889,16 @@ void resolveConditionalStatementInPlace(
 
     // If the predicate is statically known in the current elaboration context,
     // only elaborate the reachable branch.
+    std::optional<int64_t> staticPredicate;
     try {
-        int64_t predicateValue =
+        staticPredicate =
             evaluateConstantExpr(predicateExpr, ctx.params, ctx.sm, *conditionalStatement,
                                  &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-        if (predicateValue) {
+    } catch (const NotConstant&) {
+        // Non-constant predicate; fall through to structural branch merging.
+    }
+    if (staticPredicate) {
+        if (*staticPredicate) {
             executeConditionalBranch(*conditionalStatement->statement, ctx);
         } else if (conditionalStatement->elseClause) {
             const auto& elseClause = conditionalStatement->elseClause->clause;
@@ -2891,8 +2906,6 @@ void resolveConditionalStatementInPlace(
             executeConditionalBranch(elseStatement, ctx);
         }
         return;
-    } catch (const std::runtime_error&) {
-        // Non-constant predicate; fall through to structural branch merging.
     }
 
     // Construct the predicate node used by branch merges.
@@ -3546,7 +3559,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         for (const auto* decl : enumSyntax->members) {
             int64_t val = nextValue;
             if (decl->initializer)
-                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry);
+                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry, nullptr, &sourceManager);
             members.push_back({std::string(decl->name.valueText()), val});
             nextValue = val + 1;
         }
@@ -3601,7 +3614,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         for (const auto* decl : enumSyntax->members) {
             int64_t value = nextValue;
             if (decl->initializer)
-                value = evaluateConstantExpr(decl->initializer->expr, *mergedCtx, &pkgRegistry);
+                value = evaluateConstantExpr(decl->initializer->expr, *mergedCtx, &pkgRegistry, nullptr, &sourceManager);
             members.push_back({std::string(decl->name.valueText()), value});
             nextValue = value + 1;
         }
@@ -3768,7 +3781,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         for (const auto* decl : enumSyntax->members) {
             int64_t val = nextValue;
             if (decl->initializer) {
-                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry);
+                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry, nullptr, &sourceManager);
             }
             members.push_back({std::string(decl->name.valueText()), val});
             nextValue = val + 1;

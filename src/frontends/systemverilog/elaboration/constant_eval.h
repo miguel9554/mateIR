@@ -26,6 +26,32 @@ struct InvocationExpressionSyntax;
 
 namespace mate {
 
+// Thrown only where the constant evaluator decides an expression is not a
+// compile-time constant in the given context (unknown symbol, user function
+// call, ...). Probe sites catch exactly this type; every other CompilerError
+// is a real error and must propagate.
+class NotConstant : public CompilerError {
+public:
+    using CompilerError::CompilerError;
+};
+
+// Every throw in the constant evaluator is classified by construction:
+//  - throwConstantError: the RTL is wrong (divide by zero, unknown package or
+//    member, malformed literal). A hard error; probe sites must not swallow it.
+//  - throwUnsupported: the evaluator cannot compute this (unsupported system
+//    function or expression kind, value wider than int64_t, ...). Rule: if a
+//    full SV implementation would accept the expression, it is unsupported,
+//    not an error. Throws NotConstant so probe sites take the dynamic path;
+//    constant-required contexts report it as an error with its message.
+[[noreturn]] inline void throwConstantError(const std::string& message,
+                                            const std::optional<SourceLoc>& loc = std::nullopt) {
+    throw CompilerError(message, loc);
+}
+[[noreturn]] inline void throwUnsupported(const std::string& message,
+                                          const std::optional<SourceLoc>& loc = std::nullopt) {
+    throw NotConstant(message, loc);
+}
+
 struct CastTargetResolution {
     enum class Kind {
         NamedType,
@@ -47,7 +73,8 @@ struct IntegerVectorLiteral {
 };
 
 IntegerVectorLiteral parseIntegerVectorExpression(
-    const slang::syntax::IntegerVectorExpressionSyntax& vecExpr);
+    const slang::syntax::IntegerVectorExpressionSyntax& vecExpr,
+    const slang::SourceManager* sm = nullptr);
 
 struct CasezItemPattern {
     int64_t value;

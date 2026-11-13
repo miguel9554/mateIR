@@ -206,12 +206,13 @@ const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,
     return nullptr;
 }
 
-int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx) {
+int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx,
+                                 const std::optional<SourceLoc>& loc) {
     int64_t lo = std::min(dim.left, dim.right);
     int64_t hi = std::max(dim.left, dim.right);
     if (idx < lo || idx > hi) {
         throw CompilerError(std::format(
-            "Packed index {} out of bounds [{}:{}]", idx, dim.left, dim.right));
+            "Packed index {} out of bounds [{}:{}]", idx, dim.left, dim.right), loc);
     }
     return std::llabs(idx - dim.right);
 }
@@ -685,8 +686,8 @@ static ExprValue applySelector(const ExprValue& input,
         if (value.type.hasElementLeaves()) {
             std::optional<int64_t> constIdx;
             try {
-                constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params);
-            } catch (const std::runtime_error&) {
+                constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+            } catch (const NotConstant&) {
                 // Not a constant index: dynamic select below.
             }
             if (constIdx) {
@@ -700,12 +701,17 @@ static ExprValue applySelector(const ExprValue& input,
         if (!value.scalar) {
             throw CompilerError("Packed bit-select on aggregate-valued expression", loc);
         }
+        std::optional<int64_t> staticIdx;
         try {
-            int64_t idx = evaluateConstantExpr(bitSelect.expr, ctx.params);
+            staticIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+        } catch (const NotConstant&) {
+        }
+        if (staticIdx) {
+            const int64_t idx = *staticIdx;
             if (!value.type.packed_dims.empty()) {
                 const auto& dim = value.type.packed_dims.front();
                 int64_t elemWidth = packedSuffixWidth(value.type, 1);
-                int64_t offset = packedIndexOffsetFromLsb(dim, idx) * elemWidth;
+                int64_t offset = packedIndexOffsetFromLsb(dim, idx, loc) * elemWidth;
                 auto* lowNode = ctx.graph.constant(offset);
                 auto* highNode = ctx.graph.constant(offset + elemWidth - 1);
                 auto* sliceNode = ctx.graph.slice(value.scalar, highNode, lowNode);
@@ -716,7 +722,7 @@ static ExprValue applySelector(const ExprValue& input,
                 sliceNode->type = narrowed;
                 return ExprValue{.type = narrowed, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
             }
-        } catch (const std::runtime_error&) {
+        } else {
             if (!value.type.packed_dims.empty()) {
                 auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
                 return selectDynamicPackedSingleBit(value, selectorExprNode, ctx, loc);
@@ -771,7 +777,7 @@ static ExprValue applySelector(const ExprValue& input,
                                         ctx.graph.constant(sel.lowOffset));
             sliceNode->loc = loc;
             selectedType = sel.rebased;
-        } catch (const std::runtime_error&) {
+        } catch (const NotConstant&) {
             if (staticSelectStarted) throw;
             int64_t sourceWidth = value.type.width;
             int selBits = 0;
@@ -1226,7 +1232,7 @@ DFGNode* tryBuildConstantExprNode(const ExpressionSyntax* expr, ResolutionContex
         auto* node = ctx.graph.constant(value);
         node->loc = resolveSourceLoc(*expr, ctx.sm);
         return node;
-    } catch (const std::runtime_error&) {
+    } catch (const NotConstant&) {
         return nullptr;
     }
 }
@@ -2247,7 +2253,7 @@ DFGNode* buildExprScalarImpl(
                 node->loc = resolveSourceLoc(*expr, ctx.sm);
                 return node;
             }
-            const auto lit = parseIntegerVectorExpression(vecExpr);
+            const auto lit = parseIntegerVectorExpression(vecExpr, &ctx.sm);
             auto* node = ctx.graph.constant(lit.value);
             node->type = Type::makeInteger(lit.width, lit.is_signed);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
@@ -2403,8 +2409,14 @@ DFGNode* buildExprScalarImpl(
                     }
                     if (elemSelect->selector->kind == SyntaxKind::BitSelect){
                         const auto& bitSelect = elemSelect->selector->as<BitSelectSyntax>();
+                        std::optional<int64_t> staticIdx;
                         try {
-                            int64_t idx = evaluateConstantExpr(bitSelect.expr, ctx.params);
+                            staticIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                        } catch (const NotConstant&) {
+                            // not constant — emit MUX for unpacked array or single-bit packed selects
+                        }
+                        if (staticIdx) {
+                            const int64_t idx = *staticIdx;
                             if (currentSelectedType && !currentSelectedType->unpacked_dims.empty()) {
                                 std::string elemKey = baseName + "[" + std::to_string(idx) + "]";
                                 if (auto elemIt = ctx.local_nodes.find(elemKey);
@@ -2442,7 +2454,7 @@ DFGNode* buildExprScalarImpl(
                             if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
                                 const auto& dim = currentSelectedType->packed_dims.front();
                                 int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
-                                int64_t offset = packedIndexOffsetFromLsb(dim, idx) * elemWidth;
+                                int64_t offset = packedIndexOffsetFromLsb(dim, idx, resolveSourceLoc(*expr, ctx.sm)) * elemWidth;
                                 auto* lowNode = ctx.graph.constant(offset);
                                 auto* highNode = ctx.graph.constant(offset + elemWidth - 1);
                                 indexedSignalNode = ctx.graph.slice(indexedSignalNode, highNode, lowNode);
@@ -2455,8 +2467,6 @@ DFGNode* buildExprScalarImpl(
                                 currentSelectedType = narrowed;
                                 continue;
                             }
-                        } catch (const std::runtime_error&) {
-                            // not constant — emit MUX for unpacked array or single-bit packed selects
                         }
                         auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
                         if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
@@ -2607,7 +2617,7 @@ DFGNode* buildExprScalarImpl(
                             auto* low  = ctx.graph.constant(selLow);
                             indexedSignalNode = ctx.graph.slice(indexedSignalNode, high, low);
                             indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        } catch (const std::runtime_error&) {
+                        } catch (const NotConstant&) {
                             if (staticSelectStarted) throw;
                             if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty()) {
                                 throw CompilerError(
@@ -2694,7 +2704,7 @@ DFGNode* buildExprScalarImpl(
                             auto* low  = ctx.graph.constant(selLow);
                             indexedSignalNode = ctx.graph.slice(indexedSignalNode, high, low);
                             indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        } catch (const std::runtime_error&) {
+                        } catch (const NotConstant&) {
                             if (staticSelectStarted) throw;
                             if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty()) {
                                 throw CompilerError(

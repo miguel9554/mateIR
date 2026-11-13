@@ -35,7 +35,8 @@ const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,
                                                  const std::string& indexSuffix,
                                                  const ResolutionContext& ctx);
 
-int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx);
+int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx,
+                                 const std::optional<SourceLoc>& loc = std::nullopt);
 
 int64_t packedSuffixWidth(const Type& type, size_t fromDim);
 

@@ -204,3 +204,13 @@ flop_slices_scope_and_generate PASS
 ansi_port_inherit PASS
 packed_nd_select_write PASS
 packed_nd_select_read PASS
+rhs_bit_select_oob_fail FAIL Packed index 9 out of bounds
+const_if_branch_error_fail FAIL Packed index 9 out of bounds
+package_const_index PASS
+case_const_select_error_fail FAIL Division by zero in constant expression
+wide_param_const_if PASS
+const_eval_unsupported_dynamic PASS
+const_eval_zero_repl_probe PASS
+const_index_div_zero_fail FAIL const_index_div_zero_fail.sv:5:18: Division by zero in constant expression
+const_literal_4state_fail FAIL 4-state constant '4'b10x1'
+const_eval_string_wide_fail FAIL const_eval_string_wide_fail.sv:10:13: Unsupported expression kind in DFG building: StringLiteralExpression

@@ -1498,13 +1498,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
     // Helper: is this name a flop (module-level or generate-scope)?
     auto isFlopName = [&](const std::string& name) -> bool {
-        return ctx.flopNames.contains(name) || ctx.local_flop_names.count(name) > 0;
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, name);
+        return sym && sym->kind == SymKind::Flop;
     };
 
     // Helper: key used in frontend-private trigger facts for a flop
     auto flopTriggersKey = [&](const std::string& base) -> std::string {
-        if (ctx.local_flop_names.count(base))
-            return ctx.instance_path.empty() ? base : ctx.instance_path + "." + base;
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, base);
+        if (sym && sym->kind == SymKind::Flop) return sym->qualified;
         return base;
     };
 
@@ -2700,11 +2701,9 @@ DFGNode* inlineSubroutineCall(
     ResolutionContext sub = ctx.child(*info.decl_scope.params);
     sub.current_scope = info.decl_scope.scope;
     sub.instance_path = sub.symbols->scope(info.decl_scope.scope).path;
-    sub.local_declared_types.clear();
     sub.local_aggregate_bindings.clear();
     sub.combDrivers.clear();
     sub.local_nodes.clear();
-    sub.local_flop_names.clear();
     sub.write_states.clear();
     sub.subroutine_locals.clear();
     sub.triggers = {};
@@ -2853,7 +2852,6 @@ DFGNode* inlineSubroutineCall(
                     declaredType = composeType(std::move(declaredType), {}, unpacked);
                     std::string localName(d->name.valueText());
                     sub.subroutine_locals.insert(localName);
-                    sub.local_declared_types[localName] = declaredType;
                     sub.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
                                       SymbolTarget{});
                     if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
@@ -3310,7 +3308,6 @@ void resolveSequentialBlockStatementInPlace(
                 declaredType = composeType(std::move(declaredType), {}, unpacked);
                 std::string localName(decl->name.valueText());
                 ctx.subroutine_locals.insert(localName);
-                ctx.local_declared_types[localName] = declaredType;
                 ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
                                   SymbolTarget{});
                 if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
@@ -3580,7 +3577,6 @@ static void declareLocalAggregateValue(ResolutionContext& ctx,
         }
     }
 
-    ctx.local_declared_types[name] = type;
     ModuleNodeBinding binding;
     binding.aggregate_leaves = localLeafPlan;
     for (const auto& leaf : localLeafPlan) binding.leaves.push_back(leaf.leaf);
@@ -4041,8 +4037,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                             ModuleNodeRef{sig.name}, signalLoc(signal));
     }
 
-    // Resolve flops and build flopNames set
-    std::set<std::string> flopNames;
+    // Resolve flops
     auto addResolvedFlop = [&](const UnresolvedSignal& flop) {
         const auto& resolvedModuleNode = (resolveModuleNode(flop, *mergedCtx, modScope, &pkgRegistry, &sourceManager));
         std::vector<int64_t> initialValues;
@@ -4079,7 +4074,6 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 .reset_domains = {},
                 .binding = {},
                 });
-        flopNames.insert(flop.name);
     };
     for (const auto& flop : unresolved.flops) {
         addResolvedFlop(flop);
@@ -4098,7 +4092,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // a flop (registered output); combinational outputs have no storage to
     // initialize.
     for (const auto& output : unresolved.outputs) {
-        if (output.initializer && !flopNames.contains(output.name)) {
+        const Symbol* outSym = symbolTable.findInScope(moduleScope, output.name);
+        if (output.initializer && !(outSym && outSym->kind == SymKind::Flop)) {
             throw CompilerError(
                 "Initializer on output port '" + output.name +
                 "' is not supported: only registered outputs (non-blocking "
@@ -4271,7 +4266,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // === Resolve all blocks into the shared graph ===
     // Create resolution context
     ResolutionContext resCtx(
-        graph, &resolved, flopNames, *mergedCtx, sourceManager, domainFacts, occurrence,
+        graph, &resolved, *mergedCtx, sourceManager, domainFacts, occurrence,
         pkgRegistry, moduleLookup, globalImports);
     resCtx.module_decl_scope = &moduleDeclScope;
     resCtx.symbols = &symbolTable;

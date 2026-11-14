@@ -150,8 +150,7 @@ const Type* lookupDeclaredType(const std::string& baseName,
         return nullptr;
     }
     // Null path only: a name the module knows about must have a table entry.
-    bool known = ctx.local_nodes.contains(baseName) ||
-                 ctx.local_declared_types.contains(baseName);
+    bool known = ctx.local_nodes.contains(baseName);
     if (!known && ctx.thisModule) {
         known = findNode(*ctx.thisModule, baseName) != nullptr;
         if (!known) {

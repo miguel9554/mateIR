@@ -1,0 +1,10 @@
+module_name: dfg_inline_struct_dq_port
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a_i, b_i, d_o, q_o]

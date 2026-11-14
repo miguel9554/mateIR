@@ -143,9 +143,17 @@ std::string formatInputEdge(const DFGNode* user,
     return out.str();
 }
 
-std::string dependencyKindLabel(const DFGNode* node) {
-    if (node->name.ends_with(".q")) return "flop_q";
-    return "top_input";
+// Flop .q source nodes of `module` and every descendant, from the modules' flop bindings
+// (a name suffix cannot tell a flop from a struct port field called "q").
+void collectFlopQNodes(const Module& module, std::set<const DFGNode*>& out) {
+    for (const auto& flop : module.flops) {
+        out.insert(flop.binding.q_leaves.begin(), flop.binding.q_leaves.end());
+    }
+    for (const auto& child : module.hierarchyInstantiation) collectFlopQNodes(child, out);
+}
+
+std::string dependencyKindLabel(const DFGNode* node, const std::set<const DFGNode*>& flopQ) {
+    return flopQ.contains(node) ? "flop_q" : "top_input";
 }
 
 std::string dependencyDisplayName(const DFGNode* node) {
@@ -496,6 +504,9 @@ void printRequestedNodeDeps(const MateIR& ir,
                             std::ostream& out) {
     if (specs.empty()) return;
 
+    std::set<const DFGNode*> flopQ;
+    collectFlopQNodes(ir.top, flopQ);
+
     out << "  dfg_node_dependencies:\n";
     for (const auto& spec : specs) {
         const DebugNodeMatch match = findDebugNodeInIR(ir.top, spec);
@@ -531,7 +542,7 @@ void printRequestedNodeDeps(const MateIR& ir,
         } else {
             out << "      global_dependencies:\n";
             for (const DFGNode* dep : deps) {
-                out << "        " << dependencyKindLabel(dep)
+                out << "        " << dependencyKindLabel(dep, flopQ)
                     << " " << dependencyDisplayName(dep);
                 if (dep->hasType()) {
                     out << " [w=" << dep->type->width
@@ -562,7 +573,7 @@ void printRequestedNodeDeps(const MateIR& ir,
             for (const DFGNode* dep : local.escaped_inputs) {
                 if (!first) escaped << ", ";
                 first = false;
-                escaped << dependencyKindLabel(dep) << " " << dependencyDisplayName(dep);
+                escaped << dependencyKindLabel(dep, flopQ) << " " << dependencyDisplayName(dep);
             }
             throw CompilerError(std::format(
                 "debug_dfg_node_deps: local dependency reduction for '{}' escaped module '{}'; reached nonlocal graph inputs: {}",

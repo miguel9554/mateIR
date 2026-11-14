@@ -161,13 +161,8 @@ struct ResolutionState {
     // Wires: "name[i]" → leaf_node (for arrays; no aggregate base-name entry)
     //        "name" → node (for scalars)
     std::map<std::string, DFGNode*> local_nodes;
-    // local_declared_types: base name -> full declared type for local aggregate
-    // values that are not represented as a module-level ModuleNode.
-    std::map<std::string, Type> local_declared_types;
     // Local aggregate bindings keyed by base declaration name.
     std::map<std::string, ModuleNodeBinding> local_aggregate_bindings;
-    // local_flop_names: base names of flops declared in this generate scope
-    std::set<std::string> local_flop_names;
 
     // Enum type registry and member map (populated in resolveModule before elaboration)
     // Package registry (for pkg::type and pkg::MEMBER references)
@@ -249,7 +244,6 @@ struct ScopeRestore {
 // Reference members live here; every other field lives in ResolutionState.
 struct ResolutionContext : ResolutionState {
     DFG& graph;
-    const std::set<std::string>& flopNames;
     const ParameterContext& params;
     const slang::SourceManager& sm;
     // Package registry (for pkg::type and pkg::MEMBER references)
@@ -259,12 +253,12 @@ struct ResolutionContext : ResolutionState {
     const std::vector<ImportSpec>& globalImports;
 
     // Root context (module level). Everything not listed is default-initialized.
-    ResolutionContext(DFG& graph_, Module* thisModule_, const std::set<std::string>& flopNames_,
+    ResolutionContext(DFG& graph_, Module* thisModule_,
                       const ParameterContext& params_, const slang::SourceManager& sm_,
                       FrontendDomainFacts* domain_facts_, ModuleOccurrenceKey occurrence_,
                       const PackageRegistry& pkgRegistry_,
                       const ModuleLookup& moduleLookup_, const std::vector<ImportSpec>& globalImports_)
-        : graph(graph_), flopNames(flopNames_), params(params_), sm(sm_),
+        : graph(graph_), params(params_), sm(sm_),
           pkgRegistry(pkgRegistry_), moduleLookup(moduleLookup_), globalImports(globalImports_) {
         thisModule = thisModule_;
         domain_facts = domain_facts_;
@@ -274,7 +268,7 @@ struct ResolutionContext : ResolutionState {
     // Child scope: every by-value field is copied from the parent (ResolutionState
     // copy), and every reference member must be listed here (a new one fails to
     // compile), so a field can never be silently dropped. Callers then override
-    // only scope-specific fields (instance_path, local_flop_names, ...).
+    // only scope-specific fields (instance_path, ...).
     ResolutionContext child(const ParameterContext& childParams) const {
         return ResolutionContext(*this, childParams);
     }
@@ -283,7 +277,7 @@ struct ResolutionContext : ResolutionState {
 
 private:
     ResolutionContext(const ResolutionContext& p, const ParameterContext& params_)
-        : ResolutionState(p), graph(p.graph), flopNames(p.flopNames), params(params_), sm(p.sm),
+        : ResolutionState(p), graph(p.graph), params(params_), sm(p.sm),
           pkgRegistry(p.pkgRegistry),
           moduleLookup(p.moduleLookup), globalImports(p.globalImports) {}
 };

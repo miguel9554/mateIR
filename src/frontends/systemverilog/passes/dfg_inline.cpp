@@ -135,15 +135,23 @@ void inlineModuleNode(Module& parent, ModuleInstanceBinding& binding) {
             parent.dfg->adoptGraphInput(node);
         });
     } else {
-        sub->dfg->forEachGraphOutput([&](const std::string&, DFGNode* node) {
-            if (node->name.ends_with(".d")) {
-                parent.dfg->adoptGraphOutput(node);
+        // Flop boundary nodes are identified by the flops' bindings, never by a name suffix
+        // (a struct port field called "d" or "q" is an ordinary signal). Descendant modules
+        // were inlined into sub's DFG already, so their flops count as sub's.
+        std::set<const DFGNode*> flopD, flopQ;
+        std::function<void(const Module&)> collectFlopLeaves = [&](const Module& m) {
+            for (const auto& flop : m.flops) {
+                flopD.insert(flop.binding.d_leaves.begin(), flop.binding.d_leaves.end());
+                flopQ.insert(flop.binding.q_leaves.begin(), flop.binding.q_leaves.end());
             }
+            for (const auto& child : m.hierarchyInstantiation) collectFlopLeaves(child);
+        };
+        collectFlopLeaves(*sub);
+        sub->dfg->forEachGraphOutput([&](const std::string&, DFGNode* node) {
+            if (flopD.contains(node)) parent.dfg->adoptGraphOutput(node);
         });
         sub->dfg->forEachGraphInput([&](const std::string&, DFGNode* node) {
-            if (node->name.ends_with(".q")) {
-                parent.dfg->adoptGraphInput(node);
-            }
+            if (flopQ.contains(node)) parent.dfg->adoptGraphInput(node);
         });
     }
 

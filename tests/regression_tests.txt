@@ -271,3 +271,4 @@ const_misspelled_param_fail FAIL const_misspelled_param_fail.sv:10:12: Parameter
 include_localparam_order PASS
 include_wildcard_hidden_by_included_decl PASS
 bits_signal_wildcard_located_fail FAIL bits_signal_wildcard_located_fail.sv:13:24: $bits argument is not a known type
+dfg_inline_struct_dq_port PASS

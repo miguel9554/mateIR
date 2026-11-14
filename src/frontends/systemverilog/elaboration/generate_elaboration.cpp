@@ -310,7 +310,6 @@ static void resolveGenerateScopeDecls(
             if (flop.binding.aggregate_leaves.size() == 1) {
                 ctx.local_nodes[name] = flop.binding.q_leaves.front();
             }
-            ctx.local_declared_types[name] = type;
             ctx.local_aggregate_bindings[name] = ModuleNodeBinding{
                 .aggregate_leaves = std::move(localLeafPlan),
                 .leaves = flop.binding.q_leaves,
@@ -326,9 +325,6 @@ static void resolveGenerateScopeDecls(
                 auto* node = ctx.graph.signal(ctx.instance_path, leaf.name);
                 node->type = leaf.leaf_type;
                 leaf.leaf = node;
-            }
-            if (!type.unpacked_dims.empty() || type.isStruct()) {
-                ctx.local_declared_types[name] = type;
             }
             ModuleNodeBinding binding;
             binding.aggregate_leaves = localLeafPlan;
@@ -554,19 +550,9 @@ void resolveGenerateMembersInPlace(
     scopeCtx.enterScope(ScopeKind::GenBlock, scopeCtx.instance_path);
     registerGenerateLocalTypedefs(members, scopeCtx, scopeParams);
     registerGenerateLocalParams(members, scopeCtx, scopeParams);
-    // Pre-scan NBA targets in this scope, then intersect with local declarations.
-    // Only locally-declared signals that have NBA assignments are generate-local flops.
-    // Module-level flops assigned inside a generate block must NOT be added here —
-    // they already have module-level trigger keys and shadowing them causes missing facts.
+    // Only locally-declared signals with NBA assignments are generate-local flops; the
+    // declarations below record them in the symbol table.
     auto nbaTargets = collectNBATargets(members);
-    for (const auto* m : members) {
-        if (m->kind != SyntaxKind::DataDeclaration) continue;
-        for (const auto* decl : m->as<DataDeclarationSyntax>().declarators) {
-            std::string name(decl->name.valueText());
-            if (nbaTargets.count(name))
-                scopeCtx.local_flop_names.insert(name);
-        }
-    }
     // Pre-populate DFG nodes for all signal/net declarations
     resolveGenerateScopeDecls(members, nbaTargets, scopeCtx);
     // Process all members
@@ -574,9 +560,7 @@ void resolveGenerateMembersInPlace(
         resolveGenerateMemberInPlace(m, scopeCtx);
     ctx.combDrivers = std::move(scopeCtx.combDrivers);
     ctx.local_nodes = std::move(scopeCtx.local_nodes);
-    ctx.local_declared_types = std::move(scopeCtx.local_declared_types);
     ctx.local_aggregate_bindings = std::move(scopeCtx.local_aggregate_bindings);
-    ctx.local_flop_names = std::move(scopeCtx.local_flop_names);
     ctx.current_write_origin = std::move(scopeCtx.current_write_origin);
     retireScopePartialTargets(scopeCtx);
     ctx.partial_drivers = std::move(scopeCtx.partial_drivers);
@@ -700,7 +684,6 @@ void resolveGenerateMemberInPlace(
                 iterResCtx.is_sequential = false;
                 iterResCtx.triggers = {};
                 iterResCtx.combDrivers = {};
-                iterResCtx.local_flop_names = {};
 
                 if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
                     resolveGenerateMembersInPlace(

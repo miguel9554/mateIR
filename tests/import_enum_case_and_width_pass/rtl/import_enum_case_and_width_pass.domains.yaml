@@ -1,0 +1,10 @@
+module_name: import_enum_case_and_width_pass
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a, y]

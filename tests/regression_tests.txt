@@ -255,3 +255,19 @@ import_ambiguous_wildcard_unreferenced PASS
 import_unknown_package_fail FAIL Unknown package: no_such_pkg
 import_wildcard_function_shadowed PASS
 import_explicit_type_and_enum PASS
+import_ambiguous_const_context_fail FAIL potentially visible from more than one wildcard import
+const_context_net_not_constant_fail FAIL is not a constant
+port_inline_enum_vs_wildcard PASS
+wildcard_referenced_then_declared_fail FAIL referenced through a wildcard import before
+const_context_shadowing_signal_fail FAIL is not a constant
+import_const_width_wildcard_and_scoped_pass PASS
+import_param_override_pkg_const_pass PASS
+import_enum_case_and_width_pass PASS
+iface_member_no_module_scope_fail FAIL not found in context
+iface_member_own_param_override_pass PASS
+wildcard_local_localparam_chain_typedef_pass PASS
+wildcard_local_localparam_sizes_typedef_pass PASS
+const_misspelled_param_fail FAIL const_misspelled_param_fail.sv:10:12: Parameter 'WIDHT' not found
+include_localparam_order PASS
+include_wildcard_hidden_by_included_decl PASS
+bits_signal_wildcard_located_fail FAIL bits_signal_wildcard_located_fail.sv:13:24: $bits argument is not a known type

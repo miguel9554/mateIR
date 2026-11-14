@@ -35,16 +35,16 @@ static Dimension resolveSelectorDimension(
         const ParameterContext& ctx,
         const PackageRegistry* pkgRegistry,
         const slang::SourceManager* sm,
-        const NamedTypeRegistry* namedTypeRegistry) {
+        const ConstScope& scope) {
     if (selector.kind == SyntaxKind::BitSelect) {
         auto& bitSelect = selector.as<BitSelectSyntax>();
-        int64_t size = evaluateConstantExpr(bitSelect.expr, ctx, pkgRegistry, namedTypeRegistry, sm);
+        int64_t size = evaluateConstantExpr(bitSelect.expr, ctx, pkgRegistry, scope, sm);
         return Dimension{.left = 0, .right = static_cast<int>(size - 1)};
     }
     if (selector.kind == SyntaxKind::SimpleRangeSelect) {
         auto& rangeSelect = selector.as<RangeSelectSyntax>();
-        int64_t left = evaluateConstantExpr(rangeSelect.left, ctx, pkgRegistry, namedTypeRegistry, sm);
-        int64_t right = evaluateConstantExpr(rangeSelect.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+        int64_t left = evaluateConstantExpr(rangeSelect.left, ctx, pkgRegistry, scope, sm);
+        int64_t right = evaluateConstantExpr(rangeSelect.right, ctx, pkgRegistry, scope, sm);
         return Dimension{.left = static_cast<int>(left), .right = static_cast<int>(right)};
     }
     throw CompilerError(
@@ -58,7 +58,7 @@ std::vector<Dimension> ResolveDimensions(
         const ParameterContext& ctx,
         const PackageRegistry* pkgRegistry,
         const slang::SourceManager* sm,
-        const NamedTypeRegistry* namedTypeRegistry){
+        const ConstScope& scope){
     std::vector<Dimension> resolvedDimensions;
     // Parse dimensionsSyntax from syntax
     if (!dimensionsSyntaxList.empty()) {
@@ -77,7 +77,7 @@ std::vector<Dimension> ResolveDimensions(
             auto& rangeSpec = dimSyntax->specifier->as<RangeDimensionSpecifierSyntax>();
 
             resolvedDimensions.push_back(resolveSelectorDimension(
-                *rangeSpec.selector, ctx, pkgRegistry, sm, namedTypeRegistry));
+                *rangeSpec.selector, ctx, pkgRegistry, sm, scope));
         }
     } else {
         // No dimension syntax - default to single bit [0:0]
@@ -122,9 +122,9 @@ static std::vector<Dimension> resolveOptionalDimensions(
         const ParameterContext& ctx,
         const PackageRegistry* pkgRegistry,
         const slang::SourceManager* sm,
-        const NamedTypeRegistry* namedTypeRegistry) {
+        const ConstScope& scope) {
     if (dims.empty()) return {};
-    return ResolveDimensions(dims, ctx, pkgRegistry, sm, namedTypeRegistry);
+    return ResolveDimensions(dims, ctx, pkgRegistry, sm, scope);
 }
 
 // Resolve type and dimensions from syntax
@@ -132,7 +132,7 @@ static std::vector<Dimension> resolveOptionalDimensions(
 Type resolveType(
     const DataTypeSyntax& syntax,
     const ParameterContext& ctx,
-    const NamedTypeRegistry& namedTypeRegistry,
+    const ConstScope& scope,
     const PackageRegistry* pkgRegistry,
     const slang::SourceManager* sm)
 {
@@ -179,10 +179,12 @@ Type resolveType(
             if (it == pkgIt->second.namedTypes.end()) throw CompilerError("Unknown type: " + pkgName + "::" + typeName, typeLoc);
             base = it->second;
         } else {
-            auto it = namedTypeRegistry.find(typeName);
-            if (it == namedTypeRegistry.end())
-                throw CompilerError("Unknown type: " + typeName, typeLoc);
-            base = it->second;
+            const Symbol* sym = scope.symbols->lookup(scope.scope, typeName, typeLoc);
+            if (!sym) throw CompilerError("Unknown type: " + typeName, typeLoc);
+            if (sym->kind != SymKind::Typedef) {
+                throw CompilerError("'" + typeName + "' is not a type", typeLoc);
+            }
+            base = sym->type;
         }
 
         std::vector<Dimension> packedDims;
@@ -192,7 +194,7 @@ Type resolveType(
                     throw CompilerError("Empty packed dimension on type " + typeName, typeLoc);
                 }
                 packedDims.push_back(resolveSelectorDimension(
-                    *elem->selector, ctx, pkgRegistry, sm, &namedTypeRegistry));
+                    *elem->selector, ctx, pkgRegistry, sm, scope));
             }
         }
         return composeType(std::move(base), packedDims, {}, typeLoc);
@@ -206,15 +208,14 @@ Type resolveType(
             std::to_string(reinterpret_cast<uintptr_t>(&enumSyntax));
         int width = 32;
         if (enumSyntax.baseType) {
-            NamedTypeRegistry emptyReg;
-            width = resolveType(*enumSyntax.baseType, ctx, emptyReg, nullptr, nullptr).width;
+            width = resolveType(*enumSyntax.baseType, ctx, scope, pkgRegistry, sm).width;
         }
         std::vector<EnumMember> members;
         int64_t nextValue = 0;
         for (const auto* decl : enumSyntax.members) {
             int64_t val = nextValue;
             if (decl->initializer)
-                val = evaluateConstantExpr(decl->initializer->expr, ctx, pkgRegistry, &namedTypeRegistry, sm);
+                val = evaluateConstantExpr(decl->initializer->expr, ctx, pkgRegistry, scope, sm);
             members.push_back({std::string(decl->name.valueText()), val});
             nextValue = val + 1;
         }
@@ -279,7 +280,7 @@ Type resolveType(
                 std::string(toString(syntax.kind)));
     }
 
-    const auto packedDimensions = ResolveDimensions(packedDimensionsSyntax, ctx, pkgRegistry, sm, &namedTypeRegistry);
+    const auto packedDimensions = ResolveDimensions(packedDimensionsSyntax, ctx, pkgRegistry, sm, scope);
 
     // Compute total width as product of all dimension sizes
     int width = scalarWidth;
@@ -294,25 +295,24 @@ Type resolveType(
 // TODO: Actually evaluate the type syntax and dimension expressions
 Param resolveParameter(const UnresolvedParam& param, const ParameterContext& topCtx,
                                ParameterContext& localCtx, bool isLocal,
-                               const NamedTypeRegistry* namedTypeRegistry,
+                               const ConstScope& scope,
                                const PackageRegistry* pkgRegistry,
                                const slang::SourceManager* sm) {
     Param resolved;
     resolved.name = param.name;
 
-    const NamedTypeRegistry emptyRegistry;
     resolved.type = param.type.syntax->kind == SyntaxKind::ImplicitType
         ? Type::makeInteger(32, false)
         : resolveType(
             *param.type.syntax, localCtx,
-            namedTypeRegistry ? *namedTypeRegistry : emptyRegistry,
+            scope,
             pkgRegistry,
             sm);
 
     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
         resolved.type = composeType(
             std::move(resolved.type), {},
-            ResolveDimensions(*param.dimensions.syntax, localCtx, pkgRegistry, sm));
+            ResolveDimensions(*param.dimensions.syntax, localCtx, pkgRegistry, sm, scope));
     }
 
     // Localparams cannot be overridden by instantiation context
@@ -330,7 +330,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
         }
         try {
             resolved.value = evaluateConstantValue(
-                param.defaultValue, resolved.type, mergedCtx, *pkgRegistry, namedTypeRegistry, *sm);
+                param.defaultValue, resolved.type, mergedCtx, *pkgRegistry, scope, *sm);
         } catch (const CompilerError& error) {
             if (error.loc) throw;
             throw CompilerError(error.what(), resolveSourceLoc(*param.defaultValue, *sm));
@@ -359,7 +359,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
         }
         try {
             resolved.value = evaluateConstantValue(
-                param.defaultValue, resolved.type, mergedCtx, *pkgRegistry, namedTypeRegistry, *sm);
+                param.defaultValue, resolved.type, mergedCtx, *pkgRegistry, scope, *sm);
         } catch (const CompilerError& error) {
             if (error.loc) throw;
             throw CompilerError(error.what(), resolveSourceLoc(*param.defaultValue, *sm));
@@ -391,7 +391,7 @@ std::vector<StructField> resolveStructFields(
     const StructUnionTypeSyntax& structSyntax,
     const std::string& typeName,
     const ParameterContext& ctx,
-    const NamedTypeRegistry& namedTypeRegistry,
+    const ConstScope& scope,
     const PackageRegistry* pkgRegistry) {
     std::vector<StructField> fields;
     std::set<std::string> seenNames;
@@ -399,7 +399,7 @@ std::vector<StructField> resolveStructFields(
         if (member->type->kind == SyntaxKind::StructType || member->type->kind == SyntaxKind::UnionType) {
             throw CompilerError("anonymous struct declarations are not supported");
         }
-        Type memberType = resolveType(*member->type, ctx, namedTypeRegistry, pkgRegistry);
+        Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry);
         for (const auto* declarator : member->declarators) {
             if (declarator->initializer) {
                 throw CompilerError("struct member initializers/defaults are not supported");
@@ -419,14 +419,14 @@ std::vector<StructField> resolveStructFields(
 
 Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
                                  const ParameterContext& ctx,
-                                 const NamedTypeRegistry& namedTypeRegistry,
+                                 const ConstScope& scope,
                                  const std::string& typeIdentity,
                                  const PackageRegistry* pkgRegistry) {
     if (typedefDecl.syntax->kind != SyntaxKind::StructType) {
         throw CompilerError("Expected struct typedef syntax");
     }
     const auto& structSyntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
-    auto fields = resolveStructFields(structSyntax, typedefDecl.name, ctx, namedTypeRegistry, pkgRegistry);
+    auto fields = resolveStructFields(structSyntax, typedefDecl.name, ctx, scope, pkgRegistry);
     return Type::makeStruct(
         typedefDecl.name, typeIdentity, !structSyntax.packed.isMissing(), std::move(fields));
 }
@@ -438,7 +438,14 @@ PackageRegistry resolvePackages(
 {
     PackageRegistry registry;
     for (const auto& pkg : packages) {
-        PackageEntry entry;
+        // Names inside a package resolve lexically in the package (IEEE 1800-2023 26.2): a
+        // scope of its own, filled as the declarations are elaborated in order. The entry sits
+        // in the registry while it is built, where the evaluator reads package constants.
+        registry[pkg->name] = PackageEntry{};
+        PackageEntry& entry = registry[pkg->name];
+        SymbolTable table;
+        const ScopeId pkgScope = table.addPackageScope(pkg->name);
+        const ConstScope scope{&table, pkgScope};
         ParameterContext packageCtx;
         for (const auto* member : pkg->members) {
             if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
@@ -452,16 +459,16 @@ PackageRegistry resolvePackages(
                     }
                     Type type = param.type.syntax->kind == SyntaxKind::ImplicitType
                         ? Type::makeInteger(32, false)
-                        : resolveType(*param.type.syntax, packageCtx, entry.namedTypes, &registry);
+                        : resolveType(*param.type.syntax, packageCtx, scope, &registry);
                     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
                         type = composeType(
                             std::move(type), {},
-                            ResolveDimensions(*param.dimensions.syntax, packageCtx, &registry, &sourceManager));
+                            ResolveDimensions(*param.dimensions.syntax, packageCtx, &registry, &sourceManager, scope));
                     }
                     ConstantValue value = [&]() {
                         try {
                             return evaluateConstantValue(
-                                param.defaultValue, type, packageCtx, registry, &entry.namedTypes, sourceManager);
+                                param.defaultValue, type, packageCtx, registry, scope, sourceManager);
                         } catch (const CompilerError& error) {
                             if (error.loc) throw;
                             throw CompilerError(
@@ -474,6 +481,8 @@ PackageRegistry resolvePackages(
                     }
                     entry.constants.emplace(param.name, value);
                     packageCtx.values[param.name] = value;
+                    table.declare(pkgScope, param.name, SymKind::Localparam, type,
+                                  ParamRef{param.name});
                 }
                 continue;
             }
@@ -488,7 +497,7 @@ PackageRegistry resolvePackages(
                 auto typedefUnpackedDims = [&]() {
                     return resolveOptionalDimensions(
                         syntax.dimensions, packageCtx, &registry, &sourceManager,
-                        &entry.namedTypes);
+                        scope);
                 };
                 if (entry.namedTypes.contains(td.name)) {
                     throw CompilerError("Duplicate typedef in package '" + pkg->name + "': " + td.name);
@@ -497,36 +506,41 @@ PackageRegistry resolvePackages(
                     const auto& enumSyntax = td.syntax->as<EnumTypeSyntax>();
                     int width = 32;
                     if (enumSyntax.baseType)
-                        width = resolveType(*enumSyntax.baseType, packageCtx, entry.namedTypes, &registry).width;
+                        width = resolveType(*enumSyntax.baseType, packageCtx, scope, &registry).width;
                     std::vector<EnumMember> members;
                     int64_t nextValue = 0;
                     for (const auto* decl : enumSyntax.members) {
                         int64_t value = nextValue;
                         if (decl->initializer)
-                            value = evaluateConstantExpr(decl->initializer->expr, packageCtx, &registry, &entry.namedTypes, &sourceManager);
+                            value = evaluateConstantExpr(decl->initializer->expr, packageCtx, &registry, scope, &sourceManager);
                         members.push_back({std::string(decl->name.valueText()), value});
                         nextValue = value + 1;
                     }
                     Type enumType = Type::makeEnum(td.name, width, members);
                     entry.namedTypes[td.name] = composeType(
                         enumType, {}, typedefUnpackedDims(), typedefLoc);
+                    table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);
                     for (const auto& enumMember : members) {
                         entry.enumMembers[enumMember.name] = {enumMember.value, enumType};
                         packageCtx.values[enumMember.name] =
                             ConstantValue::bits(enumType, enumMember.value);
+                        table.declare(pkgScope, enumMember.name, SymKind::EnumMember, enumType,
+                                      ParamRef{enumMember.name});
                     }
                     continue;
                 }
                 if (td.syntax->kind == SyntaxKind::StructType) {
                     entry.namedTypes[td.name] = composeType(
                         resolveStructTypedef(
-                            td, packageCtx, entry.namedTypes, pkg->name + "::" + td.name, &registry),
+                            td, packageCtx, scope, pkg->name + "::" + td.name, &registry),
                         {}, typedefUnpackedDims(), typedefLoc);
+                    table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);
                     continue;
                 }
                 entry.namedTypes[td.name] = composeType(
-                    resolveType(*td.syntax, packageCtx, entry.namedTypes, &registry, &sourceManager),
+                    resolveType(*td.syntax, packageCtx, scope, &registry, &sourceManager),
                     {}, typedefUnpackedDims(), typedefLoc);
+                table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);
                 continue;
             }
             if (member->kind == SyntaxKind::FunctionDeclaration) {
@@ -535,7 +549,6 @@ PackageRegistry resolvePackages(
             }
         }
         entry.paramCtx = std::move(packageCtx);
-        registry[pkg->name] = std::move(entry);
     }
     return registry;
 }
@@ -561,77 +574,19 @@ ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry
     return id;
 }
 
-// Record a list of import specs on `scope` (symbol table: explicit imports and wildcard imports,
-// resolved lazily at lookup) and mirror the visible names into the module's registries, which
-// constant evaluation and type resolution read instead of the table.
+// Record a list of import specs on `scope` in the symbol table: explicit imports and wildcard
+// imports, resolved lazily at lookup. Constant evaluation and type resolution read the same
+// table, so nothing is copied into a registry.
 void applyImports(
     const std::vector<ImportSpec>& imports,
     const PackageRegistry& pkgRegistry,
     SymbolTable& symbols,
-    ScopeId scope,
-    ImportEnv& env,
-    NamedTypeRegistry& namedTypeRegistry,
-    EnumMemberMap& enumMemberValues,
-    ParameterContext& localCtx)
+    ScopeId scope)
 {
     for (const auto& spec : imports) {
         const ScopeId pkg = ensurePackageScope(symbols, pkgRegistry, spec.package_name, spec.loc);
         if (spec.item) symbols.importExplicit(scope, pkg, *spec.item, spec.loc);
         else symbols.importWildcard(scope, pkg, spec.loc);
-    }
-
-    // Registry copy of a wildcard-imported name: visible only if the scope neither declares nor
-    // explicitly imports it, and exactly one wildcard-imported package provides it. A name two
-    // packages provide is ambiguous: it is left out (a reference then fails in the table).
-    auto dropWildcardName = [&](const std::string& name) {
-        if (env.wildcardTypes.erase(name)) namedTypeRegistry.erase(name);
-        if (env.wildcardValues.erase(name)) {
-            enumMemberValues.erase(name);
-            localCtx.values.erase(name);
-        }
-    };
-    for (const auto& spec : imports) {
-        if (spec.item) continue;
-        const PackageEntry& entry = pkgRegistry.at(spec.package_name);
-        auto visible = [&](const std::string& name) {
-            if (symbols.findInScope(scope, name) || symbols.explicitImport(scope, name)) return false;
-            if (symbols.wildcardProviders(scope, name).size() > 1) {
-                dropWildcardName(name);
-                return false;
-            }
-            return true;
-        };
-        for (const auto& [k, v] : entry.namedTypes) {
-            if (!visible(k)) continue;
-            namedTypeRegistry[k] = v;
-            env.wildcardTypes.insert(k);
-        }
-        for (const auto& [k, v] : entry.enumMembers) {
-            if (!visible(k)) continue;
-            enumMemberValues[k] = v;
-            localCtx.values[k] = ConstantValue::bits(v.second, v.first);
-            env.wildcardValues.insert(k);
-        }
-        for (const auto& [k, v] : entry.constants) {
-            if (!visible(k)) continue;
-            localCtx.values[k] = v;
-            env.wildcardValues.insert(k);
-        }
-    }
-    for (const auto& spec : imports) {
-        if (!spec.item) continue;
-        const PackageEntry& entry = pkgRegistry.at(spec.package_name);
-        const std::string& name = *spec.item;
-        env.wildcardTypes.erase(name);
-        env.wildcardValues.erase(name);
-        if (auto it = entry.namedTypes.find(name); it != entry.namedTypes.end())
-            namedTypeRegistry[name] = it->second;
-        if (auto it = entry.enumMembers.find(name); it != entry.enumMembers.end()) {
-            enumMemberValues[name] = it->second;
-            localCtx.values[name] = ConstantValue::bits(it->second.second, it->second.first);
-        }
-        if (auto it = entry.constants.find(name); it != entry.constants.end())
-            localCtx.values[name] = it->second;
     }
 }
 

@@ -1,0 +1,10 @@
+module_name: bits_signal_wildcard_located_fail
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a, y]

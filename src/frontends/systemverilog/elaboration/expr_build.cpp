@@ -33,7 +33,7 @@ static bool isZeroReplication(const ExpressionSyntax* e, ResolutionContext& ctx)
     if (e->kind != SyntaxKind::MultipleConcatenationExpression) return false;
     auto& rep = e->as<MultipleConcatenationExpressionSyntax>();
     return evaluateConstantExpr(rep.expression, ctx.params, ctx.sm, *e,
-                                &ctx.pkgRegistry, &ctx.namedTypeRegistry) == 0;
+                                &ctx.pkgRegistry, ctx.constScope()) == 0;
 }
 static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const ConstantValue& cv,
@@ -696,7 +696,7 @@ static ExprValue applySelector(const ExprValue& input,
         if (value.type.hasElementLeaves()) {
             std::optional<int64_t> constIdx;
             try {
-                constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, ctx.constScope());
             } catch (const NotConstant&) {
                 // Not a constant index: dynamic select below.
             }
@@ -713,7 +713,7 @@ static ExprValue applySelector(const ExprValue& input,
         }
         std::optional<int64_t> staticIdx;
         try {
-            staticIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+            staticIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, ctx.constScope());
         } catch (const NotConstant&) {
         }
         if (staticIdx) {
@@ -752,9 +752,9 @@ static ExprValue applySelector(const ExprValue& input,
         }
         const auto& rangeSelect = selector.as<RangeSelectSyntax>();
         int64_t left = evaluateConstantExpr(rangeSelect.left, ctx.params, ctx.sm, *rangeSelect.left,
-                                            &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                                            &ctx.pkgRegistry, ctx.constScope());
         int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params, ctx.sm, *rangeSelect.right,
-                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                                             &ctx.pkgRegistry, ctx.constScope());
         const PackedSelect sel = packedStaticSelect(value.type, PackedSelectKind::Range, left, right, true);
         auto* leftNode = ctx.graph.constant(sel.lowOffset + sel.width - 1);
         auto* rightNode = ctx.graph.constant(sel.lowOffset);
@@ -771,14 +771,14 @@ static ExprValue applySelector(const ExprValue& input,
         const auto& rangeSelect = selector.as<RangeSelectSyntax>();
         auto* baseNode = buildExprDFG(rangeSelect.left, ctx);
         int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params, ctx.sm, *rangeSelect.right,
-                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                                             &ctx.pkgRegistry, ctx.constScope());
         DFGNode* sliceNode = nullptr;
         std::optional<Type> selectedType;
         bool isAscending = selector.kind == SyntaxKind::AscendingRangeSelect;
         bool staticSelectStarted = false;
         try {
             int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params, ctx.sm, *rangeSelect.left,
-                                                &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                                                &ctx.pkgRegistry, ctx.constScope());
             staticSelectStarted = true;
             const PackedSelect sel = packedStaticSelect(
                 value.type, isAscending ? PackedSelectKind::IndexedUp : PackedSelectKind::IndexedDown,
@@ -1238,7 +1238,7 @@ DFGNode* coerceAssignmentExprToWidth(ResolutionContext& ctx,
 
 DFGNode* tryBuildConstantExprNode(const ExpressionSyntax* expr, ResolutionContext& ctx) {
     try {
-        auto value = evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+        auto value = evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, ctx.constScope());
         auto* node = ctx.graph.constant(value);
         node->loc = resolveSourceLoc(*expr, ctx.sm);
         return node;
@@ -1280,7 +1280,7 @@ ExprValue buildExprValue(
         auto loc = resolveSourceLoc(*expr, ctx.sm);
         auto& castExpr = expr->as<CastExpressionSyntax>();
         CastTargetResolution castTarget = resolveCastTarget(
-            *castExpr.left, ctx.params, &ctx.pkgRegistry, &ctx.namedTypeRegistry, &ctx.sm);
+            *castExpr.left, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
         Type castType = castTarget.type;
         ExprValue inner = buildScalarExprValue(castExpr.right->expression, ctx);
         if (castTarget.kind == CastTargetResolution::Kind::NamedType) {
@@ -1507,7 +1507,7 @@ ExprValue buildExprValue(
         if (!patternExpr.type) {
             throw CompilerError("Struct literal requires assignment context or explicit typedef prefix", loc);
         }
-        Type targetType = resolveType(*patternExpr.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+        Type targetType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry);
         if (!targetType.isStruct() || !targetType.unpacked_dims.empty()) {
             throw CompilerError("Only struct literals are supported for explicit typed assignment patterns", loc);
         }
@@ -1687,8 +1687,17 @@ ExprValue buildExprValue(
                 scoped.right->kind == SyntaxKind::IdentifierName) {
                 std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
                 std::string fieldName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+                // A constant of this scope (not shadowed by a signal, not a package constant:
+                // those resolve through exprValueFromIdentifier below).
+                const Symbol* baseSym =
+                    ctx.symbols->lookup(ctx.current_scope, baseName, resolveSourceLoc(*expr, ctx.sm));
+                const bool scopeConstant = baseSym &&
+                    ctx.symbols->scope(baseSym->scope).kind != ScopeKind::Package &&
+                    (baseSym->kind == SymKind::Param || baseSym->kind == SymKind::Localparam ||
+                     baseSym->kind == SymKind::Genvar || baseSym->kind == SymKind::EnumMember ||
+                     baseSym->kind == SymKind::LoopVar);
                 auto valueIt = ctx.params.values.find(baseName);
-                if (valueIt != ctx.params.values.end()) {
+                if (scopeConstant && valueIt != ctx.params.values.end()) {
                     return constantValueToExprValue(
                         valueIt->second.field(fieldName),
                         ctx,
@@ -2069,7 +2078,7 @@ static ExprValue buildPackedArrayPatternExprValue(
                 continue;
             }
             int64_t idx = evaluateConstantExpr(item->key, ctx.params, ctx.sm, *item->key,
-                                               &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                                               &ctx.pkgRegistry, ctx.constScope());
             if (keyedExprs.contains(idx)) {
                 throw CompilerError(
                     std::format("Assignment pattern has multiple keys for index {}", idx), loc);
@@ -2109,7 +2118,7 @@ ExprValue buildAssignmentPatternExprValueForTarget(
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc) {
     if (patternExpr.type) {
-        Type explicitType = resolveType(*patternExpr.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+        Type explicitType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry);
         if (!sameAggregateStructTypedefShape(explicitType, targetType)) {
             throw CompilerError("whole-struct assignment requires matching typedef names", loc);
         }
@@ -2333,7 +2342,7 @@ DFGNode* buildExprScalarImpl(
             // {N{expr}} — repeat expr N times, concatenated MSB-first
             auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             int64_t N = evaluateConstantExpr(multiConcat.expression, ctx.params, ctx.sm, *expr,
-                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
+                                             &ctx.pkgRegistry, ctx.constScope());
             if (N < 0)
                 throw CompilerError("Negative multiple concatenation count", resolveSourceLoc(*expr, ctx.sm));
             if (N == 0)
@@ -2726,7 +2735,7 @@ DFGNode* buildExprScalarImpl(
                     const auto* argument = singleOrderedSystemFunctionArg(invocation, "$bits");
                     int64_t width = 0;
                     if (auto staticWidth = staticBitsWidth(
-                            argument, ctx.params, &ctx.pkgRegistry, &ctx.namedTypeRegistry)) {
+                            argument, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm)) {
                         width = *staticWidth;
                     } else {
                         width = bitstreamWidth(buildExprValue(argument, ctx).type);

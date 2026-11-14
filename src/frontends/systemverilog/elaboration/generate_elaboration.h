@@ -12,7 +12,8 @@ void collectGenerateNBATargetsFromMember(const slang::syntax::MemberSyntax* memb
                                          const ParameterContext& ctx,
                                          const slang::SourceManager& sm,
                                          const PackageRegistry& pkgRegistry,
-                                         const NamedTypeRegistry& namedTypeRegistry,
+                                         SymbolTable& symbols,
+                                         ScopeId scope,
                                          std::set<std::string>& out);
 
 void resolveGenerateMembersInPlace(

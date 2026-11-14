@@ -40,7 +40,7 @@ Type composeType(Type t,
 Type resolveType(
     const slang::syntax::DataTypeSyntax& syntax,
     const ParameterContext& ctx,
-    const NamedTypeRegistry& namedTypeRegistry,
+    const ConstScope& scope,
     const PackageRegistry* pkgRegistry,
     const slang::SourceManager* sm = nullptr);
 
@@ -49,41 +49,33 @@ std::vector<Dimension> ResolveDimensions(
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,
     const slang::SourceManager* sm,
-    const NamedTypeRegistry* namedTypeRegistry = nullptr);
+    const ConstScope& scope);
 
 // Resolve an UnresolvedParam to Param
 // TODO: Actually evaluate the type syntax and dimension expressions
 Param resolveParameter(const UnresolvedParam& param, const ParameterContext& topCtx,
-                       ParameterContext& localCtx, bool isLocal = false,
-                       const NamedTypeRegistry* namedTypeRegistry = nullptr,
-                       const PackageRegistry* pkgRegistry = nullptr,
-                       const slang::SourceManager* sm = nullptr);
+                       ParameterContext& localCtx, bool isLocal,
+                       const ConstScope& scope,
+                       const PackageRegistry* pkgRegistry,
+                       const slang::SourceManager* sm);
 
 std::vector<StructField> resolveStructFields(
     const slang::syntax::StructUnionTypeSyntax& structSyntax,
     const std::string& typeName,
     const ParameterContext& ctx,
-    const NamedTypeRegistry& namedTypeRegistry,
+    const ConstScope& scope,
     const PackageRegistry* pkgRegistry);
 
 Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
                           const ParameterContext& ctx,
-                          const NamedTypeRegistry& namedTypeRegistry,
+                          const ConstScope& scope,
                           const std::string& typeIdentity,
-                          const PackageRegistry* pkgRegistry = nullptr);
+                          const PackageRegistry* pkgRegistry);
 
 // Resolve all packages into a PackageRegistry
 PackageRegistry resolvePackages(
     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
     const slang::SourceManager& sourceManager);
-
-// Names currently mirrored into a module's registries because of a WILDCARD import (and not
-// overridden since). A local declaration of such a name replaces the registry entry instead of
-// clashing with it.
-struct ImportEnv {
-    std::set<std::string> wildcardTypes;
-    std::set<std::string> wildcardValues;  // constants and enum members
-};
 
 // Builds the Package scope for `packageName` in the table (constants, enum members, typedefs,
 // functions), once per module. Throws a located "Unknown package" error.
@@ -92,16 +84,11 @@ ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry
                            const std::optional<SourceLoc>& loc);
 
 // Apply a list of import specs on `scope`: explicit / wildcard imports go on the scope in the
-// symbol table (lookups resolve them lazily); the names that are visible from them are mirrored
-// into the registries constant evaluation and type resolution read.
+// symbol table, and every lookup (constants, types, identifiers) resolves them lazily.
 void applyImports(
     const std::vector<ImportSpec>& imports,
     const PackageRegistry& pkgRegistry,
     SymbolTable& symbols,
-    ScopeId scope,
-    ImportEnv& env,
-    NamedTypeRegistry& namedTypeRegistry,
-    EnumMemberMap& enumMemberValues,
-    ParameterContext& localCtx);
+    ScopeId scope);
 
 } // namespace mate

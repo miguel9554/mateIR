@@ -9,7 +9,7 @@
 namespace mate {
 
 ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterContext& ctx,
-                             const NamedTypeRegistry& namedTypeRegistry,
+                             const ConstScope& scope,
                              const PackageRegistry* pkgRegistry = nullptr,
                              const slang::SourceManager* sm = nullptr);
 
@@ -26,7 +26,7 @@ ParameterContext parseParameterValueAssignment(
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const NamedTypeRegistry* namedTypeRegistry = nullptr);
+        const ConstScope& scope);
 
 const UnresolvedModport* findModport(const UnresolvedInterface& iface,
                                      const std::string& modportName);
@@ -44,7 +44,7 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const NamedTypeRegistry& namedTypeRegistry);
+        const ConstScope& scope);
 
 
 void instantiateSubmoduleInstance(

@@ -180,6 +180,70 @@ std::optional<SourceLoc> constantExprLoc(const SyntaxNode* expr,
     return resolveSourceLoc(*expr, *sm);
 }
 
+// What a name denotes in a constant context. The name is resolved through the symbol table from
+// the evaluation scope (own declarations, explicit imports, wildcard imports, parents); the symbol
+// kind then decides:
+//   Param / Localparam / Genvar / EnumMember / LoopVar  -> value (in the package for a package
+//                                                            symbol, else in `ctx`)
+//   Typedef                                             -> type
+//   anything else (net, variable, port, flop, function) -> not a constant
+// A name no scope declares resolves to nothing (sym == nullptr).
+struct ConstName {
+    const Symbol* sym = nullptr;
+    const ConstantValue* stored = nullptr;
+    const Type* type = nullptr;
+    std::optional<ConstantValue> ownedValue;  // value of a package enum member
+    // The constant's value, or nullptr when the name has none (not a constant / undeclared).
+    const ConstantValue* value() const { return ownedValue ? &*ownedValue : stored; }
+};
+
+// requireConstant: a symbol that is not a constant throws NotConstant "'x' is not a constant"
+// (probe sites take their dynamic path; constant-required sites report it). Otherwise it
+// resolves to nothing, like an undeclared name, for sites that only ask "is it a constant?".
+ConstName resolveConstName(const ConstScope& scope, const ParameterContext* ctx,
+                           const PackageRegistry* pkgRegistry, const std::string& name,
+                           const std::optional<SourceLoc>& loc, bool requireConstant) {
+    ConstName out;
+    out.sym = scope.symbols->lookup(scope.scope, name, loc);
+    if (!out.sym) return out;
+    switch (out.sym->kind) {
+        case SymKind::Typedef:
+            out.type = &out.sym->type;
+            return out;
+        case SymKind::Param:
+        case SymKind::Localparam:
+        case SymKind::Genvar:
+        case SymKind::EnumMember:
+        case SymKind::LoopVar: {
+            const Scope& declaring = scope.symbols->scope(out.sym->scope);
+            if (declaring.kind == ScopeKind::Package) {
+                if (!pkgRegistry) {
+                    throwUnsupported("Package constant '" + name + "' requires a package registry", loc);
+                }
+                const PackageEntry& entry = pkgRegistry->at(declaring.package);
+                if (auto c = entry.constants.find(name); c != entry.constants.end()) {
+                    out.stored = &c->second;
+                } else if (auto m = entry.enumMembers.find(name); m != entry.enumMembers.end()) {
+                    out.ownedValue = ConstantValue::bits(m->second.second, m->second.first);
+                }
+            } else if (ctx) {
+                if (auto it = ctx->values.find(name); it != ctx->values.end()) out.stored = &it->second;
+            }
+            return out;
+        }
+        case SymKind::Net:
+        case SymKind::Var:
+        case SymKind::Port:
+        case SymKind::Flop:
+        case SymKind::SubroutineLocal:
+        case SymKind::Function:
+            if (requireConstant) throwUnsupported("'" + name + "' is not a constant", loc);
+            out.sym = nullptr;
+            return out;
+    }
+    throwConstantError("resolveConstName: unhandled symbol kind", loc);
+}
+
 uint64_t maskToWidth(uint64_t value, int width) {
     if (width <= 0 || width > 64) {
         throwConstantError("Constant concatenation item width is out of range");
@@ -191,10 +255,10 @@ uint64_t maskToWidth(uint64_t value, int width) {
 int64_t multipleConcatenationRepeatCount(const MultipleConcatenationExpressionSyntax& multiConcat,
                                          const ParameterContext& ctx,
                                          const PackageRegistry* pkgRegistry,
-                                         const NamedTypeRegistry* namedTypeRegistry,
+                                         const ConstScope& scope,
                                          const slang::SourceManager* sm) {
     const int64_t repeatCount = evaluateConstantExpr(
-        multiConcat.expression, ctx, pkgRegistry, namedTypeRegistry, sm);
+        multiConcat.expression, ctx, pkgRegistry, scope, sm);
     if (repeatCount < 0) {
         throwConstantError(
             "Constant multiple concatenation repeat count cannot be negative",
@@ -208,14 +272,14 @@ int64_t multipleConcatenationRepeatCount(const MultipleConcatenationExpressionSy
 bool isZeroReplicationItem(const ExpressionSyntax* item,
                            const ParameterContext* ctx,
                            const PackageRegistry* pkgRegistry,
-                           const NamedTypeRegistry* namedTypeRegistry,
+                           const ConstScope& scope,
                            const slang::SourceManager* sm) {
     // Without a parameter context the multiplier cannot be evaluated; the item's own width /
     // value evaluation reports that limitation.
     if (!item || !ctx || item->kind != SyntaxKind::MultipleConcatenationExpression) return false;
     return multipleConcatenationRepeatCount(
                item->as<MultipleConcatenationExpressionSyntax>(), *ctx, pkgRegistry,
-               namedTypeRegistry, sm) == 0;
+               scope, sm) == 0;
 }
 
 // A zero replication that stands alone (not inside a concatenation) has no legal size.
@@ -233,17 +297,17 @@ template <typename ExpressionListT>
 int concatenationItemListWidth(const ExpressionListT& expressions,
                                const slang::SourceManager* sm,
                                const ParameterContext* paramCtx,
-                               const NamedTypeRegistry* namedTypeRegistry,
+                               const ConstScope& scope,
                                const PackageRegistry* pkgRegistry,
                                const SyntaxNode* syntaxForLoc,
                                const char* emptyMessage) {
     int width = 0;
     bool sawPositiveItem = false;
     for (const auto* item : expressions) {
-        if (isZeroReplicationItem(item, paramCtx, pkgRegistry, namedTypeRegistry, sm)) continue;
+        if (isZeroReplicationItem(item, paramCtx, pkgRegistry, scope, sm)) continue;
         sawPositiveItem = true;
         const int itemWidth = constantExprWidth(
-            item, sm, paramCtx, namedTypeRegistry, pkgRegistry);
+            item, sm, paramCtx, scope, pkgRegistry);
         if (itemWidth <= 0) {
             throwConstantError("Constant concatenation item must have a positive width");
         }
@@ -263,21 +327,21 @@ uint64_t evaluateConcatenationToUint64(const ExpressionListT& expressions,
                                        const SyntaxNode* syntaxForLoc,
                                        const ParameterContext& ctx,
                                        const PackageRegistry* pkgRegistry,
-                                       const NamedTypeRegistry* namedTypeRegistry,
+                                       const ConstScope& scope,
                                        const slang::SourceManager* sm) {
     uint64_t result = 0;
     int resultWidth = 0;
     bool sawPositiveItem = false;
     for (const auto* item : expressions) {
-        if (isZeroReplicationItem(item, &ctx, pkgRegistry, namedTypeRegistry, sm)) continue;
+        if (isZeroReplicationItem(item, &ctx, pkgRegistry, scope, sm)) continue;
         sawPositiveItem = true;
-        const int itemWidth = constantExprWidth(item, sm, &ctx, namedTypeRegistry, pkgRegistry);
+        const int itemWidth = constantExprWidth(item, sm, &ctx, scope, pkgRegistry);
         if (itemWidth > 64 || resultWidth > 64 - itemWidth) {
             throwUnsupported("Constant concatenation does not fit in int64_t",
                                 constantExprLoc(item, sm));
         }
         const uint64_t itemValue = static_cast<uint64_t>(
-            evaluateConstantExpr(item, ctx, pkgRegistry, namedTypeRegistry, sm));
+            evaluateConstantExpr(item, ctx, pkgRegistry, scope, sm));
         result = itemWidth == 64
             ? itemValue
             : (result << itemWidth) | maskToWidth(itemValue, itemWidth);
@@ -467,7 +531,7 @@ CasezItemPattern parseCasezItemPattern(
 int constantExprWidth(const ExpressionSyntax* expr,
                              const slang::SourceManager* sm,
                              const ParameterContext* paramCtx,
-                             const NamedTypeRegistry* namedTypeRegistry,
+                             const ConstScope& scope,
                              const PackageRegistry* pkgRegistry) {
     if (!expr) throwConstantError("Cannot determine width of null constant expression");
     auto loc = sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt;
@@ -492,11 +556,11 @@ int constantExprWidth(const ExpressionSyntax* expr,
         }
         case SyntaxKind::ParenthesizedExpression:
             return constantExprWidth(expr->as<ParenthesizedExpressionSyntax>().expression,
-                                     sm, paramCtx, namedTypeRegistry, pkgRegistry);
+                                     sm, paramCtx, scope, pkgRegistry);
         case SyntaxKind::ConcatenationExpression: {
             return concatenationItemListWidth(
                 expr->as<ConcatenationExpressionSyntax>().expressions,
-                sm, paramCtx, namedTypeRegistry, pkgRegistry, expr,
+                sm, paramCtx, scope, pkgRegistry, expr,
                 "Concatenation has no positive-size operands (all operands are zero replications)");
         }
         case SyntaxKind::MultipleConcatenationExpression: {
@@ -506,11 +570,11 @@ int constantExprWidth(const ExpressionSyntax* expr,
             }
             const auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             const int64_t repeatCount = multipleConcatenationRepeatCount(
-                multiConcat, *paramCtx, pkgRegistry, namedTypeRegistry, sm);
+                multiConcat, *paramCtx, pkgRegistry, scope, sm);
             requirePositiveStandaloneRepeat(repeatCount, multiConcat, sm);
             const int itemWidth = concatenationItemListWidth(
                 multiConcat.concatenation->expressions,
-                sm, paramCtx, namedTypeRegistry, pkgRegistry, expr,
+                sm, paramCtx, scope, pkgRegistry, expr,
                 "Replicated concatenation has no positive-size operands");
             if (repeatCount > std::numeric_limits<int>::max() / itemWidth) {
                 throwUnsupported("Constant multiple concatenation width exceeds supported range", loc);
@@ -519,14 +583,10 @@ int constantExprWidth(const ExpressionSyntax* expr,
         }
         case SyntaxKind::IdentifierName: {
             std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
-            if (namedTypeRegistry) {
-                auto it = namedTypeRegistry->find(name);
-                if (it != namedTypeRegistry->end()) return bitstreamWidth(it->second);
-            }
-            if (paramCtx) {
-                auto it = paramCtx->values.find(name);
-                if (it != paramCtx->values.end()) return bitstreamWidth(it->second.type());
-            }
+            const ConstName resolved =
+                resolveConstName(scope, paramCtx, pkgRegistry, name, loc, false);
+            if (resolved.type) return bitstreamWidth(*resolved.type);
+            if (resolved.value()) return bitstreamWidth(resolved.value()->type());
             throwUnsupported(
                 "Cannot determine width of constant expression: " + name, loc);
         }
@@ -537,13 +597,14 @@ int constantExprWidth(const ExpressionSyntax* expr,
             const auto* selector = sel.selectors[0]->selector;
             if (selector->kind == SyntaxKind::BitSelect) {
                 if (paramCtx) {
-                    auto it = paramCtx->values.find(
-                        std::string(sel.identifier.valueText()));
-                    if (it != paramCtx->values.end() && it->second.type().isStruct() &&
-                        !it->second.type().packed_dims.empty() &&
-                        it->second.type().unpacked_dims.empty()) {
+                    const ConstName resolved = resolveConstName(
+                        scope, paramCtx, pkgRegistry, std::string(sel.identifier.valueText()),
+                        loc, false);
+                    if (resolved.value() && resolved.value()->type().isStruct() &&
+                        !resolved.value()->type().packed_dims.empty() &&
+                        resolved.value()->type().unpacked_dims.empty()) {
                         // Element select on a packed array of structs.
-                        return it->second.type().elementType().width;
+                        return resolved.value()->type().elementType().width;
                     }
                 }
                 return 1;
@@ -551,9 +612,9 @@ int constantExprWidth(const ExpressionSyntax* expr,
             if (selector->kind == SyntaxKind::SimpleRangeSelect && paramCtx) {
                 const auto& range = selector->as<RangeSelectSyntax>();
                 const int64_t left =
-                    evaluateConstantExpr(range.left, *paramCtx, pkgRegistry, namedTypeRegistry, sm);
+                    evaluateConstantExpr(range.left, *paramCtx, pkgRegistry, scope, sm);
                 const int64_t right =
-                    evaluateConstantExpr(range.right, *paramCtx, pkgRegistry, namedTypeRegistry, sm);
+                    evaluateConstantExpr(range.right, *paramCtx, pkgRegistry, scope, sm);
                 return static_cast<int>(std::abs(left - right)) + 1;
             }
             break;
@@ -578,7 +639,7 @@ int constantExprWidth(const ExpressionSyntax* expr,
             }
             const auto& castExpr = expr->as<CastExpressionSyntax>();
             const auto target = resolveCastTarget(
-                *castExpr.left, *paramCtx, pkgRegistry, namedTypeRegistry, sm);
+                *castExpr.left, *paramCtx, pkgRegistry, scope, sm);
             return target.kind == CastTargetResolution::Kind::NamedType
                 ? bitstreamWidth(target.type)
                 : target.width;
@@ -627,16 +688,15 @@ std::optional<int64_t> staticBitsWidth(
     const ExpressionSyntax* expr,
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,
-    const NamedTypeRegistry* namedTypeRegistry) {
+    const ConstScope& scope,
+    const slang::SourceManager* sm) {
     if (!expr) throwConstantError("$bits argument cannot be null");
     if (expr->kind == SyntaxKind::IdentifierName) {
         std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
-        if (namedTypeRegistry) {
-            auto typeIt = namedTypeRegistry->find(name);
-            if (typeIt != namedTypeRegistry->end()) return bitstreamWidth(typeIt->second);
-        }
-        auto valueIt = ctx.values.find(name);
-        if (valueIt != ctx.values.end()) return bitstreamWidth(valueIt->second.type());
+        const ConstName resolved =
+            resolveConstName(scope, &ctx, pkgRegistry, name, constantExprLoc(expr, sm), false);
+        if (resolved.type) return bitstreamWidth(*resolved.type);
+        if (resolved.value()) return bitstreamWidth(resolved.value()->type());
         return std::nullopt;
     }
     if (expr->kind == SyntaxKind::ScopedName) {
@@ -660,13 +720,13 @@ std::optional<int64_t> staticBitsWidth(
 CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
                                        const ParameterContext& ctx,
                                        const PackageRegistry* pkgRegistry,
-                                       const NamedTypeRegistry* namedTypeRegistry,
+                                       const ConstScope& scope,
                                        const slang::SourceManager* sm) {
     auto loc = sm ? std::optional<SourceLoc>(resolveSourceLoc(castTargetSyntax, *sm)) : std::nullopt;
 
     const auto resolveWidth = [&](const ExpressionSyntax& widthExpr,
                                   const std::string& debugName) -> CastTargetResolution {
-        int64_t widthValue = evaluateConstantExpr(&widthExpr, ctx, pkgRegistry, namedTypeRegistry, sm);
+        int64_t widthValue = evaluateConstantExpr(&widthExpr, ctx, pkgRegistry, scope, sm);
         if (widthValue <= 0) {
             throwConstantError(
                 std::format("Width cast '{}' must have positive width, got {}", debugName, widthValue),
@@ -719,15 +779,14 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
             }
 
             std::string name(namedType.name->as<IdentifierNameSyntax>().identifier.valueText());
-            if (namedTypeRegistry) {
-                auto it = namedTypeRegistry->find(name);
-                if (it != namedTypeRegistry->end()) {
-                    return CastTargetResolution{
-                        .kind = CastTargetResolution::Kind::NamedType,
-                        .type = it->second,
-                        .width = it->second.width,
-                    };
-                }
+            if (const ConstName resolved =
+                    resolveConstName(scope, &ctx, pkgRegistry, name, loc, false);
+                resolved.type) {
+                return CastTargetResolution{
+                    .kind = CastTargetResolution::Kind::NamedType,
+                    .type = *resolved.type,
+                    .width = resolved.type->width,
+                };
             }
             return resolveWidth(namedType.name->as<IdentifierNameSyntax>(), name);
         }
@@ -735,15 +794,14 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
         case SyntaxKind::IdentifierName: {
             const auto& ident = castTargetSyntax.as<IdentifierNameSyntax>();
             std::string name(ident.identifier.valueText());
-            if (namedTypeRegistry) {
-                auto it = namedTypeRegistry->find(name);
-                if (it != namedTypeRegistry->end()) {
-                    return CastTargetResolution{
-                        .kind = CastTargetResolution::Kind::NamedType,
-                        .type = it->second,
-                        .width = it->second.width,
-                    };
-                }
+            if (const ConstName resolved =
+                    resolveConstName(scope, &ctx, pkgRegistry, name, loc, false);
+                resolved.type) {
+                return CastTargetResolution{
+                    .kind = CastTargetResolution::Kind::NamedType,
+                    .type = *resolved.type,
+                    .width = resolved.type->width,
+                };
             }
             return resolveWidth(ident, name);
         }
@@ -812,7 +870,7 @@ int64_t int64OrNotConstant(const ConstantValue& value, const std::string& what,
 // Throws if a referenced parameter is not in the context
 int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContext& ctx,
                               const PackageRegistry* pkgRegistry,
-                              const NamedTypeRegistry* namedTypeRegistry,
+                              const ConstScope& scope,
                               const slang::SourceManager* sm,
                               std::source_location caller) {
     if (!expr) {
@@ -849,15 +907,17 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         case SyntaxKind::IdentifierName: {
             auto& name = expr->as<IdentifierNameSyntax>();
             std::string paramName(name.identifier.valueText());
-            if (namedTypeRegistry && namedTypeRegistry->contains(paramName)) {
+            const ConstName resolved = resolveConstName(
+                scope, &ctx, pkgRegistry, paramName, constantExprLoc(expr, sm), true);
+            if (resolved.type) {
                 throwConstantError("Type name '" + paramName + "' cannot be used as an integer constant");
             }
-            auto it = ctx.values.find(paramName);
-            if (it == ctx.values.end()) {
+            if (!resolved.value()) {
                 throwUnsupported(
-                    "Parameter '" + paramName + "' not found in context");
+                    "Parameter '" + paramName + "' not found in context",
+                    constantExprLoc(expr, sm));
             }
-            return int64OrNotConstant(it->second, "Parameter '" + paramName + "'", sm, expr);
+            return int64OrNotConstant(*resolved.value(), "Parameter '" + paramName + "'", sm, expr);
         }
 
         case SyntaxKind::IdentifierSelectName: {
@@ -865,14 +925,15 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             // BYTE_INIT_LP[3:0].
             auto& sel = expr->as<IdentifierSelectNameSyntax>();
             std::string paramName(sel.identifier.valueText());
-            auto it = ctx.values.find(paramName);
-            if (it == ctx.values.end()) {
+            const ConstName resolved = resolveConstName(
+                scope, &ctx, pkgRegistry, paramName, constantExprLoc(expr, sm), true);
+            if (!resolved.value()) {
                 throwUnsupported(
                     "Parameter '" + paramName + "' not found in context",
                     sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
             }
-            int64_t value = int64OrNotConstant(it->second, "Parameter '" + paramName + "'", sm, expr);
-            Type selectedType = it->second.type();
+            int64_t value = int64OrNotConstant(*resolved.value(), "Parameter '" + paramName + "'", sm, expr);
+            Type selectedType = resolved.value()->type();
             for (const auto* elementSelect : sel.selectors) {
                 if (!elementSelect->selector) {
                     throwConstantError(
@@ -882,7 +943,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                 if (elementSelect->selector->kind == SyntaxKind::BitSelect) {
                     const auto& bit = elementSelect->selector->as<BitSelectSyntax>();
                     const int64_t index =
-                        evaluateConstantExpr(bit.expr, ctx, pkgRegistry, namedTypeRegistry, sm);
+                        evaluateConstantExpr(bit.expr, ctx, pkgRegistry, scope, sm);
                     if (selectedType.isStruct() && !selectedType.packed_dims.empty() &&
                         selectedType.unpacked_dims.empty()) {
                         // Element select on a packed array of structs.
@@ -925,9 +986,9 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                 if (elementSelect->selector->kind == SyntaxKind::SimpleRangeSelect) {
                     const auto& range = elementSelect->selector->as<RangeSelectSyntax>();
                     const int64_t left =
-                        evaluateConstantExpr(range.left, ctx, pkgRegistry, namedTypeRegistry, sm);
+                        evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
                     const int64_t right =
-                        evaluateConstantExpr(range.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+                        evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
                     const int64_t hi = std::max(left, right);
                     const int64_t lo = std::min(left, right);
                     const int64_t width = hi - lo + 1;
@@ -972,60 +1033,60 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
 
         case SyntaxKind::ParenthesizedExpression: {
             auto& paren = expr->as<ParenthesizedExpressionSyntax>();
-            return evaluateConstantExpr(paren.expression, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(paren.expression, ctx, pkgRegistry, scope, sm);
         }
 
         case SyntaxKind::UnaryPlusExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            return evaluateConstantExpr(unary.operand, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(unary.operand, ctx, pkgRegistry, scope, sm);
         }
 
         case SyntaxKind::UnaryMinusExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            return -evaluateConstantExpr(unary.operand, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return -evaluateConstantExpr(unary.operand, ctx, pkgRegistry, scope, sm);
         }
 
         case SyntaxKind::UnaryLogicalNotExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            return evaluateConstantExpr(unary.operand, ctx, pkgRegistry, namedTypeRegistry, sm) == 0 ? 1 : 0;
+            return evaluateConstantExpr(unary.operand, ctx, pkgRegistry, scope, sm) == 0 ? 1 : 0;
         }
 
         case SyntaxKind::AddExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) +
-                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) +
+                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
         }
 
         case SyntaxKind::SubtractExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) -
-                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) -
+                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
         }
 
         case SyntaxKind::MultiplyExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) *
-                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) *
+                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
         }
 
         case SyntaxKind::DivideExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto divisor = evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            auto divisor = evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
             if (divisor == 0) {
                 throwConstantError("Division by zero in constant expression",
                                    constantExprLoc(expr, sm));
             }
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) / divisor;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) / divisor;
         }
 
         case SyntaxKind::ModExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto divisor = evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            auto divisor = evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
             if (divisor == 0) {
                 throwConstantError("Modulo by zero in constant expression",
                                    constantExprLoc(expr, sm));
             }
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) % divisor;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) % divisor;
         }
 
         case SyntaxKind::IntegerVectorExpression: {
@@ -1036,29 +1097,29 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         case SyntaxKind::ConcatenationExpression: {
             return static_cast<int64_t>(evaluateConcatenationToUint64(
                 expr->as<ConcatenationExpressionSyntax>().expressions, expr,
-                ctx, pkgRegistry, namedTypeRegistry, sm));
+                ctx, pkgRegistry, scope, sm));
         }
 
         case SyntaxKind::MultipleConcatenationExpression: {
             const auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             const int64_t repeatCount = multipleConcatenationRepeatCount(
-                multiConcat, ctx, pkgRegistry, namedTypeRegistry, sm);
+                multiConcat, ctx, pkgRegistry, scope, sm);
             requirePositiveStandaloneRepeat(repeatCount, multiConcat, sm);
             uint64_t result = 0;
             int resultWidth = 0;
             bool sawPositiveItem = false;
             for (int64_t i = 0; i < repeatCount; ++i) {
                 for (const auto* item : multiConcat.concatenation->expressions) {
-                    if (isZeroReplicationItem(item, &ctx, pkgRegistry, namedTypeRegistry, sm)) continue;
+                    if (isZeroReplicationItem(item, &ctx, pkgRegistry, scope, sm)) continue;
                     sawPositiveItem = true;
                     const int itemWidth = constantExprWidth(
-                        item, sm, &ctx, namedTypeRegistry, pkgRegistry);
+                        item, sm, &ctx, scope, pkgRegistry);
                     if (itemWidth > 64 || resultWidth > 64 - itemWidth) {
                         throwUnsupported("Constant multiple concatenation does not fit in int64_t",
                                             constantExprLoc(expr, sm));
                     }
                     const uint64_t itemValue = static_cast<uint64_t>(
-                        evaluateConstantExpr(item, ctx, pkgRegistry, namedTypeRegistry, sm));
+                        evaluateConstantExpr(item, ctx, pkgRegistry, scope, sm));
                     result = itemWidth == 64
                         ? itemValue
                         : (result << itemWidth) | maskToWidth(itemValue, itemWidth);
@@ -1079,9 +1140,10 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                     scoped.right->kind == SyntaxKind::IdentifierName) {
                     std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
                     std::string fieldName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                    auto valueIt = ctx.values.find(baseName);
-                    if (valueIt != ctx.values.end()) {
-                        return int64OrNotConstant(valueIt->second.field(fieldName), baseName + "." + fieldName, sm, expr);
+                    const ConstName base = resolveConstName(
+                        scope, &ctx, pkgRegistry, baseName, constantExprLoc(expr, sm), false);
+                    if (base.value()) {
+                        return int64OrNotConstant(base.value()->field(fieldName), baseName + "." + fieldName, sm, expr);
                     }
                     // Qualified constant, e.g. an interface port parameter
                     // stored in the context as "<port>.<param>".
@@ -1111,35 +1173,35 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
 
         case SyntaxKind::EqualityExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) == evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm) ? 1 : 0;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) == evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm) ? 1 : 0;
         }
         case SyntaxKind::InequalityExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) != evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm) ? 1 : 0;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) != evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm) ? 1 : 0;
         }
         case SyntaxKind::LessThanExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) < evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm) ? 1 : 0;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) < evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm) ? 1 : 0;
         }
         case SyntaxKind::LessThanEqualExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) <= evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm) ? 1 : 0;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) <= evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm) ? 1 : 0;
         }
         case SyntaxKind::GreaterThanExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) > evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm) ? 1 : 0;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) > evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm) ? 1 : 0;
         }
         case SyntaxKind::GreaterThanEqualExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) >= evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm) ? 1 : 0;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) >= evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm) ? 1 : 0;
         }
         case SyntaxKind::LogicalAndExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return (evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) && evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm)) ? 1 : 0;
+            return (evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) && evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm)) ? 1 : 0;
         }
         case SyntaxKind::LogicalOrExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return (evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) || evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm)) ? 1 : 0;
+            return (evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) || evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm)) ? 1 : 0;
         }
         case SyntaxKind::ConditionalExpression: {
             const auto& conditional = expr->as<ConditionalExpressionSyntax>();
@@ -1150,41 +1212,41 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                 throwUnsupported("Matches clause not supported in constant ternary expression");
             }
             return evaluateConstantExpr(
-                evaluateConstantExpr(conditional.predicate->conditions[0]->expr, ctx, pkgRegistry, namedTypeRegistry, sm)
+                evaluateConstantExpr(conditional.predicate->conditions[0]->expr, ctx, pkgRegistry, scope, sm)
                     ? conditional.left
                     : conditional.right,
-                ctx, pkgRegistry, namedTypeRegistry, sm);
+                ctx, pkgRegistry, scope, sm);
         }
 
         case SyntaxKind::PowerExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return intPowConst(evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm),
-                               evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm));
+            return intPowConst(evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm),
+                               evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm));
         }
 
         case SyntaxKind::BinaryOrExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) |
-                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) |
+                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
         }
         case SyntaxKind::BinaryAndExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) &
-                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) &
+                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
         }
         case SyntaxKind::BinaryXorExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) ^
-                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) ^
+                   evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
         }
         case SyntaxKind::BinaryXnorExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            return ~(evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) ^
-                     evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm));
+            return ~(evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) ^
+                     evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm));
         }
         case SyntaxKind::UnaryBitwiseNotExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            return ~evaluateConstantExpr(unary.operand, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return ~evaluateConstantExpr(unary.operand, ctx, pkgRegistry, scope, sm);
         }
         case SyntaxKind::UnbasedUnsizedLiteralExpression: {
             const auto& literal = expr->as<LiteralExpressionSyntax>();
@@ -1200,28 +1262,28 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         case SyntaxKind::LogicalShiftLeftExpression:
         case SyntaxKind::ArithmeticShiftLeftExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            int64_t shift = evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            int64_t shift = evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
             if (shift < 0 || shift >= 64) return 0;
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) << shift;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) << shift;
         }
         case SyntaxKind::LogicalShiftRightExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            int64_t shift = evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            int64_t shift = evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
             if (shift < 0 || shift >= 64) return 0;
             return static_cast<int64_t>(
-                static_cast<uint64_t>(evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm)) >> shift);
+                static_cast<uint64_t>(evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm)) >> shift);
         }
         case SyntaxKind::ArithmeticShiftRightExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
-            int64_t shift = evaluateConstantExpr(binary.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            int64_t shift = evaluateConstantExpr(binary.right, ctx, pkgRegistry, scope, sm);
             if (shift < 0 || shift >= 64) return 0;
-            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, namedTypeRegistry, sm) >> shift;
+            return evaluateConstantExpr(binary.left, ctx, pkgRegistry, scope, sm) >> shift;
         }
         case SyntaxKind::CastExpression: {
             auto& castExpr = expr->as<CastExpressionSyntax>();
-            int64_t val = evaluateConstantExpr(castExpr.right->expression, ctx, pkgRegistry, namedTypeRegistry, sm);
+            int64_t val = evaluateConstantExpr(castExpr.right->expression, ctx, pkgRegistry, scope, sm);
             const auto target = resolveCastTarget(
-                *castExpr.left, ctx, pkgRegistry, namedTypeRegistry, sm);
+                *castExpr.left, ctx, pkgRegistry, scope, sm);
             if (target.kind == CastTargetResolution::Kind::Width) {
                 if (target.width > 64) {
                     throwUnsupported(
@@ -1234,7 +1296,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         }
         case SyntaxKind::SignedCastExpression: {
             auto& castExpr = expr->as<SignedCastExpressionSyntax>();
-            return evaluateConstantExpr(castExpr.inner->expression, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(castExpr.inner->expression, ctx, pkgRegistry, scope, sm);
         }
 
         case SyntaxKind::InvocationExpression: {
@@ -1245,7 +1307,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             const std::string systemName(invocation.left->as<SystemNameSyntax>().systemIdentifier.valueText());
             if (systemName == "$bits") {
                 const auto* argument = singleOrderedSystemFunctionArg(invocation, "$bits");
-                if (auto width = staticBitsWidth(argument, ctx, pkgRegistry, namedTypeRegistry)) {
+                if (auto width = staticBitsWidth(argument, ctx, pkgRegistry, scope, sm)) {
                     return *width;
                 }
                 throwUnsupported("$bits argument is not a known type or constant expression",
@@ -1256,7 +1318,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                 throwUnsupported("Only $clog2 and $bits are supported in constant system-function calls");
             }
             const auto* argument = singleOrderedSystemFunctionArg(invocation, "$clog2");
-            int64_t value = evaluateConstantExpr(argument, ctx, pkgRegistry, namedTypeRegistry, sm);
+            int64_t value = evaluateConstantExpr(argument, ctx, pkgRegistry, scope, sm);
             if (value < 0) {
                 throwUnsupported("$clog2 argument must not be negative");
             }
@@ -1281,13 +1343,13 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
                               const slang::SourceManager& sm,
                               const slang::syntax::SyntaxNode& contextNode,
                               const PackageRegistry* pkgRegistry,
-                              const NamedTypeRegistry* namedTypeRegistry) {
+                              const ConstScope& scope) {
     if (!expr) {
         throwConstantError("Cannot evaluate null expression",
                             resolveSourceLoc(contextNode, sm));
     }
     try {
-        return evaluateConstantExpr(expr, ctx, pkgRegistry, namedTypeRegistry, &sm);
+        return evaluateConstantExpr(expr, ctx, pkgRegistry, scope, &sm);
     } catch (const NotConstant& error) {
         if (error.loc) throw;
         throw NotConstant(error.what(), resolveSourceLoc(*expr, sm));
@@ -1297,23 +1359,34 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
     }
 }
 
+ConstantValue lookupConstantValue(const std::string& name, const ParameterContext& ctx,
+                                  const PackageRegistry& pkgRegistry, const ConstScope& scope,
+                                  const slang::SourceManager& sm, const SyntaxNode& at) {
+    const auto loc = std::optional<SourceLoc>(resolveSourceLoc(at, sm));
+    const ConstName resolved = resolveConstName(scope, &ctx, &pkgRegistry, name, loc, true);
+    if (resolved.type) throwConstantError("Type name '" + name + "' is not a value", loc);
+    if (!resolved.value()) throwConstantError("Parameter '" + name + "' not found in context", loc);
+    return *resolved.value();
+}
+
 ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                                            const Type& expectedType,
                                            const ParameterContext& ctx,
                                            const PackageRegistry& pkgRegistry,
-                                           const NamedTypeRegistry* namedTypeRegistry,
+                                           const ConstScope& scope,
                                            const slang::SourceManager& sm) {
     if (!expr) throwConstantError("Cannot evaluate null constant expression");
     switch (expr->kind) {
         case SyntaxKind::IdentifierName: {
             std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
-            auto it = ctx.values.find(name);
-            if (it == ctx.values.end()) {
+            const ConstName resolved = resolveConstName(
+                scope, &ctx, &pkgRegistry, name, resolveSourceLoc(*expr, sm), true);
+            if (!resolved.value()) {
                 throwConstantError(
                     "Parameter '" + name + "' not found in context",
                     resolveSourceLoc(*expr, sm));
             }
-            return it->second;
+            return *resolved.value();
         }
         case SyntaxKind::ScopedName: {
             const auto& scoped = expr->as<ScopedNameSyntax>();
@@ -1322,9 +1395,10 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     scoped.right->kind == SyntaxKind::IdentifierName) {
                     std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
                     std::string fieldName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                    auto valueIt = ctx.values.find(baseName);
-                    if (valueIt != ctx.values.end()) {
-                        return valueIt->second.field(fieldName);
+                    const ConstName base = resolveConstName(
+                        scope, &ctx, &pkgRegistry, baseName, resolveSourceLoc(*expr, sm), false);
+                    if (base.value()) {
+                        return base.value()->field(fieldName);
                     }
                     // Qualified constant, e.g. an interface port parameter
                     // stored in the context as "<port>.<param>".
@@ -1374,10 +1448,10 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         case SyntaxKind::ConcatenationExpression: {
             std::vector<ConstantValue> values;
             for (const auto* item : expr->as<ConcatenationExpressionSyntax>().expressions) {
-                if (isZeroReplicationItem(item, &ctx, &pkgRegistry, namedTypeRegistry, &sm)) continue;
+                if (isZeroReplicationItem(item, &ctx, &pkgRegistry, scope, &sm)) continue;
                 values.push_back(evaluateConstantValue(
-                    item, Type::makeInteger(constantExprWidth(item, &sm, &ctx, namedTypeRegistry, &pkgRegistry), false),
-                    ctx, pkgRegistry, namedTypeRegistry, sm));
+                    item, Type::makeInteger(constantExprWidth(item, &sm, &ctx, scope, &pkgRegistry), false),
+                    ctx, pkgRegistry, scope, sm));
             }
             if (values.empty()) {
                 throwConstantError(
@@ -1389,7 +1463,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         case SyntaxKind::MultipleConcatenationExpression: {
             const auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             const int64_t repeatCount = multipleConcatenationRepeatCount(
-                multiConcat, ctx, &pkgRegistry, namedTypeRegistry, &sm);
+                multiConcat, ctx, &pkgRegistry, scope, &sm);
             requirePositiveStandaloneRepeat(repeatCount, multiConcat, &sm);
             std::vector<ConstantValue> values;
             const size_t concatItemCount = multiConcat.concatenation->expressions.size();
@@ -1405,12 +1479,12 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             values.reserve(repeatCountSize * concatItemCount);
             for (int64_t i = 0; i < repeatCount; ++i) {
                 for (const auto* item : multiConcat.concatenation->expressions) {
-                    if (isZeroReplicationItem(item, &ctx, &pkgRegistry, namedTypeRegistry, &sm)) continue;
+                    if (isZeroReplicationItem(item, &ctx, &pkgRegistry, scope, &sm)) continue;
                     values.push_back(evaluateConstantValue(
                         item,
                         Type::makeInteger(
-                            constantExprWidth(item, &sm, &ctx, namedTypeRegistry, &pkgRegistry), false),
-                        ctx, pkgRegistry, namedTypeRegistry, sm));
+                            constantExprWidth(item, &sm, &ctx, scope, &pkgRegistry), false),
+                        ctx, pkgRegistry, scope, sm));
                 }
             }
             if (values.empty()) {
@@ -1452,10 +1526,10 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                                                SyntaxKind::AssignmentPatternExpression;
                     ConstantValue element = (descend && !itemIsPattern)
                         ? evaluateConstantValue(expr, elementType, ctx,
-                                                pkgRegistry, namedTypeRegistry, sm)
+                                                pkgRegistry, scope, sm)
                         : evaluateConstantValue(pattern.items[0]->expr,
                                                 elementType, ctx, pkgRegistry,
-                                                namedTypeRegistry, sm);
+                                                scope, sm);
                     const size_t count =
                         static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
                     std::vector<ConstantValue> values(count, element);
@@ -1471,7 +1545,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 values.reserve(pattern.items.size());
                 for (const auto* item : pattern.items) {
                     values.push_back(evaluateConstantValue(
-                        item, elementType, ctx, pkgRegistry, namedTypeRegistry, sm));
+                        item, elementType, ctx, pkgRegistry, scope, sm));
                 }
                 return ConstantValue::array(expectedType, std::move(values));
             }
@@ -1508,7 +1582,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     }
                     ConstantValue element = evaluateConstantValue(
                         pattern.items[0]->expr, elementType, ctx,
-                        pkgRegistry, namedTypeRegistry, sm);
+                        pkgRegistry, scope, sm);
                     values.assign(static_cast<size_t>(count), element);
                 } else if (assignment.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
                     const auto& pattern = assignment.pattern->as<SimpleAssignmentPatternSyntax>();
@@ -1521,7 +1595,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     values.reserve(pattern.items.size());
                     for (const auto* item : pattern.items) {
                         values.push_back(evaluateConstantValue(
-                            item, elementType, ctx, pkgRegistry, namedTypeRegistry, sm));
+                            item, elementType, ctx, pkgRegistry, scope, sm));
                     }
                 } else {
                     throwConstantError(
@@ -1548,7 +1622,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 values.reserve(fields.size());
                 for (size_t i = 0; i < fields.size(); ++i) {
                     values.push_back(evaluateConstantValue(
-                        pattern.items[i], *fields[i].type, ctx, pkgRegistry, namedTypeRegistry, sm));
+                        pattern.items[i], *fields[i].type, ctx, pkgRegistry, scope, sm));
                 }
                 return ConstantValue::orderedStruct(expectedType, std::move(values));
             }
@@ -1592,7 +1666,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     }
                     values.emplace(
                         field.name,
-                        evaluateConstantValue(fieldExpr, *field.type, ctx, pkgRegistry, namedTypeRegistry, sm));
+                        evaluateConstantValue(fieldExpr, *field.type, ctx, pkgRegistry, scope, sm));
                     if (it != expressions.end()) expressions.erase(it);
                 }
                 if (!expressions.empty()) {
@@ -1608,7 +1682,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         }
         case SyntaxKind::ParenthesizedExpression:
             return evaluateConstantValue(
-                expr->as<ParenthesizedExpressionSyntax>().expression, expectedType, ctx, pkgRegistry, namedTypeRegistry, sm);
+                expr->as<ParenthesizedExpressionSyntax>().expression, expectedType, ctx, pkgRegistry, scope, sm);
         default:
             break;
     }
@@ -1618,7 +1692,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             std::string(toString(expr->kind)),
             resolveSourceLoc(*expr, sm));
     }
-    return ConstantValue::bits(expectedType, evaluateConstantExpr(expr, ctx, &pkgRegistry, namedTypeRegistry, &sm));
+    return ConstantValue::bits(expectedType, evaluateConstantExpr(expr, ctx, &pkgRegistry, scope, &sm));
 }
 
 
@@ -1629,12 +1703,12 @@ int64_t evaluateStepExpr(
         const std::string& loopVar,
         const ParameterContext& ctx,
         const PackageRegistry* pkgRegistry,
-        const NamedTypeRegistry* namedTypeRegistry,
+        const ConstScope& scope,
         const slang::SourceManager* sm) {
     switch (iterExpr->kind) {
         case SyntaxKind::AssignmentExpression: {
             auto& assign = iterExpr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(assign.right, ctx, pkgRegistry, namedTypeRegistry, sm);
+            return evaluateConstantExpr(assign.right, ctx, pkgRegistry, scope, sm);
         }
         case SyntaxKind::PostincrementExpression:
         case SyntaxKind::UnaryPreincrementExpression: {

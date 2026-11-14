@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -94,6 +95,10 @@ struct Scope {
     // imports, then wildcard imports (lazily, only when the name is referenced).
     std::unordered_map<std::string, ExplicitImport> imported;
     std::vector<WildcardImport> wildcard;
+    // Names a lookup resolved through this scope's wildcard imports. Declaring one of them in
+    // this scope afterwards is an error (IEEE 1800-2023 26.3): the reference would change meaning.
+    // Value: the earliest reference location; nullopt when a reference had no location.
+    mutable std::unordered_map<std::string, std::optional<SourceLoc>> wildcardReferenced;
 };
 
 // Role of an elaborated write target. Value: the declared storage itself (comb signal, port,
@@ -113,8 +118,9 @@ class SymbolTable {
 public:
     ScopeId addScope(ScopeId parent, ScopeKind kind, std::string path);
 
-    // Throws on a duplicate name in the same scope, and when the name is explicitly imported
-    // into that scope (IEEE 1800-2023 26.3).
+    // Throws on a duplicate name in the same scope, when the name is explicitly imported into
+    // that scope, and when the name was already referenced through a wildcard import of that
+    // scope (IEEE 1800-2023 26.3).
     SymbolId declare(ScopeId scope, std::string name, SymKind kind, Type type,
                      SymbolTarget target, std::optional<SourceLoc> loc = std::nullopt);
 

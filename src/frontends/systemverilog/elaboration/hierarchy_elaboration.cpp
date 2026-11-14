@@ -26,7 +26,7 @@ using namespace slang::syntax;
 namespace mate {
 
 ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterContext& ctx,
-                             const NamedTypeRegistry& namedTypeRegistry,
+                             const ConstScope& scope,
                              const PackageRegistry* pkgRegistry,
                              const slang::SourceManager* sm) {
     ModuleNode resolved;
@@ -35,12 +35,12 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
     resolved.type = resolveType(
         *signal.type.syntax,
         ctx,
-        namedTypeRegistry,
+        scope,
         pkgRegistry,
         sm);
 
     if (signal.dimensions.syntax) {
-        auto unpacked = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, &namedTypeRegistry);
+        auto unpacked = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, scope);
         // ResolveDimensions returns [{0,0}] for empty dims; clear it for scalars
         if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0) {
             unpacked.clear();
@@ -170,7 +170,7 @@ ParameterContext parseParameterValueAssignment(
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const NamedTypeRegistry* namedTypeRegistry) {
+        const ConstScope& scope) {
     ParameterContext result;
     for (const auto* param : paramAssign.parameters) {
         if (param->kind == SyntaxKind::OrderedParamAssignment) {
@@ -185,13 +185,8 @@ ParameterContext parseParameterValueAssignment(
             }
             if (named.expr->kind == SyntaxKind::IdentifierName) {
                 std::string name(named.expr->as<IdentifierNameSyntax>().identifier.valueText());
-                auto it = evalCtx.values.find(name);
-                if (it == evalCtx.values.end()) {
-                    throw CompilerError(
-                        "Parameter '" + name + "' not found in context",
-                        resolveSourceLoc(*named.expr, sm));
-                }
-                result.values[paramName] = it->second;
+                result.values[paramName] =
+                    lookupConstantValue(name, evalCtx, pkgRegistry, scope, sm, *named.expr);
             } else if (named.expr->kind == SyntaxKind::ScopedName) {
                 const auto& scoped = named.expr->as<ScopedNameSyntax>();
                 std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
@@ -209,7 +204,7 @@ ParameterContext parseParameterValueAssignment(
                 result.values[paramName] = constantIt->second;
             } else {
                 result.values[paramName] =
-                    integerConstant(evaluateConstantExpr(named.expr, evalCtx, &pkgRegistry, namedTypeRegistry, &sm));
+                    integerConstant(evaluateConstantExpr(named.expr, evalCtx, &pkgRegistry, scope, &sm));
             }
         } else {
             throw CompilerError(
@@ -320,17 +315,23 @@ ParameterContext resolveInterfaceParams(
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm) {
     ParameterContext ifaceCtx;
+    // The interface's own scope: its parameters, declared as their values are known.
+    SymbolTable table;
+    const ScopeId ifaceScope = table.addScope(InvalidScope, ScopeKind::Module, "");
+    const ConstScope scope{&table, ifaceScope};
     for (const auto& p : iface.parameters) {
         if (auto it = overrides.find(p.name); it != overrides.end()) {
             ifaceCtx.values[p.name] = it->second;
         } else if (p.defaultValue) {
             ifaceCtx.values[p.name] = integerConstant(
-                evaluateConstantExpr(p.defaultValue, ifaceCtx, &pkgRegistry, nullptr, &sm));
+                evaluateConstantExpr(p.defaultValue, ifaceCtx, &pkgRegistry, scope, &sm));
         } else {
             throw CompilerError(
                 "Interface '" + iface.name + "': parameter '" + p.name +
                 "' has no value at '" + useSiteName + "' and no default");
         }
+        table.declare(ifaceScope, p.name, SymKind::Param, ifaceCtx.values.at(p.name).type(),
+                      ParamRef{p.name});
     }
     return ifaceCtx;
 }
@@ -344,7 +345,7 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const NamedTypeRegistry& namedTypeRegistry) {
+        const ConstScope& scope) {
     std::map<std::string, ConstantValue> overrides;
     if (!paramAssign) return overrides;
     size_t position = 0;
@@ -365,7 +366,7 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
             const auto& ordered = param->as<OrderedParamAssignmentSyntax>();
             overrides[iface.parameters[position].name] = integerConstant(
                 evaluateConstantExpr(ordered.expr, evalCtx, &pkgRegistry,
-                                     &namedTypeRegistry, &sm));
+                                     scope, &sm));
             ++position;
         } else if (param->kind == SyntaxKind::NamedParamAssignment) {
             sawNamed = true;
@@ -385,7 +386,7 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
             }
             overrides[pname] = integerConstant(
                 evaluateConstantExpr(named.expr, evalCtx, &pkgRegistry,
-                                     &namedTypeRegistry, &sm));
+                                     scope, &sm));
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +
@@ -750,7 +751,7 @@ void resolveNamedPortConnection(
                 const auto& bitExpr = sel->selector->as<BitSelectSyntax>().expr;
                 try {
                     indices.push_back(evaluateConstantExpr(bitExpr, ctx.params, ctx.sm, *sel,
-                                                         &ctx.pkgRegistry, &ctx.namedTypeRegistry));
+                                                         &ctx.pkgRegistry, ctx.constScope()));
                 } catch (const CompilerError& e) {
                     throw CompilerError(
                         "Output port connection '" + portName + "' to '" + baseName +
@@ -979,6 +980,17 @@ void instantiateSubmoduleInstance(
         const ParameterContext& instCtx,
         const InstancePath& childOccurrencePath,
         ResolutionContext& ctx) {
+    // The submodule's port dimensions evaluate its parameter overrides (`instCtx`) in the
+    // submodule's own header scope: its parameters and header imports over the compilation
+    // unit's imports, never over the instantiating module's scope.
+    const ScopeId unitScope = ctx.symbols->addScope(InvalidScope, ScopeKind::CompilationUnit, "");
+    applyImports(ctx.globalImports, ctx.pkgRegistry, *ctx.symbols, unitScope);
+    const ScopeId overrideScope = ctx.symbols->addScope(unitScope, ScopeKind::Block, "");
+    applyImports(unresolvedSubmodule.headerImports, ctx.pkgRegistry, *ctx.symbols, overrideScope);
+    for (const auto& [name, value] : instCtx.values) {
+        ctx.symbols->declare(overrideScope, name, SymKind::Param, value.type(), ParamRef{name});
+    }
+    const ConstScope overrideConst{ctx.symbols, overrideScope};
     SubIfacePortMap subIfacePorts;
     for (const auto& ip : unresolvedSubmodule.interfacePorts) {
         auto it = ctx.interfaceLookup->find(ip.interface_name);
@@ -993,7 +1005,7 @@ void instantiateSubmoduleInstance(
             .modport_name = ip.modport_name,
             .dimensions = ip.dimensions.syntax && !ip.dimensions.syntax->empty()
                 ? ResolveDimensions(*ip.dimensions.syntax, instCtx, &ctx.pkgRegistry,
-                                    &ctx.sm, &ctx.namedTypeRegistry)
+                                    &ctx.sm, overrideConst)
                 : std::vector<Dimension>{},
         });
     }

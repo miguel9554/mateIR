@@ -36,6 +36,16 @@ using NamedTypeRegistry  = std::map<std::string, Type>;
 // Map from enum member/enum-typed-localparam name → (integer value, enum Type)
 using EnumMemberMap = std::map<std::string, std::pair<int64_t, Type>>;
 
+// The scope constant evaluation and type resolution resolve names in. Every name (constant,
+// enum member, genvar, typedef) is looked up through the symbol table from `scope`: own
+// declarations, explicit imports, wildcard imports, then the parent scope (IEEE 1800-2023 23.9,
+// 26.3). The values themselves stay in the ParameterContext / PackageEntry the evaluator is
+// given; the table decides which name they belong to.
+struct ConstScope {
+    const SymbolTable* symbols;
+    ScopeId scope;
+};
+
 // Package registry: package name → its resolved enum types and members
 struct PackageEntry {
     NamedTypeRegistry  namedTypes;
@@ -93,8 +103,6 @@ struct SubroutineInfo {
     struct DeclScope {
         ScopeId scope = InvalidScope;
         const ParameterContext* params = nullptr;
-        const NamedTypeRegistry* named_types = nullptr;
-        const EnumMemberMap* enum_members = nullptr;
     };
     const slang::syntax::FunctionDeclarationSyntax* decl = nullptr;
     // The scope of the declaring module or package.
@@ -114,6 +122,12 @@ struct ResolutionState {
     // declares into / looks up from. Shadow-only in step 3b.
     SymbolTable* symbols = nullptr;
     ScopeId current_scope = InvalidScope;
+
+    // The scope constant evaluation and type resolution resolve names in.
+    ConstScope constScope() const {
+        if (!symbols) throw CompilerError("constScope: no symbol table in this context");
+        return ConstScope{symbols, current_scope};
+    }
 
     // Opens a child scope of current_scope and makes it current.
     void enterScope(ScopeKind kind, std::string path) {
@@ -238,9 +252,6 @@ struct ResolutionContext : ResolutionState {
     const std::set<std::string>& flopNames;
     const ParameterContext& params;
     const slang::SourceManager& sm;
-    // Enum type registry and member map (populated in resolveModule before elaboration)
-    const NamedTypeRegistry& namedTypeRegistry;
-    const EnumMemberMap& enumMemberValues;
     // Package registry (for pkg::type and pkg::MEMBER references)
     const PackageRegistry& pkgRegistry;
     // Module lookup and global imports (needed for hierarchy instantiation in generate)
@@ -251,11 +262,9 @@ struct ResolutionContext : ResolutionState {
     ResolutionContext(DFG& graph_, Module* thisModule_, const std::set<std::string>& flopNames_,
                       const ParameterContext& params_, const slang::SourceManager& sm_,
                       FrontendDomainFacts* domain_facts_, ModuleOccurrenceKey occurrence_,
-                      const NamedTypeRegistry& namedTypeRegistry_,
-                      const EnumMemberMap& enumMemberValues_, const PackageRegistry& pkgRegistry_,
+                      const PackageRegistry& pkgRegistry_,
                       const ModuleLookup& moduleLookup_, const std::vector<ImportSpec>& globalImports_)
         : graph(graph_), flopNames(flopNames_), params(params_), sm(sm_),
-          namedTypeRegistry(namedTypeRegistry_), enumMemberValues(enumMemberValues_),
           pkgRegistry(pkgRegistry_), moduleLookup(moduleLookup_), globalImports(globalImports_) {
         thisModule = thisModule_;
         domain_facts = domain_facts_;
@@ -267,21 +276,15 @@ struct ResolutionContext : ResolutionState {
     // compile), so a field can never be silently dropped. Callers then override
     // only scope-specific fields (instance_path, local_flop_names, ...).
     ResolutionContext child(const ParameterContext& childParams) const {
-        return child(childParams, namedTypeRegistry, enumMemberValues);
-    }
-    ResolutionContext child(const ParameterContext& childParams,
-                            const NamedTypeRegistry& childNamedTypes,
-                            const EnumMemberMap& childEnumMembers) const {
-        return ResolutionContext(*this, childParams, childNamedTypes, childEnumMembers);
+        return ResolutionContext(*this, childParams);
     }
 
     ResolutionContext(const ResolutionContext&) = default;
 
 private:
-    ResolutionContext(const ResolutionContext& p, const ParameterContext& params_,
-                      const NamedTypeRegistry& nt_, const EnumMemberMap& em_)
+    ResolutionContext(const ResolutionContext& p, const ParameterContext& params_)
         : ResolutionState(p), graph(p.graph), flopNames(p.flopNames), params(params_), sm(p.sm),
-          namedTypeRegistry(nt_), enumMemberValues(em_), pkgRegistry(p.pkgRegistry),
+          pkgRegistry(p.pkgRegistry),
           moduleLookup(p.moduleLookup), globalImports(p.globalImports) {}
 };
 

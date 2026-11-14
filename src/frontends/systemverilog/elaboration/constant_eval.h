@@ -88,10 +88,10 @@ CasezItemPattern parseCasezItemPattern(
     const std::optional<SourceLoc>& loc);
 
 int constantExprWidth(const slang::syntax::ExpressionSyntax* expr,
-                      const slang::SourceManager* sm = nullptr,
-                      const ParameterContext* paramCtx = nullptr,
-                      const NamedTypeRegistry* namedTypeRegistry = nullptr,
-                      const PackageRegistry* pkgRegistry = nullptr);
+                      const slang::SourceManager* sm,
+                      const ParameterContext* paramCtx,
+                      const ConstScope& scope,
+                      const PackageRegistry* pkgRegistry);
 
 int64_t bitstreamWidth(const Type& type);
 
@@ -103,21 +103,22 @@ std::optional<int64_t> staticBitsWidth(
     const slang::syntax::ExpressionSyntax* expr,
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,
-    const NamedTypeRegistry* namedTypeRegistry);
+    const ConstScope& scope,
+    const slang::SourceManager* sm = nullptr);
 
 CastTargetResolution resolveCastTarget(
     const slang::syntax::SyntaxNode& castTargetSyntax,
     const ParameterContext& ctx,
-    const PackageRegistry* pkgRegistry = nullptr,
-    const NamedTypeRegistry* namedTypeRegistry = nullptr,
-    const slang::SourceManager* sm = nullptr);
+    const PackageRegistry* pkgRegistry,
+    const ConstScope& scope,
+    const slang::SourceManager* sm);
 
 // Evaluate a constant expression given a parameter context
 // Throws if a referenced parameter is not in the context
 int64_t evaluateConstantExpr(const slang::syntax::ExpressionSyntax* expr,
                              const ParameterContext& ctx,
                              const PackageRegistry* pkgRegistry,
-                             const NamedTypeRegistry* namedTypeRegistry,
+                             const ConstScope& scope,
                              const slang::SourceManager* sm,
                              std::source_location caller = std::source_location::current());
 
@@ -127,13 +128,24 @@ int64_t evaluateConstantExpr(const slang::syntax::ExpressionSyntax* expr,
                              const slang::SourceManager& sm,
                              const slang::syntax::SyntaxNode& contextNode,
                              const PackageRegistry* pkgRegistry,
-                             const NamedTypeRegistry* namedTypeRegistry);
+                             const ConstScope& scope);
+
+// The value of the constant `name`, resolved through the symbol table from `scope` (a
+// parameter, localparam, genvar or enum member, own or imported). Throws, located at `at`:
+// CompilerError when no scope declares the name, NotConstant when the name is declared but is
+// not a constant (a net, variable, port...).
+ConstantValue lookupConstantValue(const std::string& name,
+                                  const ParameterContext& ctx,
+                                  const PackageRegistry& pkgRegistry,
+                                  const ConstScope& scope,
+                                  const slang::SourceManager& sm,
+                                  const slang::syntax::SyntaxNode& at);
 
 ConstantValue evaluateConstantValue(const slang::syntax::ExpressionSyntax* expr,
                                     const Type& expectedType,
                                     const ParameterContext& ctx,
                                     const PackageRegistry& pkgRegistry,
-                                    const NamedTypeRegistry* namedTypeRegistry,
+                                    const ConstScope& scope,
                                     const slang::SourceManager& sm);
 
 // Flatten a constant of the given (possibly aggregate) declared type into one
@@ -151,7 +163,7 @@ int64_t evaluateStepExpr(
     const std::string& genvarName,
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,
-    const NamedTypeRegistry* namedTypeRegistry,
+    const ConstScope& scope,
     const slang::SourceManager* sm);
 
 } // namespace mate

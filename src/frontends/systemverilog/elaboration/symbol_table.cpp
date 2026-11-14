@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <tuple>
 #include <vector>
 
 namespace mate {
@@ -30,6 +31,18 @@ SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, T
         throw CompilerError("explicit import of '" + from.package + "::" + name +
                             "' conflicts with a local declaration of '" + name + "'",
                             loc ? loc : it->second.loc);
+    }
+    if (auto it = sc.wildcardReferenced.find(name); it != sc.wildcardReferenced.end()) {
+        const std::optional<SourceLoc>& ref = it->second;
+        const std::string at = ref ? " (referenced at " + ref->str() + ")" : "";
+        // A reference textually after the declaration means the elaborator resolved it before
+        // processing the declaration: an ordering bug, not the user's error.
+        if (ref && loc && SourceLoc::before(*loc, *ref)) {
+            throw CompilerError("'" + name + "' was resolved through a wildcard import before its "
+                                "local declaration in the same scope was elaborated" + at, loc);
+        }
+        throw CompilerError("'" + name + "' was referenced through a wildcard import before its "
+                            "local declaration in the same scope" + at, loc);
     }
     Symbol sym;
     sym.id = static_cast<SymbolId>(syms_.size());
@@ -179,7 +192,14 @@ const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
             }
             found = &syms_[it->second];
         }
-        if (found) return found;
+        if (found) {
+            auto [ref, inserted] = sc.wildcardReferenced.try_emplace(name, loc);
+            // Keep the earliest located reference; an unlocated one never replaces it.
+            if (!inserted && loc && (!ref->second || SourceLoc::before(*loc, *ref->second))) {
+                ref->second = loc;
+            }
+            return found;
+        }
     }
     return nullptr;
 }

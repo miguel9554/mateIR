@@ -272,3 +272,8 @@ include_localparam_order PASS
 include_wildcard_hidden_by_included_decl PASS
 bits_signal_wildcard_located_fail FAIL bits_signal_wildcard_located_fail.sv:13:24: $bits argument is not a known type
 dfg_inline_struct_dq_port PASS
+gen_localparam_typedef_order PASS
+gen_nested_order PASS
+gen_outer_ref_pass PASS
+gen_use_before_decl_fail FAIL is used before its declaration
+module_use_before_decl_fail FAIL is used before its declaration

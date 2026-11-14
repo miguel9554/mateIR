@@ -3991,7 +3991,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }
 
     for (const auto& item : bodyItems) {
-        if (item.loc.member_order == 0) {
+        if (item.loc.member_path.empty()) {
             throw CompilerError("Declaration in module '" + unresolved.name +
                                 "' is not a module-body member: cannot order it", item.loc);
         }

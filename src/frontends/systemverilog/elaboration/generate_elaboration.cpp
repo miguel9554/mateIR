@@ -408,14 +408,12 @@ static void resolveGenerateScopeDecls(
     const std::set<std::string>& nbaTargets,
     ResolutionContext& ctx);
 
-// Declares the typedefs (and the members of enum typedefs) of a generate scope in `ctx`'s current
-// scope, which `ctx.params` is the parameter context of (`scopeParams`).
-static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& members,
-                                          const ResolutionContext& ctx,
-                                          ParameterContext& scopeParams) {
-    for (const auto* member : members) {
-        if (member->kind != SyntaxKind::TypedefDeclaration) continue;
-        const auto& syntax = member->as<TypedefDeclarationSyntax>();
+// Declares one typedef (and the members of an enum typedef) of a generate scope in `ctx`'s
+// current scope, which `ctx.params` is the parameter context of (`scopeParams`).
+static void registerGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
+                                         const ResolutionContext& ctx,
+                                         ParameterContext& scopeParams) {
+    {
         std::string typeName(syntax.name.valueText());
         if (ctx.symbols->findInScope(ctx.current_scope, typeName)) {
             throw CompilerError(
@@ -458,9 +456,9 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
                 scopeParams.values[enumMember.name] =
                     ConstantValue::bits(enumType, enumMember.value);
                 ctx.symbols->declare(ctx.current_scope, enumMember.name, SymKind::EnumMember,
-                                     enumType, ParamRef{enumMember.name});
+                                     enumType, ParamRef{enumMember.name}, typedefLoc);
             }
-            continue;
+            return;
         }
 
         if (syntax.type->kind == SyntaxKind::StructType) {
@@ -505,7 +503,7 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
                         std::move(fields)),
                     {}, typedefUnpackedDims(), typedefLoc),
                 typedefLoc);
-            continue;
+            return;
         }
 
         throw CompilerError(
@@ -514,15 +512,14 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
     }
 }
 
-// Resolves the localparams of a generate scope and declares them in `ctx`'s current scope under
-// their unqualified names; the Module records them qualified by the generate path.
-static void registerGenerateLocalParams(
-        const SyntaxList<MemberSyntax>& members,
+// Resolves one localparam declaration of a generate scope and declares its names in `ctx`'s
+// current scope under their unqualified names; the Module records them qualified by the
+// generate path.
+static void registerGenerateLocalParam(
+        const ParameterDeclarationStatementSyntax& statement,
         const ResolutionContext& ctx,
         ParameterContext& scopeParams) {
-    for (const auto* member : members) {
-        if (member->kind != SyntaxKind::ParameterDeclarationStatement) continue;
-        const auto& statement = member->as<ParameterDeclarationStatementSyntax>();
+    {
         auto unresolved = extractParameter(statement.parameter, {});
         for (const auto& param : unresolved) {
             if (!param.defaultValue)
@@ -535,8 +532,25 @@ static void registerGenerateLocalParams(
             if (!ctx.instance_path.empty())
                 resolved.name = ctx.instance_path + "." + resolved.name;
             ctx.symbols->declare(ctx.current_scope, localName, SymKind::Localparam,
-                                 resolved.type, ParamRef{resolved.name});
+                                 resolved.type, ParamRef{resolved.name},
+                                 resolveSourceLoc(*param.defaultValue, ctx.sm));
             ctx.thisModule->localparams.push_back(std::move(resolved));
+        }
+    }
+}
+
+// Declares the typedefs and localparams of a generate scope in member (source) order, so a
+// declaration only sees the names declared before it in the scope (IEEE 1800-2023 6.20, 23.9);
+// a use of a name declared later in the scope is rejected by SymbolTable::declare.
+static void registerGenerateLocalDecls(const SyntaxList<MemberSyntax>& members,
+                                       const ResolutionContext& ctx,
+                                       ParameterContext& scopeParams) {
+    for (const auto* member : members) {
+        if (member->kind == SyntaxKind::TypedefDeclaration) {
+            registerGenerateLocalTypedef(member->as<TypedefDeclarationSyntax>(), ctx, scopeParams);
+        } else if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
+            registerGenerateLocalParam(
+                member->as<ParameterDeclarationStatementSyntax>(), ctx, scopeParams);
         }
     }
 }
@@ -548,8 +562,7 @@ void resolveGenerateMembersInPlace(
     ParameterContext scopeParams = ctx.params;
     ResolutionContext scopeCtx = ctx.child(scopeParams);
     scopeCtx.enterScope(ScopeKind::GenBlock, scopeCtx.instance_path);
-    registerGenerateLocalTypedefs(members, scopeCtx, scopeParams);
-    registerGenerateLocalParams(members, scopeCtx, scopeParams);
+    registerGenerateLocalDecls(members, scopeCtx, scopeParams);
     // Only locally-declared signals with NBA assignments are generate-local flops; the
     // declarations below record them in the symbol table.
     auto nbaTargets = collectNBATargets(members);
@@ -827,7 +840,7 @@ void resolveGenerateMemberInPlace(
             break;
 
         case SyntaxKind::TypedefDeclaration:
-            // Declared in the scope by registerGenerateLocalTypedefs.
+            // Declared in the scope by registerGenerateLocalDecls.
             break;
 
         case SyntaxKind::GenvarDeclaration:
@@ -835,7 +848,7 @@ void resolveGenerateMemberInPlace(
             break;
 
         case SyntaxKind::ParameterDeclarationStatement:
-            // Pre-scanned by registerGenerateLocalParams — nothing to do here
+            // Pre-scanned by registerGenerateLocalDecls — nothing to do here
             break;
 
         default:

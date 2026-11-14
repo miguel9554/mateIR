@@ -95,10 +95,17 @@ struct Scope {
     // imports, then wildcard imports (lazily, only when the name is referenced).
     std::unordered_map<std::string, ExplicitImport> imported;
     std::vector<WildcardImport> wildcard;
-    // Names a lookup resolved through this scope's wildcard imports. Declaring one of them in
-    // this scope afterwards is an error (IEEE 1800-2023 26.3): the reference would change meaning.
-    // Value: the earliest reference location; nullopt when a reference had no location.
-    mutable std::unordered_map<std::string, std::optional<SourceLoc>> wildcardReferenced;
+    // Names a lookup from this scope resolved without a declaration in this scope: through its
+    // wildcard imports (IEEE 1800-2023 26.3), or to a declaration in an enclosing scope
+    // (6.20 / 23.9: a name is declared before it is used). Declaring one of them in this scope
+    // afterwards would change what the reference means, which is an error.
+    struct Reference {
+        // The earliest reference location; nullopt when a wildcard reference had no location
+        // (references to enclosing scopes are only recorded when located).
+        std::optional<SourceLoc> loc;
+        bool wildcard = false;       // false: resolved to an enclosing scope's declaration
+    };
+    mutable std::unordered_map<std::string, Reference> referenced;
 };
 
 // Role of an elaborated write target. Value: the declared storage itself (comb signal, port,
@@ -193,6 +200,8 @@ public:
     const Scope& scope(ScopeId id) const { return scopes_.at(id); }
 
 private:
+    void noteReference(const Scope& sc, const std::string& name,
+                       const std::optional<SourceLoc>& loc, bool wildcard) const;
     struct LeafResolution {
         const Symbol* base = nullptr;    // nullptr: no declared prefix
         std::string suffix;              // path below base ("" = the symbol itself)

@@ -32,17 +32,26 @@ SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, T
                             "' conflicts with a local declaration of '" + name + "'",
                             loc ? loc : it->second.loc);
     }
-    if (auto it = sc.wildcardReferenced.find(name); it != sc.wildcardReferenced.end()) {
-        const std::optional<SourceLoc>& ref = it->second;
+    if (auto it = sc.referenced.find(name); it != sc.referenced.end()) {
+        const std::optional<SourceLoc>& ref = it->second.loc;
         const std::string at = ref ? " (referenced at " + ref->str() + ")" : "";
-        // A reference textually after the declaration means the elaborator resolved it before
-        // processing the declaration: an ordering bug, not the user's error.
-        if (ref && loc && SourceLoc::before(*loc, *ref)) {
-            throw CompilerError("'" + name + "' was resolved through a wildcard import before its "
-                                "local declaration in the same scope was elaborated" + at, loc);
+        if (it->second.wildcard) {
+            // A reference textually after the declaration means the elaborator resolved it
+            // before processing the declaration: an ordering bug, not the user's error.
+            if (ref && loc && SourceLoc::before(*loc, *ref)) {
+                throw CompilerError("'" + name + "' was resolved through a wildcard import before "
+                                    "its local declaration in the same scope was elaborated" + at,
+                                    loc);
+            }
+            throw CompilerError("'" + name + "' was referenced through a wildcard import before "
+                                "its local declaration in the same scope" + at, loc);
         }
-        throw CompilerError("'" + name + "' was referenced through a wildcard import before its "
-                            "local declaration in the same scope" + at, loc);
+        // An enclosing-scope reference is only an error when it is provably before this
+        // declaration; otherwise (unknown order) the elaboration order is trusted.
+        if (ref && loc && SourceLoc::before(*ref, *loc)) {
+            throw CompilerError("'" + name + "' is used before its declaration in the same scope "
+                                "(the earlier use resolved to an enclosing declaration)" + at, loc);
+        }
     }
     Symbol sym;
     sym.id = static_cast<SymbolId>(syms_.size());
@@ -172,13 +181,36 @@ const Symbol* SymbolTable::findInScope(ScopeId scopeId, const std::string& name)
     return it == sc.names.end() ? nullptr : &syms_[it->second];
 }
 
+void SymbolTable::noteReference(const Scope& sc, const std::string& name,
+                                const std::optional<SourceLoc>& loc, bool wildcard) const {
+    // References to enclosing scopes are only recorded when located (see Scope::Reference).
+    if (!wildcard && !loc) return;
+    auto [ref, inserted] = sc.referenced.try_emplace(name, Scope::Reference{loc, wildcard});
+    // Keep the earliest located reference; an unlocated one never replaces it.
+    if (!inserted && loc && (!ref->second.loc || SourceLoc::before(*loc, *ref->second.loc))) {
+        ref->second.loc = loc;
+    }
+}
+
 const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
                                   const std::optional<SourceLoc>& loc) const {
+    // `name` resolved in scope `at`: every scope from `from` up to (excluding) `at` lacks a
+    // declaration of it, so declaring it there later would change the reference's meaning.
+    const auto resolvedIn = [&](ScopeId at, const Symbol* sym) {
+        if (loc) {
+            for (ScopeId s = from; s != at; s = scopes_[s].parent) {
+                noteReference(scopes_[s], name, loc, false);
+            }
+        }
+        return sym;
+    };
     for (ScopeId s = from; s != InvalidScope; s = scopes_[s].parent) {
         const Scope& sc = scopes_[s];
-        if (auto it = sc.names.find(name); it != sc.names.end()) return &syms_[it->second];
+        if (auto it = sc.names.find(name); it != sc.names.end()) {
+            return resolvedIn(s, &syms_[it->second]);
+        }
         if (auto it = sc.imported.find(name); it != sc.imported.end()) {
-            return &syms_[it->second.sym];
+            return resolvedIn(s, &syms_[it->second.sym]);
         }
         const Symbol* found = nullptr;
         for (const auto& w : sc.wildcard) {
@@ -193,12 +225,8 @@ const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
             found = &syms_[it->second];
         }
         if (found) {
-            auto [ref, inserted] = sc.wildcardReferenced.try_emplace(name, loc);
-            // Keep the earliest located reference; an unlocated one never replaces it.
-            if (!inserted && loc && (!ref->second || SourceLoc::before(*loc, *ref->second))) {
-                ref->second = loc;
-            }
-            return found;
+            noteReference(sc, name, loc, true);
+            return resolvedIn(s, found);
         }
     }
     return nullptr;

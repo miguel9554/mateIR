@@ -27,7 +27,6 @@ using namespace slang::syntax;
 namespace mate {
 
 // Forward declarations for file-local helpers (definitions below, original order).
-static bool isFlopBaseName(const ResolutionContext& ctx, const std::string& baseName);
 
 // True for `{0{...}}`; evaluates only the multiplier, never the operand.
 static bool isZeroReplication(const ExpressionSyntax* e, ResolutionContext& ctx) {
@@ -36,15 +35,6 @@ static bool isZeroReplication(const ExpressionSyntax* e, ResolutionContext& ctx)
     return evaluateConstantExpr(rep.expression, ctx.params, ctx.sm, *e,
                                 &ctx.pkgRegistry, &ctx.namedTypeRegistry) == 0;
 }
-static DFGNode* lookupLeafNode(ResolutionContext& ctx, const std::string& name);
-static const ModuleNodeBinding* lookupAggregateBinding(const ResolutionContext& ctx,
-                                                       const std::string& baseName);
-static std::vector<DFGNode*> lookupAggregateLeaves(ResolutionContext& ctx,
-                                                   const std::string& baseName,
-                                                   const Type& type);
-static std::vector<AggregatePath> lookupAggregateLeafPaths(ResolutionContext& ctx,
-                                                           const std::string& baseName,
-                                                           const Type& type);
 static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const ConstantValue& cv,
                                             const std::optional<SourceLoc>& loc,
@@ -148,25 +138,6 @@ DFGNode* lowerLogicalBinary(DFGOp op,
     return node;
 }
 
-DFGNode* resolveIdentifier(
-        const std::string baseName,
-        ResolutionContext& ctx,
-        bool throw_on_not_found,
-        const std::set<std::string>& flopNames
-){
-    std::string signalName = baseName;
-
-    // In sequential blocks, flops on RHS use .q suffix
-    if (flopNames.contains(baseName)) {
-        signalName = baseName + ".q";
-    }
-    DFGNode* node = lookupNamedNodeInModule(ctx, signalName);
-    if (throw_on_not_found && node == nullptr) {
-        throw CompilerError("Undeclared signal: '" + signalName + "'");
-    }
-    return node;
-}
-
 // Declared types come from the symbol table only (never from DFG node types).
 // nullptr means the name is not declared in this scope chain.
 const Type* lookupDeclaredType(const std::string& baseName,
@@ -174,6 +145,10 @@ const Type* lookupDeclaredType(const std::string& baseName,
     if (!ctx.symbols) throw CompilerError("lookupDeclaredType: no symbol table in this context");
     const Type* type = ctx.symbols->lookupType(ctx.current_scope, baseName);
     if (type) return type;
+    // A symbol the elaborator leaves untyped (function formal): no declared type to report.
+    if (const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName); sym && !sym->typed) {
+        return nullptr;
+    }
     // Null path only: a name the module knows about must have a table entry.
     bool known = ctx.local_nodes.contains(baseName) ||
                  ctx.local_declared_types.contains(baseName);
@@ -279,94 +254,91 @@ PackedSelect packedStaticSelect(const Type& type, PackedSelectKind kind, int64_t
     return result;
 }
 
-static bool isFlopBaseName(const ResolutionContext& ctx, const std::string& baseName) {
-    return ctx.flopNames.contains(baseName) || ctx.local_flop_names.count(baseName) > 0;
-}
-
-static DFGNode* lookupLeafNode(ResolutionContext& ctx, const std::string& name) {
-    if (!ctx.is_sequential) {
-        if (auto it = ctx.combDrivers.find(name); it != ctx.combDrivers.end()) {
-            return it->second;
+// Leaf nodes of an aggregate-valued symbol's current value, in collectAggregateLeafPlan order.
+// The storage comes from the resolved Symbol, never from a same-named entry of another scope:
+//   Flop            the .q leaves of Module::flops[FlopIndex]
+//   ModuleNodeRef   the leaves of that Module node (module-level and named generate-scope signals)
+//   no target       function/task local or unnamed-generate-scope local: local_aggregate_bindings
+// In a combinational context an earlier write of the same block (combDrivers, keyed by the
+// name as written) wins over the storage node.
+static std::vector<DFGNode*> readAggregateLeaves(ResolutionContext& ctx, const Symbol& sym,
+                                                 const std::string& baseName, const Type& type,
+                                                 const std::vector<AggregateLeafBinding>& plan,
+                                                 const std::optional<SourceLoc>& loc) {
+    if (sym.kind == SymKind::Flop) {
+        const auto* fi = std::get_if<FlopIndex>(&sym.target);
+        if (!fi || fi->index >= ctx.thisModule->flops.size()) {
+            throw CompilerError("Flop symbol '" + baseName + "' has no flop storage", loc);
         }
-    }
-    if (auto it = ctx.local_nodes.find(name); it != ctx.local_nodes.end()) {
-        return it->second;
-    }
-    return lookupNamedNodeInModule(ctx, name);
-}
-
-static const ModuleNodeBinding* lookupAggregateBinding(const ResolutionContext& ctx,
-                                                       const std::string& baseName) {
-    if (auto it = ctx.local_aggregate_bindings.find(baseName);
-        it != ctx.local_aggregate_bindings.end()) {
-        return &it->second;
-    }
-    if (auto* node = findNode(*ctx.thisModule, baseName)) {
-        return &node->binding;
-    }
-    return nullptr;
-}
-
-static std::vector<DFGNode*> lookupAggregateLeaves(ResolutionContext& ctx,
-                                                   const std::string& baseName,
-                                                   const Type& type) {
-    if (const auto* binding = lookupAggregateBinding(ctx, baseName);
-        binding && !binding->aggregate_leaves.empty()) {
-        std::vector<DFGNode*> leaves;
-        leaves.reserve(binding->aggregate_leaves.size());
-        const bool readFlopQ = isFlopBaseName(ctx, baseName);
-        for (const auto& leaf : binding->aggregate_leaves) {
-            if (!ctx.is_sequential) {
-                if (auto driverIt = ctx.combDrivers.find(leaf.name);
-                    driverIt != ctx.combDrivers.end()) {
-                    leaves.push_back(driverIt->second);
-                    continue;
-                }
-            }
-            if (readFlopQ) {
-                DFGNode* qLeaf = lookupLeafNode(ctx, leaf.name + ".q");
-                if (!qLeaf) throw CompilerError("Could not find aggregate leaf: " + leaf.name + ".q");
-                leaves.push_back(qLeaf);
-            } else {
-                if (!leaf.leaf) throw CompilerError("Could not find aggregate leaf binding for: " + leaf.name);
-                leaves.push_back(leaf.leaf);
-            }
+        const auto& q = ctx.thisModule->flops[fi->index].binding.q_leaves;
+        if (q.size() != plan.size()) {
+            throw CompilerError("Flop '" + baseName + "' has " + std::to_string(q.size()) +
+                                " q leaves, declared type '" + describeType(type) + "' has " +
+                                std::to_string(plan.size()), loc);
         }
-        return leaves;
+        return q;
     }
-
+    const ModuleNodeBinding* binding = nullptr;
+    if (const auto* ref = std::get_if<ModuleNodeRef>(&sym.target)) {
+        const ModuleNode* node = findNode(*ctx.thisModule, ref->name);
+        if (!node) throw CompilerError("Module has no node '" + ref->name + "' for '" + baseName + "'", loc);
+        binding = &node->binding;
+    } else if (std::holds_alternative<std::monostate>(sym.target)) {
+        auto it = ctx.local_aggregate_bindings.find(baseName);
+        if (it == ctx.local_aggregate_bindings.end()) {
+            throw CompilerError("Local aggregate '" + baseName + "' has no storage in this scope", loc);
+        }
+        binding = &it->second;
+    } else {
+        throw CompilerError("Aggregate symbol '" + baseName + "' has no value storage", loc);
+    }
+    if (binding->aggregate_leaves.size() != plan.size()) {
+        throw CompilerError("Aggregate '" + baseName + "' has " +
+                            std::to_string(binding->aggregate_leaves.size()) +
+                            " stored leaves, declared type '" + describeType(type) + "' has " +
+                            std::to_string(plan.size()), loc);
+    }
     std::vector<DFGNode*> leaves;
-    std::vector<AggregateLeafBinding> plan;
-    collectAggregateLeafPlan(type, baseName, {}, plan);
     leaves.reserve(plan.size());
-    const bool readFlopQ = isFlopBaseName(ctx, baseName);
-    for (const auto& leafPlan : plan) {
-        std::string leafName = leafPlan.name + (readFlopQ ? ".q" : "");
-        DFGNode* leaf = lookupLeafNode(ctx, leafName);
-        if (!leaf) {
-            throw CompilerError("Could not find aggregate leaf: " + leafName);
+    for (size_t i = 0; i < plan.size(); ++i) {
+        if (!ctx.is_sequential) {
+            if (auto it = ctx.combDrivers.find(plan[i].name); it != ctx.combDrivers.end()) {
+                leaves.push_back(it->second);
+                continue;
+            }
         }
+        DFGNode* leaf = binding->aggregate_leaves[i].leaf;
+        if (!leaf) throw CompilerError("Aggregate '" + baseName + "' has no node for leaf '" + plan[i].name + "'", loc);
         leaves.push_back(leaf);
     }
     return leaves;
 }
 
-static std::vector<AggregatePath> lookupAggregateLeafPaths(ResolutionContext& ctx,
-                                                           const std::string& baseName,
-                                                           const Type& type) {
-    if (const auto* binding = lookupAggregateBinding(ctx, baseName);
-        binding && !binding->aggregate_leaves.empty()) {
-        std::vector<AggregatePath> out;
-        out.reserve(binding->aggregate_leaves.size());
-        for (const auto& leaf : binding->aggregate_leaves) out.push_back(leaf.path);
-        return out;
+// Storage node of a scalar Net / Var / Port / Flop symbol (same rules as readAggregateLeaves).
+static DFGNode* scalarStorageNode(ResolutionContext& ctx, const Symbol& sym,
+                                  const std::string& baseName,
+                                  const std::optional<SourceLoc>& loc) {
+    DFGNode* node = nullptr;
+    if (sym.kind == SymKind::Flop) {
+        const auto* fi = std::get_if<FlopIndex>(&sym.target);
+        if (!fi || fi->index >= ctx.thisModule->flops.size()) {
+            throw CompilerError("Flop symbol '" + baseName + "' has no flop storage", loc);
+        }
+        const auto& q = ctx.thisModule->flops[fi->index].binding.q_leaves;
+        if (q.size() != 1) {
+            throw CompilerError("Scalar flop '" + baseName + "' has " + std::to_string(q.size()) +
+                                " q leaves", loc);
+        }
+        node = q.front();
+    } else if (const auto* ref = std::get_if<ModuleNodeRef>(&sym.target)) {
+        node = lookupNamedNodeInModule(ctx, ref->name);
+    } else if (std::holds_alternative<std::monostate>(sym.target)) {
+        if (auto it = ctx.local_nodes.find(baseName); it != ctx.local_nodes.end()) node = it->second;
     }
-    std::vector<AggregateLeafBinding> plan;
-    collectAggregateLeafPlan(type, baseName, {}, plan);
-    std::vector<AggregatePath> out;
-    out.reserve(plan.size());
-    for (const auto& leaf : plan) out.push_back(leaf.path);
-    return out;
+    if (!node || !node->hasType()) {
+        throw CompilerError("Symbol '" + baseName + "' has no typed storage node", loc);
+    }
+    return node;
 }
 
 static ExprValue exprValueFromConstantParam(const std::string& baseName,
@@ -406,51 +378,76 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
     return ExprValue{.type = *n->type, .scalar = n, .leaves = {}, .leaf_paths = {}};
 }
 
+// The one identifier resolver: name -> Symbol through the scope chain (innermost declaration
+// wins, IEEE 1800-2023 23.9), then the value follows from Symbol.kind:
+//   Param / Localparam / Genvar / EnumMember / LoopVar  constant from the scope's ParameterContext
+//   Net / Var / Port / Flop / SubroutineLocal  current value (a Flop reads its .q leaf)
 ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,
                                          ResolutionContext& ctx) {
-    if (auto paramIt = ctx.params.values.find(baseName); paramIt != ctx.params.values.end()) {
-        return exprValueFromConstantParam(baseName, paramIt->second, loc, ctx.graph);
+    if (!ctx.symbols) throw CompilerError("exprValueFromIdentifier: no symbol table in this context", loc);
+    const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName);
+    if (!sym) {
+        throw CompilerError("Undeclared or untyped signal: '" + baseName + "'", loc);
     }
 
-    const auto* declaredType = lookupDeclaredType(baseName, ctx);
+    switch (sym->kind) {
+        case SymKind::Param:
+        case SymKind::Localparam:
+        case SymKind::Genvar:
+        case SymKind::EnumMember:
+        case SymKind::LoopVar: {
+            auto it = ctx.params.values.find(baseName);
+            if (it == ctx.params.values.end()) {
+                throw CompilerError("Constant '" + baseName + "' has no value in this scope", loc);
+            }
+            return exprValueFromConstantParam(baseName, it->second, loc, ctx.graph);
+        }
+        case SymKind::Net:
+        case SymKind::Var:
+        case SymKind::Port:
+        case SymKind::Flop:
+        case SymKind::SubroutineLocal:
+            break;
+    }
+
+    const Type* declaredType = sym->typed ? &sym->type : nullptr;
     if (declaredType && (declaredType->isStruct() || !declaredType->unpacked_dims.empty())) {
+        std::vector<AggregateLeafBinding> plan;
+        collectAggregateLeafPlan(*declaredType, baseName, {}, plan);
+        std::vector<AggregatePath> paths;
+        paths.reserve(plan.size());
+        for (const auto& leaf : plan) paths.push_back(leaf.path);
         return ExprValue{
             .type = *declaredType,
             .scalar = nullptr,
-            .leaves = lookupAggregateLeaves(ctx, baseName, *declaredType),
-            .leaf_paths = lookupAggregateLeafPaths(ctx, baseName, *declaredType),
+            .leaves = readAggregateLeaves(ctx, *sym, baseName, *declaredType, plan, loc),
+            .leaf_paths = std::move(paths),
         };
     }
 
-    if (!ctx.is_sequential) {
+    // A function/task local, formal or return variable only has a value once assigned.
+    if (sym->kind == SymKind::SubroutineLocal) {
+        auto it = ctx.combDrivers.find(baseName);
+        if (it == ctx.combDrivers.end()) {
+            throw CompilerError("Function local '" + baseName + "' is read before it is assigned", loc);
+        }
+        Type type = declaredType ? *declaredType :
+            it->second->type.value_or(Type::makeInteger(0, false));
+        return ExprValue{.type = type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
+    }
+
+    // An earlier write of the same combinational block wins over the storage node.
+    if (!ctx.is_sequential && sym->kind != SymKind::Flop) {
         if (auto it = ctx.combDrivers.find(baseName); it != ctx.combDrivers.end()) {
             Type type = declaredType ? *declaredType :
                 it->second->type.value_or(Type::makeInteger(0, false));
             return ExprValue{.type = type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
         }
     }
-    if (auto it = ctx.local_nodes.find(baseName); it != ctx.local_nodes.end()) {
-        if (!it->second || !it->second->hasType()) {
-            throw CompilerError("Untyped local node: " + baseName, loc);
-        }
-        return ExprValue{.type = *it->second->type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
-    }
-
-    DFGNode* node = resolveIdentifier(baseName, ctx, false, ctx.flopNames);
-    if (!node) {
-        auto eit = ctx.enumMemberValues.find(baseName);
-        if (eit != ctx.enumMemberValues.end()) {
-            auto* n = ctx.graph.constant(eit->second.first);
-            n->type = eit->second.second;
-            if (loc) n->loc = *loc;
-            return ExprValue{.type = *n->type, .scalar = n, .leaves = {}, .leaf_paths = {}};
-        }
-    }
-    if (!node || !node->hasType()) {
-        throw CompilerError("Undeclared or untyped signal: '" + baseName + "'", loc);
-    }
-    return ExprValue{.type = *node->type, .scalar = node, .leaves = {}, .leaf_paths = {}};
+    DFGNode* node = scalarStorageNode(ctx, *sym, baseName, loc);
+    return ExprValue{.type = declaredType ? *declaredType : *node->type, .scalar = node,
+                     .leaves = {}, .leaf_paths = {}};
 }
 
 static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
@@ -2253,67 +2250,6 @@ DFGNode* buildExprScalarImpl(
             return node;
         }
 
-        case SyntaxKind::IdentifierName: {
-            auto& name = expr->as<IdentifierNameSyntax>();
-            std::string baseName(name.identifier.valueText());
-            // In combinational blocks, if this target was already assigned,
-            // use the current driver (not the bound DFG node) to avoid cycles.
-            if (!ctx.is_sequential) {
-                auto it = ctx.combDrivers.find(baseName);
-                if (it != ctx.combDrivers.end()) {
-                    return it->second;
-                }
-            }
-            // Check generate-scope local nodes/flops first.
-            {
-                auto it = ctx.local_nodes.find(baseName);
-                if (it != ctx.local_nodes.end()) return it->second;
-            }
-            // Check if baseName is a genvar/enum-member: in params but not in the DFG
-            if (lookupNamedNodeInModule(ctx, baseName) == nullptr) {
-                // Check enum members/localparams first (for properly-typed CONST nodes)
-                auto eit = ctx.enumMemberValues.find(baseName);
-                if (eit != ctx.enumMemberValues.end()) {
-                    auto* n = ctx.graph.constant(eit->second.first);
-                    n->type = eit->second.second;
-                    n->loc = resolveSourceLoc(*expr, ctx.sm);
-                    return n;
-                }
-                auto paramIt = ctx.params.values.find(baseName);
-                if (paramIt != ctx.params.values.end()) {
-                    auto exprLoc = resolveSourceLoc(*expr, ctx.sm);
-                    ExprValue value = exprValueFromConstantParam(
-                        baseName, paramIt->second, exprLoc, ctx.graph);
-                    if (value.type.isPackedStruct() && !value.leaves.empty()) {
-                        auto* n = value.leaves.size() == 1
-                            ? value.leaves[0]
-                            : ctx.graph.concat(value.leaves);
-                        n->type = Type::makeInteger(value.type.width, false);
-                        n->loc = exprLoc;
-                        return n;
-                    }
-                    if (value.type.isStruct() || !value.type.unpacked_dims.empty()) {
-                        throw CompilerError(
-                            "Array-valued expression used where scalar expression is required",
-                            exprLoc);
-                    }
-                    if (!value.scalar) {
-                        throw CompilerError(
-                            "Expression did not produce a scalar DFG node",
-                            exprLoc);
-                    }
-                    return value.scalar;
-                }
-            }
-            const auto node = resolveIdentifier(
-                    baseName,
-                    ctx,
-                    true,
-                    ctx.flopNames
-            );
-            return node;
-        }
-
         case SyntaxKind::ScopedName: {
             // Struct-like scoped access on declared objects (e.g. s.a)
             auto& scoped = expr->as<ScopedNameSyntax>();
@@ -2348,424 +2284,6 @@ DFGNode* buildExprScalarImpl(
             n->type = mit->second.second;
             n->loc  = resolveSourceLoc(*expr, ctx.sm);
             return n;
-        }
-
-        case SyntaxKind::IdentifierSelectName: {
-            auto& name = expr->as<IdentifierSelectNameSyntax>();
-            std::string baseName(name.identifier.valueText());
-            if (ctx.params.values.contains(baseName)) {
-                return buildScalarExprValue(expr, ctx).scalar;
-            }
-            if (const auto* structArrayType = lookupDeclaredType(baseName, ctx);
-                structArrayType && structArrayType->isStruct() &&
-                !structArrayType->packed_dims.empty()) {
-                // Packed array of structs: element selects go through the
-                // leaf-based value path.
-                return buildScalarExprValue(expr, ctx).scalar;
-            }
-            DFGNode* node = nullptr;
-            if (!ctx.is_sequential) {
-                auto it = ctx.combDrivers.find(baseName);
-                if (it != ctx.combDrivers.end()) {
-                    node = it->second;
-                }
-            }
-            if (!node) {
-                // Check generate-scope local nodes first.
-                auto localIt = ctx.local_nodes.find(baseName);
-                if (localIt != ctx.local_nodes.end()) {
-                    node = localIt->second;
-                } else {
-                    node = resolveIdentifier(
-                            baseName,
-                            ctx,
-                            true,
-                            ctx.flopNames
-                    );
-                }
-            }
-            const auto selectors = &name.selectors;
-            auto indexedSignalNode = node;
-            std::optional<Type> currentSelectedType;
-            if (const auto* declaredType = lookupDeclaredType(baseName, ctx)) {
-                currentSelectedType = *declaredType;
-            } else if (node && node->hasType()) {
-                currentSelectedType = *node->type;
-            }
-
-            if (selectors){
-                for (const auto& elemSelect: *selectors){
-                    if (!elemSelect->selector){
-                        throw CompilerError(
-                            "Empty selector not allowed.",
-                            resolveSourceLoc(*expr, ctx.sm));
-                    }
-                    if (elemSelect->selector->kind == SyntaxKind::BitSelect){
-                        const auto& bitSelect = elemSelect->selector->as<BitSelectSyntax>();
-                        std::optional<int64_t> staticIdx;
-                        try {
-                            staticIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        } catch (const NotConstant&) {
-                            // not constant — emit MUX for unpacked array or single-bit packed selects
-                        }
-                        if (staticIdx) {
-                            const int64_t idx = *staticIdx;
-                            if (currentSelectedType && !currentSelectedType->unpacked_dims.empty()) {
-                                std::string elemKey = baseName + "[" + std::to_string(idx) + "]";
-                                if (auto elemIt = ctx.local_nodes.find(elemKey);
-                                        elemIt != ctx.local_nodes.end()) {
-                                    indexedSignalNode = elemIt->second;
-                                    if (indexedSignalNode->hasType()) {
-                                        currentSelectedType = *indexedSignalNode->type;
-                                    } else {
-                                        Type narrowed = *currentSelectedType;
-                                        narrowed.unpacked_dims.erase(narrowed.unpacked_dims.begin());
-                                        indexedSignalNode->type = narrowed;
-                                        currentSelectedType = narrowed;
-                                    }
-                                    baseName = elemKey;
-                                    continue;
-                                }
-                                if (auto* elemNode = lookupNamedNodeInModule(ctx, elemKey)) {
-                                    indexedSignalNode = elemNode;
-                                    if (indexedSignalNode->hasType()) {
-                                        currentSelectedType = *indexedSignalNode->type;
-                                    } else {
-                                        Type narrowed = *currentSelectedType;
-                                        narrowed.unpacked_dims.erase(narrowed.unpacked_dims.begin());
-                                        indexedSignalNode->type = narrowed;
-                                        currentSelectedType = narrowed;
-                                    }
-                                    baseName = elemKey;
-                                    continue;
-                                }
-                                throw CompilerError(
-                                    "Internal error: unpacked array leaf not found for " + elemKey,
-                                    resolveSourceLoc(*expr, ctx.sm));
-                            }
-
-                            if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
-                                int64_t offset = packedIndexOffsetFromLsb(dim, idx, resolveSourceLoc(*expr, ctx.sm)) * elemWidth;
-                                auto* lowNode = ctx.graph.constant(offset);
-                                auto* highNode = ctx.graph.constant(offset + elemWidth - 1);
-                                indexedSignalNode = ctx.graph.slice(indexedSignalNode, highNode, lowNode);
-                                indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-
-                                Type narrowed = *currentSelectedType;
-                                narrowed.width = static_cast<int>(elemWidth);
-                                narrowed.packed_dims.erase(narrowed.packed_dims.begin());
-                                indexedSignalNode->type = narrowed;
-                                currentSelectedType = narrowed;
-                                continue;
-                            }
-                        }
-                        auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
-                        if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                            ExprValue baseValue{
-                                .type = *currentSelectedType,
-                                .scalar = indexedSignalNode,
-                                .leaves = {},
-                                .leaf_paths = {},
-                            };
-                            ExprValue selected = selectDynamicPackedSingleBit(
-                                baseValue,
-                                selectorExprNode,
-                                ctx,
-                                resolveSourceLoc(*expr, ctx.sm));
-                            indexedSignalNode = selected.scalar;
-                            currentSelectedType = selected.type;
-                            continue;
-                        }
-                        if (!currentSelectedType || currentSelectedType->unpacked_dims.empty()) {
-                            throw CompilerError(
-                                "Dynamic bit-select on packed vector is not yet supported",
-                                resolveSourceLoc(*expr, ctx.sm));
-                        }
-                        // Dynamic unpacked array indexing → MUX.
-                        // Per IEEE 1800-2023 §11.5.2, out-of-bounds access returns x (4-state)
-                        // or 0 (2-state). We return 0 to match Verilator's 2-state behavior.
-                        // TODO: Return don't-care once the IR supports it — using 0 pessimizes
-                        //       synthesis results for designs with out-of-bounds-free guarantees.
-                        const auto& dim = currentSelectedType->unpacked_dims.front();
-                        int64_t lo = std::min((int64_t)dim.left, (int64_t)dim.right);
-                        int64_t hi = std::max((int64_t)dim.left, (int64_t)dim.right);
-                        int64_t N  = hi - lo + 1;
-
-                        if (N == 1) {
-                            // Degenerate single-element array: no MUX needed.
-                            Type narrowed = *currentSelectedType;
-                            narrowed.unpacked_dims.erase(narrowed.unpacked_dims.begin());
-                            std::string elemKey = baseName + "[" + std::to_string(lo) + "]";
-                            if (auto* elemNode = lookupLeafNode(ctx, elemKey)) {
-                                indexedSignalNode = elemNode;
-                                indexedSignalNode->type = narrowed;
-                            } else {
-                                throw CompilerError(
-                                    "Internal error: unpacked array leaf not found for " + elemKey,
-                                    resolveSourceLoc(*expr, ctx.sm));
-                            }
-                        } else {
-                            // Selector width S = ceil(log2(N)).
-                            int S = 0;
-                            while ((1LL << S) < N) ++S;
-                            int64_t totalCodes = 1LL << S;
-
-                            // Adjust selector: adjusted = raw - lo (arm 0 → index lo, etc.).
-                            // Skip subtraction for the common lo == 0 case.
-                            DFGNode* adjustedSel = selectorExprNode;
-                            if (lo != 0) {
-                                adjustedSel = ctx.graph.sub(
-                                    selectorExprNode, ctx.graph.constant(lo));
-                                adjustedSel->loc = resolveSourceLoc(*expr, ctx.sm);
-                            }
-                            // Truncate to S bits so the selector covers exactly [0, 2^S - 1].
-                            DFGNode* truncSel = ctx.graph.slice(
-                                adjustedSel,
-                                ctx.graph.constant(S - 1),
-                                ctx.graph.constant(0));
-                            truncSel->loc = resolveSourceLoc(*expr, ctx.sm);
-
-                            std::vector<int64_t> armValues;
-                            std::vector<DFGNode*> armData;
-                            Type armType = *currentSelectedType;
-                            armType.unpacked_dims.erase(armType.unpacked_dims.begin());
-                            DFGNode* zeroNode = zeroScalarForType(ctx.graph, armType);
-
-                            for (int64_t v = 0; v < totalCodes; v++) {
-                                armValues.push_back(v);
-                                if (v < N) {
-                                    int64_t idx = lo + v;
-                                    std::string elemKey = baseName + "[" + std::to_string(idx) + "]";
-                                    auto* arm = lookupLeafNode(ctx, elemKey);
-                                    if (!arm) {
-                                        throw CompilerError(
-                                            "Internal error: unpacked array leaf not found for " + elemKey,
-                                            resolveSourceLoc(*expr, ctx.sm));
-                                    }
-                                    armData.push_back(arm);
-                                } else {
-                                    // Out-of-bounds → 0 (see TODO above)
-                                    armData.push_back(zeroNode);
-                                }
-                            }
-
-                            indexedSignalNode = ctx.graph.mux(truncSel, armValues, armData);
-                            indexedSignalNode->type = armType;
-                        }
-                        indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        Type narrowed = *currentSelectedType;
-                        narrowed.unpacked_dims.erase(narrowed.unpacked_dims.begin());
-                        indexedSignalNode->type = narrowed;
-                        currentSelectedType = narrowed;
-                    } else if (elemSelect->selector->kind == SyntaxKind::SimpleRangeSelect){
-                        if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty() ||
-                                currentSelectedType->isStruct()) {
-                            throw CompilerError(
-                                "Range-select requires a packed source with known type",
-                                resolveSourceLoc(*expr, ctx.sm));
-                        }
-                        const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                        int64_t left = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                            ctx.sm, *rangeSelect.left,
-                                                            &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                             ctx.sm, *rangeSelect.right,
-                                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        const PackedSelect sel = packedStaticSelect(
-                            *currentSelectedType, PackedSelectKind::Range, left, right, true);
-                        auto* leftNode = ctx.graph.constant(sel.lowOffset + sel.width - 1);
-                        auto* rightNode = ctx.graph.constant(sel.lowOffset);
-                        indexedSignalNode = ctx.graph.slice(indexedSignalNode, leftNode, rightNode);
-                        indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        Type narrowed = sel.rebased;
-                        indexedSignalNode->type = narrowed;
-                        currentSelectedType = narrowed;
-                    } else if (elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect) {
-                        // [base +: width] → [base+width-1 : base]
-                        // Per SV spec, width must be constant; base may be dynamic.
-                        const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                        auto* baseNode  = buildExprDFG(rangeSelect.left,  ctx);
-                        std::optional<Type> staticSelectedType;
-                        bool staticSelectStarted = false;
-                        int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                             ctx.sm, *rangeSelect.right,
-                                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        try {
-                            int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                                ctx.sm, *rangeSelect.left,
-                                                                &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                            staticSelectStarted = true;
-                            int64_t selHigh = base + width - 1;
-                            int64_t selLow = base;
-                            if (currentSelectedType) {
-                                const PackedSelect sel = packedStaticSelect(
-                                    *currentSelectedType, PackedSelectKind::IndexedUp, base, width, true);
-                                selHigh = sel.lowOffset + sel.width - 1;
-                                selLow = sel.lowOffset;
-                                staticSelectedType = sel.rebased;
-                            }
-                            auto* high = ctx.graph.constant(selHigh);
-                            auto* low  = ctx.graph.constant(selLow);
-                            indexedSignalNode = ctx.graph.slice(indexedSignalNode, high, low);
-                            indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        } catch (const NotConstant&) {
-                            if (staticSelectStarted) throw;
-                            if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty()) {
-                                throw CompilerError(
-                                    "Indexed part-select [base +: width] requires a packed source",
-                                    resolveSourceLoc(*expr, ctx.sm));
-                            }
-
-                            int64_t sourceWidth = currentSelectedType->width;
-                            int64_t maxLow = sourceWidth - width;
-                            int selBits = 0;
-                            while ((1LL << selBits) < sourceWidth) ++selBits;
-                            if (selBits == 0) selBits = 1;
-
-                            DFGNode* adjustedBase = baseNode;
-                            if (!currentSelectedType->packed_dims.empty() &&
-                                    currentSelectedType->packed_dims.front().right != 0) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                if (dim.left >= dim.right) {
-                                    adjustedBase = ctx.graph.sub(baseNode, ctx.graph.constant(dim.right));
-                                } else {
-                                    adjustedBase = ctx.graph.sub(ctx.graph.constant(dim.right), baseNode);
-                                }
-                                adjustedBase->loc = resolveSourceLoc(*expr, ctx.sm);
-                            }
-                            auto* truncSel = ctx.graph.slice(
-                                adjustedBase,
-                                ctx.graph.constant(selBits - 1),
-                                ctx.graph.constant(0));
-                            truncSel->loc = resolveSourceLoc(*expr, ctx.sm);
-
-                            std::vector<int64_t> armValues;
-                            std::vector<DFGNode*> armData;
-                            DFGNode* zeroNode = ctx.graph.constant(0);
-                            zeroNode->type = Type::makeInteger(
-                                static_cast<int>(width), currentSelectedType->isSigned());
-
-                            for (int64_t v = 0; v < (1LL << selBits); ++v) {
-                                armValues.push_back(v);
-                                if (v <= maxLow) {
-                                    auto* high = ctx.graph.constant(v + width - 1);
-                                    auto* low  = ctx.graph.constant(v);
-                                    auto* slice = ctx.graph.slice(indexedSignalNode, high, low);
-                                    slice->loc = resolveSourceLoc(*expr, ctx.sm);
-                                    slice->type = Type::makeInteger(
-                                        static_cast<int>(width), currentSelectedType->isSigned());
-                                    armData.push_back(slice);
-                                } else {
-                                    armData.push_back(zeroNode);
-                                }
-                            }
-
-                            indexedSignalNode = ctx.graph.mux(truncSel, armValues, armData);
-                            indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        }
-                        currentSelectedType = staticSelectedType ? *staticSelectedType
-                            : Type::makeInteger(
-                                static_cast<int>(width),
-                                currentSelectedType ? currentSelectedType->isSigned() : false);
-                        indexedSignalNode->type = *currentSelectedType;
-                    } else if (elemSelect->selector->kind == SyntaxKind::DescendingRangeSelect) {
-                        // [base -: width] → [base : base-width+1]
-                        const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                        auto* baseNode  = buildExprDFG(rangeSelect.left,  ctx);
-                        std::optional<Type> staticSelectedType;
-                        bool staticSelectStarted = false;
-                        int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                             ctx.sm, *rangeSelect.right,
-                                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        try {
-                            int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                                ctx.sm, *rangeSelect.left,
-                                                                &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                            staticSelectStarted = true;
-                            int64_t selHigh = base;
-                            int64_t selLow = base - width + 1;
-                            if (currentSelectedType) {
-                                const PackedSelect sel = packedStaticSelect(
-                                    *currentSelectedType, PackedSelectKind::IndexedDown, base, width, true);
-                                selHigh = sel.lowOffset + sel.width - 1;
-                                selLow = sel.lowOffset;
-                                staticSelectedType = sel.rebased;
-                            }
-                            auto* high = ctx.graph.constant(selHigh);
-                            auto* low  = ctx.graph.constant(selLow);
-                            indexedSignalNode = ctx.graph.slice(indexedSignalNode, high, low);
-                            indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        } catch (const NotConstant&) {
-                            if (staticSelectStarted) throw;
-                            if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty()) {
-                                throw CompilerError(
-                                    "Indexed part-select [base -: width] requires a packed source",
-                                    resolveSourceLoc(*expr, ctx.sm));
-                            }
-
-                            int64_t sourceWidth = currentSelectedType->width;
-                            int selBits = 0;
-                            while ((1LL << selBits) < sourceWidth) ++selBits;
-                            if (selBits == 0) selBits = 1;
-
-                            DFGNode* adjustedBase = baseNode;
-                            if (!currentSelectedType->packed_dims.empty() &&
-                                    currentSelectedType->packed_dims.front().right != 0) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                if (dim.left >= dim.right) {
-                                    adjustedBase = ctx.graph.sub(baseNode, ctx.graph.constant(dim.right));
-                                } else {
-                                    adjustedBase = ctx.graph.sub(ctx.graph.constant(dim.right), baseNode);
-                                }
-                                adjustedBase->loc = resolveSourceLoc(*expr, ctx.sm);
-                            }
-                            auto* truncSel = ctx.graph.slice(
-                                adjustedBase,
-                                ctx.graph.constant(selBits - 1),
-                                ctx.graph.constant(0));
-                            truncSel->loc = resolveSourceLoc(*expr, ctx.sm);
-
-                            std::vector<int64_t> armValues;
-                            std::vector<DFGNode*> armData;
-                            DFGNode* zeroNode = ctx.graph.constant(0);
-                            zeroNode->type = Type::makeInteger(
-                                static_cast<int>(width), currentSelectedType->isSigned());
-
-                            for (int64_t v = 0; v < (1LL << selBits); ++v) {
-                                armValues.push_back(v);
-                                if (v >= width - 1 && v < sourceWidth) {
-                                    auto* high = ctx.graph.constant(v);
-                                    auto* low  = ctx.graph.constant(v - width + 1);
-                                    auto* slice = ctx.graph.slice(indexedSignalNode, high, low);
-                                    slice->loc = resolveSourceLoc(*expr, ctx.sm);
-                                    slice->type = Type::makeInteger(
-                                        static_cast<int>(width), currentSelectedType->isSigned());
-                                    armData.push_back(slice);
-                                } else {
-                                    armData.push_back(zeroNode);
-                                }
-                            }
-
-                            indexedSignalNode = ctx.graph.mux(truncSel, armValues, armData);
-                            indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        }
-                        currentSelectedType = staticSelectedType ? *staticSelectedType
-                            : Type::makeInteger(
-                                static_cast<int>(width),
-                                currentSelectedType ? currentSelectedType->isSigned() : false);
-                        indexedSignalNode->type = *currentSelectedType;
-                    } else {
-                        throw CompilerError(
-                            "Only BitSelect and RangeSelect supported, got: " +
-                            std::string(toString(elemSelect->selector->kind)),
-                            resolveSourceLoc(*expr, ctx.sm));
-                    }
-                }
-            }
-
-            return indexedSignalNode;
         }
 
         case SyntaxKind::ParenthesizedExpression: {

@@ -21,13 +21,6 @@ DFGNode* lowerLogicalBinary(DFGOp op,
                                    ResolutionContext& ctx,
                                    const std::optional<SourceLoc>& loc);
 
-DFGNode* resolveIdentifier(
-        const std::string baseName,
-        ResolutionContext& ctx,
-        bool throw_on_not_found,
-        const std::set<std::string>& flopNames
-);
-
 const Type* lookupDeclaredType(const std::string& baseName,
                                        const ResolutionContext& ctx);
 

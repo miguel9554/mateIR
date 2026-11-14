@@ -84,6 +84,21 @@ struct IfaceInstanceView {
     std::set<std::string> member_names;
 };
 
+// A registered subroutine. Bodies resolve names and constants in the scope where the
+// subroutine is DECLARED (static scoping, IEEE 1800-2023 13 / 23.9), never at the call site.
+struct SubroutineInfo {
+    struct DeclScope {
+        ScopeId scope = InvalidScope;
+        const ParameterContext* params = nullptr;
+        const NamedTypeRegistry* named_types = nullptr;
+        const EnumMemberMap* enum_members = nullptr;
+    };
+    const slang::syntax::FunctionDeclarationSyntax* decl = nullptr;
+    // Module-local functions carry their module scope. Package functions (and functions
+    // wildcard-imported from them) have none: they still resolve at the call site (3g).
+    std::optional<DeclScope> decl_scope;
+};
+
 // All by-value scope state of a ResolutionContext. Split from the reference
 // members (which cannot be reassigned) so a child scope can copy every field.
 struct ResolutionState {
@@ -107,6 +122,11 @@ struct ResolutionState {
     void declareSymbol(std::string name, SymKind kind, Type type, SymbolTarget target) {
         if (!symbols) throw CompilerError("declareSymbol: no symbol table in this context");
         symbols->declare(current_scope, std::move(name), kind, std::move(type), std::move(target));
+    }
+    // Declares a symbol without a resolved type (function/task formals, return variable).
+    void declareUntypedSymbol(std::string name, SymKind kind) {
+        if (!symbols) throw CompilerError("declareUntypedSymbol: no symbol table in this context");
+        symbols->declareUntyped(current_scope, std::move(name), kind);
     }
 
     // In combinational blocks, tracks the current driver for each named target.
@@ -167,7 +187,7 @@ struct ResolutionState {
     std::unordered_map<std::string, TargetWriteState> write_states;
 
     // Subroutine support
-    std::map<std::string, const slang::syntax::FunctionDeclarationSyntax*> subroutineRegistry = {};
+    std::map<std::string, SubroutineInfo> subroutineRegistry = {};
     std::set<std::string> subroutine_locals = {};   // names of function-local variables
     std::set<std::string> currently_inlining = {};  // recursion guard
     bool is_subroutine_scope = false;               // true when elaborating a function body
@@ -231,7 +251,7 @@ struct ResolutionContext : ResolutionState {
                       const NamedTypeRegistry& namedTypeRegistry_,
                       const EnumMemberMap& enumMemberValues_, const PackageRegistry& pkgRegistry_,
                       const ModuleLookup& moduleLookup_, const std::vector<ImportSpec>& globalImports_,
-                      std::map<std::string, const slang::syntax::FunctionDeclarationSyntax*> subroutineRegistry_)
+                      std::map<std::string, SubroutineInfo> subroutineRegistry_)
         : graph(graph_), flopNames(flopNames_), params(params_), sm(sm_),
           namedTypeRegistry(namedTypeRegistry_), enumMemberValues(enumMemberValues_),
           pkgRegistry(pkgRegistry_), moduleLookup(moduleLookup_), globalImports(globalImports_) {

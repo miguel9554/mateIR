@@ -2624,8 +2624,8 @@ void resolveAssignInPlace(
 
 // Get the function name from a FunctionDeclarationSyntax
 // Look up a subroutine by name expression (IdentifierName or ScopedName).
-// Returns the declaration and sets *outFuncName to a canonical key.
-static const FunctionDeclarationSyntax* lookupSubroutine(
+// Returns the registered subroutine and sets *outFuncName to a canonical key.
+static SubroutineInfo lookupSubroutine(
         const ExpressionSyntax* nameExpr,
         ResolutionContext& ctx,
         std::string* outFuncName)
@@ -2645,7 +2645,7 @@ static const FunctionDeclarationSyntax* lookupSubroutine(
         if (pkgIt == ctx.pkgRegistry.end())
             throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*nameExpr, ctx.sm));
         auto fit = pkgIt->second.functions.find(funcName);
-        if (fit != pkgIt->second.functions.end()) return fit->second;
+        if (fit != pkgIt->second.functions.end()) return SubroutineInfo{.decl = fit->second, .decl_scope = std::nullopt};
         throw CompilerError("Unknown package function: " + pkgName + "::" + funcName,
                             resolveSourceLoc(*nameExpr, ctx.sm));
     }
@@ -2662,16 +2662,27 @@ DFGNode* inlineSubroutineCall(
 {
     // 1. Resolve function name
     std::string funcName;
-    const FunctionDeclarationSyntax* decl =
-        lookupSubroutine(invoc.left, ctx, &funcName);
+    const SubroutineInfo info = lookupSubroutine(invoc.left, ctx, &funcName);
+    const FunctionDeclarationSyntax* decl = info.decl;
 
     // 2. Recursion guard
     if (ctx.currently_inlining.count(funcName))
         throw CompilerError("Recursive functions not supported: " + funcName,
                             resolveSourceLoc(invoc, ctx.sm));
 
-    // 3. Build sub-context: copy then reset mutable state
-    ResolutionContext sub = ctx.child(ctx.params);
+    // 3. Build sub-context: copy then reset mutable state. The body resolves names in the
+    // scope where the function is declared and constants in that scope's parameters; only
+    // the actuals (evaluated below with `ctx`) belong to the call site.
+    ResolutionContext sub = info.decl_scope
+        ? ctx.child(*info.decl_scope->params, *info.decl_scope->named_types,
+                    *info.decl_scope->enum_members)
+        : ctx.child(ctx.params);
+    if (info.decl_scope) {
+        sub.current_scope = info.decl_scope->scope;
+        sub.instance_path = sub.symbols->scope(info.decl_scope->scope).path;
+        sub.local_declared_types.clear();
+        sub.local_aggregate_bindings.clear();
+    }
     sub.combDrivers.clear();
     sub.local_nodes.clear();
     sub.local_flop_names.clear();
@@ -2783,6 +2794,9 @@ DFGNode* inlineSubroutineCall(
                 resolveSourceLoc(invoc, ctx.sm));
         }
 
+        // Formals and the return variable are innermost-scope names of the body; their value
+        // is the bound actual (combDrivers), so they carry no resolved declared type.
+        sub.declareUntypedSymbol(formal.name, SymKind::SubroutineLocal);
         if (formal.direction == slang::parsing::TokenKind::InputKeyword) {
             auto* argNode = buildExprDFG(actual, ctx);
             sub.combDrivers[formal.name] = argNode;
@@ -2804,6 +2818,7 @@ DFGNode* inlineSubroutineCall(
     // 5. Elaborate body items
     std::string retName = getFuncName(*decl);
     sub.subroutine_locals.insert(retName);  // implicit return variable is a local
+    sub.declareUntypedSymbol(retName, SymKind::SubroutineLocal);
     sub.current_return_var = retName;       // allows case/if arms to convert 'return' to assignment
     DFGNode* result = nullptr;
     try {
@@ -3321,6 +3336,9 @@ void resolveForLoopStatementInPlace(
 
     while (evaluateConstantExpr(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop, &ctx.pkgRegistry, &ctx.namedTypeRegistry)) {
         ResolutionContext iterBodyCtx = ctx.child(iterCtx);
+        iterBodyCtx.enterScope(ScopeKind::Block, ctx.instance_path);
+        iterBodyCtx.declareSymbol(loopVar, SymKind::LoopVar, Type::makeInteger(32, true),
+                                  ParamRef{loopVar});
         resolveStatementInPlace(forLoop->statement.get(), iterBodyCtx);
         ctx.combDrivers = iterBodyCtx.combDrivers;
         ctx.partial_drivers = iterBodyCtx.partial_drivers;
@@ -4077,9 +4095,15 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     if (!ifaceInstanceViews.empty()) mergedCtx = mergeLocalCtx();
 
     // === Build subroutine registry from module-local functions ===
-    std::map<std::string, const FunctionDeclarationSyntax*> subroutineRegistry;
+    std::map<std::string, SubroutineInfo> subroutineRegistry;
     for (const auto* fn : unresolved.functions)
-        subroutineRegistry[getFuncName(*fn)] = fn;
+        subroutineRegistry[getFuncName(*fn)] = SubroutineInfo{
+            .decl = fn,
+            .decl_scope = SubroutineInfo::DeclScope{
+                .scope = moduleScope,
+                .params = &*mergedCtx,
+                .named_types = &namedTypeRegistry,
+                .enum_members = &enumMemberValues}};
 
     // Also add wildcard-imported package functions so they can be called unqualified
     auto addWildcardFunctions = [&](const std::vector<ImportSpec>& imports) {
@@ -4088,7 +4112,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             auto pkgIt = pkgRegistry.find(spec.package_name);
             if (pkgIt == pkgRegistry.end()) continue;
             for (const auto& [fname, fdecl] : pkgIt->second.functions)
-                subroutineRegistry.emplace(fname, fdecl);  // module-local wins on conflict
+                subroutineRegistry.emplace(fname, SubroutineInfo{.decl = fdecl, .decl_scope = std::nullopt});  // module-local wins on conflict
         }
     };
     addWildcardFunctions(globalImports);
@@ -4126,6 +4150,30 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             enumMemberValues[parameter.name] = {
                 parameter.value.requireInt64("Enum localparam '" + parameter.name + "'"),
                 parameter.type};
+        }
+    }
+
+    // Constants that are not declared by a parameter/localparam of this module: enum members
+    // (declared in the module, in the compilation unit, or imported) and imported package
+    // constants. A name already declared in the module scope wins over an imported one.
+    for (const auto& [memberName, member] : enumMemberValues) {
+        if (symbolTable.findInScope(moduleScope, memberName)) continue;
+        symbolTable.declare(moduleScope, memberName, SymKind::EnumMember, member.second,
+                            ParamRef{memberName});
+    }
+    for (const auto* imports : {&globalImports, &unresolved.headerImports,
+                                &unresolved.bodyImports}) {
+        for (const auto& spec : *imports) {
+            const auto pkgIt = pkgRegistry.find(spec.package_name);
+            if (pkgIt == pkgRegistry.end()) {
+                throw CompilerError("Unknown package: " + spec.package_name);
+            }
+            for (const auto& [constName, value] : pkgIt->second.constants) {
+                if (spec.item && *spec.item != constName) continue;
+                if (symbolTable.findInScope(moduleScope, constName)) continue;
+                symbolTable.declare(moduleScope, constName, SymKind::Localparam, value.type(),
+                                    ParamRef{constName});
+            }
         }
     }
 

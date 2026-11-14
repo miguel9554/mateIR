@@ -237,3 +237,11 @@ gen_iter_distinct_drivers PASS
 gen_iter_assign_multidriver_fail FAIL Multiple drivers for target 'w'
 gen_iter_partial_assign_multidriver_fail FAIL Overlapping partial writes for target 'w'
 gen_iter_nested_multidriver_fail FAIL Multiple drivers for target 'w'
+shadow_param_by_genlocal PASS
+shadow_enum_by_local PASS
+shadow_genvar_param PASS
+gen_local_flop_read PASS
+func_lexical_scope_flop PASS
+func_lexical_scope_param PASS
+func_lexical_scope_wire_array PASS
+func_lexical_scope_gen_decl FAIL Unsupported member inside generate block: FunctionDeclaration

@@ -401,7 +401,8 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
                                           const ResolutionContext& ctx,
                                           ParameterContext& scopeParams,
                                           NamedTypeRegistry& namedTypeRegistry,
-                                          EnumMemberMap& enumMemberValues) {
+                                          EnumMemberMap& enumMemberValues,
+                                          std::vector<std::string>& declaredEnumMembers) {
     for (const auto* member : members) {
         if (member->kind != SyntaxKind::TypedefDeclaration) continue;
         const auto& syntax = member->as<TypedefDeclarationSyntax>();
@@ -446,6 +447,7 @@ static void registerGenerateLocalTypedefs(const SyntaxList<MemberSyntax>& member
                 scopeParams.values[enumMember.name] =
                     ConstantValue::bits(enumType, enumMember.value);
                 enumMemberValues[enumMember.name] = {enumMember.value, enumType};
+                declaredEnumMembers.push_back(enumMember.name);
             }
             continue;
         }
@@ -528,12 +530,18 @@ void resolveGenerateMembersInPlace(
     ParameterContext scopeParams = ctx.params;
     NamedTypeRegistry scopeNamedTypes = ctx.namedTypeRegistry;
     EnumMemberMap scopeEnumMemberValues = ctx.enumMemberValues;
+    std::vector<std::string> localEnumMembers;
     registerGenerateLocalTypedefs(
-        members, ctx, scopeParams, scopeNamedTypes, scopeEnumMemberValues);
+        members, ctx, scopeParams, scopeNamedTypes, scopeEnumMemberValues, localEnumMembers);
     const size_t localparamsBefore = ctx.thisModule->localparams.size();
     registerGenerateLocalParams(members, ctx, scopeParams, scopeNamedTypes);
     ResolutionContext scopeCtx = ctx.child(scopeParams, scopeNamedTypes, scopeEnumMemberValues);
     scopeCtx.enterScope(ScopeKind::GenBlock, scopeCtx.instance_path);
+    for (const auto& memberName : localEnumMembers) {
+        scopeCtx.declareSymbol(memberName, SymKind::EnumMember,
+                               scopeEnumMemberValues.at(memberName).second,
+                               ParamRef{memberName});
+    }
     for (size_t i = localparamsBefore; i < ctx.thisModule->localparams.size(); ++i) {
         const Param& lp = ctx.thisModule->localparams[i];
         std::string local = lp.name;

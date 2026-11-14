@@ -25,7 +25,12 @@ using SymbolId = uint32_t;
 using ScopeId = uint32_t;
 inline constexpr ScopeId InvalidScope = UINT32_MAX;
 
-enum class SymKind { Net, Var, Port, Flop, Param, Localparam, Genvar, SubroutineLocal };
+// Param / Localparam / Genvar / EnumMember / LoopVar are constants (LoopVar: an unrolled
+// procedural for-loop variable, constant in each iteration): their value is the entry of the same
+// name in the scope's ParameterContext (ParamRef target). Net / Var / Port / Flop are Module
+// storage. SubroutineLocal is a function/task formal, return variable or body local.
+enum class SymKind { Net, Var, Port, Flop, Param, Localparam, Genvar, EnumMember, LoopVar,
+                     SubroutineLocal };
 
 enum class ScopeKind { Module, GenBlock, GenIter, Function, Package, Block };
 
@@ -33,7 +38,8 @@ enum class ScopeKind { Module, GenBlock, GenIter, Function, Package, Block };
 struct ModuleNodeRef { std::string name; };
 // Handle: index into Module::flops. That is a vector that grows, so never a pointer.
 struct FlopIndex { size_t index; };
-// Handle: a parameter by name in Module::parameters / Module::localparams.
+// Handle: a constant by name in Module::parameters / Module::localparams, or (imported package
+// constants, enum members, genvars) in the scope's ParameterContext values.
 struct ParamRef { std::string name; };
 
 using SymbolTarget = std::variant<std::monostate, ModuleNodeRef, FlopIndex, ParamRef>;
@@ -42,7 +48,11 @@ struct Symbol {
     SymbolId id = 0;
     std::string name;
     SymKind kind = SymKind::Var;
-    Type type;                       // declared type
+    Type type;                       // declared type (meaningless when !typed)
+    // false: the declaration's type is not resolved by the elaborator. Only function/task
+    // formals and the implicit return variable: an inlined call binds the formal to the actual
+    // argument's node, so the formal has no declared type to report.
+    bool typed = true;
     std::string qualified;           // canonical key: scope path + "." + name
     ScopeId scope = InvalidScope;
     std::optional<SourceLoc> loc;
@@ -76,6 +86,11 @@ public:
     // Throws on a duplicate name in the same scope.
     SymbolId declare(ScopeId scope, std::string name, SymKind kind, Type type,
                      SymbolTarget target, std::optional<SourceLoc> loc = std::nullopt);
+
+    // Declares a symbol whose type the elaborator does not resolve (see Symbol::typed).
+    // lookupType() reports it as having no declared type.
+    SymbolId declareUntyped(ScopeId scope, std::string name, SymKind kind,
+                            std::optional<SourceLoc> loc = std::nullopt);
 
     // A flop declared for a name that is already a port in the same scope (a registered
     // output): the symbol becomes a Flop with the flop index as target. Throws if the

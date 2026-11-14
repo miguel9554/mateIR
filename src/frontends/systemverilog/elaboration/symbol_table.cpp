@@ -39,6 +39,14 @@ SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, T
     return syms_.back().id;
 }
 
+SymbolId SymbolTable::declareUntyped(ScopeId scopeId, std::string name, SymKind kind,
+                                     std::optional<SourceLoc> loc) {
+    const SymbolId id = declare(scopeId, std::move(name), kind, Type{}, SymbolTarget{},
+                                std::move(loc));
+    syms_[id].typed = false;
+    return id;
+}
+
 void SymbolTable::promoteToFlop(ScopeId scopeId, const std::string& name, const Type& type,
                                 size_t flopIndex) {
     const Scope& sc = scopes_.at(scopeId);
@@ -127,7 +135,9 @@ const Type* SymbolTable::lookupType(ScopeId from, const std::string& name) {
 
 SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::string& name) {
     if (name.empty()) return {};
-    if (const Symbol* sym = lookup(from, name)) return {sym, "", &sym->type};
+    if (const Symbol* sym = lookup(from, name)) {
+        return {sym, "", sym->typed ? &sym->type : nullptr};
+    }
 
     const std::vector<PathToken> tokens = splitName(name);
     // Longest declared prefix wins ("bus.data" is a symbol; "bus.data[1]" is its leaf).
@@ -136,6 +146,7 @@ SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::st
         const Symbol* base = lookup(from, name.substr(0, prefixEnd));
         if (!base) continue;
 
+        if (!base->typed) return {base, name.substr(prefixEnd), nullptr};
         const std::string suffix = name.substr(prefixEnd);
         const std::string cacheKey = std::to_string(base->id) + suffix;
         if (auto it = leafCache_.find(cacheKey); it != leafCache_.end()) {

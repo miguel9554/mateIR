@@ -3728,6 +3728,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 namedTypeRegistry, &pkgRegistry, &sourceManager);
             if (isOutput) addOutputNode(resolved, node);
             else addInputNode(resolved, node);
+            symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
+                                ModuleNodeRef{node.name});
             view.member_is_output[sig.name] = isOutput;
         };
         std::map<std::string, bool> modportDirs;
@@ -3983,9 +3985,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             }
 
             auto addMember = [&](const UnresolvedSignal& sig) {
-                addInternalNode(resolved, resolveInterfaceMemberNode(
+                ModuleNode memberNode = resolveInterfaceMemberNode(
                     instName + "." + sig.name, sig, view.dimensions, ifaceCtx,
-                    namedTypeRegistry, &pkgRegistry, &sourceManager));
+                    namedTypeRegistry, &pkgRegistry, &sourceManager);
+                addInternalNode(resolved, memberNode);
+                symbolTable.declare(moduleScope, memberNode.name, SymKind::Var,
+                                    memberNode.type, ModuleNodeRef{memberNode.name});
                 view.member_names.insert(sig.name);
             };
             for (const auto& sig : idef.input_ports)  addMember(sig);

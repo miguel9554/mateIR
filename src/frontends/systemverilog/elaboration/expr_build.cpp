@@ -167,59 +167,36 @@ DFGNode* resolveIdentifier(
     return node;
 }
 
-static const Type* lookupDeclaredTypeLegacy(const std::string& baseName,
-                                             const ResolutionContext& ctx) {
-    if (auto it = ctx.local_declared_types.find(baseName); it != ctx.local_declared_types.end()) {
-        return &it->second;
-    }
-    auto localIt = ctx.local_nodes.find(baseName);
-    if (localIt != ctx.local_nodes.end() && localIt->second && localIt->second->hasType()) {
-        return &(*localIt->second->type);
-    }
-    if (auto* exactLeaf = lookupNamedNodeInModule(ctx, baseName);
-        exactLeaf && exactLeaf->hasType()) {
-        return &(*exactLeaf->type);
-    }
-
-    if (auto* node = findNode(*ctx.thisModule, baseName)) return &node->type;
-    for (const auto& flop : ctx.thisModule->flops) {
-        if (flop.name == baseName) {
-            return &flop.type;
-        }
-    }
-
-    return nullptr;
-}
-
-// Step 3b shadow cross-check (removed in 3c): the symbol table's declared type must
-// equal what the legacy lookup returns whenever both know the name.
+// Declared types come from the symbol table only (never from DFG node types).
+// nullptr means the name is not declared in this scope chain.
 const Type* lookupDeclaredType(const std::string& baseName,
                                const ResolutionContext& ctx) {
-    const Type* legacy = lookupDeclaredTypeLegacy(baseName, ctx);
     if (!ctx.symbols) throw CompilerError("lookupDeclaredType: no symbol table in this context");
-    const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName);
-    if (sym && legacy && !sameDeclaredType(sym->type, *legacy)) {
-        throw CompilerError(
-            "Symbol table mismatch for '" + baseName + "' (qualified '" + sym->qualified +
-            "'): declared type " + describeType(sym->type) +
-            " vs lookupDeclaredType " + describeType(*legacy));
+    const Type* type = ctx.symbols->lookupType(ctx.current_scope, baseName);
+    if (type) return type;
+    // Null path only: a name the module knows about must have a table entry.
+    bool known = ctx.local_nodes.contains(baseName) ||
+                 ctx.local_declared_types.contains(baseName);
+    if (!known && ctx.thisModule) {
+        known = findNode(*ctx.thisModule, baseName) != nullptr;
+        if (!known) {
+            for (const auto& flop : ctx.thisModule->flops) {
+                if (flop.name == baseName) { known = true; break; }
+            }
+        }
     }
-    return legacy;
+    if (known) {
+        throw CompilerError("Symbol table has no declared type for '" + baseName +
+                            "' known to module '" +
+                            (ctx.thisModule ? ctx.thisModule->name : std::string()) + "'");
+    }
+    return nullptr;
 }
 
 const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,
-                                                 const std::string& indexSuffix,
-                                                 const ResolutionContext& ctx) {
-    if (indexSuffix.empty()) return lookupDeclaredType(baseName, ctx);
-    const std::string fullName = baseName + indexSuffix;
-    auto localIt = ctx.local_nodes.find(fullName);
-    if (localIt != ctx.local_nodes.end() && localIt->second && localIt->second->hasType()) {
-        return &(*localIt->second->type);
-    }
-    if (auto* signal = lookupNamedNodeInModule(ctx, fullName); signal && signal->hasType()) {
-        return &(*signal->type);
-    }
-    return nullptr;
+                                         const std::string& indexSuffix,
+                                         const ResolutionContext& ctx) {
+    return lookupDeclaredType(baseName + indexSuffix, ctx);
 }
 
 int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx,

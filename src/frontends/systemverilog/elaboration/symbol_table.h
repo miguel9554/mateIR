@@ -1,8 +1,8 @@
 #pragma once
 
 // Per-module symbol table for elaboration (design: docs/symbol_table_design.md).
-// Step 3b: shadow only. It is populated as declarations are collected and
-// cross-checked against lookupDeclaredType; nothing reads it for results yet.
+// lookupDeclaredType reads declared types from it (step 3c); it is populated as
+// declarations are collected.
 //
 // A Symbol records a declaration's kind, DECLARED type (never a DFG node's type),
 // canonical key and a handle into Module storage. Module keeps owning nodes,
@@ -73,11 +73,22 @@ public:
     // Walks from `from` up the parent chain; nullptr when no scope declares the name.
     const Symbol* lookup(ScopeId from, const std::string& name) const;
 
+    // Declared type of `name` as seen from `from`. `name` is either a declared symbol, or a
+    // leaf of one written the way Module names leaves: "s.f", "a[2]", "a[1].f.g". A leaf is
+    // resolved from the base symbol's DECLARED type (struct field / array element, every
+    // aggregate level consumed) and must be a scalar leaf; an interior aggregate path, an
+    // unknown field or an index outside the declared range is "not declared" (nullptr).
+    // Returned pointers stay valid for the table's lifetime.
+    const Type* lookupType(ScopeId from, const std::string& name);
+
     const Scope& scope(ScopeId id) const { return scopes_.at(id); }
 
 private:
     std::deque<Scope> scopes_;
     std::deque<Symbol> syms_;
+    // Leaf types derived from a symbol's declared type, keyed by "<symbol id><path suffix>".
+    std::deque<Type> derived_;
+    std::unordered_map<std::string, const Type*> leafCache_;
 };
 
 // Structural comparison of declared types (kind, width, signedness, dims, enum/struct identity).

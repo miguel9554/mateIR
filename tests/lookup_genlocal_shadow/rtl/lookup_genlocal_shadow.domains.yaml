@@ -1,0 +1,12 @@
+module_name: lookup_genlocal_shadow
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - a_i
+    - b_i
+    - y_arst_o
+    - y_o

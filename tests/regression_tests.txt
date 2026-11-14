@@ -221,3 +221,6 @@ enum_const_context PASS
 enum_package_initializer PASS
 implicit_port_unmatched_output_fail FAIL Implicit port connection '.*': output port 'z'
 generate_for_module_function PASS
+lookup_genloop_local PASS
+lookup_func_block_local PASS
+lookup_genlocal_shadow PASS

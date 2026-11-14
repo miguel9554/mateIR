@@ -108,6 +108,27 @@ std::string canonicalTargetKey(const ResolutionContext& ctx, const std::string& 
     return targetName;
 }
 
+// Resolves an elaborated write-target name to its TargetKey through the symbol table.
+// nullopt: the name is not a declared symbol or leaf.
+static std::optional<TargetKey> resolveTargetKey(const ResolutionContext& ctx,
+                                                 const std::string& targetName) {
+    if (!ctx.symbols) throw CompilerError("resolveTargetKey: no symbol table in this context");
+    return ctx.symbols->resolveTarget(ctx.current_scope, targetName);
+}
+
+// True when the target is the next-state (".d") leaf of a flop, as a role, not a name suffix.
+static bool isFlopDTarget(const ResolutionContext& ctx, const std::string& targetName) {
+    const auto key = resolveTargetKey(ctx, targetName);
+    return key && key->role == TargetRole::FlopD;
+}
+
+// DECLARED type of a write target's leaf; nullptr when the target is not declared.
+static const Type* lookupTargetType(const ResolutionContext& ctx, const std::string& targetName) {
+    const auto key = resolveTargetKey(ctx, targetName);
+    if (!key) return nullptr;
+    return ctx.symbols->targetType(*key);
+}
+
 static void recordFlopTriggerFact(ResolutionContext& ctx,
                                   const std::string& flopKey,
                                   std::optional<SourceLoc> assignmentLoc) {
@@ -208,7 +229,7 @@ void recordFullWrite(ResolutionContext& ctx,
     }
     // A whole write inside a sequential block writes every bit of the flop;
     // clamped to the flop width when the block's slices are combined.
-    if (ctx.is_sequential && ctx.in_procedural_block && targetName.ends_with(".d")) {
+    if (ctx.is_sequential && ctx.in_procedural_block && isFlopDTarget(ctx, targetName)) {
         state.block_written.push_back({0, std::numeric_limits<int64_t>::max(), writeLoc});
     }
 }
@@ -369,7 +390,7 @@ void connectDriver(ResolutionContext& ctx, const std::string& name, DFGNode* dri
 // baseline; other blocks' committed drivers on the shared .d node are not
 // part of its view (see combineSequentialFlopWrites).
 static bool isSequentialFlopWrite(const ResolutionContext& ctx, const std::string& name) {
-    return ctx.is_sequential && ctx.in_procedural_block && name.ends_with(".d");
+    return ctx.is_sequential && ctx.in_procedural_block && isFlopDTarget(ctx, name);
 }
 
 // Current driver for a target as seen at this point of the block: the block
@@ -407,7 +428,7 @@ static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
                                        int64_t subHigh,
                                        const std::optional<SourceLoc>& loc);
 static DFGNode* lookupSequentialQNode(ResolutionContext& ctx, const std::string& targetName);
-static std::string qNameForTarget(const std::string& targetName);
+static std::string qLeafNameForError(const ResolutionContext& ctx, const std::string& targetName);
 
 // At the end of a sequential block, fold the bits this block actually wrote
 // into the flop's per-origin written-slice list, then rebuild the flop's
@@ -417,7 +438,7 @@ static std::string qNameForTarget(const std::string& targetName);
 static void combineSequentialFlopWrites(ResolutionContext& ctx) {
     std::vector<std::string> names;
     for (const auto& [name, state] : ctx.partial_drivers) {
-        if (!name.ends_with(".d")) continue;
+        if (!isFlopDTarget(ctx, name)) continue;
         auto it = ctx.write_states.find(canonicalTargetKey(ctx, name));
         if (it == ctx.write_states.end() || it->second.block_written.empty()) continue;
         names.push_back(name);
@@ -456,7 +477,7 @@ static void combineSequentialFlopWrites(ResolutionContext& ctx) {
                   [](const auto& a, const auto& b) { return a.high > b.high; });
         DFGNode* qNode = lookupSequentialQNode(ctx, name);
         if (!qNode) {
-            throw CompilerError("Could not find .q signal: " + qNameForTarget(name), merged.front().loc);
+            throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, name), merged.front().loc);
         }
         std::vector<PartialSliceDriver> holds;
         int64_t nextHigh = out.type.width - 1;
@@ -685,18 +706,28 @@ static void executeConditionalBranch(const StatementSyntax& stmt, ResolutionCont
     }
 }
 
-// The .q leaf name a sequential read of a ".d" write target resolves to.
-static std::string qNameForTarget(const std::string& targetName) {
-    if (targetName.ends_with(".d")) {
-        return targetName.substr(0, targetName.length() - 2) + ".q";
+// The .q leaf name of the flop a ".d" write target belongs to. A target that is not a flop
+// next-state leaf has no .q leaf: throws.
+static std::string qLeafName(const ResolutionContext& ctx, const std::string& targetName) {
+    const auto key = resolveTargetKey(ctx, targetName);
+    if (!key || key->role != TargetRole::FlopD) {
+        throw CompilerError("Sequential retention requested for '" + targetName +
+                            "', which is not a flop next-state target");
     }
-    return targetName;
+    return ctx.symbols->leafName(ctx.symbols->withRole(*key, TargetRole::FlopQ));
+}
+
+// qLeafName for error messages: never throws.
+static std::string qLeafNameForError(const ResolutionContext& ctx, const std::string& targetName) {
+    const auto key = resolveTargetKey(ctx, targetName);
+    if (!key || key->role != TargetRole::FlopD) return "<" + targetName + ": not a flop target>";
+    return ctx.symbols->leafName(ctx.symbols->withRole(*key, TargetRole::FlopQ));
 }
 
 // Resolve the .q node that serves as the retained value of a sequential
 // target (checks generate-scope locals first, then module leaves).
 static DFGNode* lookupSequentialQNode(ResolutionContext& ctx, const std::string& targetName) {
-    const std::string qName = qNameForTarget(targetName);
+    const std::string qName = qLeafName(ctx, targetName);
     if (auto localIt = ctx.local_nodes.find(qName); localIt != ctx.local_nodes.end()) {
         return localIt->second;
     }
@@ -729,7 +760,7 @@ static DFGNode* getRetainedDriver(ResolutionContext& ctx,
 
     DFGNode* qNode = lookupSequentialQNode(ctx, targetName);
     if (!qNode) {
-        throw CompilerError("Could not find .q signal: " + qNameForTarget(targetName), loc);
+        throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, targetName), loc);
     }
     return qNode;
 }
@@ -753,18 +784,10 @@ static PartialTargetState makeWholeDriverState(const Type& type, DFGNode* driver
     return state;
 }
 
-// Strip a trailing ".d"/".q" flop-role suffix from an elaborated target name.
-static std::string stripDQSuffix(const std::string& targetName) {
-    if (targetName.ends_with(".d") || targetName.ends_with(".q")) {
-        return targetName.substr(0, targetName.size() - 2);
-    }
-    return targetName;
-}
-
 static const Type& lookupTargetTypeOrThrow(const std::string& targetName,
                                                    ResolutionContext& ctx,
                                                    const std::optional<SourceLoc>& loc) {
-    if (const auto* type = lookupDeclaredType(stripDQSuffix(targetName), ctx)) return *type;
+    if (const auto* type = lookupTargetType(ctx, targetName)) return *type;
     throw CompilerError("Could not find declared type for target '" + targetName + "'", loc);
 }
 
@@ -948,7 +971,7 @@ static DFGNode* buildMergedDriver(ResolutionContext& ctx,
                                   const std::optional<DriverMap>& fallbackBranch,
                                   const DriverSnapshot& baseline,
                                   const std::optional<SourceLoc>& loc) {
-    const Type* targetType = lookupDeclaredType(stripDQSuffix(targetName), ctx);
+    const Type* targetType = lookupTargetType(ctx, targetName);
     DFGNode* retained = getRetainedDriver(ctx, targetName, baseline, loc);
     auto branchValue = [&](const DriverMap& modified) -> DFGNode* {
         if (auto it = modified.find(targetName); it != modified.end()) {
@@ -1228,8 +1251,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
 
         DFGNode* result = ctx.graph.mux(selectorNode, selectorValues, dataValues);
         result->loc = loc;
-        const Type* targetType = lookupDeclaredType(
-            stripDQSuffix(signalName), ctx);
+        const Type* targetType = lookupTargetType(ctx, signalName);
         if (targetType && targetType->isEnum()) {
             result->type = *targetType;
         }
@@ -1304,7 +1326,7 @@ static DFGNode* currentWholeDriverForTarget(ResolutionContext& ctx,
     if (!ctx.is_sequential) return nullptr;
 
     if (auto* qNode = lookupSequentialQNode(ctx, targetName)) return qNode;
-    throw CompilerError("Could not find .q signal: " + qNameForTarget(targetName), loc);
+    throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, targetName), loc);
 }
 
 static void setPartialSlice(ResolutionContext& ctx,

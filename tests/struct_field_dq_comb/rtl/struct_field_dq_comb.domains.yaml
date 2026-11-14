@@ -1,0 +1,16 @@
+module_name: struct_field_dq_comb
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - sel
+    - en
+    - a
+    - b
+    - o_u_arst
+    - o_p_arst
+    - o_u_norst
+    - o_p_norst

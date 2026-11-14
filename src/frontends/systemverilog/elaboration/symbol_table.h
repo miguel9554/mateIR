@@ -56,6 +56,19 @@ struct Scope {
     std::unordered_map<std::string, SymbolId> names;
 };
 
+// Role of an elaborated write target. Value: the declared storage itself (comb signal, port,
+// subroutine local). FlopD / FlopQ: the next-state / retained-value leaf of a Flop symbol.
+enum class TargetRole { Value, FlopD, FlopQ };
+
+// A write target: declared symbol + leaf path inside its declared type + role. The role is
+// data, never read off the end of a name, so a struct field called "d" or "q" cannot be
+// mistaken for a flop role.
+struct TargetKey {
+    SymbolId sym = 0;
+    std::string leaf;                // path steps below the symbol: ".field" / "[index]", "" = the symbol
+    TargetRole role = TargetRole::Value;
+};
+
 class SymbolTable {
 public:
     ScopeId addScope(ScopeId parent, ScopeKind kind, std::string path);
@@ -81,9 +94,28 @@ public:
     // Returned pointers stay valid for the table's lifetime.
     const Type* lookupType(ScopeId from, const std::string& name);
 
+    // Resolves an elaborated write-target name: a leaf name as for lookupType(), optionally
+    // followed by ".d" when it names the next-state leaf of a flop. ".d" is a role only when
+    // the rest resolves to a scalar leaf of a Flop symbol; otherwise the whole name is a
+    // Value leaf (a struct field "d" of a non-flop). nullopt when the name is not declared.
+    std::optional<TargetKey> resolveTarget(ScopeId from, const std::string& elaboratedName);
+    // DECLARED type of the target's leaf (role does not change the type); same rules as
+    // lookupType. nullptr when the path is not a declared leaf.
+    const Type* targetType(const TargetKey& key);
+    // The leaf name Module/DFG use for the key: "<symbol><leaf>" plus ".d"/".q" for flop roles.
+    std::string leafName(const TargetKey& key) const;
+    TargetKey withRole(TargetKey key, TargetRole role) const { key.role = role; return key; }
+
     const Scope& scope(ScopeId id) const { return scopes_.at(id); }
 
 private:
+    struct LeafResolution {
+        const Symbol* base = nullptr;    // nullptr: no declared prefix
+        std::string suffix;              // path below base ("" = the symbol itself)
+        const Type* type = nullptr;      // nullptr: not a declared leaf
+    };
+    LeafResolution resolveLeaf(ScopeId from, const std::string& name);
+
     std::deque<Scope> scopes_;
     std::deque<Symbol> syms_;
     // Leaf types derived from a symbol's declared type, keyed by "<symbol id><path suffix>".

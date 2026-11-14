@@ -122,8 +122,12 @@ std::optional<Type> stepType(const Type& type, const std::string& step) {
 }  // namespace
 
 const Type* SymbolTable::lookupType(ScopeId from, const std::string& name) {
-    if (name.empty()) return nullptr;
-    if (const Symbol* sym = lookup(from, name)) return &sym->type;
+    return resolveLeaf(from, name).type;
+}
+
+SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::string& name) {
+    if (name.empty()) return {};
+    if (const Symbol* sym = lookup(from, name)) return {sym, "", &sym->type};
 
     const std::vector<PathToken> tokens = splitName(name);
     // Longest declared prefix wins ("bus.data" is a symbol; "bus.data[1]" is its leaf).
@@ -134,7 +138,9 @@ const Type* SymbolTable::lookupType(ScopeId from, const std::string& name) {
 
         const std::string suffix = name.substr(prefixEnd);
         const std::string cacheKey = std::to_string(base->id) + suffix;
-        if (auto it = leafCache_.find(cacheKey); it != leafCache_.end()) return it->second;
+        if (auto it = leafCache_.find(cacheKey); it != leafCache_.end()) {
+            return {base, suffix, it->second};
+        }
 
         std::optional<Type> type = base->type;
         for (size_t i = k; i < tokens.size() && type; ++i) {
@@ -148,9 +154,35 @@ const Type* SymbolTable::lookupType(ScopeId from, const std::string& name) {
             result = &derived_.back();
         }
         leafCache_.emplace(cacheKey, result);
-        return result;
+        return {base, suffix, result};
     }
-    return nullptr;
+    return {};
+}
+
+std::optional<TargetKey> SymbolTable::resolveTarget(ScopeId from, const std::string& name) {
+    if (name.size() > 2 && name.ends_with(".d")) {
+        const LeafResolution stem = resolveLeaf(from, name.substr(0, name.size() - 2));
+        if (stem.base && stem.base->kind == SymKind::Flop && stem.type &&
+            !stem.type->isStruct() && !stem.type->hasElementLeaves()) {
+            return TargetKey{stem.base->id, stem.suffix, TargetRole::FlopD};
+        }
+    }
+    const LeafResolution whole = resolveLeaf(from, name);
+    if (!whole.base) return std::nullopt;
+    return TargetKey{whole.base->id, whole.suffix, TargetRole::Value};
+}
+
+const Type* SymbolTable::targetType(const TargetKey& key) {
+    const Symbol& sym = syms_.at(key.sym);
+    return resolveLeaf(sym.scope, sym.name + key.leaf).type;
+}
+
+std::string SymbolTable::leafName(const TargetKey& key) const {
+    const Symbol& sym = syms_.at(key.sym);
+    std::string name = sym.name + key.leaf;
+    if (key.role == TargetRole::FlopD) name += ".d";
+    if (key.role == TargetRole::FlopQ) name += ".q";
+    return name;
 }
 
 bool sameDeclaredType(const Type& a, const Type& b) {

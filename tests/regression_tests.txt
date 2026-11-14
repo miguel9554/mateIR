@@ -106,6 +106,8 @@ struct_package_port_typedef_mismatch_fail FAIL whole-struct assignment requires 
 struct_conditional_expr PASS
 struct_if_branch_merge PASS
 struct_case_branch_merge PASS
+struct_field_dq_comb PASS
+struct_field_dq_flop PASS
 struct_conditional_typedef_mismatch_fail FAIL whole-struct conditional requires matching typedef names
 struct_if_struct_condition_fail FAIL whole struct cannot be used as a boolean condition
 struct_ternary_struct_condition_fail FAIL whole struct cannot be used as a boolean condition

@@ -2619,7 +2619,7 @@ DFGNode* inlineSubroutineCall(
                             resolveSourceLoc(invoc, ctx.sm));
 
     // 3. Build sub-context: copy then reset mutable state
-    ResolutionContext sub = ctx;
+    ResolutionContext sub = ctx.child(ctx.params);
     sub.combDrivers.clear();
     sub.local_nodes.clear();
     sub.local_flop_names.clear();
@@ -3256,23 +3256,7 @@ void resolveForLoopStatementInPlace(
     iterCtx.values[loopVar] = integerConstant(initVal);
 
     while (evaluateConstantExpr(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop, &ctx.pkgRegistry, &ctx.namedTypeRegistry)) {
-        ResolutionContext iterBodyCtx {
-            ctx.graph, ctx.thisModule, ctx.flopNames, iterCtx,
-            ctx.sm, ctx.is_sequential, ctx.triggers,
-            ctx.domain_facts, ctx.occurrence,
-            ctx.combDrivers,
-            ctx.instance_path, ctx.local_nodes, ctx.local_declared_types, ctx.local_aggregate_bindings, ctx.local_flop_names,
-            ctx.generate_scope_names,
-            ctx.namedTypeRegistry, ctx.enumMemberValues, ctx.pkgRegistry,
-            ctx.moduleLookup, ctx.globalImports,
-            ctx.current_write_origin, ctx.partial_drivers, ctx.write_states,
-            ctx.subroutineRegistry, ctx.subroutine_locals,
-            ctx.currently_inlining, ctx.is_subroutine_scope
-        };
-        iterBodyCtx.inheritInterfaceViews(ctx);
-        iterBodyCtx.allow_flop_initial_values = ctx.allow_flop_initial_values;
-        iterBodyCtx.in_procedural_block = ctx.in_procedural_block;
-        iterBodyCtx.block_drivers = ctx.block_drivers;
+        ResolutionContext iterBodyCtx = ctx.child(iterCtx);
         resolveStatementInPlace(forLoop->statement.get(), iterBodyCtx);
         ctx.combDrivers = iterBodyCtx.combDrivers;
         ctx.partial_drivers = iterBodyCtx.partial_drivers;
@@ -4076,12 +4060,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
     // === Resolve all blocks into the shared graph ===
     // Create resolution context
-    ResolutionContext resCtx{
-        graph, &resolved, flopNames, *mergedCtx, sourceManager, false, {},
-        domainFacts, occurrence, {},
-        "", {}, {}, {}, {}, {}, namedTypeRegistry, enumMemberValues, pkgRegistry,
-        moduleLookup, globalImports, "", {}, {}, subroutineRegistry
-    };
+    ResolutionContext resCtx(
+        graph, &resolved, flopNames, *mergedCtx, sourceManager, domainFacts, occurrence,
+        namedTypeRegistry, enumMemberValues, pkgRegistry, moduleLookup, globalImports,
+        subroutineRegistry);
     resCtx.interfaceLookup = &interfaceLookup;
     resCtx.interface_ports = std::move(ifacePortViews);
     resCtx.interface_instances = std::move(ifaceInstanceViews);

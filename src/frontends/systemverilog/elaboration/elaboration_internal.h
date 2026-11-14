@@ -83,16 +83,13 @@ struct IfaceInstanceView {
     std::set<std::string> member_names;
 };
 
-// Context struct for resolution - bundles all parameters needed during DFG building
-struct ResolutionContext {
-    DFG& graph;
-    Module* thisModule;
-    const std::set<std::string>& flopNames;
-    const ParameterContext& params;
-    const slang::SourceManager& sm;
-    bool is_sequential;
+// All by-value scope state of a ResolutionContext. Split from the reference
+// members (which cannot be reassigned) so a child scope can copy every field.
+struct ResolutionState {
+    Module* thisModule = nullptr;
+    bool is_sequential = false;
     std::vector<EventTriggerFact> triggers;
-    FrontendDomainFacts* domain_facts;
+    FrontendDomainFacts* domain_facts = nullptr;
     ModuleOccurrenceKey occurrence;
 
     // In combinational blocks, tracks the current driver for each named target.
@@ -124,13 +121,8 @@ struct ResolutionContext {
     std::set<std::string> generate_scope_names;
 
     // Enum type registry and member map (populated in resolveModule before elaboration)
-    const NamedTypeRegistry&   namedTypeRegistry;
-    const EnumMemberMap&  enumMemberValues;
     // Package registry (for pkg::type and pkg::MEMBER references)
-    const PackageRegistry& pkgRegistry;
     // Module lookup and global imports (needed for hierarchy instantiation in generate)
-    const ModuleLookup& moduleLookup;
-    const std::vector<ImportSpec>& globalImports;
 
     // Current user-originated write scope. Procedural blocks use one shared origin
     // so sequential assignments inside the same block remain legal; continuous
@@ -185,23 +177,68 @@ struct ResolutionContext {
     // nodes. The block resolver commits the final environment to the graph
     // once, at the end of the block (commitBlockDrivers). Keyed by the same
     // elaborated target names connectDriver uses ("x", "x[2].f", "x.d").
-    // NOTE: keep these fields last — several sites construct
-    // ResolutionContext with positional aggregate initialization.
     bool in_procedural_block = false;
     std::map<std::string, DFGNode*> block_drivers = {};
 
     // FPGA-style declaration initializers on flops. False = ASIC-strict mode.
-    // Set after construction in resolveModule; child contexts built with
-    // fresh aggregate initialization must copy it from their parent.
+    // Set after construction in resolveModule; inherited by child().
     bool allow_flop_initial_values = true;
+};
 
-    // Child contexts (generate scopes, loop bodies) must inherit the parent's
-    // interface views so interface member references keep resolving.
-    void inheritInterfaceViews(const ResolutionContext& parent) {
-        interfaceLookup = parent.interfaceLookup;
-        interface_ports = parent.interface_ports;
-        interface_instances = parent.interface_instances;
+// Context struct for resolution - bundles all parameters needed during DFG building.
+// Reference members live here; every other field lives in ResolutionState.
+struct ResolutionContext : ResolutionState {
+    DFG& graph;
+    const std::set<std::string>& flopNames;
+    const ParameterContext& params;
+    const slang::SourceManager& sm;
+    // Enum type registry and member map (populated in resolveModule before elaboration)
+    const NamedTypeRegistry& namedTypeRegistry;
+    const EnumMemberMap& enumMemberValues;
+    // Package registry (for pkg::type and pkg::MEMBER references)
+    const PackageRegistry& pkgRegistry;
+    // Module lookup and global imports (needed for hierarchy instantiation in generate)
+    const ModuleLookup& moduleLookup;
+    const std::vector<ImportSpec>& globalImports;
+
+    // Root context (module level). Everything not listed is default-initialized.
+    ResolutionContext(DFG& graph_, Module* thisModule_, const std::set<std::string>& flopNames_,
+                      const ParameterContext& params_, const slang::SourceManager& sm_,
+                      FrontendDomainFacts* domain_facts_, ModuleOccurrenceKey occurrence_,
+                      const NamedTypeRegistry& namedTypeRegistry_,
+                      const EnumMemberMap& enumMemberValues_, const PackageRegistry& pkgRegistry_,
+                      const ModuleLookup& moduleLookup_, const std::vector<ImportSpec>& globalImports_,
+                      std::map<std::string, const slang::syntax::FunctionDeclarationSyntax*> subroutineRegistry_)
+        : graph(graph_), flopNames(flopNames_), params(params_), sm(sm_),
+          namedTypeRegistry(namedTypeRegistry_), enumMemberValues(enumMemberValues_),
+          pkgRegistry(pkgRegistry_), moduleLookup(moduleLookup_), globalImports(globalImports_) {
+        thisModule = thisModule_;
+        domain_facts = domain_facts_;
+        occurrence = std::move(occurrence_);
+        subroutineRegistry = std::move(subroutineRegistry_);
     }
+
+    // Child scope: every by-value field is copied from the parent (ResolutionState
+    // copy), and every reference member must be listed here (a new one fails to
+    // compile), so a field can never be silently dropped. Callers then override
+    // only scope-specific fields (instance_path, local_flop_names, ...).
+    ResolutionContext child(const ParameterContext& childParams) const {
+        return child(childParams, namedTypeRegistry, enumMemberValues);
+    }
+    ResolutionContext child(const ParameterContext& childParams,
+                            const NamedTypeRegistry& childNamedTypes,
+                            const EnumMemberMap& childEnumMembers) const {
+        return ResolutionContext(*this, childParams, childNamedTypes, childEnumMembers);
+    }
+
+    ResolutionContext(const ResolutionContext&) = default;
+
+private:
+    ResolutionContext(const ResolutionContext& p, const ParameterContext& params_,
+                      const NamedTypeRegistry& nt_, const EnumMemberMap& em_)
+        : ResolutionState(p), graph(p.graph), flopNames(p.flopNames), params(params_), sm(p.sm),
+          namedTypeRegistry(nt_), enumMemberValues(em_), pkgRegistry(p.pkgRegistry),
+          moduleLookup(p.moduleLookup), globalImports(p.globalImports) {}
 };
 
 // Returns the member-direction view if baseName names an interface port or an

@@ -514,16 +514,7 @@ void resolveGenerateMembersInPlace(
     registerGenerateLocalTypedefs(
         members, ctx, scopeParams, scopeNamedTypes, scopeEnumMemberValues);
     registerGenerateLocalParams(members, ctx, scopeParams, scopeNamedTypes);
-    ResolutionContext scopeCtx{
-        ctx.graph, ctx.thisModule, ctx.flopNames, scopeParams,
-        ctx.sm, ctx.is_sequential, ctx.triggers, ctx.domain_facts, ctx.occurrence,
-        ctx.combDrivers, ctx.instance_path, ctx.local_nodes, ctx.local_declared_types,
-        ctx.local_aggregate_bindings, ctx.local_flop_names, ctx.generate_scope_names, scopeNamedTypes,
-        scopeEnumMemberValues, ctx.pkgRegistry, ctx.moduleLookup, ctx.globalImports,
-        ctx.current_write_origin, ctx.partial_drivers, ctx.write_states, ctx.subroutineRegistry,
-        ctx.subroutine_locals, ctx.currently_inlining, ctx.is_subroutine_scope, ctx.current_return_var};
-    scopeCtx.inheritInterfaceViews(ctx);
-    scopeCtx.allow_flop_initial_values = ctx.allow_flop_initial_values;
+    ResolutionContext scopeCtx = ctx.child(scopeParams, scopeNamedTypes, scopeEnumMemberValues);
     // Pre-scan NBA targets in this scope, then intersect with local declarations.
     // Only locally-declared signals that have NBA assignments are generate-local flops.
     // Module-level flops assigned inside a generate block must NOT be added here —
@@ -659,16 +650,13 @@ void resolveGenerateMemberInPlace(
                                         + blockName + "[" + std::to_string(genval) + "]";
 
                 // Per-iteration context: inherits parent local_nodes for outer-scope access
-                ResolutionContext iterResCtx{
-                    ctx.graph, ctx.thisModule, ctx.flopNames, iterCtx,
-                    ctx.sm, false, {}, ctx.domain_facts, ctx.occurrence, {},
-                    childPath, ctx.local_nodes,
-                    ctx.local_declared_types, ctx.local_aggregate_bindings, {}, {},
-                    ctx.namedTypeRegistry, ctx.enumMemberValues, ctx.pkgRegistry,
-                    ctx.moduleLookup, ctx.globalImports,
-                    ctx.current_write_origin, ctx.partial_drivers, ctx.write_states};
-                iterResCtx.inheritInterfaceViews(ctx);
-                iterResCtx.allow_flop_initial_values = ctx.allow_flop_initial_values;
+                ResolutionContext iterResCtx = ctx.child(iterCtx);
+                iterResCtx.instance_path = childPath;
+                iterResCtx.is_sequential = false;
+                iterResCtx.triggers = {};
+                iterResCtx.combDrivers = {};
+                iterResCtx.local_flop_names = {};
+                iterResCtx.generate_scope_names = {};
 
                 if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
                     resolveGenerateMembersInPlace(

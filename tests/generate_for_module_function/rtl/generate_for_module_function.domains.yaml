@@ -1,0 +1,10 @@
+module_name: generate_for_module_function
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [in, out_comb, out_assign, out_nested, out_task]

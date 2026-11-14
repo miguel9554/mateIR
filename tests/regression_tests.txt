@@ -220,3 +220,4 @@ implicit_port_unmatched_fail FAIL has no same-named signal in the instantiating 
 enum_const_context PASS
 enum_package_initializer PASS
 implicit_port_unmatched_output_fail FAIL Implicit port connection '.*': output port 'z'
+generate_for_module_function PASS

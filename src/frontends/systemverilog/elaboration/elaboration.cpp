@@ -2569,6 +2569,13 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                       resolveSourceLoc(assignExpr, ctx.sm), ctx, prebuiltRhs, nullptr);
 }
 
+// A write origin identifies the elaborated driver: the same source text in
+// different generate iterations (distinct instance_path) is a distinct driver.
+static std::string scopedWriteOrigin(const ResolutionContext& ctx, std::string origin) {
+    if (!ctx.instance_path.empty()) origin += "@" + ctx.instance_path;
+    return origin;
+}
+
 // Net declaration assignment (`wire [3:0] x = expr;`): equivalent to
 // `assign x = expr;` (IEEE 1800-2023 6.7.1 / 10.3.1).
 static void resolveNetDeclAssign(const std::string& netName,
@@ -2577,7 +2584,8 @@ static void resolveNetDeclAssign(const std::string& netName,
     if (!rhs) throw CompilerError("Null net declaration initializer");
     const auto loc = resolveSourceLoc(*rhs, ctx.sm);
     ctx.is_sequential = false;
-    ctx.current_write_origin = std::format("net-decl-assign:{}", loc.str());
+    ctx.current_write_origin = scopedWriteOrigin(
+        ctx, std::format("net-decl-assign:{}", loc.str()));
     resolveAssignImpl(nullptr, rhs, loc, ctx, nullptr, &netName);
 }
 
@@ -2594,7 +2602,8 @@ void resolveAssignInPlace(
 
     ctx.is_sequential = false;
     auto assignLoc = resolveSourceLoc(*syntax, ctx.sm);
-    ctx.current_write_origin = std::format("continuous-assign:{}", assignLoc.str());
+    ctx.current_write_origin = scopedWriteOrigin(
+        ctx, std::format("continuous-assign:{}", assignLoc.str()));
 
     for (const auto* assignExpr : syntax->assignments) {
         if (assignExpr->kind != SyntaxKind::AssignmentExpression) {
@@ -3373,9 +3382,8 @@ void resolveStatementInPlace(
 // Unique per block instance: the syntax node alone is shared by every
 // iteration of a generate loop, so the instance path is part of the origin.
 static std::string proceduralBlockOrigin(const ResolutionContext& ctx, const void* node) {
-    std::string origin = std::format("procedural-block:{}", reinterpret_cast<uintptr_t>(node));
-    if (!ctx.instance_path.empty()) origin += "@" + ctx.instance_path;
-    return origin;
+    return scopedWriteOrigin(
+        ctx, std::format("procedural-block:{}", reinterpret_cast<uintptr_t>(node)));
 }
 
 // Resolve procedural combo block in-place on shared DFG

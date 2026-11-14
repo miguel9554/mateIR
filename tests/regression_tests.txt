@@ -233,3 +233,7 @@ gen_local_struct_flop PASS
 gen_multi_driver_fail FAIL Overlapping partial writes for target 'w'
 gen_sibling_leak_fail FAIL Undeclared
 assign_undeclared_located_fail FAIL assign_undeclared_located_fail.sv:6:12: Cannot assign to undeclared: nope
+gen_iter_distinct_drivers PASS
+gen_iter_assign_multidriver_fail FAIL Multiple drivers for target 'w'
+gen_iter_partial_assign_multidriver_fail FAIL Overlapping partial writes for target 'w'
+gen_iter_nested_multidriver_fail FAIL Multiple drivers for target 'w'

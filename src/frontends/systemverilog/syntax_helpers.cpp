@@ -1,6 +1,7 @@
 #include "frontends/systemverilog/syntax_helpers.h"
 
 #include "util/source_loc.h"
+#include "util/source_loc_resolve.h"
 
 #include <stdexcept>
 #include <vector>
@@ -42,7 +43,8 @@ std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSynt
     return params;
 }
 
-UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
+UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
+                                     const slang::SourceManager& sm) {
     UnresolvedModule info;
     info.name = std::string(header.name.valueText());
 
@@ -55,6 +57,7 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
             bool isWildcard = (item->item.kind == slang::parsing::TokenKind::Star);
             spec.item = isWildcard ? std::nullopt
                                    : std::optional<std::string>(item->item.valueText());
+            spec.loc = resolveSourceLoc(*item, sm);
             info.headerImports.push_back(spec);
         }
     }

@@ -534,49 +534,104 @@ PackageRegistry resolvePackages(
                 entry.functions[getFuncName(*fn)] = fn;
             }
         }
+        entry.paramCtx = std::move(packageCtx);
         registry[pkg->name] = std::move(entry);
     }
     return registry;
 }
 
-// Apply a list of import specs into the current module's enum registries
+ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry,
+                           const std::string& packageName,
+                           const std::optional<SourceLoc>& loc) {
+    if (const ScopeId existing = symbols.findPackageScope(packageName); existing != InvalidScope) {
+        return existing;
+    }
+    const auto it = registry.find(packageName);
+    if (it == registry.end()) throw CompilerError("Unknown package: " + packageName, loc);
+    const PackageEntry& entry = it->second;
+    const ScopeId id = symbols.addPackageScope(packageName);
+    for (const auto& [name, value] : entry.constants) {
+        symbols.declare(id, name, SymKind::Localparam, value.type(), ParamRef{name});
+    }
+    for (const auto& [name, member] : entry.enumMembers) {
+        symbols.declare(id, name, SymKind::EnumMember, member.second, ParamRef{name});
+    }
+    for (const auto& [name, type] : entry.namedTypes) symbols.declareTypedef(id, name, type);
+    for (const auto& [name, fn] : entry.functions) symbols.declareFunction(id, name, fn);
+    return id;
+}
+
+// Record a list of import specs on `scope` (symbol table: explicit imports and wildcard imports,
+// resolved lazily at lookup) and mirror the visible names into the module's registries, which
+// constant evaluation and type resolution read instead of the table.
 void applyImports(
     const std::vector<ImportSpec>& imports,
     const PackageRegistry& pkgRegistry,
+    SymbolTable& symbols,
+    ScopeId scope,
+    ImportEnv& env,
     NamedTypeRegistry& namedTypeRegistry,
     EnumMemberMap& enumMemberValues,
     ParameterContext& localCtx)
 {
     for (const auto& spec : imports) {
-        auto pkgIt = pkgRegistry.find(spec.package_name);
-        if (pkgIt == pkgRegistry.end())
-            throw CompilerError("Unknown package: " + spec.package_name);
-        const auto& entry = pkgIt->second;
-        if (!spec.item) {
-            // wildcard: import all
-            for (const auto& [k, v] : entry.namedTypes)
-                namedTypeRegistry[k] = v;
-            for (const auto& [k, v] : entry.enumMembers) {
-                enumMemberValues[k] = v;
-                localCtx.values[k] = ConstantValue::bits(v.second, v.first);
-            }
-            for (const auto& [k, v] : entry.constants)
-                localCtx.values[k] = v;
-        } else {
-            // explicit import of a single name
-            auto it = entry.namedTypes.find(*spec.item);
-            if (it != entry.namedTypes.end())
-                namedTypeRegistry[it->first] = it->second;
-            auto mit = entry.enumMembers.find(*spec.item);
-            if (mit != entry.enumMembers.end()) {
-                enumMemberValues[mit->first] = mit->second;
-                localCtx.values[mit->first] =
-                    ConstantValue::bits(mit->second.second, mit->second.first);
-            }
-            auto cit = entry.constants.find(*spec.item);
-            if (cit != entry.constants.end())
-                localCtx.values[cit->first] = cit->second;
+        const ScopeId pkg = ensurePackageScope(symbols, pkgRegistry, spec.package_name, spec.loc);
+        if (spec.item) symbols.importExplicit(scope, pkg, *spec.item, spec.loc);
+        else symbols.importWildcard(scope, pkg, spec.loc);
+    }
+
+    // Registry copy of a wildcard-imported name: visible only if the scope neither declares nor
+    // explicitly imports it, and exactly one wildcard-imported package provides it. A name two
+    // packages provide is ambiguous: it is left out (a reference then fails in the table).
+    auto dropWildcardName = [&](const std::string& name) {
+        if (env.wildcardTypes.erase(name)) namedTypeRegistry.erase(name);
+        if (env.wildcardValues.erase(name)) {
+            enumMemberValues.erase(name);
+            localCtx.values.erase(name);
         }
+    };
+    for (const auto& spec : imports) {
+        if (spec.item) continue;
+        const PackageEntry& entry = pkgRegistry.at(spec.package_name);
+        auto visible = [&](const std::string& name) {
+            if (symbols.findInScope(scope, name) || symbols.explicitImport(scope, name)) return false;
+            if (symbols.wildcardProviders(scope, name).size() > 1) {
+                dropWildcardName(name);
+                return false;
+            }
+            return true;
+        };
+        for (const auto& [k, v] : entry.namedTypes) {
+            if (!visible(k)) continue;
+            namedTypeRegistry[k] = v;
+            env.wildcardTypes.insert(k);
+        }
+        for (const auto& [k, v] : entry.enumMembers) {
+            if (!visible(k)) continue;
+            enumMemberValues[k] = v;
+            localCtx.values[k] = ConstantValue::bits(v.second, v.first);
+            env.wildcardValues.insert(k);
+        }
+        for (const auto& [k, v] : entry.constants) {
+            if (!visible(k)) continue;
+            localCtx.values[k] = v;
+            env.wildcardValues.insert(k);
+        }
+    }
+    for (const auto& spec : imports) {
+        if (!spec.item) continue;
+        const PackageEntry& entry = pkgRegistry.at(spec.package_name);
+        const std::string& name = *spec.item;
+        env.wildcardTypes.erase(name);
+        env.wildcardValues.erase(name);
+        if (auto it = entry.namedTypes.find(name); it != entry.namedTypes.end())
+            namedTypeRegistry[name] = it->second;
+        if (auto it = entry.enumMembers.find(name); it != entry.enumMembers.end()) {
+            enumMemberValues[name] = it->second;
+            localCtx.values[name] = ConstantValue::bits(it->second.second, it->second.first);
+        }
+        if (auto it = entry.constants.find(name); it != entry.constants.end())
+            localCtx.values[name] = it->second;
     }
 }
 

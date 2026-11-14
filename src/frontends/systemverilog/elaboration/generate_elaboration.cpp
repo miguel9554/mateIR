@@ -582,7 +582,6 @@ void resolveGenerateMembersInPlace(
     retireScopePartialTargets(scopeCtx);
     ctx.partial_drivers = std::move(scopeCtx.partial_drivers);
     ctx.write_states = std::move(scopeCtx.write_states);
-    ctx.subroutineRegistry = std::move(scopeCtx.subroutineRegistry);
     ctx.subroutine_locals = std::move(scopeCtx.subroutine_locals);
     ctx.currently_inlining = std::move(scopeCtx.currently_inlining);
     ctx.is_subroutine_scope = scopeCtx.is_subroutine_scope;

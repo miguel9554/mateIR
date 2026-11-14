@@ -1,0 +1,10 @@
+module_name: import_pkg_function_uses_pkg_const
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [a, y, z]

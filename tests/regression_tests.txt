@@ -245,3 +245,13 @@ func_lexical_scope_flop PASS
 func_lexical_scope_param PASS
 func_lexical_scope_wire_array PASS
 func_lexical_scope_gen_decl FAIL Unsupported member inside generate block: FunctionDeclaration
+
+import_explicit_function PASS
+import_pkg_function_uses_pkg_const PASS
+import_local_hides_wildcard PASS
+import_explicit_conflict_fail FAIL conflicts with a local declaration
+import_ambiguous_wildcard_fail FAIL potentially visible from more than one wildcard import
+import_ambiguous_wildcard_unreferenced PASS
+import_unknown_package_fail FAIL Unknown package: no_such_pkg
+import_wildcard_function_shadowed PASS
+import_explicit_type_and_enum PASS

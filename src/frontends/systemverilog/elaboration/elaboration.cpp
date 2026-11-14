@@ -2623,35 +2623,59 @@ void resolveAssignInPlace(
 // ============================================================================
 
 // Get the function name from a FunctionDeclarationSyntax
-// Look up a subroutine by name expression (IdentifierName or ScopedName).
-// Returns the registered subroutine and sets *outFuncName to a canonical key.
+// The environment a function declared in `scope` evaluates its body in.
+static SubroutineInfo::DeclScope declScopeOf(ScopeId scope, const ResolutionContext& ctx) {
+    const Scope& sc = ctx.symbols->scope(scope);
+    if (sc.kind == ScopeKind::Package) {
+        const PackageEntry& entry = ctx.pkgRegistry.at(sc.package);
+        return SubroutineInfo::DeclScope{
+            .scope = scope, .params = &entry.paramCtx, .named_types = &entry.namedTypes,
+            .enum_members = &entry.enumMembers};
+    }
+    if (sc.kind == ScopeKind::Module && ctx.module_decl_scope &&
+        ctx.module_decl_scope->scope == scope) {
+        return *ctx.module_decl_scope;
+    }
+    throw CompilerError("Function declared in an unsupported scope");
+}
+
+// Look up a subroutine by name expression (IdentifierName or ScopedName) through the symbol
+// table: the scope chain, its explicit imports and its wildcard imports, or `pkg::name`.
+// Returns the subroutine and sets *outFuncName to a canonical key.
 static SubroutineInfo lookupSubroutine(
         const ExpressionSyntax* nameExpr,
         ResolutionContext& ctx,
         std::string* outFuncName)
 {
+    const auto loc = resolveSourceLoc(*nameExpr, ctx.sm);
+    const Symbol* sym = nullptr;
     if (nameExpr->kind == SyntaxKind::IdentifierName) {
         std::string name(nameExpr->as<IdentifierNameSyntax>().identifier.valueText());
-        *outFuncName = name;
-        auto it = ctx.subroutineRegistry.find(name);
-        if (it != ctx.subroutineRegistry.end()) return it->second;
-        throw CompilerError("Unknown function: " + name, resolveSourceLoc(*nameExpr, ctx.sm));
+        sym = ctx.symbols->lookup(ctx.current_scope, name, loc);
+        if (!sym) throw CompilerError("Unknown function: " + name, loc);
+        if (sym->kind != SymKind::Function) {
+            throw CompilerError("'" + name + "' is not a function", loc);
+        }
     } else if (nameExpr->kind == SyntaxKind::ScopedName) {
         auto& scoped = nameExpr->as<ScopedNameSyntax>();
         std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
         std::string funcName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-        *outFuncName = pkgName + "::" + funcName;
-        auto pkgIt = ctx.pkgRegistry.find(pkgName);
-        if (pkgIt == ctx.pkgRegistry.end())
-            throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*nameExpr, ctx.sm));
-        auto fit = pkgIt->second.functions.find(funcName);
-        if (fit != pkgIt->second.functions.end()) return SubroutineInfo{.decl = fit->second, .decl_scope = std::nullopt};
-        throw CompilerError("Unknown package function: " + pkgName + "::" + funcName,
-                            resolveSourceLoc(*nameExpr, ctx.sm));
+        const ScopeId pkgScope = ensurePackageScope(*ctx.symbols, ctx.pkgRegistry, pkgName, loc);
+        sym = ctx.symbols->findInScope(pkgScope, funcName);
+        if (!sym || sym->kind != SymKind::Function) {
+            throw CompilerError("Unknown package function: " + pkgName + "::" + funcName, loc);
+        }
+    } else {
+        throw CompilerError(
+            "Unsupported function name kind: " + std::string(toString(nameExpr->kind)), loc);
     }
-    throw CompilerError(
-        "Unsupported function name kind: " + std::string(toString(nameExpr->kind)),
-        resolveSourceLoc(*nameExpr, ctx.sm));
+    // Package functions are keyed by their package so the recursion guard never confuses
+    // two functions of the same name in different scopes.
+    const Scope& declaring = ctx.symbols->scope(sym->scope);
+    *outFuncName = declaring.kind == ScopeKind::Package ? declaring.package + "::" + sym->name
+                                                         : sym->name;
+    return SubroutineInfo{.decl = std::get<FunctionRef>(sym->target).decl,
+                          .decl_scope = declScopeOf(sym->scope, ctx)};
 }
 
 // Inline an automatic function call into the current DFG context.
@@ -2673,16 +2697,12 @@ DFGNode* inlineSubroutineCall(
     // 3. Build sub-context: copy then reset mutable state. The body resolves names in the
     // scope where the function is declared and constants in that scope's parameters; only
     // the actuals (evaluated below with `ctx`) belong to the call site.
-    ResolutionContext sub = info.decl_scope
-        ? ctx.child(*info.decl_scope->params, *info.decl_scope->named_types,
-                    *info.decl_scope->enum_members)
-        : ctx.child(ctx.params);
-    if (info.decl_scope) {
-        sub.current_scope = info.decl_scope->scope;
-        sub.instance_path = sub.symbols->scope(info.decl_scope->scope).path;
-        sub.local_declared_types.clear();
-        sub.local_aggregate_bindings.clear();
-    }
+    ResolutionContext sub = ctx.child(*info.decl_scope.params, *info.decl_scope.named_types,
+                                      *info.decl_scope.enum_members);
+    sub.current_scope = info.decl_scope.scope;
+    sub.instance_path = sub.symbols->scope(info.decl_scope.scope).path;
+    sub.local_declared_types.clear();
+    sub.local_aggregate_bindings.clear();
     sub.combDrivers.clear();
     sub.local_nodes.clear();
     sub.local_flop_names.clear();
@@ -3589,7 +3609,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     resolved.name = unresolved.name;
     // Shadow symbol table (step 3b); one per module, outlives every context below.
     SymbolTable symbolTable;
-    const ScopeId moduleScope = symbolTable.addScope(InvalidScope, ScopeKind::Module, "");
+    // Imports made outside any module live in the compilation-unit scope, the parent of the
+    // module scope: a module's own declarations and imports hide them.
+    const ScopeId unitScope = symbolTable.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
+    const ScopeId moduleScope = symbolTable.addScope(unitScope, ScopeKind::Module, "");
     // The extractor leaves an external module's body empty, so the rest of this
     // function naturally produces exactly the stub an external module needs:
     // parameters and port nodes and nothing else. Only the port node kinds
@@ -3605,8 +3628,29 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     EnumMemberMap enumMemberValues;
 
     // Seed the header namespace from package imports.
-    applyImports(globalImports,      pkgRegistry, namedTypeRegistry, enumMemberValues, *localCtx);
-    applyImports(unresolved.headerImports, pkgRegistry, namedTypeRegistry, enumMemberValues, *localCtx);
+    ImportEnv importEnv;
+    applyImports(globalImports, pkgRegistry, symbolTable, unitScope, importEnv,
+                 namedTypeRegistry, enumMemberValues, *localCtx);
+    applyImports(unresolved.headerImports, pkgRegistry, symbolTable, moduleScope, importEnv,
+                 namedTypeRegistry, enumMemberValues, *localCtx);
+
+    // Enum members this module (or the compilation unit) declares; they are declared in the
+    // module scope once the other module-scope names are known. Imported members are not
+    // copied there: the table resolves them in their package.
+    std::set<std::string> localEnumMemberNames;
+    auto recordLocalEnumMember = [&](const std::string& name) {
+        importEnv.wildcardValues.erase(name);
+        localEnumMemberNames.insert(name);
+    };
+    // A module-level typedef hides a wildcard-imported type of the same name; a type imported
+    // explicitly is a conflict (reported by declareTypedef); another local typedef is a duplicate.
+    auto requireFreshTypeName = [&](const std::string& name) {
+        if (namedTypeRegistry.contains(name) && !importEnv.wildcardTypes.contains(name) &&
+            !symbolTable.explicitImport(moduleScope, name)) {
+            throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + name);
+        }
+        importEnv.wildcardTypes.erase(name);
+    };
 
     // Compilation-unit scope typedefs are visible to header parameters and
     // ports; register them before either resolves. They can only reference
@@ -3637,6 +3681,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         for (const auto& member : members) {
             localCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
             enumMemberValues[member.name] = {member.value, enumType};
+            recordLocalEnumMember(member.name);
         }
     }
     for (const auto& td : unresolved.fileScopeStructTypedefs) {
@@ -3694,6 +3739,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         for (const auto& member : members) {
             mergedCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
             enumMemberValues[member.name] = {member.value, enumType};
+            recordLocalEnumMember(member.name);
         }
     };
 
@@ -3838,15 +3884,14 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
     // The extractor groups body members by kind, so body imports are currently
     // module-body-wide rather than lexically ordered within the body.
-    applyImports(unresolved.bodyImports, pkgRegistry, namedTypeRegistry, enumMemberValues, *localCtx);
+    applyImports(unresolved.bodyImports, pkgRegistry, symbolTable, moduleScope, importEnv,
+                 namedTypeRegistry, enumMemberValues, *localCtx);
 
     // === Build body-local enum and struct typedef registries ===
     for (const auto& td : unresolved.enumTypedefs) {
         const auto& typeName = td.name;
         auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
-        if (namedTypeRegistry.contains(typeName)) {
-            throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + typeName);
-        }
+        requireFreshTypeName(typeName);
         // Resolve the underlying base type width (e.g. logic [1:0] → width 2)
         int width = 32;  // default if no explicit base type
         if (enumSyntax->baseType) {
@@ -3869,23 +3914,26 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         Type enumType = Type::makeEnum(typeName, width, members);
         namedTypeRegistry[typeName] = composeType(
             enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, namedTypeRegistry));
+        symbolTable.declareTypedef(moduleScope, typeName, namedTypeRegistry[typeName],
+                                   resolveSourceLoc(*td.syntax, sourceManager));
 
         // Inject member names as integer constants (for evaluateConstantExpr in localparams)
         // and as typed entries (for buildExprDFG)
         for (const auto& member : members) {
             localCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
             enumMemberValues[member.name] = {member.value, enumType};
+            recordLocalEnumMember(member.name);
         }
     }
 
     for (const auto& td : unresolved.structTypedefs) {
-        if (namedTypeRegistry.contains(td.name)) {
-            throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + td.name);
-        }
+        requireFreshTypeName(td.name);
         namedTypeRegistry[td.name] = composeType(
             resolveStructTypedef(
                 td, *localCtx, namedTypeRegistry, unresolved.name + "::" + td.name, &pkgRegistry),
             {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, namedTypeRegistry));
+        symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry[td.name],
+                                   resolveSourceLoc(*td.syntax, sourceManager));
     }
     // Resolve localparams (cannot be overridden by instantiation context)
     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
@@ -4094,30 +4142,17 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }
     if (!ifaceInstanceViews.empty()) mergedCtx = mergeLocalCtx();
 
-    // === Build subroutine registry from module-local functions ===
-    std::map<std::string, SubroutineInfo> subroutineRegistry;
-    for (const auto* fn : unresolved.functions)
-        subroutineRegistry[getFuncName(*fn)] = SubroutineInfo{
-            .decl = fn,
-            .decl_scope = SubroutineInfo::DeclScope{
-                .scope = moduleScope,
-                .params = &*mergedCtx,
-                .named_types = &namedTypeRegistry,
-                .enum_members = &enumMemberValues}};
-
-    // Also add wildcard-imported package functions so they can be called unqualified
-    auto addWildcardFunctions = [&](const std::vector<ImportSpec>& imports) {
-        for (const auto& spec : imports) {
-            if (spec.item) continue;  // skip explicit (non-wildcard) imports
-            auto pkgIt = pkgRegistry.find(spec.package_name);
-            if (pkgIt == pkgRegistry.end()) continue;
-            for (const auto& [fname, fdecl] : pkgIt->second.functions)
-                subroutineRegistry.emplace(fname, SubroutineInfo{.decl = fdecl, .decl_scope = std::nullopt});  // module-local wins on conflict
-        }
-    };
-    addWildcardFunctions(globalImports);
-    addWildcardFunctions(unresolved.headerImports);
-    addWildcardFunctions(unresolved.bodyImports);
+    // === Module-local functions are Function symbols of the module scope ===
+    // A function's body resolves names and constants in the scope that declares it.
+    const SubroutineInfo::DeclScope moduleDeclScope{
+        .scope = moduleScope,
+        .params = &*mergedCtx,
+        .named_types = &namedTypeRegistry,
+        .enum_members = &enumMemberValues};
+    for (const auto* fn : unresolved.functions) {
+        symbolTable.declareFunction(moduleScope, getFuncName(*fn), fn,
+                                    resolveSourceLoc(*fn, sourceManager));
+    }
 
     // === Create single DFG and pre-populate ===
     resolved.dfg = std::make_unique<DFG>();
@@ -4153,28 +4188,14 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
     }
 
-    // Constants that are not declared by a parameter/localparam of this module: enum members
-    // (declared in the module, in the compilation unit, or imported) and imported package
-    // constants. A name already declared in the module scope wins over an imported one.
-    for (const auto& [memberName, member] : enumMemberValues) {
+    // Enum members declared by this module or the compilation unit (a name already declared in
+    // the module scope wins). Imported package constants and enum members are not declared
+    // here: the table resolves them lazily through the scope's imports.
+    for (const auto& memberName : localEnumMemberNames) {
+        if (importEnv.wildcardValues.contains(memberName)) continue;
         if (symbolTable.findInScope(moduleScope, memberName)) continue;
-        symbolTable.declare(moduleScope, memberName, SymKind::EnumMember, member.second,
-                            ParamRef{memberName});
-    }
-    for (const auto* imports : {&globalImports, &unresolved.headerImports,
-                                &unresolved.bodyImports}) {
-        for (const auto& spec : *imports) {
-            const auto pkgIt = pkgRegistry.find(spec.package_name);
-            if (pkgIt == pkgRegistry.end()) {
-                throw CompilerError("Unknown package: " + spec.package_name);
-            }
-            for (const auto& [constName, value] : pkgIt->second.constants) {
-                if (spec.item && *spec.item != constName) continue;
-                if (symbolTable.findInScope(moduleScope, constName)) continue;
-                symbolTable.declare(moduleScope, constName, SymKind::Localparam, value.type(),
-                                    ParamRef{constName});
-            }
-        }
+        symbolTable.declare(moduleScope, memberName, SymKind::EnumMember,
+                            enumMemberValues.at(memberName).second, ParamRef{memberName});
     }
 
     // Pre-populate module INPUTS (ports only)
@@ -4203,8 +4224,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Create resolution context
     ResolutionContext resCtx(
         graph, &resolved, flopNames, *mergedCtx, sourceManager, domainFacts, occurrence,
-        namedTypeRegistry, enumMemberValues, pkgRegistry, moduleLookup, globalImports,
-        subroutineRegistry);
+        namedTypeRegistry, enumMemberValues, pkgRegistry, moduleLookup, globalImports);
+    resCtx.module_decl_scope = &moduleDeclScope;
     resCtx.symbols = &symbolTable;
     resCtx.current_scope = moduleScope;
     resCtx.interfaceLookup = &interfaceLookup;

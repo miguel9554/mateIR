@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -76,10 +77,29 @@ PackageRegistry resolvePackages(
     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
     const slang::SourceManager& sourceManager);
 
-// Apply a list of import specs into the current module's enum registries
+// Names currently mirrored into a module's registries because of a WILDCARD import (and not
+// overridden since). A local declaration of such a name replaces the registry entry instead of
+// clashing with it.
+struct ImportEnv {
+    std::set<std::string> wildcardTypes;
+    std::set<std::string> wildcardValues;  // constants and enum members
+};
+
+// Builds the Package scope for `packageName` in the table (constants, enum members, typedefs,
+// functions), once per module. Throws a located "Unknown package" error.
+ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry,
+                           const std::string& packageName,
+                           const std::optional<SourceLoc>& loc);
+
+// Apply a list of import specs on `scope`: explicit / wildcard imports go on the scope in the
+// symbol table (lookups resolve them lazily); the names that are visible from them are mirrored
+// into the registries constant evaluation and type resolution read.
 void applyImports(
     const std::vector<ImportSpec>& imports,
     const PackageRegistry& pkgRegistry,
+    SymbolTable& symbols,
+    ScopeId scope,
+    ImportEnv& env,
     NamedTypeRegistry& namedTypeRegistry,
     EnumMemberMap& enumMemberValues,
     ParameterContext& localCtx);

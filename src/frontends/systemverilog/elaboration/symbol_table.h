@@ -18,6 +18,11 @@
 #include <string>
 #include <unordered_map>
 #include <variant>
+#include <vector>
+
+namespace slang::syntax {
+struct FunctionDeclarationSyntax;
+}
 
 namespace mate {
 
@@ -29,10 +34,15 @@ inline constexpr ScopeId InvalidScope = UINT32_MAX;
 // procedural for-loop variable, constant in each iteration): their value is the entry of the same
 // name in the scope's ParameterContext (ParamRef target). Net / Var / Port / Flop are Module
 // storage. SubroutineLocal is a function/task formal, return variable or body local.
+// Typedef and Function are names that are not data objects (target: none / FunctionRef); they are
+// untyped (Symbol::typed is false) so they never report a declared data type.
 enum class SymKind { Net, Var, Port, Flop, Param, Localparam, Genvar, EnumMember, LoopVar,
-                     SubroutineLocal };
+                     SubroutineLocal, Typedef, Function };
 
-enum class ScopeKind { Module, GenBlock, GenIter, Function, Package, Block };
+// CompilationUnit: the parent of every module scope; holds the imports made outside any module.
+// Package: the declarations of one package (never has a parent: names in a package resolve
+// lexically inside it, IEEE 1800-2023 26.2).
+enum class ScopeKind { CompilationUnit, Module, GenBlock, GenIter, Function, Package, Block };
 
 // Handle: a node by name in Module::nodes (port or internal node).
 struct ModuleNodeRef { std::string name; };
@@ -42,16 +52,20 @@ struct FlopIndex { size_t index; };
 // constants, enum members, genvars) in the scope's ParameterContext values.
 struct ParamRef { std::string name; };
 
-using SymbolTarget = std::variant<std::monostate, ModuleNodeRef, FlopIndex, ParamRef>;
+// Handle: the declaration of a function (opaque to the table).
+struct FunctionRef { const slang::syntax::FunctionDeclarationSyntax* decl = nullptr; };
+
+using SymbolTarget =
+    std::variant<std::monostate, ModuleNodeRef, FlopIndex, ParamRef, FunctionRef>;
 
 struct Symbol {
     SymbolId id = 0;
     std::string name;
     SymKind kind = SymKind::Var;
     Type type;                       // declared type (meaningless when !typed)
-    // false: the declaration's type is not resolved by the elaborator. Only function/task
-    // formals and the implicit return variable: an inlined call binds the formal to the actual
-    // argument's node, so the formal has no declared type to report.
+    // false: the declaration has no declared data type to report: function/task formals and
+    // the implicit return variable (an inlined call binds the formal to the actual argument's
+    // node), and Typedef / Function names.
     bool typed = true;
     std::string qualified;           // canonical key: scope path + "." + name
     ScopeId scope = InvalidScope;
@@ -59,11 +73,27 @@ struct Symbol {
     SymbolTarget target;
 };
 
+// `import pkg::name;` in a scope: the package's symbol is visible in the importing scope.
+struct ExplicitImport {
+    SymbolId sym = 0;
+    std::optional<SourceLoc> loc;
+};
+// `import pkg::*;` in a scope: every package name is potentially visible there.
+struct WildcardImport {
+    ScopeId package = InvalidScope;
+    std::optional<SourceLoc> loc;
+};
+
 struct Scope {
     ScopeId parent = InvalidScope;
     ScopeKind kind = ScopeKind::Module;
     std::string path;                // generate path ("g[0].h"); empty at module level
+    std::string package;             // Package scopes: the package name
     std::unordered_map<std::string, SymbolId> names;
+    // Imports (IEEE 1800-2023 26.3). Lookup order inside one scope: local names, explicit
+    // imports, then wildcard imports (lazily, only when the name is referenced).
+    std::unordered_map<std::string, ExplicitImport> imported;
+    std::vector<WildcardImport> wildcard;
 };
 
 // Role of an elaborated write target. Value: the declared storage itself (comb signal, port,
@@ -83,7 +113,8 @@ class SymbolTable {
 public:
     ScopeId addScope(ScopeId parent, ScopeKind kind, std::string path);
 
-    // Throws on a duplicate name in the same scope.
+    // Throws on a duplicate name in the same scope, and when the name is explicitly imported
+    // into that scope (IEEE 1800-2023 26.3).
     SymbolId declare(ScopeId scope, std::string name, SymKind kind, Type type,
                      SymbolTarget target, std::optional<SourceLoc> loc = std::nullopt);
 
@@ -91,15 +122,43 @@ public:
     // lookupType() reports it as having no declared type.
     SymbolId declareUntyped(ScopeId scope, std::string name, SymKind kind,
                             std::optional<SourceLoc> loc = std::nullopt);
+    // Declares a function / typedef name (untyped). A typedef keeps its type for reference.
+    SymbolId declareFunction(ScopeId scope, std::string name,
+                             const slang::syntax::FunctionDeclarationSyntax* decl,
+                             std::optional<SourceLoc> loc = std::nullopt);
+    SymbolId declareTypedef(ScopeId scope, std::string name, Type type,
+                            std::optional<SourceLoc> loc = std::nullopt);
+
+    // The Package scope named `name`, or InvalidScope when none was built yet.
+    ScopeId findPackageScope(const std::string& name) const;
+    // Creates the (parentless) Package scope for `name`; throws if it already exists.
+    ScopeId addPackageScope(const std::string& name);
+
+    // `import pkg::name;` into `into`. Throws (located) when the package has no such name, when
+    // `into` already declares the name, or when the name is explicitly imported from another
+    // package; importing the same name from the same package twice is allowed.
+    void importExplicit(ScopeId into, ScopeId package, const std::string& name,
+                        std::optional<SourceLoc> loc);
+    // `import pkg::*;` into `into` (recorded once per package).
+    void importWildcard(ScopeId into, ScopeId package, std::optional<SourceLoc> loc);
+    // The explicit import of `name` in `scope` itself (not its parents), or nullptr.
+    const ExplicitImport* explicitImport(ScopeId scope, const std::string& name) const;
+    // Names of the packages of `scope`'s wildcard imports that declare `name`.
+    std::vector<std::string> wildcardProviders(ScopeId scope, const std::string& name) const;
 
     // A flop declared for a name that is already a port in the same scope (a registered
     // output): the symbol becomes a Flop with the flop index as target. Throws if the
     // name is not a Port in that scope or the declared types differ.
     void promoteToFlop(ScopeId scope, const std::string& name, const Type& type, size_t flopIndex);
 
+    // The symbol declared in `scope` itself (imports are not consulted).
     const Symbol* findInScope(ScopeId scope, const std::string& name) const;
-    // Walks from `from` up the parent chain; nullptr when no scope declares the name.
-    const Symbol* lookup(ScopeId from, const std::string& name) const;
+    // Walks from `from` up the parent chain. In each scope: its own declarations, then its
+    // explicit imports, then its wildcard imports; nullptr when nothing declares the name.
+    // A name provided by two wildcard imports of one scope throws (located at `loc`), but only
+    // here, i.e. only when it is referenced.
+    const Symbol* lookup(ScopeId from, const std::string& name,
+                         const std::optional<SourceLoc>& loc = std::nullopt) const;
 
     // Declared type of `name` as seen from `from`. `name` is either a declared symbol, or a
     // leaf of one written the way Module names leaves: "s.f", "a[2]", "a[1].f.g". A leaf is
@@ -136,6 +195,7 @@ private:
     LeafResolution resolveLeaf(ScopeId from, const std::string& name);
 
     std::deque<Scope> scopes_;
+    std::unordered_map<std::string, ScopeId> packageScopes_;
     std::deque<Symbol> syms_;
     // Leaf types derived from a symbol's declared type, keyed by "<symbol id><path suffix>".
     std::deque<Type> derived_;

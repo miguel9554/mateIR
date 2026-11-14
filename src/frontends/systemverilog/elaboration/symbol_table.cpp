@@ -25,6 +25,12 @@ SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, T
         throw CompilerError("Duplicate symbol declaration '" + name + "' in scope '" +
                             sc.path + "'", loc);
     }
+    if (auto it = sc.imported.find(name); it != sc.imported.end()) {
+        const Scope& from = scopes_.at(syms_.at(it->second.sym).scope);
+        throw CompilerError("explicit import of '" + from.package + "::" + name +
+                            "' conflicts with a local declaration of '" + name + "'",
+                            loc ? loc : it->second.loc);
+    }
     Symbol sym;
     sym.id = static_cast<SymbolId>(syms_.size());
     sym.qualified = sc.path.empty() ? name : sc.path + "." + name;
@@ -45,6 +51,90 @@ SymbolId SymbolTable::declareUntyped(ScopeId scopeId, std::string name, SymKind 
                                 std::move(loc));
     syms_[id].typed = false;
     return id;
+}
+
+SymbolId SymbolTable::declareFunction(ScopeId scopeId, std::string name,
+                                      const slang::syntax::FunctionDeclarationSyntax* decl,
+                                      std::optional<SourceLoc> loc) {
+    const SymbolId id = declare(scopeId, std::move(name), SymKind::Function, Type{},
+                                FunctionRef{decl}, std::move(loc));
+    syms_[id].typed = false;
+    return id;
+}
+
+SymbolId SymbolTable::declareTypedef(ScopeId scopeId, std::string name, Type type,
+                                     std::optional<SourceLoc> loc) {
+    const SymbolId id = declare(scopeId, std::move(name), SymKind::Typedef, std::move(type),
+                                SymbolTarget{}, std::move(loc));
+    syms_[id].typed = false;
+    return id;
+}
+
+ScopeId SymbolTable::findPackageScope(const std::string& name) const {
+    auto it = packageScopes_.find(name);
+    return it == packageScopes_.end() ? InvalidScope : it->second;
+}
+
+ScopeId SymbolTable::addPackageScope(const std::string& name) {
+    if (packageScopes_.contains(name)) {
+        throw CompilerError("SymbolTable::addPackageScope: duplicate package scope '" + name + "'");
+    }
+    const ScopeId id = addScope(InvalidScope, ScopeKind::Package, "");
+    scopes_[id].package = name;
+    packageScopes_.emplace(name, id);
+    return id;
+}
+
+void SymbolTable::importExplicit(ScopeId into, ScopeId package, const std::string& name,
+                                 std::optional<SourceLoc> loc) {
+    Scope& sc = scopes_.at(into);
+    const Scope& pkg = scopes_.at(package);
+    if (pkg.kind != ScopeKind::Package) {
+        throw CompilerError("SymbolTable::importExplicit: not a package scope");
+    }
+    auto pit = pkg.names.find(name);
+    if (pit == pkg.names.end()) {
+        throw CompilerError("Package '" + pkg.package + "' has no member '" + name + "'", loc);
+    }
+    if (sc.names.contains(name)) {
+        throw CompilerError("explicit import of '" + pkg.package + "::" + name +
+                            "' conflicts with a local declaration of '" + name + "'", loc);
+    }
+    if (auto it = sc.imported.find(name); it != sc.imported.end()) {
+        if (it->second.sym == pit->second) return;
+        const Scope& other = scopes_.at(syms_.at(it->second.sym).scope);
+        throw CompilerError("explicit import of '" + pkg.package + "::" + name +
+                            "' conflicts with the explicit import of '" + other.package +
+                            "::" + name + "'", loc);
+    }
+    sc.imported.emplace(name, ExplicitImport{pit->second, std::move(loc)});
+}
+
+void SymbolTable::importWildcard(ScopeId into, ScopeId package, std::optional<SourceLoc> loc) {
+    Scope& sc = scopes_.at(into);
+    if (scopes_.at(package).kind != ScopeKind::Package) {
+        throw CompilerError("SymbolTable::importWildcard: not a package scope");
+    }
+    for (const auto& w : sc.wildcard) {
+        if (w.package == package) return;
+    }
+    sc.wildcard.push_back(WildcardImport{package, std::move(loc)});
+}
+
+const ExplicitImport* SymbolTable::explicitImport(ScopeId scope, const std::string& name) const {
+    const Scope& sc = scopes_.at(scope);
+    auto it = sc.imported.find(name);
+    return it == sc.imported.end() ? nullptr : &it->second;
+}
+
+std::vector<std::string> SymbolTable::wildcardProviders(ScopeId scope,
+                                                        const std::string& name) const {
+    std::vector<std::string> providers;
+    for (const auto& w : scopes_.at(scope).wildcard) {
+        const Scope& pkg = scopes_.at(w.package);
+        if (pkg.names.contains(name)) providers.push_back(pkg.package);
+    }
+    return providers;
 }
 
 void SymbolTable::promoteToFlop(ScopeId scopeId, const std::string& name, const Type& type,
@@ -69,9 +159,27 @@ const Symbol* SymbolTable::findInScope(ScopeId scopeId, const std::string& name)
     return it == sc.names.end() ? nullptr : &syms_[it->second];
 }
 
-const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name) const {
+const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
+                                  const std::optional<SourceLoc>& loc) const {
     for (ScopeId s = from; s != InvalidScope; s = scopes_[s].parent) {
-        if (const Symbol* sym = findInScope(s, name)) return sym;
+        const Scope& sc = scopes_[s];
+        if (auto it = sc.names.find(name); it != sc.names.end()) return &syms_[it->second];
+        if (auto it = sc.imported.find(name); it != sc.imported.end()) {
+            return &syms_[it->second.sym];
+        }
+        const Symbol* found = nullptr;
+        for (const auto& w : sc.wildcard) {
+            const Scope& pkg = scopes_[w.package];
+            auto it = pkg.names.find(name);
+            if (it == pkg.names.end()) continue;
+            if (found) {
+                throw CompilerError("'" + name + "' is potentially visible from more than one "
+                                    "wildcard import (" + scopes_[found->scope].package + "::" +
+                                    name + " and " + pkg.package + "::" + name + ")", loc);
+            }
+            found = &syms_[it->second];
+        }
+        if (found) return found;
     }
     return nullptr;
 }

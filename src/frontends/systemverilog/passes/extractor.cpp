@@ -92,7 +92,7 @@ private:
 // declarations, and modports. Everything else throws.
 UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
                                      const slang::SourceManager& sm) {
-    auto headerInfo = extractModuleHeader(*node.header);
+    auto headerInfo = extractModuleHeader(*node.header, sm);
 
     UnresolvedInterface iface;
     iface.name = std::move(headerInfo.name);
@@ -328,7 +328,7 @@ public:
             return;
         }
 
-        auto headerInfo = extractModuleHeader(*node.header);
+        auto headerInfo = extractModuleHeader(*node.header, sm);
 
         auto module = std::make_unique<UnresolvedModule>();
         module->name = std::move(headerInfo.name);
@@ -508,6 +508,7 @@ public:
             bool isWildcard = (item->item.kind == slang::parsing::TokenKind::Star);
             spec.item = isWildcard ? std::nullopt
                                    : std::optional<std::string>(item->item.valueText());
+            spec.loc = resolveSourceLoc(*item, sm);
             destination->push_back(std::move(spec));
         }
     }

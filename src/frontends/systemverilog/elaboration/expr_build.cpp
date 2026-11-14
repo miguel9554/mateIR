@@ -386,7 +386,7 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,
                                          ResolutionContext& ctx) {
     if (!ctx.symbols) throw CompilerError("exprValueFromIdentifier: no symbol table in this context", loc);
-    const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName);
+    const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName, loc);
     if (!sym) {
         throw CompilerError("Undeclared or untyped signal: '" + baseName + "'", loc);
     }
@@ -397,6 +397,22 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
         case SymKind::Genvar:
         case SymKind::EnumMember:
         case SymKind::LoopVar: {
+            // A package constant (imported or referenced inside its package) is read from the
+            // package, not from this scope's ParameterContext.
+            if (const Scope& declaring = ctx.symbols->scope(sym->scope);
+                declaring.kind == ScopeKind::Package) {
+                const PackageEntry& entry = ctx.pkgRegistry.at(declaring.package);
+                if (auto c = entry.constants.find(sym->name); c != entry.constants.end()) {
+                    return exprValueFromConstantParam(sym->name, c->second, loc, ctx.graph);
+                }
+                if (auto m = entry.enumMembers.find(sym->name); m != entry.enumMembers.end()) {
+                    return exprValueFromConstantParam(
+                        sym->name, ConstantValue::bits(m->second.second, m->second.first), loc,
+                        ctx.graph);
+                }
+                throw CompilerError("Package '" + declaring.package + "' has no value for '" +
+                                    sym->name + "'", loc);
+            }
             auto it = ctx.params.values.find(baseName);
             if (it == ctx.params.values.end()) {
                 throw CompilerError("Constant '" + baseName + "' has no value in this scope", loc);
@@ -409,6 +425,10 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
         case SymKind::Flop:
         case SymKind::SubroutineLocal:
             break;
+        case SymKind::Typedef:
+            throw CompilerError("'" + baseName + "' is a type name, not a value", loc);
+        case SymKind::Function:
+            throw CompilerError("'" + baseName + "' is a function, not a value", loc);
     }
 
     const Type* declaredType = sym->typed ? &sym->type : nullptr;

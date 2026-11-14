@@ -2,6 +2,7 @@
 
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
+#include "util/source_loc.h"
 
 #include <iosfwd>
 #include <iostream>
@@ -18,6 +19,7 @@ namespace mate {
 struct ImportSpec {
     std::string package_name;
     std::optional<std::string> item;  // nullopt = wildcard (:*)
+    std::optional<SourceLoc> loc;     // the import item, for located import errors
 };
 
 struct UnresolvedTypedef {

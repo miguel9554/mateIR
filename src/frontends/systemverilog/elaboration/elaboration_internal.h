@@ -42,6 +42,9 @@ struct PackageEntry {
     EnumMemberMap enumMembers;
     std::map<std::string, ConstantValue> constants;
     std::map<std::string, const slang::syntax::FunctionDeclarationSyntax*> functions;
+    // The package's constants and enum members as a context: the environment its functions'
+    // bodies evaluate constants in (IEEE 1800-2023 26.2: names resolve inside the package).
+    ParameterContext paramCtx;
 };
 using PackageRegistry = std::map<std::string, PackageEntry>;
 
@@ -94,9 +97,8 @@ struct SubroutineInfo {
         const EnumMemberMap* enum_members = nullptr;
     };
     const slang::syntax::FunctionDeclarationSyntax* decl = nullptr;
-    // Module-local functions carry their module scope. Package functions (and functions
-    // wildcard-imported from them) have none: they still resolve at the call site (3g).
-    std::optional<DeclScope> decl_scope;
+    // The scope of the declaring module or package.
+    DeclScope decl_scope;
 };
 
 // All by-value scope state of a ResolutionContext. Split from the reference
@@ -186,8 +188,9 @@ struct ResolutionState {
     // Elaborated target key -> user-visible write state accumulated so far.
     std::unordered_map<std::string, TargetWriteState> write_states;
 
-    // Subroutine support
-    std::map<std::string, SubroutineInfo> subroutineRegistry = {};
+    // Subroutine support. Functions are Function symbols in the symbol table (module and
+    // package scopes); this is the environment of the module's own scope.
+    const SubroutineInfo::DeclScope* module_decl_scope = nullptr;
     std::set<std::string> subroutine_locals = {};   // names of function-local variables
     std::set<std::string> currently_inlining = {};  // recursion guard
     bool is_subroutine_scope = false;               // true when elaborating a function body
@@ -250,15 +253,13 @@ struct ResolutionContext : ResolutionState {
                       FrontendDomainFacts* domain_facts_, ModuleOccurrenceKey occurrence_,
                       const NamedTypeRegistry& namedTypeRegistry_,
                       const EnumMemberMap& enumMemberValues_, const PackageRegistry& pkgRegistry_,
-                      const ModuleLookup& moduleLookup_, const std::vector<ImportSpec>& globalImports_,
-                      std::map<std::string, SubroutineInfo> subroutineRegistry_)
+                      const ModuleLookup& moduleLookup_, const std::vector<ImportSpec>& globalImports_)
         : graph(graph_), flopNames(flopNames_), params(params_), sm(sm_),
           namedTypeRegistry(namedTypeRegistry_), enumMemberValues(enumMemberValues_),
           pkgRegistry(pkgRegistry_), moduleLookup(moduleLookup_), globalImports(globalImports_) {
         thisModule = thisModule_;
         domain_facts = domain_facts_;
         occurrence = std::move(occurrence_);
-        subroutineRegistry = std::move(subroutineRegistry_);
     }
 
     // Child scope: every by-value field is copied from the parent (ResolutionState

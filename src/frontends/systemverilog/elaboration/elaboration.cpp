@@ -101,11 +101,16 @@ InstancePath appendInstancePath(InstancePath path, const std::string& instanceNa
     return path;
 }
 
-std::string canonicalTargetKey(const ResolutionContext& ctx, const std::string& targetName) {
-    if (ctx.generate_scope_names.contains(targetName) && !ctx.instance_path.empty()) {
-        return ctx.instance_path + "." + targetName;
-    }
-    return targetName;
+// Canonical key of a write target in write_states / drivers: the declaring scope's
+// qualified symbol key plus the leaf path. An inherited name keeps its outer key.
+// A target that is not a declared symbol is an error.
+std::string canonicalTargetKey(const ResolutionContext& ctx,
+                               const std::string& targetName,
+                               const std::optional<SourceLoc>& loc) {
+    if (!ctx.symbols) throw CompilerError("canonicalTargetKey: no symbol table in this context");
+    const auto key = ctx.symbols->resolveTarget(ctx.current_scope, targetName);
+    if (!key) throw CompilerError("Cannot assign to undeclared: " + targetName, loc);
+    return ctx.symbols->qualifiedLeafName(*key);
 }
 
 // Resolves an elaborated write-target name to its TargetKey through the symbol table.
@@ -205,7 +210,7 @@ void recordFullWrite(ResolutionContext& ctx,
                      const std::string& targetName,
                      const std::optional<SourceLoc>& writeLoc,
                      const std::string& origin) {
-    auto& state = ctx.write_states[canonicalTargetKey(ctx, targetName)];
+    auto& state = ctx.write_states[canonicalTargetKey(ctx, targetName, writeLoc)];
 
     if (state.full_origin && *state.full_origin != origin) {
         throwWriteConflict(targetName, "Multiple drivers", writeLoc, state.full_loc);
@@ -439,12 +444,12 @@ static void combineSequentialFlopWrites(ResolutionContext& ctx) {
     std::vector<std::string> names;
     for (const auto& [name, state] : ctx.partial_drivers) {
         if (!isFlopDTarget(ctx, name)) continue;
-        auto it = ctx.write_states.find(canonicalTargetKey(ctx, name));
+        auto it = ctx.write_states.find(canonicalTargetKey(ctx, name, std::nullopt));
         if (it == ctx.write_states.end() || it->second.block_written.empty()) continue;
         names.push_back(name);
     }
     for (const auto& name : names) {
-        auto& ws = ctx.write_states[canonicalTargetKey(ctx, name)];
+        auto& ws = ctx.write_states[canonicalTargetKey(ctx, name, std::nullopt)];
         PartialTargetState state = ctx.partial_drivers.at(name);
 
         auto written = ws.block_written;
@@ -570,6 +575,22 @@ static void validatePartialTargetFullyDriven(const std::string& targetName,
 static void validatePartialTargetsFullyDriven(const PartialDriverMap& partialDrivers) {
     for (const auto& [targetName, state] : partialDrivers) {
         validatePartialTargetFullyDriven(targetName, state);
+    }
+}
+
+// A scope's declarations die with it: partial-write state is keyed by the base name as seen
+// from the declaring scope, so a state left behind by a generate-block iteration would be
+// merged into the next iteration's same-named local. Validates and drops the partial state
+// of every name declared in ctx.current_scope itself (not inherited names).
+void retireScopePartialTargets(ResolutionContext& ctx) {
+    if (!ctx.symbols) throw CompilerError("retireScopePartialTargets: no symbol table in this context");
+    const Scope& scope = ctx.symbols->scope(ctx.current_scope);
+    for (auto it = ctx.partial_drivers.begin(); it != ctx.partial_drivers.end();) {
+        const std::string& key = it->first;
+        const std::string base = key.substr(0, key.find_first_of(".["));
+        if (!scope.names.contains(base)) { ++it; continue; }
+        validatePartialTargetFullyDriven(key, it->second);
+        it = ctx.partial_drivers.erase(it);
     }
 }
 
@@ -1336,7 +1357,7 @@ static void setPartialSlice(ResolutionContext& ctx,
                             int64_t high,
                             DFGNode* expr,
                             const std::optional<SourceLoc>& loc) {
-    auto& writeState = ctx.write_states[canonicalTargetKey(ctx, targetName)];
+    auto& writeState = ctx.write_states[canonicalTargetKey(ctx, targetName, loc)];
     for (const auto& committed : writeState.committed_slices) {
         if (committed.high < low || committed.low > high) continue;
         if (committed.origin && *committed.origin != ctx.current_write_origin) {
@@ -1403,7 +1424,7 @@ void writePartialTargetSlice(ResolutionContext& ctx,
                                     int64_t low,
                                     DFGNode* expr,
                                     const std::optional<SourceLoc>& loc) {
-    auto& writeState = ctx.write_states[canonicalTargetKey(ctx, targetName)];
+    auto& writeState = ctx.write_states[canonicalTargetKey(ctx, targetName, loc)];
     if (writeState.full_origin && *writeState.full_origin != ctx.current_write_origin) {
         throwWriteConflict(targetName, "Multiple drivers", loc, writeState.full_loc);
     }
@@ -1423,7 +1444,7 @@ static void writeWholeTargetAsPartial(ResolutionContext& ctx,
     }
     auto& state = it->second;
     if (isSequentialFlopWrite(ctx, targetName)) {
-        ctx.write_states[canonicalTargetKey(ctx, targetName)].block_written.push_back(
+        ctx.write_states[canonicalTargetKey(ctx, targetName, loc)].block_written.push_back(
             {0, state.type.width - 1, loc});
     }
     state.slices.clear();
@@ -2645,7 +2666,6 @@ DFGNode* inlineSubroutineCall(
     sub.combDrivers.clear();
     sub.local_nodes.clear();
     sub.local_flop_names.clear();
-    sub.generate_scope_names.clear();
     sub.write_states.clear();
     sub.subroutine_locals.clear();
     sub.triggers = {};

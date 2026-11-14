@@ -63,12 +63,26 @@ static void collectNBAFromStatement(const StatementSyntax* stmt, std::set<std::s
             auto& exprStmt = stmt->as<ExpressionStatementSyntax>();
             if (exprStmt.expr->kind == SyntaxKind::NonblockingAssignmentExpression) {
                 auto& assign = exprStmt.expr->as<BinaryExpressionSyntax>();
-                if (assign.left->kind == SyntaxKind::IdentifierName) {
+                // The flop is the declaration at the root of the target: `s.f <= x` and
+                // `a[i].f <= x` register `s` / `a`.
+                const ExpressionSyntax* root = assign.left;
+                while (true) {
+                    if (root->kind == SyntaxKind::MemberAccessExpression) {
+                        root = root->as<MemberAccessExpressionSyntax>().left;
+                    } else if (root->kind == SyntaxKind::ElementSelectExpression) {
+                        root = root->as<ElementSelectExpressionSyntax>().left;
+                    } else if (root->kind == SyntaxKind::ScopedName) {
+                        root = &root->as<ScopedNameSyntax>().left->as<ExpressionSyntax>();
+                    } else {
+                        break;
+                    }
+                }
+                if (root->kind == SyntaxKind::IdentifierName) {
                     out.insert(std::string(
-                        assign.left->as<IdentifierNameSyntax>().identifier.valueText()));
-                } else if (assign.left->kind == SyntaxKind::IdentifierSelectName) {
+                        root->as<IdentifierNameSyntax>().identifier.valueText()));
+                } else if (root->kind == SyntaxKind::IdentifierSelectName) {
                     out.insert(std::string(
-                        assign.left->as<IdentifierSelectNameSyntax>().identifier.valueText()));
+                        root->as<IdentifierSelectNameSyntax>().identifier.valueText()));
                 }
             }
             break;
@@ -277,12 +291,9 @@ static void resolveGenerateScopeDecls(
                 const std::string& localLeafName = localLeafPlan[i].name;
                 ctx.local_nodes[localLeafName + ".d"] = flop.binding.d_leaves[i];
                 ctx.local_nodes[localLeafName + ".q"] = flop.binding.q_leaves[i];
-                ctx.generate_scope_names.insert(localLeafName + ".d");
-                ctx.generate_scope_names.insert(localLeafName + ".q");
             }
             if (flop.binding.aggregate_leaves.size() == 1) {
                 ctx.local_nodes[name] = flop.binding.q_leaves.front();
-                ctx.generate_scope_names.insert(name);
             }
             ctx.local_declared_types[name] = type;
             ctx.local_aggregate_bindings[name] = ModuleNodeBinding{
@@ -310,7 +321,6 @@ static void resolveGenerateScopeDecls(
             ctx.local_aggregate_bindings[name] = std::move(binding);
             for (const auto& leaf : localLeafPlan) {
                 ctx.local_nodes[leaf.name] = leaf.leaf;
-                ctx.generate_scope_names.insert(leaf.name);
             }
 
             ctx.declareSymbol(
@@ -561,6 +571,7 @@ void resolveGenerateMembersInPlace(
     ctx.local_aggregate_bindings = std::move(scopeCtx.local_aggregate_bindings);
     ctx.local_flop_names = std::move(scopeCtx.local_flop_names);
     ctx.current_write_origin = std::move(scopeCtx.current_write_origin);
+    retireScopePartialTargets(scopeCtx);
     ctx.partial_drivers = std::move(scopeCtx.partial_drivers);
     ctx.write_states = std::move(scopeCtx.write_states);
     ctx.subroutineRegistry = std::move(scopeCtx.subroutineRegistry);
@@ -591,12 +602,8 @@ void resolveGenerateMemberInPlace(
                 childCtx.instance_path = childPath;
                 childCtx.enterScope(ScopeKind::GenBlock, childPath);
                 childCtx.combDrivers = {};
-                childCtx.generate_scope_names = {};
                 resolveGenerateMembersInPlace(block.members, childCtx);
-                ctx.local_nodes = childCtx.local_nodes;
                 ctx.combDrivers = childCtx.combDrivers;
-                ctx.local_flop_names = childCtx.local_flop_names;
-                ctx.local_aggregate_bindings = childCtx.local_aggregate_bindings;
                 ctx.partial_drivers = childCtx.partial_drivers;
                 ctx.write_states = childCtx.write_states;
             } else {
@@ -636,10 +643,7 @@ void resolveGenerateMemberInPlace(
                 } else {
                     resolveGenerateMemberInPlace(selectedBlock, childCtx);
                 }
-                ctx.local_nodes = childCtx.local_nodes;
                 ctx.combDrivers = childCtx.combDrivers;
-                ctx.local_flop_names = childCtx.local_flop_names;
-                ctx.local_aggregate_bindings = childCtx.local_aggregate_bindings;
                 ctx.partial_drivers = childCtx.partial_drivers;
                 ctx.write_states = childCtx.write_states;
             } else {
@@ -683,7 +687,6 @@ void resolveGenerateMemberInPlace(
                 iterResCtx.triggers = {};
                 iterResCtx.combDrivers = {};
                 iterResCtx.local_flop_names = {};
-                iterResCtx.generate_scope_names = {};
 
                 if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
                     resolveGenerateMembersInPlace(
@@ -749,10 +752,7 @@ void resolveGenerateMemberInPlace(
                 } else {
                     resolveGenerateMemberInPlace(selectedBlock, childCtx);
                 }
-                ctx.local_nodes = childCtx.local_nodes;
                 ctx.combDrivers = childCtx.combDrivers;
-                ctx.local_flop_names = childCtx.local_flop_names;
-                ctx.local_aggregate_bindings = childCtx.local_aggregate_bindings;
                 ctx.partial_drivers = childCtx.partial_drivers;
                 ctx.write_states = childCtx.write_states;
             } else {

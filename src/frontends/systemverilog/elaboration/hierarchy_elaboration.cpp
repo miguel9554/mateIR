@@ -795,11 +795,10 @@ void resolveNamedPortConnection(
                     "Only single-dimension bit-select supported for output port connections", eloc);
             const int64_t idx = indices[0];
             std::string elemName = baseName + "[" + std::to_string(idx) + "]";
-            // Qualify if the element lives in the current generate scope
-            if (ctx.local_nodes.count(elemName) && !ctx.instance_path.empty())
-                connectName = ctx.instance_path + "." + elemName;
-            else
-                connectName = elemName;
+            // Names are looked up as seen from the current scope (base names); a local
+            // name resolves through ctx.local_nodes, an inherited or module-level one
+            // through the module.
+            connectName = elemName;
 
             // If the element node exists (unpacked array element), use the normal path.
             // Otherwise, fall through to the canonical partial-write path for packed bit-selects.
@@ -816,10 +815,7 @@ void resolveNamedPortConnection(
             // Packed bit-select on an output port or internal node: drive through canonical
             // partial-write state.
             {
-                std::string packedTargetName = baseName;
-                if (!ctx.instance_path.empty() && ctx.local_nodes.count(baseName)) {
-                    packedTargetName = ctx.instance_path + "." + baseName;
-                }
+                const std::string packedTargetName = baseName;
                 if (!lookupTargetNode(ctx, packedTargetName)) {
                     const Type* dt = lookupDeclaredType(baseName, ctx);
                     std::ostringstream typeText;

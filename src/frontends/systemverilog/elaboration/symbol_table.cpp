@@ -177,12 +177,20 @@ const Type* SymbolTable::targetType(const TargetKey& key) {
     return resolveLeaf(sym.scope, sym.name + key.leaf).type;
 }
 
+static std::string withRoleSuffix(std::string name, TargetRole role) {
+    if (role == TargetRole::FlopD) name += ".d";
+    if (role == TargetRole::FlopQ) name += ".q";
+    return name;
+}
+
 std::string SymbolTable::leafName(const TargetKey& key) const {
     const Symbol& sym = syms_.at(key.sym);
-    std::string name = sym.name + key.leaf;
-    if (key.role == TargetRole::FlopD) name += ".d";
-    if (key.role == TargetRole::FlopQ) name += ".q";
-    return name;
+    return withRoleSuffix(sym.name + key.leaf, key.role);
+}
+
+std::string SymbolTable::qualifiedLeafName(const TargetKey& key) const {
+    const Symbol& sym = syms_.at(key.sym);
+    return withRoleSuffix(sym.qualified + key.leaf, key.role);
 }
 
 bool sameDeclaredType(const Type& a, const Type& b) {

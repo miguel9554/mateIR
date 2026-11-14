@@ -104,6 +104,10 @@ public:
     const Type* targetType(const TargetKey& key);
     // The leaf name Module/DFG use for the key: "<symbol><leaf>" plus ".d"/".q" for flop roles.
     std::string leafName(const TargetKey& key) const;
+    // Same as leafName, but starting from the symbol's canonical `qualified` key (declaring
+    // scope path + name): the key of write state and drivers. An inherited name keeps the key
+    // of the scope that declared it.
+    std::string qualifiedLeafName(const TargetKey& key) const;
     TargetKey withRole(TargetKey key, TargetRole role) const { key.role = role; return key; }
 
     const Scope& scope(ScopeId id) const { return scopes_.at(id); }

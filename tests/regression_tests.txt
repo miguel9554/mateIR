@@ -226,3 +226,10 @@ generate_for_module_function PASS
 lookup_genloop_local PASS
 lookup_func_block_local PASS
 lookup_genlocal_shadow PASS
+gen_outport_local_target PASS
+gen_nested_inherited PASS
+gen_sibling_same_name PASS
+gen_local_struct_flop PASS
+gen_multi_driver_fail FAIL Overlapping partial writes for target 'w'
+gen_sibling_leak_fail FAIL Undeclared
+assign_undeclared_located_fail FAIL assign_undeclared_located_fail.sv:6:12: Cannot assign to undeclared: nope

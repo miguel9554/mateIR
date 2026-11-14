@@ -132,10 +132,6 @@ struct ResolutionState {
     std::map<std::string, ModuleNodeBinding> local_aggregate_bindings;
     // local_flop_names: base names of flops declared in this generate scope
     std::set<std::string> local_flop_names;
-    // generate_scope_names: base names declared in the current named generate block.
-    // canonicalTargetKey prefixes only these names, leaving inherited module-level
-    // names unqualified even when instance_path is non-empty.
-    std::set<std::string> generate_scope_names;
 
     // Enum type registry and member map (populated in resolveModule before elaboration)
     // Package registry (for pkg::type and pkg::MEMBER references)
@@ -350,6 +346,9 @@ void recordFullWrite(ResolutionContext& ctx,
                      const std::optional<SourceLoc>& writeLoc,
                      const std::string& origin);
 DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name);
+// Validates and drops the partial-write state of names declared in ctx.current_scope.
+void retireScopePartialTargets(ResolutionContext& ctx);
+
 void writePartialTargetSlice(ResolutionContext& ctx,
                              const std::string& targetName,
                              const Type& targetType,

@@ -8,6 +8,7 @@
 #include "mateir/types.h"
 #include "frontends/systemverilog/domain_facts.h"
 #include "frontends/systemverilog/elaboration/elaboration.h"
+#include "frontends/systemverilog/elaboration/symbol_table.h"
 #include "frontends/systemverilog/unresolved.h"
 #include "mateir/dfg.h"
 #include "mateir/lang_metadata.h"
@@ -91,6 +92,22 @@ struct ResolutionState {
     std::vector<EventTriggerFact> triggers;
     FrontendDomainFacts* domain_facts = nullptr;
     ModuleOccurrenceKey occurrence;
+
+    // Per-module symbol table (owned by resolveModule) and the scope this context
+    // declares into / looks up from. Shadow-only in step 3b.
+    SymbolTable* symbols = nullptr;
+    ScopeId current_scope = InvalidScope;
+
+    // Opens a child scope of current_scope and makes it current.
+    void enterScope(ScopeKind kind, std::string path) {
+        if (!symbols) throw CompilerError("enterScope: no symbol table in this context");
+        current_scope = symbols->addScope(current_scope, kind, std::move(path));
+    }
+    // Declares a symbol in current_scope.
+    void declareSymbol(std::string name, SymKind kind, Type type, SymbolTarget target) {
+        if (!symbols) throw CompilerError("declareSymbol: no symbol table in this context");
+        symbols->declare(current_scope, std::move(name), kind, std::move(type), std::move(target));
+    }
 
     // In combinational blocks, tracks the current driver for each named target.
     // When a target is assigned (e.g., `x = expr`), the driver is stored here.
@@ -183,6 +200,16 @@ struct ResolutionState {
     // FPGA-style declaration initializers on flops. False = ASIC-strict mode.
     // Set after construction in resolveModule; inherited by child().
     bool allow_flop_initial_values = true;
+};
+
+// Restores a state's current_scope on scope exit (including exceptions).
+struct ScopeRestore {
+    ResolutionState& state;
+    ScopeId saved;
+    explicit ScopeRestore(ResolutionState& s) : state(s), saved(s.current_scope) {}
+    ~ScopeRestore() { state.current_scope = saved; }
+    ScopeRestore(const ScopeRestore&) = delete;
+    ScopeRestore& operator=(const ScopeRestore&) = delete;
 };
 
 // Context struct for resolution - bundles all parameters needed during DFG building.

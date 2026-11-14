@@ -289,6 +289,8 @@ static void resolveGenerateScopeDecls(
                 .aggregate_leaves = std::move(localLeafPlan),
                 .leaves = flop.binding.q_leaves,
             };
+            ctx.declareSymbol(name, SymKind::Flop, type,
+                              FlopIndex{ctx.thisModule->flops.size()});
             ctx.thisModule->flops.push_back(std::move(flop));
         } else {
             // Wire / internal signal
@@ -311,6 +313,11 @@ static void resolveGenerateScopeDecls(
                 ctx.generate_scope_names.insert(leaf.name);
             }
 
+            ctx.declareSymbol(
+                name, SymKind::Var, type,
+                ctx.instance_path.empty()
+                    ? SymbolTarget{}
+                    : SymbolTarget{ModuleNodeRef{ctx.instance_path + "." + name}});
             if (!ctx.instance_path.empty()) {
                 std::string qualName = ctx.instance_path + "." + name;
                 ModuleNode genSig;
@@ -513,8 +520,23 @@ void resolveGenerateMembersInPlace(
     EnumMemberMap scopeEnumMemberValues = ctx.enumMemberValues;
     registerGenerateLocalTypedefs(
         members, ctx, scopeParams, scopeNamedTypes, scopeEnumMemberValues);
+    const size_t localparamsBefore = ctx.thisModule->localparams.size();
     registerGenerateLocalParams(members, ctx, scopeParams, scopeNamedTypes);
     ResolutionContext scopeCtx = ctx.child(scopeParams, scopeNamedTypes, scopeEnumMemberValues);
+    scopeCtx.enterScope(ScopeKind::GenBlock, scopeCtx.instance_path);
+    for (size_t i = localparamsBefore; i < ctx.thisModule->localparams.size(); ++i) {
+        const Param& lp = ctx.thisModule->localparams[i];
+        std::string local = lp.name;
+        if (!ctx.instance_path.empty()) {
+            const std::string prefix = ctx.instance_path + ".";
+            if (!local.starts_with(prefix)) {
+                throw CompilerError("Generate localparam '" + lp.name +
+                                    "' is not qualified by '" + ctx.instance_path + "'");
+            }
+            local = local.substr(prefix.size());
+        }
+        scopeCtx.declareSymbol(local, SymKind::Localparam, lp.type, ParamRef{lp.name});
+    }
     // Pre-scan NBA targets in this scope, then intersect with local declarations.
     // Only locally-declared signals that have NBA assignments are generate-local flops.
     // Module-level flops assigned inside a generate block must NOT be added here —
@@ -567,6 +589,7 @@ void resolveGenerateMemberInPlace(
                                         + blockName;
                 ResolutionContext childCtx = ctx;
                 childCtx.instance_path = childPath;
+                childCtx.enterScope(ScopeKind::GenBlock, childPath);
                 childCtx.combDrivers = {};
                 childCtx.generate_scope_names = {};
                 resolveGenerateMembersInPlace(block.members, childCtx);
@@ -604,6 +627,7 @@ void resolveGenerateMemberInPlace(
                                         + blockName;
                 ResolutionContext childCtx = ctx;
                 childCtx.instance_path = childPath;
+                childCtx.enterScope(ScopeKind::GenBlock, childPath);
                 childCtx.combDrivers = {};
 
                 if (selectedBlock->kind == SyntaxKind::GenerateBlock) {
@@ -652,6 +676,9 @@ void resolveGenerateMemberInPlace(
                 // Per-iteration context: inherits parent local_nodes for outer-scope access
                 ResolutionContext iterResCtx = ctx.child(iterCtx);
                 iterResCtx.instance_path = childPath;
+                iterResCtx.enterScope(ScopeKind::GenIter, childPath);
+                iterResCtx.declareSymbol(genvarName, SymKind::Genvar,
+                                         Type::makeInteger(32, true), SymbolTarget{});
                 iterResCtx.is_sequential = false;
                 iterResCtx.triggers = {};
                 iterResCtx.combDrivers = {};
@@ -713,6 +740,7 @@ void resolveGenerateMemberInPlace(
                                         + blockName;
                 ResolutionContext childCtx = ctx;
                 childCtx.instance_path = childPath;
+                childCtx.enterScope(ScopeKind::GenBlock, childPath);
                 childCtx.combDrivers = {};
 
                 if (selectedBlock->kind == SyntaxKind::GenerateBlock) {

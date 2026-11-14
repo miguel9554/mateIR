@@ -2630,6 +2630,7 @@ DFGNode* inlineSubroutineCall(
     sub.is_sequential = false;
     sub.is_subroutine_scope = true;
     sub.currently_inlining.insert(funcName);
+    sub.enterScope(ScopeKind::Function, sub.instance_path);
     sub.current_write_origin = "subroutine:" + funcName;
 
     // 4. Bind formals to actual argument DFG nodes.
@@ -2768,6 +2769,8 @@ DFGNode* inlineSubroutineCall(
                     std::string localName(d->name.valueText());
                     sub.subroutine_locals.insert(localName);
                     sub.local_declared_types[localName] = declaredType;
+                    sub.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
+                                      SymbolTarget{});
                     if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
                         declareLocalAggregateValue(sub, localName, declaredType);
                     }
@@ -3196,12 +3199,20 @@ void resolveSequentialBlockStatementInPlace(
         const slang::syntax::BlockStatementSyntax* seqStatement,
         ResolutionContext& ctx
 ){
+    // Locals declared in this block live in their own symbol scope, opened lazily
+    // so blocks without declarations create none.
+    ScopeRestore restoreScope(ctx);
+    bool blockScopeOpened = false;
     for (const auto* item: seqStatement->items){
         if (item->kind == SyntaxKind::DataDeclaration) {
             if (!ctx.is_subroutine_scope) {
                 throw CompilerError(
                     "DataDeclaration inside procedural block not supported outside function body",
                     resolveSourceLoc(*item, ctx.sm));
+            }
+            if (!blockScopeOpened) {
+                ctx.enterScope(ScopeKind::Block, ctx.instance_path);
+                blockScopeOpened = true;
             }
             auto& dataDecl = item->as<DataDeclarationSyntax>();
             Type localType = resolveType(
@@ -3215,6 +3226,8 @@ void resolveSequentialBlockStatementInPlace(
                 std::string localName(decl->name.valueText());
                 ctx.subroutine_locals.insert(localName);
                 ctx.local_declared_types[localName] = declaredType;
+                ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
+                                  SymbolTarget{});
                 if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
                     declareLocalAggregateValue(ctx, localName, declaredType);
                 }
@@ -3506,6 +3519,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }();
     Module resolved;
     resolved.name = unresolved.name;
+    // Shadow symbol table (step 3b); one per module, outlives every context below.
+    SymbolTable symbolTable;
+    const ScopeId moduleScope = symbolTable.addScope(InvalidScope, ScopeKind::Module, "");
     // The extractor leaves an external module's body empty, so the rest of this
     // function naturally produces exactly the stub an external module needs:
     // parameters and port nodes and nothing else. Only the port node kinds
@@ -3570,6 +3586,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     for (const auto& param : unresolved.parameters) {
         resolved.parameters.push_back(resolveParameter(
             param, topCtx, *localCtx, false, &namedTypeRegistry, &pkgRegistry, &sourceManager));
+        const Param& declared = resolved.parameters.back();
+        symbolTable.declare(moduleScope, declared.name, SymKind::Param, declared.type,
+                            ParamRef{declared.name});
     }
 
     auto mergeLocalCtx = [&]() {
@@ -3614,12 +3633,18 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     for (const auto& sig : unresolved.inputs)  registerInlineEnum(sig);
     for (const auto& sig : unresolved.outputs) registerInlineEnum(sig);
     for (const auto& input : unresolved.inputs) {
-        addInputNode(resolved, resolveModuleNode(
-            input, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager));
+        ModuleNode node = resolveModuleNode(
+            input, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager);
+        addInputNode(resolved, node);  // reports name/role collisions before the table sees them
+        symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
+                            ModuleNodeRef{node.name});
     }
     for (const auto& output : unresolved.outputs) {
-        addOutputNode(resolved, resolveModuleNode(
-            output, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager));
+        ModuleNode node = resolveModuleNode(
+            output, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager);
+        addOutputNode(resolved, node);  // reports name/role collisions before the table sees them
+        symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
+                            ModuleNodeRef{node.name});
     }
 
     // External modules carry packed ports: scalars, vectors and packed
@@ -3797,6 +3822,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     for (const auto& param : unresolved.localparams) {
         resolved.localparams.push_back(resolveParameter(
             param, topCtx, *localCtx, true, &namedTypeRegistry, &pkgRegistry, &sourceManager));
+        const Param& declared = resolved.localparams.back();
+        symbolTable.declare(moduleScope, declared.name, SymKind::Localparam, declared.type,
+                            ParamRef{declared.name});
     }
 
     mergedCtx = mergeLocalCtx();
@@ -3827,7 +3855,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 resolveSourceLoc(*signal.initializer, sourceManager));
         }
         auto sig = resolveModuleNode(signal, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager);
-        addInternalNode(resolved, sig);
+        addInternalNode(resolved, sig);  // reports collisions before the table sees them
+        symbolTable.declare(moduleScope, sig.name, SymKind::Var, sig.type,
+                            ModuleNodeRef{sig.name});
     }
 
     // Resolve flops and build flopNames set
@@ -3849,6 +3879,14 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 pkgRegistry, &namedTypeRegistry, sourceManager);
             initialValues = flattenConstantToLeaves(
                 initValue, resolvedModuleNode.type, initLoc);
+        }
+        // A registered output is already declared as a port; promote it.
+        if (symbolTable.findInScope(moduleScope, resolvedModuleNode.name)) {
+            symbolTable.promoteToFlop(moduleScope, resolvedModuleNode.name,
+                                      resolvedModuleNode.type, resolved.flops.size());
+        } else {
+            symbolTable.declare(moduleScope, resolvedModuleNode.name, SymKind::Flop,
+                                resolvedModuleNode.type, FlopIndex{resolved.flops.size()});
         }
         resolved.flops.push_back(FlopInfo{
                 .name = resolvedModuleNode.name,
@@ -4064,6 +4102,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         graph, &resolved, flopNames, *mergedCtx, sourceManager, domainFacts, occurrence,
         namedTypeRegistry, enumMemberValues, pkgRegistry, moduleLookup, globalImports,
         subroutineRegistry);
+    resCtx.symbols = &symbolTable;
+    resCtx.current_scope = moduleScope;
     resCtx.interfaceLookup = &interfaceLookup;
     resCtx.interface_ports = std::move(ifacePortViews);
     resCtx.interface_instances = std::move(ifaceInstanceViews);

@@ -167,8 +167,8 @@ DFGNode* resolveIdentifier(
     return node;
 }
 
-const Type* lookupDeclaredType(const std::string& baseName,
-                                       const ResolutionContext& ctx) {
+static const Type* lookupDeclaredTypeLegacy(const std::string& baseName,
+                                             const ResolutionContext& ctx) {
     if (auto it = ctx.local_declared_types.find(baseName); it != ctx.local_declared_types.end()) {
         return &it->second;
     }
@@ -189,6 +189,22 @@ const Type* lookupDeclaredType(const std::string& baseName,
     }
 
     return nullptr;
+}
+
+// Step 3b shadow cross-check (removed in 3c): the symbol table's declared type must
+// equal what the legacy lookup returns whenever both know the name.
+const Type* lookupDeclaredType(const std::string& baseName,
+                               const ResolutionContext& ctx) {
+    const Type* legacy = lookupDeclaredTypeLegacy(baseName, ctx);
+    if (!ctx.symbols) throw CompilerError("lookupDeclaredType: no symbol table in this context");
+    const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName);
+    if (sym && legacy && !sameDeclaredType(sym->type, *legacy)) {
+        throw CompilerError(
+            "Symbol table mismatch for '" + baseName + "' (qualified '" + sym->qualified +
+            "'): declared type " + describeType(sym->type) +
+            " vs lookupDeclaredType " + describeType(*legacy));
+    }
+    return legacy;
 }
 
 const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,

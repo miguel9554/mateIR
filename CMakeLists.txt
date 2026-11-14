@@ -114,6 +114,7 @@ set(SYSTEMVERILOG_FRONTEND_SOURCES
     src/frontends/systemverilog/passes/flop_resolve.cpp
     src/frontends/systemverilog/elaboration/generate_elaboration.cpp
     src/frontends/systemverilog/elaboration/hierarchy_elaboration.cpp
+    src/frontends/systemverilog/elaboration/symbol_table.cpp
     src/frontends/systemverilog/passes/global_domain_resolve.cpp
     src/frontends/systemverilog/passes/io_domains_set.cpp
     src/frontends/systemverilog/passes/sync_domain_propagate.cpp

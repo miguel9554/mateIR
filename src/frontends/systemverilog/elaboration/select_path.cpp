@@ -6,6 +6,7 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
 
+#include <algorithm>
 #include <format>
 
 using namespace slang::syntax;
@@ -30,6 +31,18 @@ static int64_t requireConstant(const ExpressionSyntax* expr, ResolutionContext& 
 static Type asUnsigned(Type type) {
     if (type.kind == TypeKind::Integer) type.metadata = IntegerInfo{false};
     return type;
+}
+
+// Fills the dynamic-index fields of `step` from the dimension being indexed.
+static void setDynamicDim(SelectStep& step, const Dimension& dim) {
+    step.elems = dim.size();
+    step.indexLo = std::min(dim.left, dim.right);
+    step.indexHi = std::max(dim.left, dim.right);
+    step.indexBase = dim.right;
+    step.indexDescending = dim.left >= dim.right;
+    int selBits = 0;
+    while ((1LL << selBits) < step.elems) ++selBits;
+    step.selBits = selBits == 0 ? 1 : selBits;
 }
 
 static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
@@ -60,7 +73,7 @@ static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
             step.kind = SelectStep::Kind::Dynamic;
             step.op = SelectOp::Element;
             step.index = bitSelect.expr;
-            step.dim = dim;
+            setDynamicDim(step, dim);
             step.stride = stride;
             step.count = 1;
         }
@@ -94,7 +107,8 @@ static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
         step.kind = SelectStep::Kind::Dynamic;
         step.op = up ? SelectOp::IndexedUp : SelectOp::IndexedDown;
         step.index = rangeSelect.left;
-        step.dim = dim;
+        setDynamicDim(step, dim);
+        step.offsetGrows = up == step.indexDescending;
         step.stride = stride;
         step.count = width;
         step.width = width * stride;

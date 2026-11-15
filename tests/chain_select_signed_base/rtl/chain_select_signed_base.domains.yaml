@@ -1,0 +1,10 @@
+module_name: chain_select_signed_base
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [in, k, j_raw, r_dyn, r_free, r_part, r_plain, r_rng]

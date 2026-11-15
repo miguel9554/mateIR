@@ -46,7 +46,7 @@ static ExprValue selectDynamicElement(const ExprValue& value,
                                        DFGNode* selectorExprNode,
                                        ResolutionContext& ctx,
                                        const std::optional<SourceLoc>& loc);
-static ExprValue selectDynamicPackedSingleBit(const ExprValue& value,
+static ExprValue selectDynamicPackedElement(const ExprValue& value,
                                               const SelectStep& step,
                                               DFGNode* selectorExprNode,
                                               ResolutionContext& ctx,
@@ -575,7 +575,12 @@ static ExprValue selectDynamicElement(const ExprValue& value,
     return ExprValue{.type = childType, .scalar = nullptr, .leaves = std::move(resultLeaves), .leaf_paths = std::move(childPaths)};
 }
 
-static ExprValue selectDynamicPackedSingleBit(const ExprValue& value,
+// Dynamic packed element/bit select. Arms exist only for the valid indices
+// indexLo..indexHi (count depends on the element count, never on the selector width);
+// any other selector value yields X. A selector of selbits = min(ceil(log2 N), width)
+// low bits picks among 2^selbits arms; when the selector has more bits than that, an
+// explicit in-range compare (same type/signedness as the selector) guards the mux.
+static ExprValue selectDynamicPackedElement(const ExprValue& value,
                                               const SelectStep& step,
                                               DFGNode* selectorExprNode,
                                               ResolutionContext& ctx,
@@ -584,54 +589,93 @@ static ExprValue selectDynamicPackedSingleBit(const ExprValue& value,
         throw CompilerError("Dynamic packed index on non-packed scalar expression", loc);
     }
 
-    const Dimension& dim = step.dim;
-    if (step.stride != 1) {
-        throw CompilerError(
-            "Dynamic packed indexing is only supported when selecting a single bit",
-            loc);
-    }
     if (!selectorExprNode->hasType()) {
         throw CompilerError("Dynamic packed bit-select requires a typed selector", loc);
     }
 
-    int selectorWidth = selectorExprNode->type->width;
-    if (selectorWidth <= 0 || selectorWidth >= 63) {
+    const Type selType = *selectorExprNode->type;
+    const int selectorWidth = selType.width;
+    if (selectorWidth <= 0 || selectorWidth > 64) {
         throw CompilerError(
             std::format("Dynamic packed bit-select selector width {} is unsupported", selectorWidth),
             loc);
     }
+    if (selType.isEnum() || selType.isStruct() || !selType.unpacked_dims.empty()) {
+        throw CompilerError("Dynamic packed bit-select selector must be an integer expression", loc);
+    }
+    const bool selSigned = selType.isSigned();
 
     const Type& narrowed = step.after;
 
-    int64_t totalCodes = int64_t{1} << selectorWidth;
-    std::vector<int64_t> armValues;
-    std::vector<DFGNode*> armData;
-    armValues.reserve(static_cast<size_t>(totalCodes));
-    armData.reserve(static_cast<size_t>(totalCodes));
+    // Representable index range of the selector.
+    const __int128 reprMin = selSigned ? -(static_cast<__int128>(1) << (selectorWidth - 1)) : 0;
+    const __int128 reprMax = selSigned ? (static_cast<__int128>(1) << (selectorWidth - 1)) - 1
+                                       : (static_cast<__int128>(1) << selectorWidth) - 1;
+
+    int codeBits = 0;
+    while ((int64_t{1} << codeBits) < step.elems) ++codeBits;
+    if (codeBits < 1) codeBits = 1;
+    const bool guarded = codeBits < selectorWidth;
+    if (!guarded) codeBits = selectorWidth;
 
     auto* xNode = ctx.graph.x(narrowed);
     if (loc) xNode->loc = *loc;
 
-    int64_t lo = std::min<int64_t>(dim.left, dim.right);
-    int64_t hi = std::max<int64_t>(dim.left, dim.right);
-    for (int64_t selectorValue = 0; selectorValue < totalCodes; ++selectorValue) {
-        armValues.push_back(selectorValue);
-        if (selectorValue < lo || selectorValue > hi) {
-            armData.push_back(xNode);
-            continue;
-        }
-
-        int64_t offset = packedIndexOffsetFromLsb(dim, selectorValue);
-        auto* bit = ctx.graph.slice(value.scalar, ctx.graph.constant(offset), ctx.graph.constant(offset));
+    const int64_t totalCodes = int64_t{1} << codeBits;
+    std::vector<DFGNode*> armData(static_cast<size_t>(totalCodes), xNode);
+    int64_t reachLo = step.indexHi + 1;
+    int64_t reachHi = step.indexLo - 1;
+    for (int64_t idx = step.indexLo; idx <= step.indexHi; ++idx) {
+        if (idx < reprMin || idx > reprMax) continue;
+        if (reachLo > idx) reachLo = idx;
+        if (reachHi < idx) reachHi = idx;
+        const int64_t code = idx & (totalCodes - 1);
+        const int64_t low = dynamicElementOffset(step, idx) * step.stride;
+        auto* bit = ctx.graph.slice(value.scalar, ctx.graph.constant(low + step.stride - 1), ctx.graph.constant(low));
         bit->type = narrowed;
         if (loc) bit->loc = *loc;
-        armData.push_back(bit);
+        armData[static_cast<size_t>(code)] = bit;
     }
+    std::vector<int64_t> armValues;
+    armValues.reserve(static_cast<size_t>(totalCodes));
+    for (int64_t c = 0; c < totalCodes; ++c) armValues.push_back(c);
 
-    auto* mux = ctx.graph.mux(selectorExprNode, armValues, armData);
+    DFGNode* codeSel = selectorExprNode;
+    // A signed selector is re-sliced as unsigned so the arm codes match its raw bit pattern.
+    if (guarded || selSigned) {
+        codeSel = ctx.graph.slice(selectorExprNode, ctx.graph.constant(codeBits - 1), ctx.graph.constant(0));
+        codeSel->type = Type::makeInteger(codeBits, false);
+        if (loc) codeSel->loc = *loc;
+    }
+    auto* mux = ctx.graph.mux(codeSel, armValues, armData);
     mux->type = narrowed;
     if (loc) mux->loc = *loc;
-    return ExprValue{.type = narrowed, .scalar = mux, .leaves = {}, .leaf_paths = {}};
+    if (!guarded) {
+        return ExprValue{.type = narrowed, .scalar = mux, .leaves = {}, .leaf_paths = {}};
+    }
+
+    if (reachLo > reachHi) {
+        throw CompilerError(
+            "Dynamic packed select: no valid index is representable by the selector type", loc);
+    }
+    // inRange = (sel >= lo) & (sel <= hi), constants typed like the selector so the
+    // compare has the selector's width and signedness (negative values are out of range).
+    auto typedConst = [&](int64_t v) {
+        auto* c = ctx.graph.constant(v);
+        c->type = Type::makeInteger(selectorWidth, selSigned);
+        if (loc) c->loc = *loc;
+        return c;
+    };
+    auto* geLo = ctx.graph.ge(selectorExprNode, typedConst(reachLo));
+    auto* leHi = ctx.graph.le(selectorExprNode, typedConst(reachHi));
+    auto* inRange = ctx.graph.bitwiseAnd(geLo, leHi);
+    for (auto* n : {static_cast<DFGNode*>(geLo), static_cast<DFGNode*>(leHi), static_cast<DFGNode*>(inRange)}) {
+        if (loc) n->loc = *loc;
+    }
+    auto* guardedMux = ctx.graph.mux(inRange, mux, xNode);
+    guardedMux->type = narrowed;
+    if (loc) guardedMux->loc = *loc;
+    return ExprValue{.type = narrowed, .scalar = guardedMux, .leaves = {}, .leaf_paths = {}};
 }
 
 static ExprValue selectStructField(const ExprValue& value,
@@ -688,22 +732,20 @@ static ExprValue selectStructField(const ExprValue& value,
 static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep& step,
                                         ResolutionContext& ctx,
                                         const std::optional<SourceLoc>& loc) {
-    const Dimension& dim = step.dim;
     const int64_t count = step.count;
-    const int64_t elems = dim.size();
-    const bool descendingDim = dim.left >= dim.right;
-    // Element offsets (from the dim's LSB end) grow with the index iff the dim is descending.
-    const bool offsetGrows = (step.op == SelectOp::IndexedUp) == descendingDim;
+    const int64_t elems = step.elems;
+    const bool offsetGrows = step.offsetGrows;
+    const int selBits = step.selBits;
 
     auto* baseNode = buildExprDFG(step.index, ctx);
-    int selBits = 0;
-    while ((1LL << selBits) < elems) ++selBits;
-    if (selBits == 0) selBits = 1;
 
+    // The adjusted base is truncated to selBits below, so out-of-range indices alias onto
+    // in-range arms (known, not fixed here).
     DFGNode* adjustedBase = baseNode;
-    if (dim.right != 0) {
-        adjustedBase = descendingDim ? ctx.graph.sub(baseNode, ctx.graph.constant(dim.right))
-                                     : ctx.graph.sub(ctx.graph.constant(dim.right), baseNode);
+    if (step.indexBase != 0) {
+        adjustedBase = step.indexDescending
+                           ? ctx.graph.sub(baseNode, ctx.graph.constant(step.indexBase))
+                           : ctx.graph.sub(ctx.graph.constant(step.indexBase), baseNode);
         adjustedBase->loc = loc;
     }
     auto* truncSel = ctx.graph.slice(adjustedBase, ctx.graph.constant(selBits - 1), ctx.graph.constant(0));
@@ -787,7 +829,7 @@ static ExprValue applySelector(const ExprValue& input,
     }
     if (step.op == SelectOp::Element) {
         auto* selectorExprNode = buildExprDFG(step.index, ctx);
-        return selectDynamicPackedSingleBit(value, step, selectorExprNode, ctx, loc);
+        return selectDynamicPackedElement(value, step, selectorExprNode, ctx, loc);
     }
     DFGNode* node = lowerDynamicIndexedPart(value, step, ctx, loc);
     node->type = step.after;

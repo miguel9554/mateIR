@@ -290,3 +290,8 @@ packed_chain_select_untyped_indexed_fail FAIL packed_chain_select_untyped_indexe
 packed_chain_select_multi_oob_fail FAIL packed_chain_select_multi_oob_fail.v:6:16: Packed index 4 out of bounds [3:0]
 packed_chain_select_plain_range_oob_fail FAIL packed_chain_select_plain_range_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]
 packed_chain_select_plain_indexed_oob_fail FAIL packed_chain_select_plain_indexed_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]
+chain_select_unpacked_elem PASS
+chain_select_struct_member PASS
+chain_select_gen_flop PASS
+chain_select_signed_base PASS
+dyn_select_wide_index PASS

@@ -1,0 +1,10 @@
+module_name: chain_select_unpacked_elem
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [in, i, j_raw, r_bit, r_free, r_part, r_rng]

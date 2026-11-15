@@ -1,0 +1,10 @@
+module_name: dyn_select_wide_index
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [in, k_raw, u_raw, k1_raw, r_pk, r_vk, r_pu, r_vu, r_pa, r_va, r_po, r_free]

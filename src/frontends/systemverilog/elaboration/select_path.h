@@ -21,13 +21,26 @@ struct SelectStep {
     // Static: flat bit offset from the LSB of the selected-from value, and flat width.
     int64_t lowOffset = 0;
     int64_t width = 0;
-    // Dynamic: runtime index over `dim`; `stride` flat bits per element; `count` elements
-    // selected (1 for Element, the constant width for IndexedUp/IndexedDown).
+    // Dynamic: runtime `index` over a dimension of `elems` elements; `stride` flat bits per
+    // element; `count` elements selected (1 for Element, the constant width for
+    // IndexedUp/IndexedDown). Lowering needs nothing else.
     SelectOp op = SelectOp::Element;
     const slang::syntax::ExpressionSyntax* index = nullptr;
-    Dimension dim;
     int64_t stride = 1;
     int64_t count = 1;
+    int64_t elems = 0;
+    // Valid index values are indexLo..indexHi (inclusive).
+    int64_t indexLo = 0;
+    int64_t indexHi = 0;
+    // Element offset (from the dimension's LSB end) of index v is `v - indexBase` when
+    // indexDescending, else `indexBase - v`.
+    int64_t indexBase = 0;
+    bool indexDescending = true;
+    // Indexed part-select: the element offset of the low element grows with the index
+    // (IndexedUp on a descending dim, IndexedDown on an ascending one).
+    bool offsetGrows = true;
+    // Number of low bits of the adjusted index that select among the mux arms.
+    int selBits = 1;
     // Type of the value after this step.
     Type after;
 };
@@ -35,6 +48,12 @@ struct SelectStep {
 struct SelectPath {
     std::vector<SelectStep> steps;
 };
+
+// Element offset (from the dimension's LSB end) of a constant index of a dynamic step.
+// Precondition: indexLo <= idx <= indexHi.
+inline int64_t dynamicElementOffset(const SelectStep& step, int64_t idx) {
+    return step.indexDescending ? idx - step.indexBase : step.indexBase - idx;
+}
 
 // Throws a located CompilerError for out-of-bounds static indices and unsupported selectors.
 // Only packed (non-struct-array, non-unpacked) values are handled; callers route aggregates elsewhere.

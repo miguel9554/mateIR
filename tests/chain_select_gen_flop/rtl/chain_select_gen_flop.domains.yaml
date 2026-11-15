@@ -1,0 +1,10 @@
+module_name: chain_select_gen_flop
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [in, k, r_flop, r_free, r_gcomb, r_gdyn, r_gflop]

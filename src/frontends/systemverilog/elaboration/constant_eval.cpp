@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/constant_eval.h"
+#include "frontends/systemverilog/elaboration/select_path.h"
 
 #include "frontends/systemverilog/syntax_helpers.h"
 #include "util/source_loc_resolve.h"
@@ -528,6 +529,39 @@ CasezItemPattern parseCasezItemPattern(
     return {value, wildcard_mask, width};
 }
 
+// One constant selector over a constant of type `type`: offsets and the result type come from
+// packedStepFromConstant (select_path.cpp), the same rules the DFG paths use.
+static SelectStep constantSelectStep(const Type& type, const SelectorSyntax* selector,
+                                     const ParameterContext& ctx,
+                                     const PackageRegistry* pkgRegistry,
+                                     const ConstScope& scope,
+                                     const slang::SourceManager* sm,
+                                     const ExpressionSyntax* at) {
+    const std::optional<SourceLoc> loc = constantExprLoc(at, sm);
+    if (!selector) throwConstantError("Empty selector in constant expression", loc);
+    if (selector->kind == SyntaxKind::BitSelect) {
+        const auto& bit = selector->as<BitSelectSyntax>();
+        const int64_t index = evaluateConstantExpr(bit.expr, ctx, pkgRegistry, scope, sm);
+        return packedStepFromConstant(type, ConstSelectKind::Element, index, 0, loc);
+    }
+    ConstSelectKind kind;
+    switch (selector->kind) {
+        case SyntaxKind::SimpleRangeSelect: kind = ConstSelectKind::Range; break;
+        case SyntaxKind::AscendingRangeSelect: kind = ConstSelectKind::IndexedUp; break;
+        case SyntaxKind::DescendingRangeSelect: kind = ConstSelectKind::IndexedDown; break;
+        default:
+            throwUnsupported("Unsupported selector kind in constant expression: " +
+                             std::string(toString(selector->kind)), loc);
+    }
+    if (type.isStruct() && !type.packed_dims.empty() && type.unpacked_dims.empty()) {
+        throwUnsupported("Range-select on a packed array of structs is not supported", loc);
+    }
+    const auto& range = selector->as<RangeSelectSyntax>();
+    const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
+    const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
+    return packedStepFromConstant(type, kind, a, b, loc);
+}
+
 int constantExprWidth(const ExpressionSyntax* expr,
                              const slang::SourceManager* sm,
                              const ParameterContext* paramCtx,
@@ -591,33 +625,18 @@ int constantExprWidth(const ExpressionSyntax* expr,
                 "Cannot determine width of constant expression: " + name, loc);
         }
         case SyntaxKind::IdentifierSelectName: {
-            // Width of a bit- or range-select on a constant identifier.
+            // Width of the selects on a constant identifier, e.g. P[2:1][1].
             const auto& sel = expr->as<IdentifierSelectNameSyntax>();
-            if (sel.selectors.size() != 1 || !sel.selectors[0]->selector) break;
-            const auto* selector = sel.selectors[0]->selector;
-            if (selector->kind == SyntaxKind::BitSelect) {
-                if (paramCtx) {
-                    const ConstName resolved = resolveConstName(
-                        scope, paramCtx, pkgRegistry, std::string(sel.identifier.valueText()),
-                        loc, false);
-                    if (resolved.value() && resolved.value()->type().isStruct() &&
-                        !resolved.value()->type().packed_dims.empty() &&
-                        resolved.value()->type().unpacked_dims.empty()) {
-                        // Element select on a packed array of structs.
-                        return resolved.value()->type().elementType().width;
-                    }
-                }
-                return 1;
+            if (!paramCtx) break;
+            const ConstName resolved = resolveConstName(
+                scope, paramCtx, pkgRegistry, std::string(sel.identifier.valueText()), loc, false);
+            if (!resolved.value()) break;
+            Type selectedType = resolved.value()->type();
+            for (const auto* elementSelect : sel.selectors) {
+                selectedType = constantSelectStep(selectedType, elementSelect->selector, *paramCtx,
+                                                  pkgRegistry, scope, sm, expr).after;
             }
-            if (selector->kind == SyntaxKind::SimpleRangeSelect && paramCtx) {
-                const auto& range = selector->as<RangeSelectSyntax>();
-                const int64_t left =
-                    evaluateConstantExpr(range.left, *paramCtx, pkgRegistry, scope, sm);
-                const int64_t right =
-                    evaluateConstantExpr(range.right, *paramCtx, pkgRegistry, scope, sm);
-                return static_cast<int>(std::abs(left - right)) + 1;
-            }
-            break;
+            return selectedType.width;
         }
         case SyntaxKind::ScopedName: {
             if (!pkgRegistry) break;
@@ -935,79 +954,19 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
             int64_t value = int64OrNotConstant(*resolved.value(), "Parameter '" + paramName + "'", sm, expr);
             Type selectedType = resolved.value()->type();
             for (const auto* elementSelect : sel.selectors) {
-                if (!elementSelect->selector) {
-                    throwConstantError(
-                        "Empty selector in constant expression",
-                        sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
+                const SelectStep step = constantSelectStep(
+                    selectedType, elementSelect->selector, ctx, pkgRegistry, scope, sm, expr);
+                if (step.lowOffset + step.width > 64) {
+                    throwUnsupported("Constant select beyond bit 63 is not supported "
+                                     "(the constant evaluator is limited to int64_t here)",
+                                     constantExprLoc(expr, sm));
                 }
-                if (elementSelect->selector->kind == SyntaxKind::BitSelect) {
-                    const auto& bit = elementSelect->selector->as<BitSelectSyntax>();
-                    const int64_t index =
-                        evaluateConstantExpr(bit.expr, ctx, pkgRegistry, scope, sm);
-                    if (selectedType.isStruct() && !selectedType.packed_dims.empty() &&
-                        selectedType.unpacked_dims.empty()) {
-                        // Element select on a packed array of structs.
-                        const Dimension dim = selectedType.packed_dims.front();
-                        const int64_t lo = std::min(dim.left, dim.right);
-                        const int64_t hi = std::max(dim.left, dim.right);
-                        const std::optional<SourceLoc> eloc =
-                            sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm))
-                               : std::nullopt;
-                        if (index < lo || index > hi) {
-                            throwConstantError(
-                                std::format("Constant element index {} out of bounds [{}:{}]",
-                                            index, dim.left, dim.right),
-                                eloc);
-                        }
-                        const Type elemType = selectedType.elementType();
-                        if (selectedType.width > 64) {
-                            throwUnsupported(
-                                "Constant element select on a packed struct array wider than "
-                                "64 bits is not supported", eloc);
-                        }
-                        const int64_t offset =
-                            std::llabs(index - dim.right) * elemType.width;
-                        const uint64_t emask = elemType.width >= 64
-                            ? ~uint64_t{0}
-                            : ((uint64_t{1} << elemType.width) - 1);
-                        value = static_cast<int64_t>(
-                            (static_cast<uint64_t>(value) >> offset) & emask);
-                        selectedType = elemType;
-                        continue;
-                    }
-                    if (index < 0 || index > 63) {
-                        throwUnsupported(
-                            "Constant bit-select index out of supported range",
-                            sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
-                    }
-                    value = (static_cast<uint64_t>(value) >> index) & 1;
-                    continue;
-                }
-                if (elementSelect->selector->kind == SyntaxKind::SimpleRangeSelect) {
-                    const auto& range = elementSelect->selector->as<RangeSelectSyntax>();
-                    const int64_t left =
-                        evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
-                    const int64_t right =
-                        evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
-                    const int64_t hi = std::max(left, right);
-                    const int64_t lo = std::min(left, right);
-                    const int64_t width = hi - lo + 1;
-                    if (lo < 0 || hi > 63) {
-                        throwUnsupported(
-                            "Constant range-select out of supported range",
-                            sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
-                    }
-                    const uint64_t mask = width >= 64
-                        ? ~uint64_t{0}
-                        : ((uint64_t{1} << width) - 1);
-                    value = static_cast<int64_t>(
-                        (static_cast<uint64_t>(value) >> lo) & mask);
-                    continue;
-                }
-                throwUnsupported(
-                    "Unsupported selector kind in constant expression: " +
-                    std::string(toString(elementSelect->selector->kind)),
-                    sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt);
+                const uint64_t mask = step.width >= 64
+                    ? ~uint64_t{0}
+                    : ((uint64_t{1} << step.width) - 1);
+                value = static_cast<int64_t>(
+                    (static_cast<uint64_t>(value) >> step.lowOffset) & mask);
+                selectedType = step.after;
             }
             return value;
         }

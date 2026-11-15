@@ -175,17 +175,6 @@ const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,
     return lookupDeclaredType(baseName + indexSuffix, ctx);
 }
 
-int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx,
-                                 const std::optional<SourceLoc>& loc) {
-    int64_t lo = std::min(dim.left, dim.right);
-    int64_t hi = std::max(dim.left, dim.right);
-    if (idx < lo || idx > hi) {
-        throw CompilerError(std::format(
-            "Packed index {} out of bounds [{}:{}]", idx, dim.left, dim.right), loc);
-    }
-    return std::llabs(idx - dim.right);
-}
-
 int64_t packedSuffixWidth(const Type& type, size_t fromDim) {
     // Width of the packed dims from `fromDim` inward, times the base width:
     // type.width divided by the sizes of the stripped leading dims.
@@ -198,59 +187,6 @@ int64_t packedSuffixWidth(const Type& type, size_t fromDim) {
         throw CompilerError("Packed type width is not a multiple of its packed dimensions");
     }
     return type.width / stripped;
-}
-
-PackedSelect packedStaticSelect(const Type& type, PackedSelectKind kind, int64_t a, int64_t b,
-                                bool lenientVector, const std::optional<SourceLoc>& loc) {
-    // A type without packed dims is a plain [width-1:0] vector.
-    const Dimension dim = type.packed_dims.empty()
-        ? Dimension{type.width - 1, 0}
-        : type.packed_dims.front();
-    const int64_t elemWidth = type.packed_dims.empty() ? 1 : packedSuffixWidth(type, 1);
-
-    int64_t idxA = a;
-    int64_t idxB = a;
-    switch (kind) {
-        case PackedSelectKind::Range:
-            idxA = a;
-            idxB = b;
-            break;
-        case PackedSelectKind::IndexedUp:
-            if (b <= 0) throw CompilerError("Indexed part-select width must be positive", loc);
-            idxB = a + b - 1;
-            break;
-        case PackedSelectKind::IndexedDown:
-            if (b <= 0) throw CompilerError("Indexed part-select width must be positive", loc);
-            idxB = a - b + 1;
-            break;
-    }
-    if (lenientVector && type.packed_dims.size() <= 1 && dim.right == 0) {
-        const int64_t lowIdx = std::min(idxA, idxB);
-        const int64_t w = std::llabs(idxA - idxB) + 1;
-        // Integer atoms (`int`, `byte`) carry a placeholder [0:0] dim: bound by the bit width.
-        const Dimension bits{type.width - 1, 0};
-        packedIndexOffsetFromLsb(bits, idxA, loc);
-        packedIndexOffsetFromLsb(bits, idxB, loc);
-        Type plain = Type::makeInteger(static_cast<int>(w), type.isSigned());
-        return PackedSelect{.lowOffset = lowIdx, .width = w, .narrowed = plain};
-    }
-    const int64_t offA = packedIndexOffsetFromLsb(dim, idxA, loc);
-    const int64_t offB = packedIndexOffsetFromLsb(dim, idxB, loc);
-    const int64_t lowIdx = std::min(idxA, idxB);
-    const int64_t highIdx = std::max(idxA, idxB);
-
-    PackedSelect result{
-        .lowOffset = std::min(offA, offB) * elemWidth,
-        .width = (std::llabs(offA - offB) + 1) * elemWidth,
-        .narrowed = type,
-    };
-    result.narrowed.width = static_cast<int>(result.width);
-    if (!type.packed_dims.empty()) {
-        result.narrowed.packed_dims.front() = dim.left >= dim.right
-            ? Dimension{static_cast<int>(highIdx), static_cast<int>(lowIdx)}
-            : Dimension{static_cast<int>(lowIdx), static_cast<int>(highIdx)};
-    }
-    return result;
 }
 
 // Leaf nodes of an aggregate-valued symbol's current value, in collectAggregateLeafPlan order.

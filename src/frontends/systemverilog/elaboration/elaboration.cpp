@@ -1595,7 +1595,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
     };
 
-    if (right->kind == SyntaxKind::AssignmentPatternExpression) {
+    if (right && right->kind == SyntaxKind::AssignmentPatternExpression) {
         if (left && left->kind != SyntaxKind::IdentifierName) {
             throw CompilerError(
                 "Assignment patterns are only supported for whole-array assignments",
@@ -2500,6 +2500,12 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         DFGNode* prebuiltRhs = nullptr){
     resolveAssignImpl(assignExpr.left, assignExpr.right,
                       resolveSourceLoc(assignExpr, ctx.sm), ctx, prebuiltRhs, nullptr);
+}
+
+void resolveAssignToTarget(const ExpressionSyntax* left, DFGNode* value,
+        const SourceLoc& loc, ResolutionContext& ctx){
+    if (!left || !value) throw CompilerError("Null target or value in assignment to target", loc);
+    resolveAssignImpl(left, nullptr, loc, ctx, value, nullptr);
 }
 
 // A write origin identifies the elaborated driver: the same source text in

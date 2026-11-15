@@ -257,6 +257,67 @@ static void bindInputPortLeaves(ModuleInstanceBinding& binding,
     }
 }
 
+// Collects the selectors of an output-port connection target (`v[7:4]`, `s.f[3:0]`,
+// `v3[2:1][1]`) in source order. Members and bases are resolved by the assignment path.
+static void collectPortTargetSelectors(const ExpressionSyntax& expr,
+                                       std::vector<const SelectorSyntax*>& out,
+                                       const SourceLoc& loc) {
+    switch (expr.kind) {
+        case SyntaxKind::IdentifierName:
+            return;
+        case SyntaxKind::IdentifierSelectName:
+            for (const auto* sel : expr.as<IdentifierSelectNameSyntax>().selectors)
+                out.push_back(sel->selector);
+            return;
+        case SyntaxKind::ElementSelectExpression: {
+            const auto& selectExpr = expr.as<ElementSelectExpressionSyntax>();
+            collectPortTargetSelectors(*selectExpr.left, out, loc);
+            out.push_back(selectExpr.select->selector);
+            return;
+        }
+        case SyntaxKind::MemberAccessExpression:
+            collectPortTargetSelectors(*expr.as<MemberAccessExpressionSyntax>().left, out, loc);
+            return;
+        case SyntaxKind::ScopedName: {
+            const auto& scoped = expr.as<ScopedNameSyntax>();
+            collectPortTargetSelectors(scoped.left->as<ExpressionSyntax>(), out, loc);
+            if (scoped.right->kind == SyntaxKind::IdentifierSelectName)
+                for (const auto* sel : scoped.right->as<IdentifierSelectNameSyntax>().selectors)
+                    out.push_back(sel->selector);
+            return;
+        }
+        default:
+            throw CompilerError(
+                "Unsupported output port connection target: " + std::string(toString(expr.kind)),
+                loc);
+    }
+}
+
+static void requireConstantPortSelector(const SelectorSyntax& sel, const std::string& portName,
+                                        ResolutionContext& ctx, const SourceLoc& loc) {
+    auto requireConst = [&](const ExpressionSyntax* e) {
+        try {
+            evaluateConstantExpr(e, ctx.params, ctx.sm, sel, &ctx.pkgRegistry, ctx.constScope());
+        } catch (const NotConstant& e) {
+            throw CompilerError(
+                "Output port connection '" + portName +
+                "' requires constant select indices: " + e.what(), loc);
+        }
+    };
+    if (sel.kind == SyntaxKind::BitSelect) {
+        requireConst(sel.as<BitSelectSyntax>().expr);
+    } else if (sel.kind == SyntaxKind::SimpleRangeSelect ||
+               sel.kind == SyntaxKind::AscendingRangeSelect ||
+               sel.kind == SyntaxKind::DescendingRangeSelect) {
+        const auto& range = sel.as<RangeSelectSyntax>();
+        requireConst(range.left);
+        requireConst(range.right);
+    } else {
+        throw CompilerError("Unsupported select kind on output port connection: " +
+                            std::string(toString(sel.kind)), loc);
+    }
+}
+
 static void connectOutputPortLeaves(DFG& graph,
                                     ModuleInstanceBinding& binding,
                                     const ModuleNode& outputPort,
@@ -737,121 +798,86 @@ void resolveNamedPortConnection(
                 }
             }
             return;
-        } else if (expr->kind == SyntaxKind::IdentifierSelectName) {
-            auto& isel = expr->as<IdentifierSelectNameSyntax>();
-            std::string baseName(isel.identifier.valueText());
+        } else if (expr->kind == SyntaxKind::IdentifierSelectName ||
+                   expr->kind == SyntaxKind::ElementSelectExpression ||
+                   expr->kind == SyntaxKind::MemberAccessExpression ||
+                   expr->kind == SyntaxKind::ScopedName) {
             auto eloc = resolveSourceLoc(*expr, ctx.sm);
-            if (isel.selectors.empty())
-                throw CompilerError("Empty select on output port connection", eloc);
-            std::vector<int64_t> indices;
-            for (const auto* sel : isel.selectors) {
-                if (!sel->selector || sel->selector->kind != SyntaxKind::BitSelect)
-                    throw CompilerError(
-                        "Only bit-select supported for output port connections", eloc);
-                const auto& bitExpr = sel->selector->as<BitSelectSyntax>().expr;
-                try {
-                    indices.push_back(evaluateConstantExpr(bitExpr, ctx.params, ctx.sm, *sel,
-                                                         &ctx.pkgRegistry, ctx.constScope()));
-                } catch (const CompilerError& e) {
-                    throw CompilerError(
-                        "Output port connection '" + portName + "' to '" + baseName +
-                        "' requires constant select indices: " + e.what(), eloc);
-                }
-            }
+            // A port connection is a continuous assignment of the port to the target
+            // (IEEE 1800-2023 23.3.3): selects must be constant.
+            std::vector<const SelectorSyntax*> selectors;
+            collectPortTargetSelectors(*expr, selectors, eloc);
+            for (const SelectorSyntax* sel : selectors)
+                requireConstantPortSelector(*sel, portName, ctx, eloc);
 
             // Selecting an element of a parent that has element leaves (packed array of
             // structs, unpacked array): if the element is a struct or itself has element
             // leaves, connect all of its leaves.
-            if (const Type* declared = lookupDeclaredType(baseName, ctx);
-                declared && declared->hasElementLeaves()) {
-                Type elem = *declared;
-                std::string elemBase = baseName;
-                bool ok = true;
-                for (int64_t i : indices) {
-                    if (!elem.hasElementLeaves()) { ok = false; break; }
-                    const Dimension& dim = elem.outerDim();
-                    const int64_t lo = std::min(dim.left, dim.right);
-                    const int64_t hi = std::max(dim.left, dim.right);
-                    if (i < lo || i > hi)
-                        throw CompilerError(
-                            "Select index " + std::to_string(i) + " on '" + baseName +
-                            "' is out of bounds [" + std::to_string(dim.left) + ":" +
-                            std::to_string(dim.right) + "]", eloc);
-                    elem = elem.elementType();
-                    elemBase += "[" + std::to_string(i) + "]";
-                }
-                if (ok && (elem.isSingleStruct() || elem.hasElementLeaves())) {
-                    if (!outputPort->type.isStruct() && outputPort->type.unpacked_dims.empty() &&
-                            !elem.isPackedStruct())
-                        throw CompilerError(
-                            "Output port '" + portName + "' is not an aggregate but '" +
-                            elemBase + "' is", eloc);
-                    connectOutputPortLeaves(graph, binding, *outputPort, elemBase, elem, ctx, eloc);
-                    return;
-                }
-            }
-
-            if (indices.size() != 1)
-                throw CompilerError(
-                    "Only single-dimension bit-select supported for output port connections", eloc);
-            const int64_t idx = indices[0];
-            std::string elemName = baseName + "[" + std::to_string(idx) + "]";
-            // Names are looked up as seen from the current scope (base names); a local
-            // name resolves through ctx.local_nodes, an inherited or module-level one
-            // through the module.
-            connectName = elemName;
-
-            // If the element node exists (unpacked array element), use the normal path.
-            // Otherwise, fall through to the canonical partial-write path for packed bit-selects.
-            if (lookupTargetNode(ctx, connectName)) {
-                auto* placeholder = getOrCreateOutputPlaceholder(
-                    graph, binding, portName, portName, {}, outputPort->type);
-                recordFullWrite(
-                    ctx, connectName, resolveSourceLoc(*expr, ctx.sm),
-                    std::format("module-output:{}:{}", binding.instance_name, portName));
-                graph.connectDriver(lookupTargetNode(ctx, connectName), DFGOutput(placeholder));
-                return;
-            }
-
-            // Packed bit-select on an output port or internal node: drive through canonical
-            // partial-write state.
-            {
-                const std::string packedTargetName = baseName;
-                if (!lookupTargetNode(ctx, packedTargetName)) {
-                    const Type* dt = lookupDeclaredType(baseName, ctx);
-                    std::ostringstream typeText;
-                    if (dt) dt->print(typeText);
-                    throw CompilerError(
-                        "Cannot find signal '" + baseName + "' for bit-select output port "
-                        "connection; its declared type is " +
-                        (dt ? typeText.str() : std::string("unknown")) +
-                        " (only packed vectors and arrays of structs can be selected)",
-                        resolveSourceLoc(*expr, ctx.sm));
-                }
-
-                auto oldOrigin = ctx.current_write_origin;
-                ctx.current_write_origin = std::format(
-                    "module-output:{}:{}", binding.instance_name, portName);
-                try {
-                    auto* outBit = getOrCreateOutputPlaceholder(
-                        graph, binding, portName, portName, {}, outputPort->type);
-                    outBit->loc = resolveSourceLoc(*expr, ctx.sm);
-                    const Type* packedTargetType = lookupDeclaredType(packedTargetName, ctx);
-                    if (!packedTargetType) {
-                        throw CompilerError(
-                            "Could not find declared type for target '" + packedTargetName + "'",
-                            resolveSourceLoc(*expr, ctx.sm));
+            if (expr->kind == SyntaxKind::IdentifierSelectName) {
+                auto& isel = expr->as<IdentifierSelectNameSyntax>();
+                std::string baseName(isel.identifier.valueText());
+                bool allBitSelects = true;
+                for (const auto* sel : isel.selectors)
+                    allBitSelects = allBitSelects && sel->selector &&
+                                    sel->selector->kind == SyntaxKind::BitSelect;
+                const Type* declared = lookupDeclaredType(baseName, ctx);
+                if (allBitSelects && declared && declared->hasElementLeaves()) {
+                    Type elem = *declared;
+                    std::string elemBase = baseName;
+                    bool ok = true;
+                    for (const SelectorSyntax* sel : selectors) {
+                        const auto& bitExpr = sel->as<BitSelectSyntax>().expr;
+                        const int64_t i = evaluateConstantExpr(
+                            bitExpr, ctx.params, ctx.sm, *sel, &ctx.pkgRegistry, ctx.constScope());
+                        if (!elem.hasElementLeaves()) { ok = false; break; }
+                        const Dimension& dim = elem.outerDim();
+                        const int64_t lo = std::min(dim.left, dim.right);
+                        const int64_t hi = std::max(dim.left, dim.right);
+                        if (i < lo || i > hi)
+                            throw CompilerError(
+                                "Select index " + std::to_string(i) + " on '" + baseName +
+                                "' is out of bounds [" + std::to_string(dim.left) + ":" +
+                                std::to_string(dim.right) + "]", eloc);
+                        elem = elem.elementType();
+                        elemBase += "[" + std::to_string(i) + "]";
                     }
-                    writePartialTargetSlice(
-                        ctx, packedTargetName, *packedTargetType, idx, idx,
-                        outBit,
-                        resolveSourceLoc(*expr, ctx.sm));
-                } catch (...) {
-                    ctx.current_write_origin = oldOrigin;
-                    throw;
+                    if (ok && (elem.isSingleStruct() || elem.hasElementLeaves())) {
+                        if (!outputPort->type.isStruct() && outputPort->type.unpacked_dims.empty() &&
+                                !elem.isPackedStruct())
+                            throw CompilerError(
+                                "Output port '" + portName + "' is not an aggregate but '" +
+                                elemBase + "' is", eloc);
+                        connectOutputPortLeaves(graph, binding, *outputPort, elemBase, elem, ctx, eloc);
+                        return;
+                    }
                 }
-                ctx.current_write_origin = oldOrigin;
             }
+
+            // Any other target is driven exactly like the left side of an assignment: the
+            // placeholder is the value, and member / unpacked / packed selects resolve
+            // through the assignment path (SelectPath for packed offsets).
+            if (ctx.in_procedural_block)
+                throw CompilerError(
+                    "Output port connection '" + portName +
+                    "' elaborated inside a procedural block", eloc);
+            auto* placeholder = getOrCreateOutputPlaceholder(
+                graph, binding, portName, portName, {}, outputPort->type);
+            placeholder->loc = eloc;
+            const std::string oldOrigin = ctx.current_write_origin;
+            ctx.current_write_origin = std::format(
+                "module-output:{}:{}", binding.instance_name, portName);
+            // A stale is_sequential from an earlier always block must not make this a flop write.
+            const bool oldSequential = ctx.is_sequential;
+            ctx.is_sequential = false;
+            try {
+                resolveAssignToTarget(expr, placeholder, eloc, ctx);
+            } catch (...) {
+                ctx.current_write_origin = oldOrigin;
+                ctx.is_sequential = oldSequential;
+                throw;
+            }
+            ctx.current_write_origin = oldOrigin;
+            ctx.is_sequential = oldSequential;
             return;
         } else {
             throw CompilerError(

@@ -45,43 +45,120 @@ static void setDynamicDim(SelectStep& step, const Dimension& dim) {
     step.selBits = selBits == 0 ? 1 : selBits;
 }
 
-static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
-                              ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
+// Element offset (from the dimension's LSB end) of in-bounds index `idx`.
+static int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx,
+                                        const std::optional<SourceLoc>& loc) {
+    const int64_t lo = std::min(dim.left, dim.right);
+    const int64_t hi = std::max(dim.left, dim.right);
+    if (idx < lo || idx > hi) {
+        throw CompilerError(std::format(
+            "Packed index {} out of bounds [{}:{}]", idx, dim.left, dim.right), loc);
+    }
+    return std::llabs(idx - dim.right);
+}
+
+// The dimension a selector indexes and the flat bits per element of it. A type without packed
+// dims is a plain [width-1:0] vector of bits. Integer atoms (`int`, `byte`, ...) carry a
+// placeholder [0:0] dim (type_resolve.cpp ResolveDimensions) while being wider than one bit:
+// that is a plain vector too. (`byte [0:0] x` is indistinguishable.)
+struct IndexedDim {
+    bool plain;
+    Dimension dim;
+    int64_t stride;
+};
+
+static IndexedDim indexedDim(const Type& cur, const std::optional<SourceLoc>& loc) {
     if (cur.width <= 0) {
         throw CompilerError("Select on an expression without a known width is not supported", loc);
     }
-    // A type without packed dims is a plain [width-1:0] vector of bits. Integer atoms (`int`,
-    // `byte`, ...) carry a placeholder [0:0] dim (type_resolve.cpp ResolveDimensions) while being
-    // wider than one bit: that is a plain vector too. (`byte [0:0] x` is indistinguishable.)
     const bool atomPlaceholder = cur.kind == TypeKind::Integer && cur.packed_dims.size() == 1 &&
                                  cur.packed_dims.front().left == 0 &&
                                  cur.packed_dims.front().right == 0 && cur.width != 1;
     const bool plain = cur.packed_dims.empty() || atomPlaceholder;
-    const Dimension dim = plain ? Dimension{cur.width - 1, 0} : cur.packed_dims.front();
-    const int64_t stride = plain ? 1 : packedSuffixWidth(cur, 1);
+    return IndexedDim{
+        plain,
+        plain ? Dimension{cur.width - 1, 0} : cur.packed_dims.front(),
+        plain ? 1 : packedSuffixWidth(cur, 1),
+    };
+}
 
+// Type after a bit / element select: the dropped-outer-dim element, unsigned.
+static Type elementAfter(const Type& cur, const IndexedDim& base) {
+    if (base.plain) return Type::makeInteger(1, false);
+    Type after = cur;
+    after.width = static_cast<int>(base.stride);
+    after.packed_dims.erase(after.packed_dims.begin());
+    return asUnsigned(after);
+}
+
+SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t a, int64_t b,
+                                  const std::optional<SourceLoc>& loc) {
+    const IndexedDim base = indexedDim(cur, loc);
     SelectStep step;
+    if (kind == ConstSelectKind::Element) {
+        step.after = elementAfter(cur, base);
+        step.lowOffset = packedIndexOffsetFromLsb(base.dim, a, loc) * base.stride;
+        step.width = base.stride;
+        return step;
+    }
+
+    int64_t idxA = a;
+    int64_t idxB = a;
+    switch (kind) {
+        case ConstSelectKind::Element:
+            break;
+        case ConstSelectKind::Range:
+            idxB = b;
+            break;
+        case ConstSelectKind::IndexedUp:
+            if (b <= 0) throw CompilerError("Indexed part-select width must be positive", loc);
+            idxB = a + b - 1;
+            break;
+        case ConstSelectKind::IndexedDown:
+            if (b <= 0) throw CompilerError("Indexed part-select width must be positive", loc);
+            idxB = a - b + 1;
+            break;
+    }
+    const bool indexed = kind != ConstSelectKind::Range;
+    const int64_t lowIdx = std::min(idxA, idxB);
+    const int64_t highIdx = std::max(idxA, idxB);
+
+    const int64_t offA = packedIndexOffsetFromLsb(base.dim, idxA, loc);
+    const int64_t offB = packedIndexOffsetFromLsb(base.dim, idxB, loc);
+    step.lowOffset = std::min(offA, offB) * base.stride;
+    step.width = (std::llabs(offA - offB) + 1) * base.stride;
+    if (indexed || base.stride == 1) {
+        // Indexed part-selects, and range selects of a bit vector (stride 1: a part-select),
+        // are flat unsigned [w-1:0].
+        step.after = Type::makeInteger(static_cast<int>(step.width), false);
+    } else {
+        // A range slice of a multi-dimension packed array keeps the selected index numbering.
+        Type narrowed = cur;
+        narrowed.width = static_cast<int>(step.width);
+        narrowed.packed_dims.front() = base.dim.left >= base.dim.right
+            ? Dimension{static_cast<int>(highIdx), static_cast<int>(lowIdx)}
+            : Dimension{static_cast<int>(lowIdx), static_cast<int>(highIdx)};
+        step.after = asUnsigned(narrowed);
+    }
+    return step;
+}
+
+static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
+                              ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
     if (selector.kind == SyntaxKind::BitSelect) {
         const auto& bitSelect = selector.as<BitSelectSyntax>();
-        Type after = Type::makeInteger(1, false);
-        if (!plain) {
-            after = cur;
-            after.width = static_cast<int>(stride);
-            after.packed_dims.erase(after.packed_dims.begin());
-            after = asUnsigned(after);
-        }
-        step.after = after;
         if (auto idx = tryConstant(bitSelect.expr, ctx)) {
-            step.lowOffset = packedIndexOffsetFromLsb(dim, *idx, loc) * stride;
-            step.width = stride;
-        } else {
-            step.kind = SelectStep::Kind::Dynamic;
-            step.op = SelectOp::Element;
-            step.index = bitSelect.expr;
-            setDynamicDim(step, dim);
-            step.stride = stride;
-            step.count = 1;
+            return packedStepFromConstant(cur, ConstSelectKind::Element, *idx, 0, loc);
         }
+        const IndexedDim base = indexedDim(cur, loc);
+        SelectStep step;
+        step.after = elementAfter(cur, base);
+        step.kind = SelectStep::Kind::Dynamic;
+        step.op = SelectOp::Element;
+        step.index = bitSelect.expr;
+        setDynamicDim(step, base.dim);
+        step.stride = base.stride;
+        step.count = 1;
         return step;
     }
 
@@ -89,36 +166,27 @@ static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
     if (selector.kind == SyntaxKind::SimpleRangeSelect) {
         const int64_t left = requireConstant(rangeSelect.left, ctx);
         const int64_t right = requireConstant(rangeSelect.right, ctx);
-        const PackedSelect sel = packedStaticSelect(cur, PackedSelectKind::Range, left, right, true, loc);
-        step.lowOffset = sel.lowOffset;
-        step.width = sel.width;
-        // A single-dimension vector range select is a part-select: flat [w-1:0].
-        // A multi-dimension packed array slice keeps the selected index numbering.
-        step.after = cur.packed_dims.size() <= 1
-            ? Type::makeInteger(static_cast<int>(sel.width), false)
-            : asUnsigned(sel.narrowed);
-        return step;
+        return packedStepFromConstant(cur, ConstSelectKind::Range, left, right, loc);
     }
 
     const bool up = selector.kind == SyntaxKind::AscendingRangeSelect;
     const int64_t width = requireConstant(rangeSelect.right, ctx);
     if (width <= 0) throw CompilerError("Indexed part-select width must be positive", loc);
+    const ConstSelectKind kind = up ? ConstSelectKind::IndexedUp : ConstSelectKind::IndexedDown;
     if (auto base = tryConstant(rangeSelect.left, ctx)) {
-        const PackedSelect sel = packedStaticSelect(
-            cur, up ? PackedSelectKind::IndexedUp : PackedSelectKind::IndexedDown, *base, width, true, loc);
-        step.lowOffset = sel.lowOffset;
-        step.width = sel.width;
-    } else {
-        step.kind = SelectStep::Kind::Dynamic;
-        step.op = up ? SelectOp::IndexedUp : SelectOp::IndexedDown;
-        step.index = rangeSelect.left;
-        setDynamicDim(step, dim);
-        step.offsetGrows = up == step.indexDescending;
-        step.stride = stride;
-        step.count = width;
-        step.width = width * stride;
+        return packedStepFromConstant(cur, kind, *base, width, loc);
     }
-    step.after = Type::makeInteger(static_cast<int>(width * stride), false);
+    const IndexedDim idim = indexedDim(cur, loc);
+    SelectStep step;
+    step.kind = SelectStep::Kind::Dynamic;
+    step.op = up ? SelectOp::IndexedUp : SelectOp::IndexedDown;
+    step.index = rangeSelect.left;
+    setDynamicDim(step, idim.dim);
+    step.offsetGrows = up == step.indexDescending;
+    step.stride = idim.stride;
+    step.count = width;
+    step.width = width * idim.stride;
+    step.after = Type::makeInteger(static_cast<int>(width * idim.stride), false);
     return step;
 }
 

@@ -45,6 +45,20 @@ struct SelectStep {
     Type after;
 };
 
+// Constant selector kinds of packedStepFromConstant.
+//   Element:      a = index
+//   Range:        a = left, b = right
+//   IndexedUp:    a = base, b = width   ([a +: b])
+//   IndexedDown:  a = base, b = width   ([a -: b])
+enum class ConstSelectKind { Element, Range, IndexedUp, IndexedDown };
+
+// Context-free core of resolveSelectPath for one constant selector over a packed value of type
+// `base`: lowOffset, width and `after` (static step). The only place packed offsets are
+// computed; resolveSelectPath and the constant evaluator both call it. Throws a located
+// CompilerError for out-of-bounds indices and non-positive indexed widths.
+SelectStep packedStepFromConstant(const Type& base, ConstSelectKind kind, int64_t a, int64_t b,
+                                  const std::optional<SourceLoc>& loc);
+
 struct SelectPath {
     std::vector<SelectStep> steps;
 };

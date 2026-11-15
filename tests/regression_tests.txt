@@ -302,3 +302,16 @@ dyn_elem_write_multi PASS
 int_atom_select PASS
 struct_whole_part_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet
 struct_whole_dynamic_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet
+output_port_select_targets PASS
+output_port_select_dynamic_fail FAIL requires constant select indices
+output_port_select_oob_fail FAIL Packed index 9 out of bounds
+output_port_select_chain_oob_fail FAIL Packed index 3 out of bounds [2:1]
+output_port_select_struct_fail FAIL Bit/part-select write to packed struct 's' is not supported yet
+output_port_select_overlap_fail FAIL Overlapping partial writes for target 'v'
+const_select_localparam PASS
+packed_array_range_select PASS
+port_target_stale_seq PASS
+struct_array_range_rhs_fail FAIL Range-select on a packed array of structs is not supported
+struct_array_range_lhs_fail FAIL Range-select on a packed array of structs is not supported
+struct_array_range_localparam_fail FAIL Range-select on a packed array of structs is not supported
+struct_array_range_port_fail FAIL Range-select on a packed array of structs is not supported

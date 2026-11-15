@@ -298,3 +298,7 @@ dyn_select_wide_index PASS
 lhs_chain_select_forms PASS
 lhs_dynamic_select_forms PASS
 lhs_struct_member_select PASS
+dyn_elem_write_multi PASS
+int_atom_select PASS
+struct_whole_part_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet
+struct_whole_dynamic_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet

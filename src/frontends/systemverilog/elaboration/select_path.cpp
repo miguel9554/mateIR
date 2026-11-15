@@ -50,8 +50,13 @@ static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
     if (cur.width <= 0) {
         throw CompilerError("Select on an expression without a known width is not supported", loc);
     }
-    // A type without packed dims is a plain [width-1:0] vector of bits.
-    const bool plain = cur.packed_dims.empty();
+    // A type without packed dims is a plain [width-1:0] vector of bits. Integer atoms (`int`,
+    // `byte`, ...) carry a placeholder [0:0] dim (type_resolve.cpp ResolveDimensions) while being
+    // wider than one bit: that is a plain vector too. (`byte [0:0] x` is indistinguishable.)
+    const bool atomPlaceholder = cur.kind == TypeKind::Integer && cur.packed_dims.size() == 1 &&
+                                 cur.packed_dims.front().left == 0 &&
+                                 cur.packed_dims.front().right == 0 && cur.width != 1;
+    const bool plain = cur.packed_dims.empty() || atomPlaceholder;
     const Dimension dim = plain ? Dimension{cur.width - 1, 0} : cur.packed_dims.front();
     const int64_t stride = plain ? 1 : packedSuffixWidth(cur, 1);
 

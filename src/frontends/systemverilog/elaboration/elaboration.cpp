@@ -1994,6 +1994,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         if (packedRun.empty()) return;
         // currentSelectedType is the type the run starts from (unchanged while collecting).
         const Type runBaseType = *currentSelectedType;
+        // Struct targets are stored per field leaf, so a select over the whole struct has no
+        // single value to update.
+        if (runBaseType.isStruct()) {
+            throw CompilerError(
+                "Bit/part-select write to packed struct '" + baseName + indexSuffix +
+                    "' is not supported yet; assign its fields or the whole struct",
+                assignLoc);
+        }
         const SelectPath path = resolveSelectPath(runBaseType, packedRun, ctx, assignLoc);
         int64_t staticLow = 0;
         for (size_t i = 0; i < path.steps.size(); ++i) {
@@ -2019,11 +2027,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             rangeHigh = staticLow + last.width - 1;
         } else if (dynamicStep.op == SelectOp::Element) {
             hasDynamicBitSelect = true;
-            if (dynamicStep.stride != 1) {
-                throw CompilerError(
-                    "Dynamic index on LHS only supported for single-bit elements: " + baseName,
-                    assignLoc);
-            }
             dynamicIndexNode = buildExprDFG(dynamicStep.index, ctx);
         } else {
             hasDynamicRangeSelect = true;
@@ -2278,9 +2281,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         RHSexprNode = RHSvalue.scalar;
     }
 
-    // Dynamic single-bit LHS select: var[dyn_idx] = rhs
-    // For each bit k in the dimension, emit MUX(dyn_idx == k, rhs, prev_bit_k),
-    // then CONCAT all per-bit results MSB-first to drive the full target.
+    // Dynamic element LHS select: var[dyn_idx] = rhs (an element is `stride` bits wide).
+    // For each valid index k, emit MUX(dyn_idx == k, rhs, prev_element_k); an out-of-range
+    // index matches no arm and writes nothing (IEEE 1800 §11.5.1). Cost is O(elems), with one
+    // constant compare per valid index regardless of the index width. The pieces are then
+    // CONCATed MSB-first to drive the full target.
     if (hasDynamicBitSelect) {
         const std::string outputName = seqWriteName(baseName, indexSuffix);
 
@@ -2300,45 +2305,43 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         const Type& dynamicBitTargetType = dynamicTargetType;
         DFGNode* dynamicBitSelectorNode = dynamicIndexNode;
         const int64_t totalWidth = dynamicBitTargetType.width;
-        const Type bitType = Type::makeInteger(1, false);
+        const int64_t stride = dynamicStep.stride;
 
-        // Build per-bit MUX nodes indexed by LSB offset.
-        std::vector<DFGNode*> bitDrivers(static_cast<size_t>(totalWidth));
+        auto sliceOf = [&](DFGNode* source, int64_t low, int64_t width) {
+            auto* node = ctx.graph.slice(
+                source, ctx.graph.constant(low + width - 1), ctx.graph.constant(low));
+            node->type = Type::makeInteger(static_cast<int>(width), false);
+            node->loc = assignLoc;
+            return node;
+        };
+
+        // Per-element MUX nodes keyed by the element's LSB offset.
+        std::map<int64_t, DFGNode*> elementDrivers;
         for (int64_t k = dynamicStep.indexLo; k <= dynamicStep.indexHi; ++k) {
-            int64_t offset = dynamicBase + dynamicElementOffset(dynamicStep, k);
+            const int64_t offset = dynamicBase + dynamicElementOffset(dynamicStep, k) * stride;
 
             auto* condNode = ctx.graph.eq(dynamicBitSelectorNode, ctx.graph.constant(k));
             condNode->type = Type::makeInteger(1, false);
             condNode->loc = assignLoc;
 
-            auto* prevBit = ctx.graph.slice(
-                currentDriver, ctx.graph.constant(offset), ctx.graph.constant(offset));
-            prevBit->type = bitType;
-            prevBit->loc = assignLoc;
-
-            auto* newBit = ctx.graph.mux(condNode, RHSexprNode, prevBit);
-            newBit->type = bitType;
-            newBit->loc = assignLoc;
-
-            bitDrivers[static_cast<size_t>(offset)] = newBit;
+            auto* newElem = ctx.graph.mux(condNode, RHSexprNode, sliceOf(currentDriver, offset, stride));
+            newElem->type = Type::makeInteger(static_cast<int>(stride), false);
+            newElem->loc = assignLoc;
+            elementDrivers[offset] = newElem;
         }
 
         // Bits outside the dynamic window keep their previous value.
-        for (int64_t b = 0; b < totalWidth; ++b) {
-            if (bitDrivers[static_cast<size_t>(b)]) continue;
-            auto* keepBit = ctx.graph.slice(
-                currentDriver, ctx.graph.constant(b), ctx.graph.constant(b));
-            keepBit->type = bitType;
-            keepBit->loc = assignLoc;
-            bitDrivers[static_cast<size_t>(b)] = keepBit;
-        }
-
-        // CONCAT MSB-first to reassemble the full-width value.
         std::vector<DFGNode*> parts;
-        parts.reserve(static_cast<size_t>(totalWidth));
-        for (int64_t b = totalWidth - 1; b >= 0; --b) {
-            parts.push_back(bitDrivers[static_cast<size_t>(b)]);
+        int64_t next = totalWidth;  // exclusive upper bound of what is still unassembled
+        for (auto it = elementDrivers.rbegin(); it != elementDrivers.rend(); ++it) {
+            const int64_t offset = it->first;
+            if (offset + stride < next) {
+                parts.push_back(sliceOf(currentDriver, offset + stride, next - (offset + stride)));
+            }
+            parts.push_back(it->second);
+            next = offset;
         }
+        if (next > 0) parts.push_back(sliceOf(currentDriver, 0, next));
         DFGNode* result = ctx.graph.concat(parts);
         result->type = dynamicBitTargetType;
         result->loc = assignLoc;

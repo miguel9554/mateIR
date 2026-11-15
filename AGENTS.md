@@ -111,3 +111,13 @@ Prefer repo tools over ad hoc scripts:
 - `tools/vcd_inspect.py`
 
 Shared workflow skills live under `skills/`. 
+
+## Verification tools
+
+Run from the host; they wrap docker themselves. Use these instead of hand-built worktrees and
+probe tests (details: `skills/verify-change/SKILL.md`).
+- `scripts/ref_build.sh <rev>`: cached dev `mate` + DPI libs of any git rev in `build/ref/<hash>/`.
+- `tools/probe.py f.sv --top m [--ref <rev>] [--mate BIN]`: random-stimulus DPI-vs-Verilator on a snippet; one PASS / MISMATCH / MATE_ERROR / BUILD_FAIL line per binary.
+- `tools/dfg_diff.py --a BIN --b BIN (--tests t1,t2 | --all-pass)`: per-pass DFG diff between two binaries, pointer names normalized.
+- `tools/fuzz/check.py [--update-ref]`: fuzz seeds 0:100, both configs, vs the refs in `build/fuzz/ref_{all,restricted}.txt`; exits nonzero if a seed leaves PASS.
+- `scripts/perf_ibex.sh [--mate BIN] [--runs 3]`: ibex_core `--dpi-lib` compile time, median; baseline 13.34 s, accept within 10%.

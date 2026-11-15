@@ -103,6 +103,7 @@ set(SYSTEMVERILOG_FRONTEND_SOURCES
     src/frontends/systemverilog/passes/clock_reset_demands.cpp
     src/frontends/systemverilog/passes/condition_normalization.cpp
     src/frontends/systemverilog/elaboration/constant_eval.cpp
+    src/frontends/systemverilog/elaboration/select_path.cpp
     src/frontends/systemverilog/passes/constant_fold.cpp
     src/frontends/systemverilog/passes/cse.cpp
     src/frontends/systemverilog/passes/dce.cpp

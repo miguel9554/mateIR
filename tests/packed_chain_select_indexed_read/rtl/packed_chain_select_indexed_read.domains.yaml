@@ -1,0 +1,10 @@
+module_name: packed_chain_select_indexed_read
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs: [in, r_dn, r_up, r_dyn, r_dyn_asc, r_dyn_plain, r_free]

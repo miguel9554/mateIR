@@ -206,6 +206,9 @@ flop_slices_scope_and_generate PASS
 ansi_port_inherit PASS
 packed_nd_select_write PASS
 packed_nd_select_read PASS
+packed_chain_select_read PASS
+packed_chain_select_indexed_read PASS
+packed_chain_select_write PASS
 rhs_bit_select_oob_fail FAIL Packed index 9 out of bounds
 const_if_branch_error_fail FAIL Packed index 9 out of bounds
 package_const_index PASS
@@ -277,3 +280,13 @@ gen_nested_order PASS
 gen_outer_ref_pass PASS
 gen_use_before_decl_fail FAIL is used before its declaration
 module_use_before_decl_fail FAIL is used before its declaration
+packed_chain_select_plain_read PASS
+packed_chain_select_plain_oob_fail FAIL out of bounds
+packed_chain_select_enum_read PASS
+packed_chain_select_signed_read PASS
+packed_chain_select_untyped_dyn_fail FAIL packed_chain_select_untyped_dyn_fail.v:6:16: Select on an expression without a known width is not supported
+packed_chain_select_untyped_static_fail FAIL packed_chain_select_untyped_static_fail.v:5:16: Select on an expression without a known width is not supported
+packed_chain_select_untyped_indexed_fail FAIL packed_chain_select_untyped_indexed_fail.v:6:16: Select on an expression without a known width is not supported
+packed_chain_select_multi_oob_fail FAIL packed_chain_select_multi_oob_fail.v:6:16: Packed index 4 out of bounds [3:0]
+packed_chain_select_plain_range_oob_fail FAIL packed_chain_select_plain_range_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]
+packed_chain_select_plain_indexed_oob_fail FAIL packed_chain_select_plain_indexed_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]

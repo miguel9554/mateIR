@@ -42,13 +42,12 @@ struct PackedSelect {
     int64_t lowOffset;  // flat bit offset from the LSB of `type`
     int64_t width;      // flat width in bits
     Type narrowed;      // selected value type; outer dim keeps the selected index range (for chained LHS selects)
-    Type rebased;       // same, outer dim renumbered from 0 (type of a standalone value)
 };
 
-// lenientVector: RHS-only legacy behaviour for a plain zero-based vector (or dim-less
-// value such as a genvar/parameter): indices are used as bit offsets without bounds checks.
+// lenientVector: a plain zero-based vector is addressed by bit offset (bounds-checked).
 PackedSelect packedStaticSelect(const Type& type, PackedSelectKind kind, int64_t a, int64_t b,
-                                bool lenientVector = false);
+                                bool lenientVector = false,
+                                const std::optional<SourceLoc>& loc = std::nullopt);
 
 ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,

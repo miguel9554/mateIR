@@ -5,6 +5,7 @@
 #include "frontends/systemverilog/elaboration/expr_build.h"
 #include "frontends/systemverilog/elaboration/generate_elaboration.h"
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
+#include "frontends/systemverilog/elaboration/select_path.h"
 #include "frontends/systemverilog/elaboration/type_resolve.h"
 
 #include "mateir/lang_metadata.h"
@@ -1801,6 +1802,13 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     std::string baseName;
     std::vector<const ElementSelectSyntax*> selectors;
     std::vector<std::string> memberSuffix;
+    // memberSuffix.size() when each selector was seen, so selectors and members apply in
+    // source order (`s.f[3:0]` selects within f; `a[1].f` selects the element first).
+    std::vector<size_t> selectorMemberDepth;
+    auto addSelector = [&](const ElementSelectSyntax* selector) {
+        selectors.push_back(selector);
+        selectorMemberDepth.push_back(memberSuffix.size());
+    };
     // Interface member target: fold "bus.sig" into the base name so the write
     // goes to the lowered node "bus.sig", with direction enforcement. Returns
     // false when baseName is not an interface port/instance.
@@ -1841,14 +1849,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 const auto& identifier = expr->as<IdentifierSelectNameSyntax>();
                 baseName = identifier.identifier.valueText();
                 for (const auto& elemSelect : identifier.selectors) {
-                    selectors.push_back(elemSelect);
+                    addSelector(elemSelect);
                 }
                 return;
             }
             case SyntaxKind::ElementSelectExpression: {
                 const auto& selectExpr = expr->as<ElementSelectExpressionSyntax>();
                 parseLhs(selectExpr.left);
-                selectors.push_back(selectExpr.select);
+                addSelector(selectExpr.select);
                 return;
             }
             case SyntaxKind::MemberAccessExpression: {
@@ -1878,7 +1886,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                         memberSuffix.push_back(memberName);
                     }
                     for (const auto& elemSelect : name.selectors) {
-                        selectors.push_back(elemSelect);
+                        addSelector(elemSelect);
                     }
                     return;
                 }
@@ -1970,225 +1978,89 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         indexedTargetType = *targetDeclaredType;
     }
 
+    // Packed selects form one run that resolveSelectPath types and offsets; every offset,
+    // width and index map below comes from its steps. Unpacked-array and packed-struct-array
+    // element selects are routed by name suffix here.
+    std::vector<const SelectorSyntax*> packedRun;
     bool hasDynamicBitSelect = false;
-    DFGNode* dynamicBitSelectorNode = nullptr;
-    Dimension dynamicBitDim;
-    Type dynamicBitTargetType;
-    int64_t dynamicBitBase = 0;
-
     bool hasDynamicRangeSelect = false;
-    bool dynamicRangeIsAscending = true;
-    DFGNode* dynamicRangeBaseNode = nullptr;
-    int64_t dynamicRangeWidth = 0;
-    Type dynamicRangeTargetType;
+    SelectStep dynamicStep;              // the trailing dynamic step of the run
+    DFGNode* dynamicIndexNode = nullptr;
+    Type dynamicBeforeType;              // type the dynamic step selects from
+    int64_t dynamicBase = 0;             // static offset of the dynamic window inside the target
+    Type dynamicTargetType;              // indexed target the dynamic write rebuilds
 
-    if (!selectors.empty()) {
-        for (const auto* elemSelect : selectors) {
-            if (!elemSelect->selector) {
-                throw CompilerError("Empty selector not allowed.",
-                                    assignLoc);
+    auto flushPackedRun = [&]() {
+        if (packedRun.empty()) return;
+        // currentSelectedType is the type the run starts from (unchanged while collecting).
+        const Type runBaseType = *currentSelectedType;
+        const SelectPath path = resolveSelectPath(runBaseType, packedRun, ctx, assignLoc);
+        int64_t staticLow = 0;
+        for (size_t i = 0; i < path.steps.size(); ++i) {
+            const SelectStep& step = path.steps[i];
+            if (step.kind == SelectStep::Kind::Static) {
+                staticLow += step.lowOffset;
+                continue;
             }
-            if (currentSelectedType && currentSelectedType->isStruct() &&
-                !currentSelectedType->packed_dims.empty() &&
-                currentSelectedType->unpacked_dims.empty() &&
-                (elemSelect->selector->kind == SyntaxKind::SimpleRangeSelect ||
-                 elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect ||
-                 elemSelect->selector->kind == SyntaxKind::DescendingRangeSelect)) {
+            if (i + 1 != path.steps.size()) {
                 throw CompilerError(
-                    "Range-select on a packed array of structs is not supported",
+                    "A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
+            }
+            dynamicStep = step;
+            dynamicBase = staticLow;
+            dynamicBeforeType = i == 0 ? runBaseType : path.steps[i - 1].after;
+            dynamicTargetType = indexedTargetType ? *indexedTargetType : runBaseType;
+            break;
+        }
+        const SelectStep& last = path.steps.back();
+        if (last.kind == SelectStep::Kind::Static) {
+            hasRangeSelect = true;
+            rangeLow = staticLow;
+            rangeHigh = staticLow + last.width - 1;
+        } else if (dynamicStep.op == SelectOp::Element) {
+            hasDynamicBitSelect = true;
+            if (dynamicStep.stride != 1) {
+                throw CompilerError(
+                    "Dynamic index on LHS only supported for single-bit elements: " + baseName,
                     assignLoc);
             }
-            if (elemSelect->selector->kind == SyntaxKind::BitSelect) {
-                const auto& bitSelect = elemSelect->selector->as<BitSelectSyntax>();
-                const auto& selectorExpr = bitSelect.expr;
-
-                // Try to evaluate the index statically
-                std::optional<int64_t> staticIdx;
-                try {
-                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope());
-                } catch (const NotConstant&) {
-                }
-                if (staticIdx) {
-                    const int64_t idx = *staticIdx;
-                    if (currentSelectedType && currentSelectedType->hasElementLeaves()) {
-                        indexSuffix += "[" + std::to_string(idx) + "]";
-                        currentSelectedType = currentSelectedType->elementType();
-                        indexedTargetType = currentSelectedType;
-                    } else if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                        const auto& dim = currentSelectedType->packed_dims.front();
-                        int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
-                        int64_t offset = packedIndexOffsetFromLsb(dim, idx, assignLoc) * elemWidth;
-                        int64_t baseLow = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
-                        rangeLow = baseLow + offset;
-                        rangeHigh = rangeLow + elemWidth - 1;
-                        hasRangeSelect = true;
-                        Type narrowed = *currentSelectedType;
-                        narrowed.width = static_cast<int>(elemWidth);
-                        narrowed.packed_dims.erase(narrowed.packed_dims.begin());
-                        currentSelectedType = narrowed;
-                    } else {
-                        indexSuffix += "[" + std::to_string(idx) + "]";
-                        if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx)) {
-                            currentSelectedType = *indexedType;
-                            indexedTargetType = *indexedType;
-                        } else {
-                            currentSelectedType.reset();
-                            indexedTargetType.reset();
-                        }
-                    }
-                } else {
-                    if (!currentSelectedType || currentSelectedType->packed_dims.empty()) {
-                        throw CompilerError(
-                            "Dynamic index on LHS not supported for: " + baseName,
-                            assignLoc);
-                    }
-                    if (packedSuffixWidth(*currentSelectedType, 1) != 1) {
-                        throw CompilerError(
-                            "Dynamic index on LHS only supported for single-bit elements: " + baseName,
-                            assignLoc);
-                    }
-                    hasDynamicBitSelect = true;
-                    dynamicBitSelectorNode = buildExprDFG(selectorExpr, ctx);
-                    dynamicBitDim = currentSelectedType->packed_dims.front();
-                    // Window position inside the full indexed target: the
-                    // running static base of any earlier selects.
-                    dynamicBitBase = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
-                    dynamicBitTargetType = indexedTargetType ? *indexedTargetType : *currentSelectedType;
-                }
-            } else if (elemSelect->selector->kind == SyntaxKind::SimpleRangeSelect) {
-                const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                std::optional<std::pair<int64_t, int64_t>> staticRange;
-                try {
-                    int64_t left = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                        ctx.sm, *rangeSelect.left,
-                                                        &ctx.pkgRegistry, ctx.constScope());
-                    int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                         ctx.sm, *rangeSelect.right,
-                                                         &ctx.pkgRegistry, ctx.constScope());
-                    staticRange = std::make_pair(left, right);
-                } catch (const NotConstant&) {
-                }
-                if (staticRange) {
-                    const auto [left, right] = *staticRange;
-                    if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                        const PackedSelect sel = packedStaticSelect(
-                            *currentSelectedType, PackedSelectKind::Range, left, right);
-                        int64_t baseLow = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
-                        rangeLow = baseLow + sel.lowOffset;
-                        rangeHigh = rangeLow + sel.width - 1;
-                        currentSelectedType = sel.narrowed;
-                    } else {
-                        rangeHigh = left;
-                        rangeLow = right;
-                    }
-                } else {
-                    throw CompilerError(
-                        "Dynamic range on LHS not supported for: " + baseName,
-                        assignLoc);
-                }
-                hasRangeSelect = true;
-            } else if (elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect ||
-                       elemSelect->selector->kind == SyntaxKind::DescendingRangeSelect) {
-                // base +: width → high = base + width - 1, low = base
-                // base -: width → high = base, low = base - width + 1
-                const bool isAscending =
-                    elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect;
-                const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                std::optional<std::pair<int64_t, int64_t>> staticBaseWidth;
-                try {
-                    int64_t base  = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                         ctx.sm, *rangeSelect.left,
-                                                         &ctx.pkgRegistry, ctx.constScope());
-                    int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                         ctx.sm, *rangeSelect.right,
-                                                         &ctx.pkgRegistry, ctx.constScope());
-                    staticBaseWidth = std::make_pair(base, width);
-                } catch (const NotConstant&) {
-                }
-                if (staticBaseWidth) {
-                    const auto [base, width] = *staticBaseWidth;
-                    if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                        const PackedSelect sel = packedStaticSelect(
-                            *currentSelectedType,
-                            isAscending ? PackedSelectKind::IndexedUp : PackedSelectKind::IndexedDown,
-                            base, width);
-                        int64_t baseLow = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
-                        rangeLow = baseLow + sel.lowOffset;
-                        rangeHigh = rangeLow + sel.width - 1;
-                        currentSelectedType = sel.narrowed;
-                    } else {
-                        rangeLow  = isAscending ? base : base - width + 1;
-                        rangeHigh = isAscending ? base + width - 1 : base;
-                    }
-                    hasRangeSelect = true;
-                } else {
-                    // Dynamic base: lower to per-bit muxes over the previous
-                    // value. The width must still be constant.
-                    int64_t width = 0;
-                    try {
-                        width = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                     ctx.sm, *rangeSelect.right,
-                                                     &ctx.pkgRegistry, ctx.constScope());
-                    } catch (const NotConstant&) {
-                        throw CompilerError(
-                            "Dynamic range on LHS requires a constant width: " + baseName,
-                            assignLoc);
-                    }
-                    if (!currentSelectedType || currentSelectedType->isStruct() ||
-                        !currentSelectedType->unpacked_dims.empty() ||
-                        currentSelectedType->packed_dims.empty()) {
-                        throw CompilerError(
-                            "Dynamic range on LHS only supported on packed integer targets: " + baseName,
-                            assignLoc);
-                    }
-                    if (packedSuffixWidth(*currentSelectedType, 1) != 1) {
-                        throw CompilerError(
-                            "Dynamic range on LHS only supported for single-bit elements: " + baseName,
-                            assignLoc);
-                    }
-                    if (hasRangeSelect) {
-                        throw CompilerError(
-                            "Dynamic range on LHS after a static range select is not supported: " + baseName,
-                            assignLoc);
-                    }
-                    if (elemSelect != selectors.back()) {
-                        throw CompilerError(
-                            "Dynamic range on LHS must be the last selector: " + baseName,
-                            assignLoc);
-                    }
-                    if (width <= 0 || width > currentSelectedType->width) {
-                        throw CompilerError(
-                            std::format("Dynamic range on LHS has invalid width {} for {}-bit target: {}",
-                                        width, currentSelectedType->width, baseName),
-                            assignLoc);
-                    }
-                    const auto& dim = currentSelectedType->packed_dims.front();
-                    if (dim.left < dim.right) {
-                        throw CompilerError(
-                            "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
-                            assignLoc);
-                    }
-                    hasDynamicRangeSelect = true;
-                    dynamicRangeIsAscending = isAscending;
-                    dynamicRangeWidth = width;
-                    dynamicRangeTargetType = *currentSelectedType;
-                    dynamicRangeBaseNode = buildExprDFG(rangeSelect.left, ctx);
-                    if (dim.right != 0) {
-                        dynamicRangeBaseNode = ctx.graph.sub(
-                            dynamicRangeBaseNode, ctx.graph.constant(dim.right));
-                        dynamicRangeBaseNode->loc = assignLoc;
-                    }
-                }
-            } else {
+            dynamicIndexNode = buildExprDFG(dynamicStep.index, ctx);
+        } else {
+            hasDynamicRangeSelect = true;
+            if (dynamicStep.stride != 1) {
                 throw CompilerError(
-                    "Unsupported selector kind on LHS: " +
-                    std::string(toString(elemSelect->selector->kind)),
+                    "Dynamic range on LHS only supported for single-bit elements: " + baseName,
                     assignLoc);
+            }
+            if (path.steps.size() != 1) {
+                throw CompilerError(
+                    "Dynamic range on LHS after a static select is not supported: " + baseName,
+                    assignLoc);
+            }
+            if (dynamicStep.count > dynamicBeforeType.width) {
+                throw CompilerError(
+                    std::format("Dynamic range on LHS has invalid width {} for {}-bit target: {}",
+                                dynamicStep.count, dynamicBeforeType.width, baseName),
+                    assignLoc);
+            }
+            if (!dynamicStep.indexDescending) {
+                throw CompilerError(
+                    "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
+                    assignLoc);
+            }
+            dynamicIndexNode = buildExprDFG(dynamicStep.index, ctx);
+            if (dynamicStep.indexBase != 0) {
+                dynamicIndexNode = ctx.graph.sub(
+                    dynamicIndexNode, ctx.graph.constant(dynamicStep.indexBase));
+                dynamicIndexNode->loc = assignLoc;
             }
         }
-    }
+        currentSelectedType = last.after;
+        packedRun.clear();
+    };
 
-    for (const auto& field : memberSuffix) {
+    auto applyMember = [&](const std::string& field) {
+        flushPackedRun();
         if (!currentSelectedType || !currentSelectedType->isStruct()) {
             throw CompilerError("Member access on non-struct LHS", assignLoc);
         }
@@ -2212,20 +2084,84 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         indexSuffix += "." + field;
         currentSelectedType = *fieldType;
         indexedTargetType = *fieldType;
+    };
+
+    size_t membersApplied = 0;
+    for (size_t selIdx = 0; selIdx < selectors.size(); ++selIdx) {
+        const auto* elemSelect = selectors[selIdx];
+        while (membersApplied < selectorMemberDepth[selIdx]) {
+            applyMember(memberSuffix[membersApplied++]);
+        }
+        if (!elemSelect->selector) {
+            throw CompilerError("Empty selector not allowed.", assignLoc);
+        }
+        const SelectorSyntax& selector = *elemSelect->selector;
+        const bool isBitSelect = selector.kind == SyntaxKind::BitSelect;
+        if (!isBitSelect && selector.kind != SyntaxKind::SimpleRangeSelect &&
+            selector.kind != SyntaxKind::AscendingRangeSelect &&
+            selector.kind != SyntaxKind::DescendingRangeSelect) {
+            throw CompilerError(
+                "Unsupported selector kind on LHS: " + std::string(toString(selector.kind)),
+                assignLoc);
+        }
+        if (packedRun.empty() && currentSelectedType && currentSelectedType->hasElementLeaves()) {
+            if (!isBitSelect) {
+                throw CompilerError(
+                    (currentSelectedType->isStruct() && currentSelectedType->unpacked_dims.empty())
+                        ? "Range-select on a packed array of structs is not supported"
+                        : "Range-select on unpacked array is not supported",
+                    assignLoc);
+            }
+            const auto& selectorExpr = selector.as<BitSelectSyntax>().expr;
+            std::optional<int64_t> staticIdx;
+            try {
+                staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope());
+            } catch (const NotConstant&) {
+            }
+            if (!staticIdx) {
+                throw CompilerError(
+                    "Dynamic index on an unpacked array element on LHS is not supported: " + baseName,
+                    assignLoc);
+            }
+            indexSuffix += "[" + std::to_string(*staticIdx) + "]";
+            currentSelectedType = currentSelectedType->elementType();
+            indexedTargetType = currentSelectedType;
+            continue;
+        }
+        if (packedRun.empty() && !currentSelectedType) {
+            // No declared type: only a constant index can still route by name suffix.
+            std::optional<int64_t> staticIdx;
+            if (isBitSelect) {
+                const auto& selectorExpr = selector.as<BitSelectSyntax>().expr;
+                try {
+                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope());
+                } catch (const NotConstant&) {
+                }
+            }
+            if (!staticIdx) {
+                throw CompilerError(
+                    "Cannot resolve the declared type for a select on LHS: " + baseName,
+                    assignLoc);
+            }
+            indexSuffix += "[" + std::to_string(*staticIdx) + "]";
+            if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx)) {
+                currentSelectedType = *indexedType;
+                indexedTargetType = *indexedType;
+            } else {
+                indexedTargetType.reset();
+            }
+            continue;
+        }
+        packedRun.push_back(&selector);
     }
+    while (membersApplied < memberSuffix.size()) {
+        applyMember(memberSuffix[membersApplied++]);
+    }
+    flushPackedRun();
 
     std::optional<Type> assignmentTargetType;
-    if (hasDynamicBitSelect) {
-        assignmentTargetType = Type::makeInteger(1, false);
-    } else if (hasDynamicRangeSelect) {
-        assignmentTargetType = Type::makeInteger(static_cast<int>(dynamicRangeWidth), false);
-    } else if (hasRangeSelect) {
-        if (currentSelectedType) {
-            assignmentTargetType = *currentSelectedType;
-            assignmentTargetType->width =
-                static_cast<int>(std::max(rangeHigh, rangeLow) - std::min(rangeHigh, rangeLow) + 1);
-        }
-    } else if (currentSelectedType) {
+    if (currentSelectedType) {
+        // After a packed select this is the SelectPath's result type.
         assignmentTargetType = *currentSelectedType;
     }
     if (rhsNeedsAssignmentPatternContext) {
@@ -2346,12 +2282,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     // For each bit k in the dimension, emit MUX(dyn_idx == k, rhs, prev_bit_k),
     // then CONCAT all per-bit results MSB-first to drive the full target.
     if (hasDynamicBitSelect) {
-        if (!memberSuffix.empty()) {
-            throw CompilerError(
-                "Member access after dynamic bit-select on LHS is not supported",
-                assignLoc);
-        }
-
         const std::string outputName = seqWriteName(baseName, indexSuffix);
 
         if (!ctx.subroutine_locals.count(outputName))
@@ -2367,15 +2297,15 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 "Dynamic bit-select on LHS: no prior driver for " + outputName, assignLoc);
         }
 
+        const Type& dynamicBitTargetType = dynamicTargetType;
+        DFGNode* dynamicBitSelectorNode = dynamicIndexNode;
         const int64_t totalWidth = dynamicBitTargetType.width;
-        const int64_t lo = std::min<int64_t>(dynamicBitDim.left, dynamicBitDim.right);
-        const int64_t hi = std::max<int64_t>(dynamicBitDim.left, dynamicBitDim.right);
         const Type bitType = Type::makeInteger(1, false);
 
         // Build per-bit MUX nodes indexed by LSB offset.
         std::vector<DFGNode*> bitDrivers(static_cast<size_t>(totalWidth));
-        for (int64_t k = lo; k <= hi; ++k) {
-            int64_t offset = dynamicBitBase + packedIndexOffsetFromLsb(dynamicBitDim, k);
+        for (int64_t k = dynamicStep.indexLo; k <= dynamicStep.indexHi; ++k) {
+            int64_t offset = dynamicBase + dynamicElementOffset(dynamicStep, k);
 
             auto* condNode = ctx.graph.eq(dynamicBitSelectorNode, ctx.graph.constant(k));
             condNode->type = Type::makeInteger(1, false);
@@ -2429,12 +2359,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     // otherwise it keeps the previous value. The result covers the whole
     // target, so it is committed as an ordinary whole-target write.
     if (hasDynamicRangeSelect) {
-        if (!memberSuffix.empty()) {
-            throw CompilerError(
-                "Member access after dynamic part-select on LHS is not supported",
-                assignLoc);
-        }
-
         const std::string outputName = seqWriteName(baseName, indexSuffix);
 
         // Previous value: earlier accumulation in this block, else the flop's
@@ -2448,6 +2372,10 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 "Dynamic part-select on LHS: no prior value for " + outputName, assignLoc);
         }
 
+        const bool dynamicRangeIsAscending = dynamicStep.op == SelectOp::IndexedUp;
+        const int64_t dynamicRangeWidth = dynamicStep.count;
+        const Type& dynamicRangeTargetType = dynamicBeforeType;
+        DFGNode* dynamicRangeBaseNode = dynamicIndexNode;
         const int64_t totalWidth = dynamicRangeTargetType.width;
         const Type bitType = Type::makeInteger(1, false);
 

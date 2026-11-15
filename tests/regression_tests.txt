@@ -295,3 +295,6 @@ chain_select_struct_member PASS
 chain_select_gen_flop PASS
 chain_select_signed_base PASS
 dyn_select_wide_index PASS
+lhs_chain_select_forms PASS
+lhs_dynamic_select_forms PASS
+lhs_struct_member_select PASS

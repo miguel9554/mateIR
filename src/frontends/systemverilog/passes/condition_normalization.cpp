@@ -50,7 +50,9 @@ static std::vector<DFGNode*> buildPostOrder(
     graph.forEachGraphOutput([&](const auto&, DFGNode* node) {
         postOrderVisit(node, visited, order);
     });
-    for (auto* node : extraRoots) {
+    // extraRoots is address-ordered; visit in creation order so traversal
+    // (and hence the order new nodes are created in) is reproducible.
+    for (auto* node : graph.sortedByCreationOrder(extraRoots)) {
         postOrderVisit(node, visited, order);
     }
     // Only traverse the live graph reachable from graph outputs and explicit roots.

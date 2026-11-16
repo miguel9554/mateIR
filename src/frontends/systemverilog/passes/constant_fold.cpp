@@ -122,7 +122,11 @@ static std::vector<DFGNode*> buildPostOrder(
     graph.forEachGraphOutput([&](const auto&, DFGNode* node) {
         postOrderVisit(node, visited, order);
     });
-    for (auto* node : extraRoots) postOrderVisit(node, visited, order);
+    // extraRoots is address-ordered; visit in creation order so traversal
+    // (and hence the order new nodes are created in) is reproducible.
+    for (auto* node : graph.sortedByCreationOrder(extraRoots)) {
+        postOrderVisit(node, visited, order);
+    }
     // Do NOT visit orphaned nodes (not reachable from any output/internal node).
     // Visiting orphaned nodes causes constant_fold to loop forever: when
     // redirectConsumers() silently no-ops on an already-orphaned node,

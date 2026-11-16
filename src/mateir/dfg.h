@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <string>
@@ -718,6 +719,37 @@ struct DFG {
     // Map key is computed from node->instance_path + node->name.
     void adoptGraphOutput(DFGNode* node) {
         outputs[nodeKey(node->instance_path, node->name)] = node;
+    }
+
+    // Positions in `nodes` are the stable node identity: debug_id restarts per
+    // DFG and survives inlining, so it is not unique in a flattened graph, and
+    // addresses depend on allocation. `nodes` order is creation order.
+    std::unordered_map<const DFGNode*, size_t> nodePositions() const {
+        std::unordered_map<const DFGNode*, size_t> position;
+        position.reserve(nodes.size());
+        for (size_t i = 0; i < nodes.size(); ++i) position.emplace(nodes[i].get(), i);
+        return position;
+    }
+
+    // Roots in an address-ordered set, returned in creation order. Throws if a
+    // root is not owned by this graph.
+    std::vector<DFGNode*> sortedByCreationOrder(const std::unordered_set<DFGNode*>& roots) const {
+        const auto position = nodePositions();
+        std::vector<std::pair<size_t, DFGNode*>> keyed;
+        keyed.reserve(roots.size());
+        for (DFGNode* node : roots) {
+            if (!node) continue;
+            auto it = position.find(node);
+            if (it == position.end()) {
+                throw CompilerError("DFG::sortedByCreationOrder: root is not a node of this graph");
+            }
+            keyed.emplace_back(it->second, node);
+        }
+        std::sort(keyed.begin(), keyed.end());
+        std::vector<DFGNode*> result;
+        result.reserve(keyed.size());
+        for (auto& [_, node] : keyed) result.push_back(node);
+        return result;
     }
 
     // Remove map entries whose node is not in the alive set (used by DCE)

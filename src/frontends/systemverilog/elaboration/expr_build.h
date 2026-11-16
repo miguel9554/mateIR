@@ -97,7 +97,7 @@ ExprValue buildAssignmentPatternExprValueForTarget(
 
 bool expressionNeedsAssignmentPatternContext(const slang::syntax::ExpressionSyntax* expr);
 
-DFGNode* buildExprScalarImpl(
+ExprValue buildExprScalarImpl(
         const slang::syntax::ExpressionSyntax* expr,
         ResolutionContext& ctx
 );

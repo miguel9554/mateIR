@@ -112,6 +112,7 @@ set(SYSTEMVERILOG_FRONTEND_SOURCES
     src/frontends/systemverilog/passes/domains_propagate_and_check.cpp
     src/frontends/systemverilog/elaboration/elaboration.cpp
     src/frontends/systemverilog/elaboration/expr_build.cpp
+    src/frontends/systemverilog/elaboration/expr_types.cpp
     src/frontends/systemverilog/passes/extractor.cpp
     src/frontends/systemverilog/passes/flop_resolve.cpp
     src/frontends/systemverilog/elaboration/generate_elaboration.cpp

@@ -2612,7 +2612,8 @@ static SubroutineInfo lookupSubroutine(
 // Returns the result DFGNode* (nullptr for void functions).
 DFGNode* inlineSubroutineCall(
         const InvocationExpressionSyntax& invoc,
-        ResolutionContext& ctx)
+        ResolutionContext& ctx,
+        std::optional<Type>* declaredReturn)
 {
     // 1. Resolve function name
     std::string funcName;
@@ -2641,6 +2642,14 @@ DFGNode* inlineSubroutineCall(
     sub.currently_inlining.insert(funcName);
     sub.enterScope(ScopeKind::Function, sub.instance_path);
     sub.current_write_origin = "subroutine:" + funcName;
+    if (declaredReturn) {
+        const auto& returnType = *decl->prototype->returnType;
+        if (returnType.kind == SyntaxKind::VoidType) {
+            declaredReturn->reset();
+        } else {
+            *declaredReturn = resolveType(returnType, sub.params, sub.constScope(), &sub.pkgRegistry);
+        }
+    }
 
     // 4. Bind formals to actual argument DFG nodes.
     const auto* portList = decl->prototype->portList;

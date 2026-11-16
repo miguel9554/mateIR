@@ -222,6 +222,7 @@ output_port_package_index PASS
 implicit_port_override PASS
 implicit_port_unmatched_fail FAIL has no same-named signal in the instantiating scope
 enum_const_context PASS
+ieee_self_type_bits PASS
 enum_package_initializer PASS
 implicit_port_unmatched_output_fail FAIL Implicit port connection '.*': output port 'z'
 generate_for_module_function PASS

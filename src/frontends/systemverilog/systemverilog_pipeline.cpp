@@ -10,6 +10,7 @@
 #include "frontends/systemverilog/passes/dfg_inline.h"
 #include "frontends/systemverilog/passes/domains_propagate_and_check.h"
 #include "frontends/systemverilog/elaboration/elaboration.h"
+#include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/passes/flop_resolve.h"
 #include "frontends/systemverilog/passes/global_domain_resolve.h"
 #include "frontends/systemverilog/passes/io_domains_set.h"
@@ -274,6 +275,9 @@ void runMateIRPipeline(MateIR& ir,
                 throw;
             }
 
+            if (checkDfgTypesMode == DfgTypeCheckMode::Log && passName == "type_propagation") {
+                ieee::compareRecorded(*module.dfg, passName);
+            }
             if (checkDfgTypesMode == DfgTypeCheckMode::Log) {
                 typeCheckReport.merge(
                     checkDfgTypes(*module.dfg, std::format("{:02}_{}", number, passName)));
@@ -500,6 +504,7 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
     MateIR ir;
     FrontendDomainFacts domainFacts;
     LangMetadata langMeta;
+    ieee::setCheckEnabled(options.check_dfg_types == DfgTypeCheckMode::Log);
     ir.top = [&]() -> Module {
         if (options.top_module) {
             ParameterContext topParams;

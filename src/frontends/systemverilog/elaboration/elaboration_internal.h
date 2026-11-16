@@ -153,6 +153,13 @@ struct ResolutionState {
     //   x = 43 + x;   // RHS `x` must resolve to ADD(42, count), not SIGNAL(x)
     std::map<std::string, DFGNode*> combDrivers;
 
+    // IEEE self-determined type of every untyped (operator) node built through
+    // buildScalarExprValue, shared by child contexts. Lets a read of an untyped function
+    // formal / local (a bare node in combDrivers) recover its value's type. Step T2.2 removes it
+    // once nodes are typed at construction.
+    std::shared_ptr<std::map<const DFGNode*, Type>> ieee_node_types =
+        std::make_shared<std::map<const DFGNode*, Type>>();
+
     // Generate-scope fields:
     // instance_path: the generate scope path (e.g. "g_lane[0]") — empty for top-level
     std::string instance_path;
@@ -348,9 +355,11 @@ void resolveStatementInPlace(
         const slang::syntax::StatementSyntax* statement,
         ResolutionContext& ctx
 );
+// `declaredReturn`, when given, receives the declared return type (nullopt for void).
 DFGNode* inlineSubroutineCall(
         const slang::syntax::InvocationExpressionSyntax& invoc,
-        ResolutionContext& ctx
+        ResolutionContext& ctx,
+        std::optional<Type>* declaredReturn = nullptr
 );
 void connectDriver(ResolutionContext& ctx, const std::string& name, DFGNode* driver);
 DFGNode* lookupNamedNodeInModule(const ResolutionContext& ctx, const std::string& name);

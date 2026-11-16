@@ -1,6 +1,7 @@
 #include "frontends/systemverilog/elaboration/expr_build.h"
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
+#include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/elaboration/select_path.h"
 #include "frontends/systemverilog/elaboration/type_resolve.h"
 #include "frontends/systemverilog/passes/type_propagation.h"
@@ -28,6 +29,11 @@ using namespace slang::syntax;
 namespace mate {
 
 // Forward declarations for file-local helpers (definitions below, original order).
+
+// A scalar ExprValue carrying its IEEE self-determined type.
+static ExprValue scalarValue(const Type& type, DFGNode* node) {
+    return ExprValue{.type = type, .scalar = node, .leaves = {}, .leaf_paths = {}};
+}
 
 // True for `{0{...}}`; evaluates only the multiplier, never the operand.
 static bool isZeroReplication(const ExpressionSyntax* e, ResolutionContext& ctx) {
@@ -317,6 +323,19 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
 // wins, IEEE 1800-2023 23.9), then the value follows from Symbol.kind:
 //   Param / Localparam / Genvar / EnumMember / LoopVar  constant from the scope's ParameterContext
 //   Net / Var / Port / Flop / SubroutineLocal  current value (a Flop reads its .q leaf)
+// The type of a value held as a bare node (untyped symbol): the node's own type, else the IEEE
+// type recorded when the expression that built it was elaborated.
+static Type valueTypeOfNode(ResolutionContext& ctx, const DFGNode* node,
+                            const std::optional<SourceLoc>& loc) {
+    if (node->hasType()) return *node->type;
+    auto it = ctx.ieee_node_types->find(node);
+    if (it == ctx.ieee_node_types->end()) {
+        throw CompilerError("no IEEE type rule for a value held without a type (untyped symbol)",
+                            loc);
+    }
+    return it->second;
+}
+
 ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,
                                          ResolutionContext& ctx) {
@@ -387,16 +406,14 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
         if (it == ctx.combDrivers.end()) {
             throw CompilerError("Function local '" + baseName + "' is read before it is assigned", loc);
         }
-        Type type = declaredType ? *declaredType :
-            it->second->type.value_or(Type::makeInteger(0, false));
+        Type type = declaredType ? *declaredType : valueTypeOfNode(ctx, it->second, loc);
         return ExprValue{.type = type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
     }
 
     // An earlier write of the same combinational block wins over the storage node.
     if (!ctx.is_sequential && sym->kind != SymKind::Flop) {
         if (auto it = ctx.combDrivers.find(baseName); it != ctx.combDrivers.end()) {
-            Type type = declaredType ? *declaredType :
-                it->second->type.value_or(Type::makeInteger(0, false));
+            Type type = declaredType ? *declaredType : valueTypeOfNode(ctx, it->second, loc);
             return ExprValue{.type = type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
         }
     }
@@ -1307,7 +1324,9 @@ ExprValue buildExprValue(
             ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
             inner.scalar = cast;
         }
-        inner.type = castType;
+        // §6.24.1: N'(x) keeps the operand's sign. The node above stays unsigned, as it
+        // always was (constant_eval.cpp types the width cast unsigned); T2.2 reconciles.
+        inner.type = ieee::selfSizeCast(castType.width, inner.type);
         return inner;
     }
 
@@ -1474,6 +1493,17 @@ ExprValue buildExprValue(
         ExprValue value = buildExprValue(selectExpr.left, ctx);
         if (!selectExpr.select->selector) {
             throw CompilerError("Empty selector not allowed.", resolveSourceLoc(*expr, ctx.sm));
+        }
+        // T2.1 keeps this rejection unchanged although the IEEE type is now known; T2.2
+        // removes the check so selects on expressions work.
+        const ExpressionSyntax* selected = selectExpr.left;
+        while (selected->kind == SyntaxKind::ParenthesizedExpression) {
+            selected = selected->as<ParenthesizedExpressionSyntax>().expression;
+        }
+        if (value.scalar && !value.scalar->hasType() &&
+            selected->kind != SyntaxKind::ConditionalExpression) {
+            throw CompilerError("Select on an expression without a known width is not supported",
+                                resolveSourceLoc(*expr, ctx.sm));
         }
         return applySelector(value, *selectExpr.select->selector, ctx, resolveSourceLoc(*expr, ctx.sm));
     }
@@ -1661,11 +1691,11 @@ ExprValue buildExprValue(
         }
     }
 
-    auto* scalar = buildExprScalarImpl(expr, ctx);
-    if (!scalar || !scalar->hasType()) {
-        return ExprValue{.type = Type{}, .scalar = scalar, .leaves = {}, .leaf_paths = {}};
+    ExprValue value = buildExprScalarImpl(expr, ctx);
+    if (ieee::checkEnabled() && value.scalar) {
+        ieee::recordExpr(toString(expr->kind), *value.scalar, value.type);
     }
-    return ExprValue{.type = *scalar->type, .scalar = scalar, .leaves = {}, .leaf_paths = {}};
+    return value;
 }
 
 DFGNode* buildExprDFG(
@@ -1702,6 +1732,7 @@ ExprValue buildScalarExprValue(
         throw CompilerError("Expression did not produce a scalar DFG node",
                             resolveSourceLoc(*expr, ctx.sm));
     }
+    if (!value.scalar->hasType()) (*ctx.ieee_node_types)[value.scalar] = value.type;
     return value;
 }
 
@@ -2158,7 +2189,7 @@ bool expressionNeedsAssignmentPatternContext(const ExpressionSyntax* expr) {
     }
 }
 
-DFGNode* buildExprScalarImpl(
+ExprValue buildExprScalarImpl(
         const ExpressionSyntax* expr,
         ResolutionContext& ctx
 ) {
@@ -2173,7 +2204,7 @@ DFGNode* buildExprScalarImpl(
             auto* node = ctx.graph.constant(lit.toBitVectorValue());
             node->type = lit.type();
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(*node->type, node);
         }
 
         case SyntaxKind::UnbasedUnsizedLiteralExpression: {
@@ -2185,7 +2216,9 @@ DFGNode* buildExprScalarImpl(
             int64_t value = (ch == '1') ? -1 : 0;
             auto* node = ctx.graph.constant(value);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            // Context sizing is Step T3a; the fill literal keeps the 32-bit unsigned type
+            // DFG::constant() stamps.
+            return scalarValue(*node->type, node);
         }
 
         case SyntaxKind::ScopedName: {
@@ -2199,7 +2232,7 @@ DFGNode* buildExprScalarImpl(
                 treatAsFieldAccess = lookupDeclaredType(baseName, ctx) != nullptr;
             }
             if (treatAsFieldAccess) {
-                return buildScalarExprValue(expr, ctx).scalar;
+                return buildScalarExprValue(expr, ctx);
             }
             // Package-qualified reference: pkg::MEMBER
             std::string pkgName  = std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
@@ -2216,35 +2249,38 @@ DFGNode* buildExprScalarImpl(
                     "DFG package constant " + pkgName + "::" + itemName));
                 n->type = cit->second.type();
                 n->loc  = resolveSourceLoc(*expr, ctx.sm);
-                return n;
+                return scalarValue(*n->type, n);
             }
             auto* n = ctx.graph.constant(mit->second.first);
             n->type = mit->second.second;
             n->loc  = resolveSourceLoc(*expr, ctx.sm);
-            return n;
+            return scalarValue(*n->type, n);
         }
 
         case SyntaxKind::ParenthesizedExpression: {
             auto& paren = expr->as<ParenthesizedExpressionSyntax>();
-            return buildExprDFG(paren.expression, ctx);
+            return buildScalarExprValue(paren.expression, ctx);
         }
 
         case SyntaxKind::ConcatenationExpression: {
             auto& concat = expr->as<ConcatenationExpressionSyntax>();
             std::vector<DFGNode*> parts;
+            int64_t totalWidth = 0;
             for (const auto* elemExpr : concat.expressions) {
                 // IEEE 1800-2023 11.4.12.1: a zero-multiplier replication has size zero and is
                 // ignored inside a concatenation. Skip it without building its operand
                 // (operands are pure in the DFG).
                 if (isZeroReplication(elemExpr, ctx)) continue;
-                parts.push_back(buildExprDFG(elemExpr, ctx));
+                ExprValue part = buildScalarExprValue(elemExpr, ctx);
+                totalWidth += part.type.width;
+                parts.push_back(part.scalar);
             }
             if (parts.empty())
                 throw CompilerError("Concatenation has no positive-size operands (all operands are zero replications)",
                                     resolveSourceLoc(*expr, ctx.sm));
             auto* node = ctx.graph.concat(parts);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfConcat(totalWidth, resolveSourceLoc(*expr, ctx.sm)), node);
         }
 
         case SyntaxKind::MultipleConcatenationExpression: {
@@ -2259,9 +2295,12 @@ DFGNode* buildExprScalarImpl(
                                     resolveSourceLoc(*expr, ctx.sm));
             // Build each operand once and reuse the node N times (DAG fan-out).
             std::vector<DFGNode*> operand;
+            int64_t operandWidth = 0;
             for (const auto* elemExpr : multiConcat.concatenation->expressions) {
                 if (isZeroReplication(elemExpr, ctx)) continue;
-                operand.push_back(buildExprDFG(elemExpr, ctx));
+                ExprValue part = buildScalarExprValue(elemExpr, ctx);
+                operandWidth += part.type.width;
+                operand.push_back(part.scalar);
             }
             if (operand.empty())
                 throw CompilerError("Replicated concatenation has no positive-size operands",
@@ -2271,16 +2310,27 @@ DFGNode* buildExprScalarImpl(
             for (int64_t i = 0; i < N; i++) {
                 parts.insert(parts.end(), operand.begin(), operand.end());
             }
-            if (parts.size() == 1) return parts[0];
+            const Type replType =
+                ieee::selfConcat(N * operandWidth, resolveSourceLoc(*expr, ctx.sm));
+            if (parts.size() == 1) return scalarValue(replType, parts[0]);
             auto* node = ctx.graph.concat(parts);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(replType, node);
         }
 
         // Unary operations
         case SyntaxKind::UnaryPlusExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            return buildExprDFG(unary.operand, ctx);
+            auto loc = resolveSourceLoc(*expr, ctx.sm);
+            ExprValue operand = buildScalarExprValue(unary.operand, ctx);
+            // T2.1 guard (HEAD behaviour): unary plus returns its operand node, so a typed
+            // operand keeps its own type (enum, packed dims). IEEE types `+e` as the base
+            // integer, which would turn the legal `+e == e2` into an enum/integer compare
+            // error; T3a/T2.2 applies the enum rules and removes this guard.
+            const Type type = operand.scalar->hasType()
+                ? *operand.scalar->type
+                : ieee::selfUnary("+", operand.type, loc);
+            return scalarValue(type, operand.scalar);
         }
 
         case SyntaxKind::UnaryMinusExpression: {
@@ -2289,55 +2339,56 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(operand, "UNARY_NEGATE", resolveSourceLoc(*expr, ctx.sm));
             auto* node = ctx.graph.unaryNegate(operand.scalar);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfUnary("-", operand.type, node->loc), node);
         }
 
         case SyntaxKind::UnaryBitwiseAndExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionAnd(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseNandExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionNand(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseOrExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionOr(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseNorExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionNor(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseXorExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionXor(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseXnorExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionXnor(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryLogicalNotExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            return lowerLogicalNot(buildExprDFG(unary.operand, ctx), ctx, loc);
+            return scalarValue(ieee::selfOneBit(),
+                               lowerLogicalNot(buildExprDFG(unary.operand, ctx), ctx, loc));
         }
 
         case SyntaxKind::UnaryBitwiseNotExpression: {
@@ -2346,7 +2397,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(operand, "BITWISE_NOT", resolveSourceLoc(*expr, ctx.sm));
             auto* node = ctx.graph.bitwiseNot(operand.scalar);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfUnary("~", operand.type, node->loc), node);
         }
 
         // Binary operations
@@ -2359,7 +2410,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "ADD", loc);
             auto* node = ctx.graph.add(lhs.scalar, rhs.scalar);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfArithmetic("+", lhs.type, rhs.type, loc), node);
         }
 
         case SyntaxKind::SubtractExpression: {
@@ -2371,7 +2422,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "SUB", loc);
             auto* node = ctx.graph.sub(lhs.scalar, rhs.scalar);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfArithmetic("-", lhs.type, rhs.type, loc), node);
         }
 
         case SyntaxKind::MultiplyExpression: {
@@ -2383,12 +2434,14 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "MUL", loc);
             auto* node = ctx.graph.mul(lhs.scalar, rhs.scalar);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfArithmetic("*", lhs.type, rhs.type, loc), node);
         }
 
         case SyntaxKind::DivideExpression: {
             if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                return node;
+                // The constant evaluator returns an int64 with no operand types, so the
+                // type is the 32-bit unsigned one DFG::constant() stamps (Step T3a).
+                return scalarValue(*node->type, node);
             }
             throw CompilerError("DIV operation requires constant operands",
                                 resolveSourceLoc(*expr, ctx.sm));
@@ -2396,7 +2449,9 @@ DFGNode* buildExprScalarImpl(
 
         case SyntaxKind::ModExpression: {
             if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                return node;
+                // The constant evaluator returns an int64 with no operand types, so the
+                // type is the 32-bit unsigned one DFG::constant() stamps (Step T3a).
+                return scalarValue(*node->type, node);
             }
             throw CompilerError("MOD operation requires constant operands",
                                 resolveSourceLoc(*expr, ctx.sm));
@@ -2413,7 +2468,7 @@ DFGNode* buildExprScalarImpl(
             if (lhs.type.isEnum() || rhs.type.isEnum()) {
                 node->type = Type::makeInteger(1, false);
             }
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::InequalityExpression: {
@@ -2427,7 +2482,7 @@ DFGNode* buildExprScalarImpl(
             if (lhs.type.isEnum() || rhs.type.isEnum()) {
                 eqNode->type = Type::makeInteger(1, false);
             }
-            return lowerLogicalNot(eqNode, ctx, loc);
+            return scalarValue(ieee::selfOneBit(), lowerLogicalNot(eqNode, ctx, loc));
         }
 
         case SyntaxKind::LessThanExpression: {
@@ -2439,7 +2494,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "LT", loc);
             auto* node = ctx.graph.lt(lhs.scalar, rhs.scalar);
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::LessThanEqualExpression: {
@@ -2451,7 +2506,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "LE", loc);
             auto* node = ctx.graph.le(lhs.scalar, rhs.scalar);
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::GreaterThanExpression: {
@@ -2463,7 +2518,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "GT", loc);
             auto* node = ctx.graph.gt(lhs.scalar, rhs.scalar);
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::GreaterThanEqualExpression: {
@@ -2475,7 +2530,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "GE", loc);
             auto* node = ctx.graph.ge(lhs.scalar, rhs.scalar);
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::LogicalShiftLeftExpression:
@@ -2486,7 +2541,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(lhs, "SHL", loc);
             auto* node = ctx.graph.shl(lhs.scalar, buildExprDFG(binary.right, ctx));
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfShift("<<", lhs.type, loc), node);
         }
 
         case SyntaxKind::LogicalShiftRightExpression: {
@@ -2496,7 +2551,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(lhs, "SHR", loc);
             auto* node = ctx.graph.shr(lhs.scalar, buildExprDFG(binary.right, ctx));
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfShift(">>", lhs.type, loc), node);
         }
 
         case SyntaxKind::ArithmeticShiftRightExpression: {
@@ -2506,12 +2561,14 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(lhs, "ASR", loc);
             auto* node = ctx.graph.asr(lhs.scalar, buildExprDFG(binary.right, ctx));
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfShift(">>>", lhs.type, loc), node);
         }
 
         case SyntaxKind::PowerExpression: {
             if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                return node;
+                // The constant evaluator returns an int64 with no operand types, so the
+                // type is the 32-bit unsigned one DFG::constant() stamps (Step T3a).
+                return scalarValue(*node->type, node);
             }
             throw CompilerError("POWER operation requires constant operands",
                                 resolveSourceLoc(*expr, ctx.sm));
@@ -2520,21 +2577,23 @@ DFGNode* buildExprScalarImpl(
         case SyntaxKind::LogicalAndExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            return lowerLogicalBinary(DFGOp::BITWISE_AND,
-                                      buildExprDFG(binary.left, ctx),
-                                      buildExprDFG(binary.right, ctx),
-                                      ctx,
-                                      loc);
+            return scalarValue(ieee::selfOneBit(),
+                               lowerLogicalBinary(DFGOp::BITWISE_AND,
+                                                  buildExprDFG(binary.left, ctx),
+                                                  buildExprDFG(binary.right, ctx),
+                                                  ctx,
+                                                  loc));
         }
 
         case SyntaxKind::LogicalOrExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            return lowerLogicalBinary(DFGOp::BITWISE_OR,
-                                      buildExprDFG(binary.left, ctx),
-                                      buildExprDFG(binary.right, ctx),
-                                      ctx,
-                                      loc);
+            return scalarValue(ieee::selfOneBit(),
+                               lowerLogicalBinary(DFGOp::BITWISE_OR,
+                                                  buildExprDFG(binary.left, ctx),
+                                                  buildExprDFG(binary.right, ctx),
+                                                  ctx,
+                                                  loc));
         }
 
         case SyntaxKind::BinaryAndExpression: {
@@ -2546,7 +2605,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "BITWISE_AND", loc);
             auto* node = ctx.graph.bitwiseAnd(lhs.scalar, rhs.scalar);
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfArithmetic("&", lhs.type, rhs.type, loc), node);
         }
 
         case SyntaxKind::BinaryOrExpression: {
@@ -2558,7 +2617,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "BITWISE_OR", loc);
             auto* node = ctx.graph.bitwiseOr(lhs.scalar, rhs.scalar);
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfArithmetic("|", lhs.type, rhs.type, loc), node);
         }
 
         case SyntaxKind::BinaryXorExpression: {
@@ -2570,7 +2629,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "BITWISE_XOR", loc);
             auto* node = ctx.graph.bitwiseXor(lhs.scalar, rhs.scalar);
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfArithmetic("^", lhs.type, rhs.type, loc), node);
         }
 
         case SyntaxKind::BinaryXnorExpression: {
@@ -2582,7 +2641,7 @@ DFGNode* buildExprScalarImpl(
             rejectFrontendEnum(rhs, "BITWISE_XNOR", loc);
             auto* node = ctx.graph.bitwiseXnor(lhs.scalar, rhs.scalar);
             node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfArithmetic("~^", lhs.type, rhs.type, loc), node);
         }
 
         case SyntaxKind::InsideExpression: {
@@ -2624,15 +2683,15 @@ DFGNode* buildExprScalarImpl(
             }
             result->type = Type::makeInteger(1, false);
             result->loc = loc;
-            return result;
+            return scalarValue(ieee::selfOneBit(), result);
         }
 
         case SyntaxKind::ConditionalExpression: {
-            return buildScalarExprValue(expr, ctx).scalar;
+            return buildScalarExprValue(expr, ctx);
         }
 
         case SyntaxKind::CastExpression: {
-            return buildScalarExprValue(expr, ctx).scalar;
+            return buildScalarExprValue(expr, ctx);
         }
 
         case SyntaxKind::InvocationExpression: {
@@ -2652,13 +2711,26 @@ DFGNode* buildExprScalarImpl(
                     auto* node = ctx.graph.constant(width);
                     node->type = Type::makeInteger(32, true);
                     node->loc = resolveSourceLoc(*expr, ctx.sm);
-                    return node;
+                    return scalarValue(*node->type, node);
                 }
                 if (sysName == "$signed" || sysName == "$unsigned") {
-                    return buildExprValue(expr, ctx).scalar;
+                    return buildExprValue(expr, ctx);
                 }
             }
-            return inlineSubroutineCall(expr->as<InvocationExpressionSyntax>(), ctx);
+            const auto callLoc = resolveSourceLoc(*expr, ctx.sm);
+            std::optional<Type> declaredReturn;
+            DFGNode* result =
+                inlineSubroutineCall(expr->as<InvocationExpressionSyntax>(), ctx, &declaredReturn);
+            if (!result) {
+                throw CompilerError("Expression did not produce a scalar DFG node", callLoc);
+            }
+            if (!declaredReturn) {
+                throw CompilerError("function call used as a value has no return type", callLoc);
+            }
+            // Enum and struct returns are used as plain integers by operators.
+            const Type callType = (declaredReturn->isEnum() || declaredReturn->isStruct())
+                ? ieee::selfFlattened(*declaredReturn, callLoc) : *declaredReturn;
+            return scalarValue(callType, result);
         }
 
         default:

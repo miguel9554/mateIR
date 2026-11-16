@@ -356,15 +356,15 @@ uint64_t evaluateConcatenationToUint64(const ExpressionListT& expressions,
     return result;
 }
 
-// Parse the digits of a literal token explicitly (never a prefix parse). Underscores are
-// allowed. x/z/? digits are 4-state values, which constants do not model (unsupported);
-// any other non-digit is malformed. Values above 64 bits are unsupported.
-uint64_t parseLiteralDigits(std::string_view text, int base, const std::string& literal,
-                            const std::optional<SourceLoc>& loc) {
-    uint64_t value = 0;
+// Digits of a literal token -> little-endian 64-bit words, any width (underscores allowed).
+// Never a prefix parse. x/z/? digits are 4-state values, which constants do not model
+// (unsupported); any other non-digit is malformed.
+std::vector<uint64_t> parseLiteralWords(std::string_view text, int base, const std::string& literal,
+                                        const std::optional<SourceLoc>& loc) {
+    std::vector<uint64_t> words(1, 0);
     bool sawDigit = false;
     for (const char ch : text) {
-        if (ch == '_') continue;
+        if (ch == '_' && sawDigit) continue;
         if (ch == 'x' || ch == 'X' || ch == 'z' || ch == 'Z' || ch == '?') {
             throwUnsupported("4-state constant '" + literal +
                                  "': x/z digits are not supported in constant expressions "
@@ -379,89 +379,97 @@ uint64_t parseLiteralDigits(std::string_view text, int base, const std::string& 
             throwConstantError(std::format("Invalid digit '{}' in literal '{}'", ch, literal), loc);
         }
         sawDigit = true;
-        const uint64_t ubase = static_cast<uint64_t>(base);
-        if (value > (std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(digit)) / ubase) {
-            throwUnsupported("Integer vector literal '" + literal + "' exceeds 64 bits", loc);
+        unsigned __int128 carry = static_cast<unsigned>(digit);
+        for (auto& word : words) {
+            const unsigned __int128 next = static_cast<unsigned __int128>(word) * base + carry;
+            word = static_cast<uint64_t>(next);
+            carry = next >> 64;
         }
-        value = value * ubase + static_cast<uint64_t>(digit);
+        if (carry != 0) words.push_back(static_cast<uint64_t>(carry));
     }
     if (!sawDigit) throwConstantError("Literal '" + literal + "' has no digits", loc);
-    return value;
+    return words;
 }
 
-// Decimal size / width / integer literal text -> int64_t (underscores allowed).
-int64_t parseDecimalLiteral(std::string_view text, const std::optional<SourceLoc>& loc) {
-    const uint64_t value = parseLiteralDigits(text, 10, std::string(text), loc);
-    if (value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-        throwUnsupported("Integer literal '" + std::string(text) + "' exceeds 64 bits", loc);
+int significantBits(const std::vector<uint64_t>& words) {
+    for (size_t i = words.size(); i-- > 0;) {
+        if (words[i] != 0) return static_cast<int>(i * 64 + 64 - __builtin_clzll(words[i]));
     }
-    return static_cast<int64_t>(value);
-}
-
-int parseLiteralSize(std::string_view text, const std::optional<SourceLoc>& loc) {
-    const int64_t size = parseDecimalLiteral(text, loc);
-    if (size > std::numeric_limits<int>::max()) {
-        throwUnsupported("Literal size '" + std::string(text) + "' exceeds supported width", loc);
-    }
-    return static_cast<int>(size);
+    return 0;
 }
 
 }  // namespace
 
-IntegerVectorLiteral parseIntegerVectorExpression(const IntegerVectorExpressionSyntax& vecExpr,
-                                                  const slang::SourceManager* sm){
-    const auto loc = constantExprLoc(&vecExpr, sm);
-    std::string sizeText(vecExpr.size.rawText());
-    std::string baseText(vecExpr.base.rawText());
-    std::string valueText(vecExpr.value.rawText());
-    std::string literal = sizeText + baseText + valueText;
-
-    int base = 10;
-    if (baseText.find('h') != std::string::npos || baseText.find('H') != std::string::npos) {
-        base = 16;
-    } else if (baseText.find('b') != std::string::npos || baseText.find('B') != std::string::npos) {
-        base = 2;
-    } else if (baseText.find('o') != std::string::npos || baseText.find('O') != std::string::npos) {
-        base = 8;
-    } else if (baseText.find('d') != std::string::npos || baseText.find('D') != std::string::npos) {
-        base = 10;
+int parseLiteralSize(std::string_view text, const std::optional<SourceLoc>& loc) {
+    const auto words = parseLiteralWords(text, 10, std::string(text), loc);
+    if (significantBits(words) > 31) {
+        throwUnsupported("Literal size '" + std::string(text) + "' exceeds supported width", loc);
     }
+    if (words[0] == 0) {
+        throwConstantError("Literal size '" + std::string(text) + "' must be non-zero", loc);
+    }
+    return static_cast<int>(words[0]);
+}
 
-    // Parse as unsigned and reinterpret: sized literals like
-    // 64'hFFFF_FFFF_0000_0000 are bit patterns that exceed int64 range but
-    // fit in 64 bits.
-    const int64_t value = static_cast<int64_t>(parseLiteralDigits(valueText, base, literal, loc));
-
-    int width;
-    if (!sizeText.empty()) {
-        width = parseLiteralSize(sizeText, loc);
-    } else {
-        // Unsized literal: compute the minimum bits needed to represent the value.
-        bool is_signed_for_width = baseText.find('s') != std::string::npos ||
-                                   baseText.find('S') != std::string::npos;
-        if (is_signed_for_width) {
-            if (value == 0 || value == -1) {
-                width = 1;
-            } else if (value > 0) {
-                // Positive signed: need sign bit → floor(log2(value)) + 2
-                width = (64 - __builtin_clzll(static_cast<uint64_t>(value))) + 1;
-            } else {
-                // Negative (< -1): floor(log2(|value| - 1)) + 2
-                uint64_t abs_minus_1 = static_cast<uint64_t>(-(value + 1));
-                width = (64 - __builtin_clzll(abs_minus_1)) + 1;
-            }
-        } else {
-            if (value == 0) {
-                width = 1;
-            } else {
-                // Unsigned: floor(log2(value)) + 1
-                width = 64 - __builtin_clzll(static_cast<uint64_t>(value));
-            }
+int literalBaseRadix(std::string_view baseText, const std::optional<SourceLoc>& loc) {
+    // baseText is "'" [s|S] (d|D|h|H|o|O|b|B)
+    std::string_view rest = baseText;
+    if (rest.empty() || rest[0] != '\'') {
+        throwConstantError("Malformed literal base '" + std::string(baseText) + "'", loc);
+    }
+    rest.remove_prefix(1);
+    if (!rest.empty() && (rest[0] == 's' || rest[0] == 'S')) rest.remove_prefix(1);
+    if (rest.size() == 1) {
+        switch (rest[0]) {
+            case 'h': case 'H': return 16;
+            case 'd': case 'D': return 10;
+            case 'o': case 'O': return 8;
+            case 'b': case 'B': return 2;
+            default: break;
         }
     }
-    bool is_signed = baseText.find('s') != std::string::npos ||
-                     baseText.find('S') != std::string::npos;
-    return {value, width, is_signed};
+    throwConstantError("Malformed literal base '" + std::string(baseText) + "'", loc);
+}
+
+// The one integer-literal parser (IEEE 1800-2023 5.7.1). Returns the literal's own type:
+//   unsized decimal (5)      signed,   32 bits (wider only if the value needs it)
+//   sized (8'd5, 4'hF)       unsigned, the given width; 's makes it signed
+//   unsized based ('hF)      unsigned, 32 bits (wider only if the value needs it); 's makes it signed
+// Values are never truncated except by an explicit size (8'd300 keeps 8 bits). x/z digits are
+// rejected (unsupported). '0/'1/'x/'z fills are context-determined and not handled here.
+ConstantValue parseIntegerLiteral(const ExpressionSyntax& expr, const slang::SourceManager* sm) {
+    const auto loc = constantExprLoc(&expr, sm);
+    constexpr int kDefaultWidth = 32;
+    if (expr.kind == SyntaxKind::IntegerLiteralExpression) {
+        const auto text = expr.as<LiteralExpressionSyntax>().literal.rawText();
+        const auto words = parseLiteralWords(text, 10, std::string(text), loc);
+        const int width = std::max(kDefaultWidth, significantBits(words) + 1);
+        return ConstantValue::bitWords(Type::makeInteger(width, true), words);
+    }
+    if (expr.kind != SyntaxKind::IntegerVectorExpression) {
+        throw CompilerError("parseIntegerLiteral called on a non-integer-literal expression", loc);
+    }
+    const auto& vec = expr.as<IntegerVectorExpressionSyntax>();
+    const std::string sizeText(vec.size.rawText());
+    const std::string baseText(vec.base.rawText());
+    const std::string valueText(vec.value.rawText());
+    const int base = literalBaseRadix(baseText, loc);
+    const bool isSigned = baseText.find_first_of("sS") != std::string::npos;
+    const auto words = parseLiteralWords(valueText, base, sizeText + baseText + valueText, loc);
+    // An unsized signed literal wider than 32 bits keeps a sign bit above its value (5.7.1).
+    const int width = sizeText.empty()
+        ? std::max(kDefaultWidth, significantBits(words) + (isSigned ? 1 : 0))
+        : parseLiteralSize(sizeText, loc);
+    return ConstantValue::bitWords(Type::makeInteger(width, isSigned), words);
+}
+
+// An integer literal as an int64: its zero-extended bit pattern (so 64'hFFFF_FFFF_0000_0000
+// round-trips), whatever its sign. The int64 evaluator has no unsigned context, so sign-extending
+// here would turn 8'sd200 == 8'd200 false; it keeps this until constant_eval tracks sign (T3a).
+// Wider values are a located error.
+int64_t integerLiteralInt64(const ExpressionSyntax& expr, const slang::SourceManager* sm) {
+    const ConstantValue value = parseIntegerLiteral(expr, sm);
+    return value.requireBitPatternInt64("Integer literal", constantExprLoc(&expr, sm));
 }
 
 CasezItemPattern parseCasezItemPattern(
@@ -571,13 +579,14 @@ int constantExprWidth(const ExpressionSyntax* expr,
     auto loc = sm ? std::optional<SourceLoc>(resolveSourceLoc(*expr, *sm)) : std::nullopt;
     switch (expr->kind) {
         case SyntaxKind::IntegerLiteralExpression:
-            return 32;
+            return parseIntegerLiteral(*expr, sm).type().width;
         case SyntaxKind::IntegerVectorExpression: {
             const auto& literal = expr->as<IntegerVectorExpressionSyntax>();
+            // A sized literal's width does not depend on its digits (4'bx is 4 bits wide).
             if (!literal.size.rawText().empty()) {
                 return parseLiteralSize(literal.size.rawText(), loc);
             }
-            return parseIntegerVectorExpression(literal, sm).width;
+            return parseIntegerLiteral(*expr, sm).type().width;
         }
         case SyntaxKind::StringLiteralExpression: {
             const auto& literal = expr->as<LiteralExpressionSyntax>();
@@ -851,7 +860,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
 
         case SyntaxKind::IntegerLiteralExpression: {
             const auto& literal = castTargetSyntax.as<LiteralExpressionSyntax>();
-            int64_t widthValue = parseDecimalLiteral(literal.literal.rawText(), loc);
+            int64_t widthValue = integerLiteralInt64(castTargetSyntax.as<ExpressionSyntax>(), sm);
             if (widthValue <= 0) {
                 throwConstantError(
                     std::format("Width cast '{}' must have positive width, got {}", literal.literal.rawText(), widthValue),
@@ -900,12 +909,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
 
     switch (expr->kind) {
         case SyntaxKind::IntegerLiteralExpression: {
-            auto& literal = expr->as<LiteralExpressionSyntax>();
-            // Parse the integer literal token
-            auto text = literal.literal.rawText();
-            // Handle simple decimal integers for now
-            // TODO: handle other bases (hex, octal, binary) and sized literals
-            return parseDecimalLiteral(text, constantExprLoc(expr, sm));
+            return integerLiteralInt64(*expr, sm);
         }
         case SyntaxKind::StringLiteralExpression: {
             auto& literal = expr->as<LiteralExpressionSyntax>();
@@ -1049,8 +1053,7 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         }
 
         case SyntaxKind::IntegerVectorExpression: {
-            auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
-            return parseIntegerVectorExpression(vecExpr, sm).value;
+            return integerLiteralInt64(*expr, sm);
         }
 
         case SyntaxKind::ConcatenationExpression: {
@@ -1391,18 +1394,12 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             const auto text = literal.literal.rawText();
             return ConstantValue::fill(expectedType, text.size() > 1 && text[1] == '1');
         }
-        case SyntaxKind::IntegerLiteralExpression: {
-            const auto& literal = expr->as<LiteralExpressionSyntax>();
-            return ConstantValue::integerLiteral(expectedType, literal.literal.rawText());
-        }
+        case SyntaxKind::IntegerLiteralExpression:
+        case SyntaxKind::IntegerVectorExpression:
+            return ConstantValue::resizedBits(parseIntegerLiteral(*expr, &sm), expectedType);
         case SyntaxKind::StringLiteralExpression: {
             const auto& literal = expr->as<LiteralExpressionSyntax>();
             return lowerStringLiteralConstant(literal.literal.rawText(), expectedType);
-        }
-        case SyntaxKind::IntegerVectorExpression: {
-            const auto& literal = expr->as<IntegerVectorExpressionSyntax>();
-            return ConstantValue::vectorLiteral(expectedType, literal.size.rawText(),
-                                                literal.base.rawText(), literal.value.rawText());
         }
         case SyntaxKind::ConcatenationExpression: {
             std::vector<ConstantValue> values;

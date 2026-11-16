@@ -291,6 +291,48 @@ Type resolveType(
     return Type::makeInteger(width, is_signed, packedDimensions);
 }
 
+// Type of a parameter declared with an ImplicitType (IEEE 1800-2023 6.20.2).
+//   packed dims: the declared type (signing from the keyword).
+//   `signed` alone: signed, the value's width.
+//   neither: the type of the final value.
+// The default value's type is known without evaluation only for an integer literal (5.7.1) or a
+// name of another constant. Any other untyped default, and any overridden untyped parameter
+// (overrides arrive from the int64 evaluator with no type), keep 32-bit unsigned until
+// constant_eval tracks types (T3a / Step 6).
+static Type resolveImplicitParamType(const UnresolvedParam& param, bool overridden,
+                                     const ParameterContext& ctx, const ConstScope& scope,
+                                     const PackageRegistry* pkgRegistry,
+                                     const slang::SourceManager* sm) {
+    const auto& implicitType = param.type.syntax->as<ImplicitTypeSyntax>();
+    const bool declaredSigned = implicitType.signing.valueText() == "signed";
+    const bool hasSigning = !implicitType.signing.valueText().empty();
+    if (!implicitType.dimensions.empty()) {
+        return resolveType(*param.type.syntax, ctx, scope, pkgRegistry, sm);
+    }
+    std::optional<Type> valueType;
+    if (!overridden && param.defaultValue) {
+        const ExpressionSyntax* expr = param.defaultValue;
+        while (expr->kind == SyntaxKind::ParenthesizedExpression) {
+            expr = expr->as<ParenthesizedExpressionSyntax>().expression;
+        }
+        if (expr->kind == SyntaxKind::IntegerLiteralExpression ||
+            expr->kind == SyntaxKind::IntegerVectorExpression) {
+            valueType = parseIntegerLiteral(*expr, sm).type();
+        } else if (expr->kind == SyntaxKind::IdentifierName ||
+                   expr->kind == SyntaxKind::ScopedName) {
+            if (!pkgRegistry || !sm) {
+                throw CompilerError(
+                    "Untyped parameter '" + param.name + "' needs a package registry and source manager");
+            }
+            const ConstantValue named = evaluateConstantValue(
+                expr, Type::makeInteger(32, false), ctx, *pkgRegistry, scope, *sm);
+            if (named.isBits()) valueType = named.type();
+        }
+    }
+    if (!valueType) return Type::makeInteger(32, declaredSigned);
+    return Type::makeInteger(valueType->width, hasSigning ? declaredSigned : valueType->isSigned());
+}
+
 // Resolve an UnresolvedParam to Param
 // TODO: Actually evaluate the type syntax and dimension expressions
 Param resolveParameter(const UnresolvedParam& param, const ParameterContext& topCtx,
@@ -301,8 +343,12 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
     Param resolved;
     resolved.name = param.name;
 
+    const bool overridden = !isLocal && (topCtx.values.contains(param.name) ||
+                                         localCtx.values.contains(param.name));
+    ParameterContext mergedForType = topCtx;
+    for (const auto& [k, v] : localCtx.values) mergedForType.values[k] = v;
     resolved.type = param.type.syntax->kind == SyntaxKind::ImplicitType
-        ? Type::makeInteger(32, false)
+        ? resolveImplicitParamType(param, overridden, mergedForType, scope, pkgRegistry, sm)
         : resolveType(
             *param.type.syntax, localCtx,
             scope,
@@ -458,7 +504,7 @@ PackageRegistry resolvePackages(
                             "' must have a default value");
                     }
                     Type type = param.type.syntax->kind == SyntaxKind::ImplicitType
-                        ? Type::makeInteger(32, false)
+                        ? resolveImplicitParamType(param, false, packageCtx, scope, &registry, &sourceManager)
                         : resolveType(*param.type.syntax, packageCtx, scope, &registry);
                     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
                         type = composeType(

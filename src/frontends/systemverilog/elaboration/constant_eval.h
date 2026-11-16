@@ -65,16 +65,13 @@ struct CastTargetResolution {
 
 ConstantValue integerConstant(int64_t value);
 
-// TODO should be double? or parametrized by type.
-struct IntegerVectorLiteral {
-    int64_t value;
-    int width;
-    bool is_signed;
-};
-
-IntegerVectorLiteral parseIntegerVectorExpression(
-    const slang::syntax::IntegerVectorExpressionSyntax& vecExpr,
-    const slang::SourceManager* sm = nullptr);
+// The one integer-literal parser (IEEE 1800-2023 5.7.1): IntegerLiteralExpression and
+// IntegerVectorExpression -> a ConstantValue carrying the literal's own type and full value.
+ConstantValue parseIntegerLiteral(const slang::syntax::ExpressionSyntax& expr,
+                                  const slang::SourceManager* sm);
+// Literal size / base-letter decoding shared with the casez x/z pattern parser.
+int parseLiteralSize(std::string_view text, const std::optional<SourceLoc>& loc);
+int literalBaseRadix(std::string_view baseText, const std::optional<SourceLoc>& loc);
 
 struct CasezItemPattern {
     int64_t value;

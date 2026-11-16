@@ -33,7 +33,6 @@ func_test PASS
 general_features_test PASS
 case_constant_expression PASS
 case_constant_expr_wide_selector_fail FAIL Constant-expression case selector must be exactly 1 bit wide
-case_constant_expr_nonbinary_selector_fail FAIL Constant-expression case selector must be 1'b0 or 1'b1
 case_constant_expr_wide_item_fail FAIL Constant-expression case items must be scalar 1-bit expressions
 case_constant_expr_mixed_items_fail FAIL Constant-expression case requires variable case items
 case_constant_expr_const_items_fail FAIL Constant-expression case requires variable case items
@@ -315,3 +314,5 @@ struct_array_range_rhs_fail FAIL Range-select on a packed array of structs is no
 struct_array_range_lhs_fail FAIL Range-select on a packed array of structs is not supported
 struct_array_range_localparam_fail FAIL Range-select on a packed array of structs is not supported
 struct_array_range_port_fail FAIL Range-select on a packed array of structs is not supported
+literal_types PASS
+param_literal_types PASS

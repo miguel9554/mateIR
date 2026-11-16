@@ -43,31 +43,6 @@ std::vector<uint64_t> sliceWords(const std::vector<uint64_t>& words, int offset,
     return result;
 }
 
-std::vector<uint64_t> parseDigits(std::string_view text, int base, int width) {
-    std::vector<uint64_t> words(wordCount(width), 0);
-    bool sawDigit = false;
-    for (char ch : text) {
-        if (ch == '_') continue;
-        int digit = -1;
-        if (ch >= '0' && ch <= '9') digit = ch - '0';
-        else if (ch >= 'a' && ch <= 'f') digit = 10 + ch - 'a';
-        else if (ch >= 'A' && ch <= 'F') digit = 10 + ch - 'A';
-        if (digit < 0 || digit >= base) {
-            throw CompilerError("Unsupported digit in constant literal");
-        }
-        sawDigit = true;
-        unsigned __int128 carry = digit;
-        for (auto& word : words) {
-            const unsigned __int128 next = static_cast<unsigned __int128>(word) * base + carry;
-            word = static_cast<uint64_t>(next);
-            carry = next >> 64;
-        }
-    }
-    if (!sawDigit) throw CompilerError("Constant literal has no digits");
-    maskHighBits(words, width);
-    return words;
-}
-
 size_t aggregateElementCount(const Type& type) {
     if (type.hasElementLeaves()) return type.outerDim().size();
     if (type.isStruct()) return type.structInfo().fields.size();
@@ -244,21 +219,17 @@ ConstantValue ConstantValue::fill(const Type& type, bool one) {
     return bits(type, one ? -1 : 0);
 }
 
-ConstantValue ConstantValue::integerLiteral(const Type& type, std::string_view text) {
+ConstantValue ConstantValue::resizedBits(const ConstantValue& source, const Type& type) {
+    const auto& bits = source.asBits();
     const int width = integralWidth(type);
-    return bitWords(type, parseDigits(text, 10, width));
-}
-
-ConstantValue ConstantValue::vectorLiteral(const Type& type,
-                                           std::string_view,
-                                           std::string_view baseText,
-                                           std::string_view valueText) {
-    int base = 10;
-    if (baseText.find_first_of("hH") != std::string_view::npos) base = 16;
-    else if (baseText.find_first_of("bB") != std::string_view::npos) base = 2;
-    else if (baseText.find_first_of("oO") != std::string_view::npos) base = 8;
-    const int width = integralWidth(type);
-    return bitWords(type, parseDigits(valueText, base, width));
+    std::vector<uint64_t> words(wordCount(width), 0);
+    const bool negative = bits.is_signed && ((bits.words[(bits.width - 1) / 64] >> ((bits.width - 1) % 64)) & 1);
+    for (int bit = 0; bit < width; ++bit) {
+        bool set = negative;
+        if (bit < bits.width) set = ((bits.words[bit / 64] >> (bit % 64)) & 1) != 0;
+        if (set) words[bit / 64] |= uint64_t(1) << (bit % 64);
+    }
+    return bitWords(type, std::move(words));
 }
 
 bool ConstantValue::isBits() const {

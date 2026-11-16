@@ -1,0 +1,30 @@
+module_name: param_literal_types
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - s
+    - u
+    - cat_o
+    - cat1_o
+    - eq_o
+    - lt_o
+    - pu_o
+    - x8_o
+    - x8cat_o
+    - gen_o
+    - slt_o
+    - wext_o
+    - sum_o
+    - div_o
+    - wide_o
+    - bits_o
+    - part_o
+    - case_o
+    - selc_o
+    - selp_o

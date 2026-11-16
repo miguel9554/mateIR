@@ -46,11 +46,9 @@ public:
     static ConstantValue array(Type type, std::vector<ConstantValue> elements);
     static ConstantValue concatenate(Type type, const std::vector<ConstantValue>& elements);
     static ConstantValue fill(const Type& type, bool one);
-    static ConstantValue integerLiteral(const Type& type, std::string_view text);
-    static ConstantValue vectorLiteral(const Type& type,
-                                       std::string_view size,
-                                       std::string_view base,
-                                       std::string_view value);
+    // Bit-vector `source` resized to `type`'s width: sign-extended when the source is
+    // signed, zero-extended otherwise, truncated when narrower.
+    static ConstantValue resizedBits(const ConstantValue& source, const Type& type);
 
     const Type& type() const { return type_; }
     bool isBits() const;

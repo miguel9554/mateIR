@@ -266,15 +266,7 @@ static CasezItemPattern evaluateCasezPattern(
         std::string valueText(vecExpr.value.rawText());
         valueText.erase(std::remove(valueText.begin(), valueText.end(), '_'), valueText.end());
 
-        int base = 10;
-        if (baseText.find('h') != std::string::npos || baseText.find('H') != std::string::npos)
-            base = 16;
-        else if (baseText.find('b') != std::string::npos || baseText.find('B') != std::string::npos)
-            base = 2;
-        else if (baseText.find('o') != std::string::npos || baseText.find('O') != std::string::npos)
-            base = 8;
-        else if (baseText.find('d') != std::string::npos || baseText.find('D') != std::string::npos)
-            base = 10;
+        const int base = literalBaseRadix(baseText, loc);
 
         bool hasNonNumeric = false;
         for (char c : valueText) {
@@ -285,7 +277,7 @@ static CasezItemPattern evaluateCasezPattern(
         }
 
         std::optional<int> explicitWidth;
-        if (!sizeText.empty()) explicitWidth = std::stoi(sizeText);
+        if (!sizeText.empty()) explicitWidth = parseLiteralSize(sizeText, loc);
 
         if (hasNonNumeric)
             return parseCasezItemPattern(valueText, base, explicitWidth, loc);
@@ -3103,9 +3095,8 @@ void resolveCaseStatementInPlace(
         if (selectorWidth != 1) {
             throw CompilerError("Constant-expression case selector must be exactly 1 bit wide", caseLoc);
         }
-        if (*selectorConstValue != 0 && *selectorConstValue != 1) {
-            throw CompilerError("Constant-expression case selector must be 1'b0 or 1'b1", caseLoc);
-        }
+        // A 1-bit selector is 0 or 1 by bit pattern; its int64 may be -1 when signed (1'sb1),
+        // so there is no further value check (case (1'sb1) is legal).
 
         std::vector<DFGNode*> itemSelectorBits;
         itemSelectorBits.reserve(pendingConstantBranches.size());

@@ -2167,11 +2167,11 @@ DFGNode* buildExprScalarImpl(
     }
 
     switch (expr->kind) {
-        case SyntaxKind::IntegerLiteralExpression: {
-            auto& literal = expr->as<LiteralExpressionSyntax>();
-            auto text = literal.literal.rawText();
-            int64_t value = std::stoll(std::string(text));
-            auto* node = ctx.graph.constant(value);
+        case SyntaxKind::IntegerLiteralExpression:
+        case SyntaxKind::IntegerVectorExpression: {
+            const ConstantValue lit = parseIntegerLiteral(*expr, &ctx.sm);
+            auto* node = ctx.graph.constant(lit.toBitVectorValue());
+            node->type = lit.type();
             node->loc = resolveSourceLoc(*expr, ctx.sm);
             return node;
         }
@@ -2184,29 +2184,6 @@ DFGNode* buildExprScalarImpl(
                                                         : literal.literal.rawText()[1];
             int64_t value = (ch == '1') ? -1 : 0;
             auto* node = ctx.graph.constant(value);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
-        }
-
-        case SyntaxKind::IntegerVectorExpression: {
-            auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
-            const std::string sizeText(vecExpr.size.rawText());
-            if (!sizeText.empty() && std::stoi(sizeText) > 64) {
-                // Sized literal wider than the int64 literal parser handles.
-                const std::string baseText(vecExpr.base.rawText());
-                const bool isSigned = baseText.find_first_of("sS") != std::string::npos;
-                const Type type = Type::makeInteger(std::stoi(sizeText), isSigned);
-                auto* node = ctx.graph.constant(
-                    ConstantValue::vectorLiteral(type, sizeText, baseText,
-                                                 vecExpr.value.rawText())
-                        .toBitVectorValue());
-                node->type = type;
-                node->loc = resolveSourceLoc(*expr, ctx.sm);
-                return node;
-            }
-            const auto lit = parseIntegerVectorExpression(vecExpr, &ctx.sm);
-            auto* node = ctx.graph.constant(lit.value);
-            node->type = Type::makeInteger(lit.width, lit.is_signed);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
             return node;
         }

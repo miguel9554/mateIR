@@ -15,6 +15,12 @@ enum class TopDomainMode {
     Infer,
 };
 
+// Compare every DFG node's type with the forward type rule after each pass.
+enum class DfgTypeCheckMode {
+    Off,
+    Log,
+};
+
 struct FrontendOptions {
     std::vector<std::string> source_files;
     std::optional<std::string> top_module;
@@ -26,6 +32,7 @@ struct FrontendOptions {
     std::optional<std::string> emit_inferred_synchronizers_dir;
     std::vector<DebugNodeSpec> debug_dfg_nodes;
     bool dump_passes = false;
+    DfgTypeCheckMode check_dfg_types = DfgTypeCheckMode::Off;
     // FPGA-style declaration initializers on flops (e.g. `logic q = 1'b0;`).
     // When false (ASIC-strict mode), such initializers are a compile error.
     bool allow_flop_initial_values = true;

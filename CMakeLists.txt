@@ -90,6 +90,7 @@ set(MATEIR_SOURCES
     src/mateir/constant_value.cpp
     src/mateir/dfg.cpp
     src/mateir/dfg_eval.cpp
+    src/mateir/dfg_types.cpp
     src/mateir/lang_metadata.cpp
     src/mateir/module.cpp
     src/mateir/types.cpp

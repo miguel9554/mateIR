@@ -63,6 +63,8 @@ void printUsage(const char* progName) {
               << "  --debug-node-deps <...>   Comma-separated node names to dump direct DFG inputs\n"
               << "  --debug-node-paths <...>  Comma-separated SOURCE=TARGET queries to dump one dependency chain\n"
               << "  --dump-passes             Dump per-pass DFG .dot/.json and final DFG dump\n"
+              << "  --check-dfg-types=<mode>  Compare DFG node types with the forward type rule after\n"
+              << "                            every pass: off (default) or log (dfg_type_check.log)\n"
               << "  --params <K=V,K=V,...>    Comma-separated top parameter overrides\n";
 }
 
@@ -150,6 +152,7 @@ int main(int argc, char** argv) {
     std::string debugNodeDepsStr;
     std::string debugNodePathsStr;
     std::string paramsStr;
+    std::string checkDfgTypesStr = "off";
     std::string emitInferredDomainsPath;
     std::string emitInferredSynchronizersDir;
     std::string moduleName;
@@ -180,6 +183,8 @@ int main(int argc, char** argv) {
             topDomainMode = TopDomainMode::Infer;
         } else if (std::strcmp(argv[i], "--infer-synchronizers") == 0) {
             inferSynchronizers = true;
+        } else if (std::strncmp(argv[i], "--check-dfg-types=", 18) == 0) {
+            checkDfgTypesStr = argv[i] + 18;
         } else if (std::strcmp(argv[i], "--dump-passes") == 0) {
             dumpPasses = true;
         } else if (std::strcmp(argv[i], "--strict-flop-init") == 0) {
@@ -314,6 +319,12 @@ int main(int argc, char** argv) {
         }
         frontendOptions.debug_dfg_nodes = parseDebugNodes(debugNodesStr);
         frontendOptions.dump_passes = dumpPasses;
+        if (checkDfgTypesStr == "log") {
+            frontendOptions.check_dfg_types = DfgTypeCheckMode::Log;
+        } else if (checkDfgTypesStr != "off") {
+            throw CompilerError("--check-dfg-types must be 'off' or 'log', got '" +
+                                checkDfgTypesStr + "'");
+        }
         frontendOptions.allow_flop_initial_values = !strictFlopInit;
         parseParams(paramsStr, frontendOptions.parameters);
 

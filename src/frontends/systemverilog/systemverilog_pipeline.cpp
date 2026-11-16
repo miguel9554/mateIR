@@ -17,6 +17,7 @@
 #include "frontends/systemverilog/passes/top_io_domains_infer.h"
 #include "frontends/systemverilog/passes/type_propagation.h"
 #include "frontends/systemverilog/domain_facts.h"
+#include "mateir/dfg_types.h"
 #include "mateir/lang_metadata.h"
 #include "util/debug.h"
 
@@ -219,12 +220,14 @@ void runMateIRPipeline(MateIR& ir,
                        const std::map<std::string, std::string>& domainPathsByModule,
                        FrontendDomainFacts& domainFacts,
                        const std::vector<DebugNodeSpec>& debugSpecs,
-                       bool dumpPasses) {
+                       bool dumpPasses,
+                       DfgTypeCheckMode checkDfgTypesMode) {
     Module& topModule = ir.top;
 
     validateDebugSpecsBeforePipeline(topModule, debugSpecs, "debug_dfg_nodes");
 
     std::set<size_t> satisfiedDebugSpecs;
+    DfgTypeCheckReport typeCheckReport;
 
     std::function<void(Module&, const std::string&)> runPipeline =
             [&](Module& module, const std::string& currentPath) {
@@ -269,6 +272,11 @@ void runMateIRPipeline(MateIR& ir,
                 std::ofstream(std::format("{}/{:02}_{}_ERROR.dot", dir, number, passName))
                     << module.dfg->toDot(passName + "_ERROR", errorNodes);
                 throw;
+            }
+
+            if (checkDfgTypesMode == DfgTypeCheckMode::Log) {
+                typeCheckReport.merge(
+                    checkDfgTypes(*module.dfg, std::format("{:02}_{}", number, passName)));
             }
 
             std::string dir = DEBUG_OUTPUT_DIR + "/" + module.name;
@@ -434,6 +442,13 @@ void runMateIRPipeline(MateIR& ir,
 
     assertNamedEntitiesUnchanged(namedEntitiesBefore, topModule);
 
+    if (checkDfgTypesMode == DfgTypeCheckMode::Log) {
+        const std::string checkDir = DEBUG_OUTPUT_DIR + "/" + topModule.name;
+        std::filesystem::create_directories(checkDir);
+        std::ofstream(checkDir + "/dfg_type_check.log") << formatDfgTypeCheckLog(typeCheckReport);
+        std::cerr << formatDfgTypeCheckSummary(typeCheckReport) << std::endl;
+    }
+
     // Attach the language-metadata sidecar only now that all passes have run:
     // passes never had an access path to it. Then verify every record.
     ir.lang_metadata = std::move(langMeta);
@@ -551,7 +566,8 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
                       options.emit_inferred_domains_path,
                       options.emit_inferred_synchronizers_dir,
                       cdcPathsByModule, domainPathsByModule, domainFacts,
-                      options.debug_dfg_nodes, options.dump_passes);
+                      options.debug_dfg_nodes, options.dump_passes,
+                      options.check_dfg_types);
 
     return ir;
 }

@@ -1714,10 +1714,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     // patterns may need the LHS type, so defer them until LHS normalization below.
     const bool rhsNeedsAssignmentPatternContext =
         !prebuiltRhs && expressionNeedsAssignmentPatternContext(right);
+    // A context-determined chain (`a + b`, `~a`, `c ? a : b`, ...) is evaluated at the target
+    // width (§11.6.1), so it is also built after LHS normalization.
+    const bool rhsChainNeedsTarget =
+        !prebuiltRhs && !rhsNeedsAssignmentPatternContext && right && isContextChainRoot(right);
     ExprValue RHSvalue = prebuiltRhs
         ? ExprValue{.type = prebuiltRhs->type ? *prebuiltRhs->type : Type{},
                     .scalar = prebuiltRhs, .leaves = {}, .leaf_paths = {}}
-        : rhsNeedsAssignmentPatternContext
+        : (rhsNeedsAssignmentPatternContext || rhsChainNeedsTarget)
             ? ExprValue{.type = Type{}, .scalar = nullptr, .leaves = {}, .leaf_paths = {}}
             : buildExprValue(right, ctx);
     DFGNode* RHSexprNode = RHSvalue.scalar;
@@ -1725,7 +1729,30 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     // LHS concatenation: {elem_n, ..., elem_0} = RHS
     // Decompose RHS into slices and assign each to the corresponding element.
     if (left && left->kind == SyntaxKind::ConcatenationExpression) {
-        if (rhsNeedsAssignmentPatternContext) {
+        if (rhsChainNeedsTarget) {
+            // An LHS concatenation is an unsigned vector of the summed element widths (§11.6).
+            int concatWidth = 0;
+            for (const auto* elemExpr : left->as<ConcatenationExpressionSyntax>().expressions) {
+                if (elemExpr->kind != SyntaxKind::IdentifierName) break;  // rejected below
+                std::string elemName(elemExpr->as<IdentifierNameSyntax>().identifier.valueText());
+                std::string key = (ctx.is_sequential && isFlopName(elemName))
+                    ? elemName + ".d" : elemName;
+                DFGNode* elemNode = nullptr;
+                if (auto it = ctx.local_nodes.find(key); it != ctx.local_nodes.end()) {
+                    elemNode = it->second;
+                } else {
+                    elemNode = lookupNamedNodeInModule(ctx, key);
+                }
+                if (!elemNode || !elemNode->hasType()) { concatWidth = 0; break; }
+                concatWidth += elemNode->type->width;
+            }
+            if (concatWidth > 0) {
+                RHSvalue = buildScalarInContext(right, Type::makeInteger(concatWidth, false), ctx);
+            } else {
+                RHSvalue = buildExprValue(right, ctx);
+            }
+            RHSexprNode = RHSvalue.scalar;
+        } else if (rhsNeedsAssignmentPatternContext) {
             RHSvalue = buildExprValue(right, ctx);
             RHSexprNode = RHSvalue.scalar;
         }
@@ -1904,6 +1931,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             if (rhsNeedsAssignmentPatternContext) {
                 RHSvalue = buildValueForTargetType(
                     right, *declaredType, ctx, assignLoc, false);
+                RHSexprNode = RHSvalue.scalar;
+            } else if (rhsChainNeedsTarget) {
+                RHSvalue = buildExprValue(right, ctx);
                 RHSexprNode = RHSvalue.scalar;
             }
             if (RHSvalue.type.unpacked_dims != declaredType->unpacked_dims ||
@@ -2184,6 +2214,25 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             RHSvalue = buildExprValue(right, ctx);
             RHSexprNode = RHSvalue.scalar;
         }
+    }
+    if (rhsChainNeedsTarget) {
+        if (assignmentTargetType && assignmentTargetType->width > 0 &&
+            !assignmentTargetType->isStruct() && assignmentTargetType->unpacked_dims.empty() &&
+            !assignmentTargetType->isEnum()) {
+            RHSvalue = buildScalarInContext(right, *assignmentTargetType, ctx);
+        } else if (assignmentTargetType && !hasRangeSelect && assignmentTargetType->isPackedStruct() &&
+                   assignmentTargetType->unpacked_dims.empty() &&
+                   right->kind != SyntaxKind::ConditionalExpression) {
+            // (a bare `c ? x : y` keeps the self-determined struct-conditional path below)
+            RHSvalue = buildValueForTargetType(right, *assignmentTargetType, ctx, assignLoc, false);
+        } else if (!assignmentTargetType) {
+            throw CompilerError("Cannot determine the assignment target type of '" + baseName +
+                                    "' for a context-determined right-hand side",
+                                assignLoc);
+        } else {
+            RHSvalue = buildExprValue(right, ctx);
+        }
+        RHSexprNode = RHSvalue.scalar;
     }
     if (!hasRangeSelect && assignmentTargetType &&
             typeContainsStructValue(*assignmentTargetType)) {
@@ -2785,7 +2834,14 @@ DFGNode* inlineSubroutineCall(
             // IEEE 1800-2023 §13.5: an input actual is assigned to the formal, so a scalar
             // integral actual is converted to the formal's type (truncated, or extended by the
             // actual's sign) and the formal's value and node agree on width.
-            ExprValue actualValue = buildScalarExprValue(actual, ctx);
+            // A chain actual is evaluated at the formal's width (§11.6.1), so `f(ua8 + 8'd1)`
+            // into an 8-bit formal truncates the carry.
+            ExprValue actualValue =
+                (formal.type.kind == TypeKind::Integer && !formal.type.isStruct() &&
+                 formal.type.unpacked_dims.empty() && formal.type.width > 0 &&
+                 isContextChainRoot(actual))
+                    ? buildScalarInContext(actual, formal.type, ctx)
+                    : buildScalarExprValue(actual, ctx);
             Type boundType = formal.type;
             const bool integralScalar =
                 formal.type.kind == TypeKind::Integer && formal.type.unpacked_dims.empty() &&
@@ -2796,18 +2852,9 @@ DFGNode* inlineSubroutineCall(
                 // (HEAD behaviour). Member access on struct formals is not supported yet.
                 boundType = actualValue.type;
             } else if (integralScalar && actualValue.type.width != formal.type.width) {
-                if (actualValue.type.width < formal.type.width &&
-                    operandWidthIsContextDetermined(actual)) {
-                    // Step T3a guard (HEAD behaviour): a narrower arithmetic/bitwise/shift actual
-                    // is evaluated in the formal's width by IEEE; extending its narrower result
-                    // would change carries. Until T3a sizes it in context, bind it unconverted
-                    // and type the formal with the actual's type so value and node agree.
-                    boundType = actualValue.type;
-                } else {
-                    actualValue = convertScalarWidth(std::move(actualValue), formal.type.width,
-                                                     formal.type.isSigned(), ctx,
-                                                     resolveSourceLoc(*actual, ctx.sm));
-                }
+                actualValue = convertScalarWidth(std::move(actualValue), formal.type.width,
+                                                 formal.type.isSigned(), ctx,
+                                                 resolveSourceLoc(*actual, ctx.sm));
             }
             sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{});
             sub.combDrivers[formal.name] = actualValue.scalar;
@@ -2941,9 +2988,35 @@ void resolveExpressionStatementInPlace(
     if (compoundOp) {
         const auto& assignExpr = expr->as<slang::syntax::BinaryExpressionSyntax>();
         auto loc = resolveSourceLoc(*exprStatement, ctx.sm);
-        DFGNode* lhsNode = buildExprDFG(assignExpr.left, ctx);
-        DFGNode* rhsNode = buildExprDFG(assignExpr.right, ctx);
-        DFGNode* combined = (*compoundOp)(lhsNode, rhsNode);
+        ExprValue lhsValue = buildScalarExprValue(assignExpr.left, ctx);
+        const bool isShift =
+            expr->kind == SyntaxKind::LogicalLeftShiftAssignmentExpression ||
+            expr->kind == SyntaxKind::ArithmeticLeftShiftAssignmentExpression ||
+            expr->kind == SyntaxKind::ArithmeticRightShiftAssignmentExpression;
+        // `x op= y` is `x = x op y`: a chain y is evaluated at x's width, and x is an operand of
+        // the chain sign (§11.8.1), so the carry of `y += a + b` is kept.
+        ExprValue rhsValue = (!isShift && lhsValue.type.width > 0 &&
+                              !lhsValue.type.isStruct() && lhsValue.type.unpacked_dims.empty() &&
+                              isContextChainRoot(assignExpr.right))
+            ? buildScalarInContext(assignExpr.right,
+                                   Type::makeInteger(lhsValue.type.width, lhsValue.type.isSigned()),
+                                   ctx, lhsValue.type.isSigned())
+            : buildScalarExprValue(assignExpr.right, ctx);
+        DFGNode* combined = nullptr;
+        if (isShift) {
+            combined = (*compoundOp)(lhsValue.scalar, rhsValue.scalar);
+        } else {
+            // `x op= y` is `x = x op y`: the operation runs at x's width, both operands
+            // converted by the chain sign (§11.8.2, signed only if x and y are both signed).
+            const int width = lhsValue.type.width;
+            const bool chainSigned = lhsValue.type.isSigned() && rhsValue.type.isSigned();
+            DFGNode* lhsNode =
+                convertOperandToContext(std::move(lhsValue), width, chainSigned, ctx, loc).scalar;
+            DFGNode* rhsNode =
+                convertOperandToContext(std::move(rhsValue), width, chainSigned, ctx, loc).scalar;
+            combined = (*compoundOp)(lhsNode, rhsNode);
+            combined->type = Type::makeInteger(width, chainSigned);
+        }
         combined->loc = loc;
         resolveAssignExpression(assignExpr, ctx, combined);
         return;
@@ -3421,17 +3494,25 @@ void resolveStatementInPlace(
 
         case SyntaxKind::ReturnStatement: {
             auto& ret = statement->as<ReturnStatementSyntax>();
-            DFGNode* val = ret.returnValue ? buildExprDFG(ret.returnValue, ctx) : nullptr;
+            const Type* retType = (ret.returnValue && !ctx.current_return_var.empty())
+                ? lookupDeclaredType(ctx.current_return_var, ctx)
+                : nullptr;
+            const bool retScalar = retType && !retType->isStruct() && retType->unpacked_dims.empty();
+            // A chain return value is evaluated at the return variable's width (§11.6.1).
+            DFGNode* val = nullptr;
+            if (retScalar && !retType->isEnum() && retType->width > 0 &&
+                isContextChainRoot(ret.returnValue)) {
+                val = buildScalarInContext(ret.returnValue, *retType, ctx).scalar;
+            } else if (ret.returnValue) {
+                val = buildExprDFG(ret.returnValue, ctx);
+            }
             // `return x;` assigns the function result (IEEE 1800-2023 §13.4.1), so an enum
             // return type gets the same check as `f = x;` (§6.19.3: no integer→enum without a
             // cast). Every scalar integral return type converts like an assignment (§10.7:
             // extended by the value's own sign); struct return variables stay flattened.
-            if (val && !ctx.current_return_var.empty()) {
-                if (const Type* retType = lookupDeclaredType(ctx.current_return_var, ctx);
-                    retType && !retType->isStruct() && retType->unpacked_dims.empty()) {
-                    val = coerceAssignmentExprToWidth(ctx, val, *retType,
-                                                      resolveSourceLoc(*ret.returnValue, ctx.sm));
-                }
+            if (val && retScalar) {
+                val = coerceAssignmentExprToWidth(ctx, val, *retType,
+                                                  resolveSourceLoc(*ret.returnValue, ctx.sm));
             }
             throw ReturnValue{val};
         }

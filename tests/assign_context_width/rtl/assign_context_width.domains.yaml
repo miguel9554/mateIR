@@ -1,0 +1,36 @@
+module_name: assign_context_width
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - ua8
+    - ub8
+    - sa8
+    - sb8
+    - c
+    - add9_o
+    - not9_o
+    - mux9_o
+    - castnot9_o
+    - neg9_o
+    - andor9_o
+    - retnot9_o
+    - actual9_o
+    - sand9_o
+    - uxor9_o
+    - mixed9_o
+    - low4_o
+    - sadd9_o
+    - part_o
+    - struct_o
+    - castadd9_o
+    - acc9_o
+    - cnt_o
+    - yadd16_o
+    - zand16_o
+    - cat_o
+    - pst_o
+    - ys_o

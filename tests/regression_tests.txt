@@ -156,6 +156,7 @@ packed_struct_conv PASS
 ibex_compressed_decoder PASS
 arithmetic_ops PASS
 assign_width_conversion PASS
+assign_context_width PASS
 shift_operator_matrix PASS
 ibex_core PASS
 iface_params PASS

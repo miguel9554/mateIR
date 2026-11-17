@@ -82,15 +82,42 @@ ExprValue buildScalarExprValue(
 
 // IEEE 1800-2023 §6.24.1 / assignment conversion of a scalar integral value: truncate to `width`,
 // or extend by the value's own sign. Result typed Integer(width, resultSigned).
+// `extendSigned` overrides the extension sign (default: the value's own sign).
 ExprValue convertScalarWidth(ExprValue value,
                              int width,
                              bool resultSigned,
                              ResolutionContext& ctx,
-                             const std::optional<SourceLoc>& loc);
+                             const std::optional<SourceLoc>& loc,
+                             std::optional<bool> extendSigned = std::nullopt);
+
+// True when the expression (parens stripped) is a context-determined chain root that
+// buildScalarInContext handles: + - * unary - ~ +, & | ^ ~^, or ?:.
+bool isContextChainRoot(const slang::syntax::ExpressionSyntax* expr);
+
+// An operand of a context-determined chain of sign `chainSigned`, converted to `width` bits
+// (§11.8.2): truncated, or extended by the CHAIN sign. A CONST becomes a fresh CONST (a fill
+// literal fills `width`). Result typed Integer(width, chainSigned) when a node is built.
+ExprValue convertOperandToContext(ExprValue value,
+                                  int width,
+                                  bool chainSigned,
+                                  ResolutionContext& ctx,
+                                  const std::optional<SourceLoc>& loc);
+
+// Evaluates a context-determined chain (isContextChainRoot) at width W.width (IEEE 1800-2023
+// §11.6.1, §11.8.2). Leaves are built once at their self width and converted by the chain sign
+// (signed only if every leaf is signed); the chain's ops are emitted at W.width. The result is
+// typed Integer(W.width, chain sign).
+// `operandsSigned` seeds the chain sign: false when an operand outside the expression (the
+// target of `x op= expr`, §11.8.1) is unsigned.
+ExprValue buildScalarInContext(const slang::syntax::ExpressionSyntax* expr,
+                               const Type& W,
+                               ResolutionContext& ctx,
+                               bool operandsSigned = true);
 
 // True when the expression's width is context-determined (§11.6.1: arithmetic, bitwise, shift,
-// or a conditional with such an arm). Converting its narrower result differs from evaluating it
-// at the context width (Step T3a), so callers keep the pre-T3a binding for such operands.
+// or a conditional with such an arm). Chains are built at the context width by
+// buildScalarInContext; the remaining kinds (shifts, ...) are Step T3b, so the packed-struct
+// cast of a narrower one is rejected.
 bool operandWidthIsContextDetermined(const slang::syntax::ExpressionSyntax* expr);
 
 ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,

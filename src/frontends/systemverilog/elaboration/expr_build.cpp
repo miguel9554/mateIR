@@ -21,6 +21,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -76,7 +77,6 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
                                            ResolutionContext& ctx);
 static ExprValue retagConstOrReturnValue(ExprValue value,
                                          const Type& targetType,
-                                         bool operandContextDetermined,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc);
 static void rejectFrontendEnum(const ExprValue& value,
@@ -876,17 +876,23 @@ DFGNode* buildBooleanConditionNode(const ExpressionSyntax* expr,
     return value.scalar;
 }
 
-static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
-                                           ResolutionContext& ctx) {
-    auto loc = resolveSourceLoc(cond, ctx.sm);
+// The condition of `c ? a : b`, built self-determined (§11.4.11).
+static DFGNode* buildConditionalPredicate(const ConditionalExpressionSyntax& cond,
+                                          ResolutionContext& ctx,
+                                          const std::optional<SourceLoc>& loc) {
     if (cond.predicate->conditions.size() != 1) {
         throw CompilerError("Only single condition supported in ternary expression", loc);
     }
     if (cond.predicate->conditions[0]->matchesClause) {
         throw CompilerError("matches clause not supported in ternary expression", loc);
     }
+    return buildBooleanConditionNode(cond.predicate->conditions[0]->expr, ctx, loc);
+}
 
-    DFGNode* condNode = buildBooleanConditionNode(cond.predicate->conditions[0]->expr, ctx, loc);
+static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
+                                           ResolutionContext& ctx) {
+    auto loc = resolveSourceLoc(cond, ctx.sm);
+    DFGNode* condNode = buildConditionalPredicate(cond, ctx, loc);
     ExprValue trueValue = buildExprValue(cond.left, ctx);
     ExprValue falseValue = buildExprValue(cond.right, ctx);
 
@@ -1022,12 +1028,14 @@ ExprValue buildConditionalExprValueForTarget(
 // value is truncated to T's width, or extended by the operand's sign (sign-extended when the
 // operand is signed, else zero-extended). The result is a node of `width` bits typed
 // Integer(width, sign); extension uses existing ops only (zero: CONCAT(CONST 0, x);
-// sign: SLICE repeating the MSB index).
+// sign: SLICE repeating the MSB index). `extendSigned` overrides the extension sign (default:
+// the value's own sign).
 ExprValue convertScalarWidth(ExprValue value,
                                     int width,
                                     bool resultSigned,
                                     ResolutionContext& ctx,
-                                    const std::optional<SourceLoc>& loc) {
+                                    const std::optional<SourceLoc>& loc,
+                                    std::optional<bool> extendSigned) {
     const int sourceWidth = value.type.width;
     if (sourceWidth <= 0) {
         throw CompilerError("Cast operand has no width", loc);
@@ -1036,7 +1044,7 @@ ExprValue convertScalarWidth(ExprValue value,
     DFGNode* node = nullptr;
     if (sourceWidth > width) {
         node = ctx.graph.slice(value.scalar, width - 1, 0);
-    } else if (value.type.isSigned()) {
+    } else if (extendSigned.value_or(value.type.isSigned())) {
         std::vector<int64_t> indices;
         indices.reserve(static_cast<size_t>(width));
         for (int i = 0; i < sourceWidth; ++i) indices.push_back(i);
@@ -1100,21 +1108,14 @@ static DFGNode* retagFullWidth(ResolutionContext& ctx, DFGNode* operand, const T
     return retagged;
 }
 
-// `operandContextDetermined`: the operand is one for which widening the result is not the
-// §6.24.1 value. Truncation is exact for it, but a narrower one is left at its own width, as
-// before Step T: the later type propagation widens arithmetic operands to the assignment
-// target. Converting it correctly needs the T3a context phase.
 static ExprValue retagConstOrReturnValue(ExprValue value,
                                          const Type& targetType,
-                                         bool operandContextDetermined,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc) {
     if (!value.scalar) {
         throw CompilerError("Named-type cast requires a scalar expression", loc);
     }
-    if (operandContextDetermined && value.type.width < targetType.width) {
-        // T3a guard (see above): keep the node as is.
-    } else if (value.scalar->kind() == DFGOp::CONST && value.type.width >= targetType.width) {
+    if (value.scalar->kind() == DFGOp::CONST && value.type.width >= targetType.width) {
         // A constant at least as wide as the target is retyped in place (its value is
         // truncated by the target width).
         value.scalar->type = targetType;
@@ -1140,6 +1141,268 @@ static void rejectFrontendEnum(const ExprValue& value,
             "Type error: enum type '{}' cannot be used with operator {}",
             value.type.enumInfo().type_name, opName), loc);
     }
+}
+
+static const ExpressionSyntax* stripParens(const ExpressionSyntax* expr) {
+    while (expr->kind == SyntaxKind::ParenthesizedExpression) {
+        expr = expr->as<ParenthesizedExpressionSyntax>().expression;
+    }
+    return expr;
+}
+
+static bool isContextChainKind(SyntaxKind kind) {
+    switch (kind) {
+        case SyntaxKind::AddExpression:
+        case SyntaxKind::SubtractExpression:
+        case SyntaxKind::MultiplyExpression:
+        case SyntaxKind::UnaryMinusExpression:
+        case SyntaxKind::UnaryBitwiseNotExpression:
+        case SyntaxKind::UnaryPlusExpression:
+        case SyntaxKind::BinaryAndExpression:
+        case SyntaxKind::BinaryOrExpression:
+        case SyntaxKind::BinaryXorExpression:
+        case SyntaxKind::BinaryXnorExpression:
+        case SyntaxKind::ConditionalExpression:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isContextChainRoot(const ExpressionSyntax* expr) {
+    return isContextChainKind(stripParens(expr)->kind);
+}
+
+ExprValue convertOperandToContext(ExprValue value,
+                                  int width,
+                                  bool chainSigned,
+                                  ResolutionContext& ctx,
+                                  const std::optional<SourceLoc>& loc) {
+    if (value.scalar && !value.fill_literal) {
+        const Type wanted = Type::makeInteger(width, chainSigned);
+        if (value.type.kind == wanted.kind && value.type.width == width &&
+            value.type.isSigned() == chainSigned) {
+            return value;  // already the context type: never retype a shared node
+        }
+    }
+    if (value.scalar && value.scalar->kind() == DFGOp::CONST) {
+        // A fresh CONST at the context width (the original may be shared with other readers).
+        // A fill literal fills the width; any other constant is truncated, or extended by the
+        // chain sign.
+        const BitVectorValue own = value.scalar->constValue();
+        const BitVectorValue wanted = value.fill_literal
+            ? BitVectorValue::fromI64(own.isZero() ? 0 : -1, width, chainSigned)
+            : own.resized(width, chainSigned);
+        auto* fresh = ctx.graph.constant(wanted);
+        fresh->type = Type::makeInteger(width, chainSigned);
+        if (loc) fresh->loc = *loc;
+        value.scalar = fresh;
+        value.type = *fresh->type;
+        value.fill_literal = false;
+        return value;
+    }
+    value.fill_literal = false;
+    return convertScalarWidth(std::move(value), width, chainSigned, ctx, loc, chainSigned);
+}
+
+namespace {
+
+// State of one context-determined chain (IEEE 1800-2023 §11.6.1, §11.8.2). Leaves and
+// conditions are built once, in source order, at their self width; the chain sign is known only
+// after every leaf is built, so the chain's own ops are emitted afterwards.
+struct ContextChain {
+    ResolutionContext& ctx;
+    int width;
+    struct Leaf {
+        ExprValue value;                       // literal leaves: type only, no node
+        std::optional<BitVectorValue> literal; // literal leaves: the parsed value
+    };
+    std::unordered_map<const ExpressionSyntax*, Leaf> leaves;
+    std::unordered_map<const ExpressionSyntax*, DFGNode*> conditions;
+    bool allSigned = true;
+    bool chainSigned = false;
+};
+
+const char* chainOpName(SyntaxKind kind) {
+    switch (kind) {
+        case SyntaxKind::AddExpression: return "ADD";
+        case SyntaxKind::SubtractExpression: return "SUB";
+        case SyntaxKind::MultiplyExpression: return "MUL";
+        case SyntaxKind::UnaryMinusExpression: return "UNARY_NEGATE";
+        case SyntaxKind::UnaryBitwiseNotExpression: return "BITWISE_NOT";
+        case SyntaxKind::BinaryAndExpression: return "BITWISE_AND";
+        case SyntaxKind::BinaryOrExpression: return "BITWISE_OR";
+        case SyntaxKind::BinaryXorExpression: return "BITWISE_XOR";
+        case SyntaxKind::BinaryXnorExpression: return "BITWISE_XNOR";
+        default: return nullptr;
+    }
+}
+
+// `parentOp`: the operator a leaf is the direct operand of (enum operands are rejected, as in
+// the self-determined builders); null for a conditional arm or a transparent unary plus.
+void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, const char* parentOp) {
+    expr = stripParens(expr);
+    auto& ctx = chain.ctx;
+    switch (expr->kind) {
+        case SyntaxKind::AddExpression:
+        case SyntaxKind::SubtractExpression:
+        case SyntaxKind::MultiplyExpression:
+        case SyntaxKind::BinaryAndExpression:
+        case SyntaxKind::BinaryOrExpression:
+        case SyntaxKind::BinaryXorExpression:
+        case SyntaxKind::BinaryXnorExpression: {
+            const auto& binary = expr->as<BinaryExpressionSyntax>();
+            const char* op = chainOpName(expr->kind);
+            collectContextChain(binary.left, chain, op);
+            collectContextChain(binary.right, chain, op);
+            return;
+        }
+        case SyntaxKind::UnaryMinusExpression:
+        case SyntaxKind::UnaryBitwiseNotExpression:
+            collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain,
+                                chainOpName(expr->kind));
+            return;
+        case SyntaxKind::UnaryPlusExpression:
+            collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain, nullptr);
+            return;
+        case SyntaxKind::ConditionalExpression: {
+            const auto& cond = expr->as<ConditionalExpressionSyntax>();
+            const auto loc = resolveSourceLoc(cond, ctx.sm);
+            chain.conditions[expr] = buildConditionalPredicate(cond, ctx, loc);
+            collectContextChain(cond.left, chain, nullptr);
+            collectContextChain(cond.right, chain, nullptr);
+            return;
+        }
+        case SyntaxKind::IntegerLiteralExpression:
+        case SyntaxKind::IntegerVectorExpression: {
+            // Literals are parsed, not built: the one CONST is created at W in emit.
+            const ConstantValue lit = parseIntegerLiteral(*expr, &ctx.sm);
+            ExprValue value;
+            value.type = lit.type();
+            chain.allSigned = chain.allSigned && value.type.isSigned();
+            chain.leaves.emplace(expr, ContextChain::Leaf{std::move(value), lit.toBitVectorValue()});
+            return;
+        }
+        case SyntaxKind::UnbasedUnsizedLiteralExpression: {
+            // '0 / '1 fill the context width; like the self-determined build, a 32-bit unsigned.
+            const auto text = expr->as<LiteralExpressionSyntax>().literal.rawText();
+            const char ch = text.empty() ? '0' : text[1];
+            ExprValue value;
+            value.type = Type::makeInteger(32, false);
+            value.fill_literal = true;
+            chain.allSigned = false;
+            chain.leaves.emplace(
+                expr, ContextChain::Leaf{std::move(value),
+                                         BitVectorValue::fromI64(ch == '1' ? -1 : 0, 32, false)});
+            return;
+        }
+        default: {
+            ExprValue leaf = buildScalarExprValue(expr, ctx);
+            if (parentOp) rejectFrontendEnum(leaf, parentOp, resolveSourceLoc(*expr, ctx.sm));
+            chain.allSigned = chain.allSigned && leaf.type.isSigned();
+            chain.leaves.emplace(expr, ContextChain::Leaf{std::move(leaf), std::nullopt});
+            return;
+        }
+    }
+}
+
+DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
+    expr = stripParens(expr);
+    auto& ctx = chain.ctx;
+    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+    const Type opType = Type::makeInteger(chain.width, chain.chainSigned);
+    auto finish = [&](DFGNode* node) {
+        node->type = opType;
+        node->loc = loc;
+        return node;
+    };
+    switch (expr->kind) {
+        case SyntaxKind::AddExpression:
+        case SyntaxKind::SubtractExpression:
+        case SyntaxKind::MultiplyExpression:
+        case SyntaxKind::BinaryAndExpression:
+        case SyntaxKind::BinaryOrExpression:
+        case SyntaxKind::BinaryXorExpression:
+        case SyntaxKind::BinaryXnorExpression: {
+            const auto& binary = expr->as<BinaryExpressionSyntax>();
+            DFGNode* lhs = emitContextChain(binary.left, chain);
+            DFGNode* rhs = emitContextChain(binary.right, chain);
+            switch (expr->kind) {
+                case SyntaxKind::AddExpression: return finish(ctx.graph.add(lhs, rhs));
+                case SyntaxKind::SubtractExpression: return finish(ctx.graph.sub(lhs, rhs));
+                case SyntaxKind::MultiplyExpression: return finish(ctx.graph.mul(lhs, rhs));
+                case SyntaxKind::BinaryAndExpression: return finish(ctx.graph.bitwiseAnd(lhs, rhs));
+                case SyntaxKind::BinaryOrExpression: return finish(ctx.graph.bitwiseOr(lhs, rhs));
+                case SyntaxKind::BinaryXorExpression: return finish(ctx.graph.bitwiseXor(lhs, rhs));
+                default: return finish(ctx.graph.bitwiseXnor(lhs, rhs));
+            }
+        }
+        case SyntaxKind::UnaryMinusExpression:
+            return finish(ctx.graph.unaryNegate(
+                emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain)));
+        case SyntaxKind::UnaryBitwiseNotExpression:
+            return finish(ctx.graph.bitwiseNot(
+                emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain)));
+        case SyntaxKind::UnaryPlusExpression:
+            return emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain);
+        case SyntaxKind::ConditionalExpression: {
+            const auto& cond = expr->as<ConditionalExpressionSyntax>();
+            auto lit = chain.leaves.find(stripParens(cond.left));
+            auto rit = chain.leaves.find(stripParens(cond.right));
+            if (lit != chain.leaves.end() && rit != chain.leaves.end()) {
+                // Arms of mismatched enum types are an error, as in the self-determined build.
+                (void)mergeFrontendDataTypes(lit->second.value, rit->second.value, loc);
+            }
+            DFGNode* t = emitContextChain(cond.left, chain);
+            DFGNode* f = emitContextChain(cond.right, chain);
+            return finish(ctx.graph.mux(chain.conditions.at(expr), t, f));
+        }
+        default: {
+            auto it = chain.leaves.find(expr);
+            if (it == chain.leaves.end()) {
+                throw CompilerError("[BUG] context chain leaf was not built", loc);
+            }
+            if (it->second.literal) {
+                const BitVectorValue& own = *it->second.literal;
+                const BitVectorValue wanted = it->second.value.fill_literal
+                    ? BitVectorValue::fromI64(own.isZero() ? 0 : -1, chain.width, chain.chainSigned)
+                    : own.resized(chain.width, chain.chainSigned);
+                auto* node = ctx.graph.constant(wanted);
+                node->type = opType;
+                node->loc = loc;
+                return node;
+            }
+            return convertOperandToContext(it->second.value, chain.width, chain.chainSigned, ctx,
+                                           loc).scalar;
+        }
+    }
+}
+
+}  // namespace
+
+ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
+                               ResolutionContext& ctx, bool operandsSigned) {
+    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+    if (W.width <= 0 || W.isStruct() || !W.unpacked_dims.empty()) {
+        throw CompilerError("[BUG] buildScalarInContext needs a scalar integral context type",
+                            loc);
+    }
+    if (!isContextChainRoot(expr)) {
+        throw CompilerError("[BUG] buildScalarInContext on an expression that is not a "
+                            "context-determined chain", loc);
+    }
+    ContextChain chain{.ctx = ctx, .width = W.width};
+    chain.allSigned = operandsSigned;
+    collectContextChain(expr, chain, nullptr);
+    chain.chainSigned = chain.allSigned;
+    DFGNode* root = emitContextChain(expr, chain);
+    const Type result = Type::makeInteger(W.width, chain.chainSigned);
+    if (!root->hasType() || root->type->kind != result.kind || root->type->width != result.width ||
+        root->type->isSigned() != result.isSigned()) {
+        // A passthrough leaf (unary plus of a leaf already W wide) keeps its own node type.
+        root = retagFullWidth(ctx, root, result);
+    }
+    return ExprValue{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
 }
 
 ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
@@ -1336,7 +1599,16 @@ ExprValue buildExprValue(
         CastTargetResolution castTarget = resolveCastTarget(
             *castExpr.left, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
         Type castType = castTarget.type;
-        ExprValue inner = buildScalarExprValue(castExpr.right->expression, ctx);
+        // A chain operand is evaluated at the cast width (§6.24.1 casts convert as an assignment
+        // would; §11.6.1), so `9'(a8 + b8)` keeps the carry and `9'(~a8)` sets bit 8.
+        ExprValue inner =
+            (castType.width > 0 && castType.unpacked_dims.empty() &&
+             isContextChainRoot(castExpr.right->expression))
+                ? buildScalarInContext(
+                      castExpr.right->expression,
+                      castType.isStruct() ? Type::makeInteger(castType.width, false) : castType,
+                      ctx)
+                : buildScalarExprValue(castExpr.right->expression, ctx);
         inner.fill_literal = false;
         if (castTarget.kind == CastTargetResolution::Kind::NamedType) {
             // No width-equality rule: the conversion truncates or extends (§6.24.1), for enum
@@ -1360,9 +1632,7 @@ ExprValue buildExprValue(
                 }
                 return buildAggregateLeavesFromScalar(inner, castType, ctx, loc);
             }
-            return retagConstOrReturnValue(
-                inner, castType, operandWidthIsContextDetermined(castExpr.right->expression),
-                ctx, loc);
+            return retagConstOrReturnValue(inner, castType, ctx, loc);
         }
 
         if (!inner.scalar) {
@@ -1386,16 +1656,6 @@ ExprValue buildExprValue(
             // sign (§6.24.1).
             if (sourceWidth == castType.width) {
                 inner.scalar = retagFullWidth(ctx, inner.scalar, castType);
-            } else if (operandWidthIsContextDetermined(castExpr.right->expression)) {
-                // Step T3a/T2.4b guard (HEAD behaviour): a narrower arithmetic/bitwise/shift
-                // operand is evaluated at the cast width by IEEE (9'(a+b) keeps the carry).
-                // Extending the narrower result would lose it; until T2.4b sizes the operand
-                // in context, keep the placeholder retype.
-                auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
-                cast->type = castType;
-                if (inner.scalar->loc) cast->loc = inner.scalar->loc;
-                ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
-                inner.scalar = cast;
             } else {
                 inner = convertScalarWidth(std::move(inner), castType.width,
                                            inner.type.isSigned(), ctx, loc);
@@ -1932,6 +2192,16 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
                 loc,
                 allowAggregateScalarBroadcast);
         }
+        if (targetType.isPackedStruct() && targetType.unpacked_dims.empty() &&
+            isContextChainRoot(expr)) {
+            // An arithmetic / bitwise chain is an integral value: evaluated at the struct's
+            // width as an unsigned vector (§11.6.1), as the cast path does.
+            ExprValue inContext = buildScalarInContext(
+                expr, Type::makeInteger(targetType.width, false), ctx);
+            ExprValue coerced = coerceAssignmentExprToWidth(
+                ctx, std::move(inContext), Type::makeInteger(targetType.width, false), loc);
+            return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
+        }
         ExprValue value = buildExprValue(expr, ctx);
         if (!sameAggregateStructTypedefShape(value.type, targetType)) {
             bool rhsStructAggregate = typeContainsStructValue(value.type);
@@ -1966,6 +2236,13 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
         expr->kind == SyntaxKind::AssignmentPatternExpression) {
         return buildAssignmentPatternExprValueForTarget(
             expr->as<AssignmentPatternExpressionSyntax>(), targetType, ctx, loc);
+    }
+
+    // The chain is evaluated at the target width (§11.6.1); an enum target takes the self-
+    // determined path (its assignment rules are checked by coerce).
+    if (targetType.width > 0 && !targetType.isEnum() && isContextChainRoot(expr)) {
+        ExprValue inContext = buildScalarInContext(expr, targetType, ctx);
+        return coerceAssignmentExprToWidth(ctx, std::move(inContext), targetType, loc);
     }
 
     ExprValue scalar = buildScalarExprValue(expr, ctx);

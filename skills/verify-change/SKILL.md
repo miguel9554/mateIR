@@ -86,6 +86,11 @@ per behaviour the brief claims, with `--ref HEAD` to show before/after; `tools/d
 build/ref/<hash>/mate --b build/dev/mate --tests <affected>` to confirm only the intended nodes
 moved. A refactor claimed to be behaviour-neutral: `--all-pass` must be all IDENTICAL.
 
+dfg_diff cost: `--all-pass` takes ~20 min on the server (ibex_core dominates) and is mostly
+type-annotation noise for semantic changes. Do NOT run `--all-pass` by default. Use it only for a
+behaviour-neutral refactor, or when the user asks. For perf questions run `--tests ibex_core`
+(op histogram); for scope run `--tests <the tests the change targets>`.
+
 Full review (public interfaces, concurrency/reset/CDC, compiler semantics, end of a plan step):
 all of the above plus `tools/fuzz/check.py` (no PASS may regress) and `scripts/perf_ibex.sh`
 (within 10% of baseline, run on a quiet machine, same-session comparison against the ref binary

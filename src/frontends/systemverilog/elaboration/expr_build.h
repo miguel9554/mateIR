@@ -7,17 +7,19 @@
 
 namespace mate {
 
-DFGNode* lowerTruth(DFGNode* value,
+// Truth value (IEEE 1800-2023 §12.4: nonzero is true) of a scalar value, as one bit. A value
+// whose IEEE type is already one bit is returned as is.
+DFGNode* lowerTruth(const ExprValue& value,
                            ResolutionContext& ctx,
                            const std::optional<SourceLoc>& loc);
 
-DFGNode* lowerLogicalNot(DFGNode* value,
+DFGNode* lowerLogicalNot(const ExprValue& value,
                                 ResolutionContext& ctx,
                                 const std::optional<SourceLoc>& loc);
 
 DFGNode* lowerLogicalBinary(DFGOp op,
-                                   DFGNode* lhs,
-                                   DFGNode* rhs,
+                                   const ExprValue& lhs,
+                                   const ExprValue& rhs,
                                    ResolutionContext& ctx,
                                    const std::optional<SourceLoc>& loc);
 
@@ -77,6 +79,19 @@ ExprValue buildScalarExprValue(
         const slang::syntax::ExpressionSyntax* expr,
         ResolutionContext& ctx
 );
+
+// IEEE 1800-2023 §6.24.1 / assignment conversion of a scalar integral value: truncate to `width`,
+// or extend by the value's own sign. Result typed Integer(width, resultSigned).
+ExprValue convertScalarWidth(ExprValue value,
+                             int width,
+                             bool resultSigned,
+                             ResolutionContext& ctx,
+                             const std::optional<SourceLoc>& loc);
+
+// True when the expression's width is context-determined (§11.6.1: arithmetic, bitwise, shift,
+// or a conditional with such an arm). Converting its narrower result differs from evaluating it
+// at the context width (Step T3a), so callers keep the pre-T3a binding for such operands.
+bool operandWidthIsContextDetermined(const slang::syntax::ExpressionSyntax* expr);
 
 ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
                                                 const Type& targetType,

@@ -131,10 +131,6 @@ public:
     SymbolId declare(ScopeId scope, std::string name, SymKind kind, Type type,
                      SymbolTarget target, std::optional<SourceLoc> loc = std::nullopt);
 
-    // Declares a symbol whose type the elaborator does not resolve (see Symbol::typed).
-    // lookupType() reports it as having no declared type.
-    SymbolId declareUntyped(ScopeId scope, std::string name, SymKind kind,
-                            std::optional<SourceLoc> loc = std::nullopt);
     // Declares a function / typedef name (untyped). A typedef keeps its type for reference.
     SymbolId declareFunction(ScopeId scope, std::string name,
                              const slang::syntax::FunctionDeclarationSyntax* decl,

@@ -139,12 +139,6 @@ struct ResolutionState {
         if (!symbols) throw CompilerError("declareSymbol: no symbol table in this context");
         symbols->declare(current_scope, std::move(name), kind, std::move(type), std::move(target));
     }
-    // Declares a symbol without a resolved type (function/task formals, return variable).
-    void declareUntypedSymbol(std::string name, SymKind kind) {
-        if (!symbols) throw CompilerError("declareUntypedSymbol: no symbol table in this context");
-        symbols->declareUntyped(current_scope, std::move(name), kind);
-    }
-
     // In combinational blocks, tracks the current driver for each named target.
     // When a target is assigned (e.g., `x = expr`), the driver is stored here.
     // Subsequent reads of `x` in the same block return this driver instead of
@@ -152,13 +146,6 @@ struct ResolutionState {
     //   x = 42 + count;
     //   x = 43 + x;   // RHS `x` must resolve to ADD(42, count), not SIGNAL(x)
     std::map<std::string, DFGNode*> combDrivers;
-
-    // IEEE self-determined type of every untyped (operator) node built through
-    // buildScalarExprValue, shared by child contexts. Lets a read of an untyped function
-    // formal / local (a bare node in combDrivers) recover its value's type. Step T2.2 removes it
-    // once nodes are typed at construction.
-    std::shared_ptr<std::map<const DFGNode*, Type>> ieee_node_types =
-        std::make_shared<std::map<const DFGNode*, Type>>();
 
     // Generate-scope fields:
     // instance_path: the generate scope path (e.g. "g_lane[0]") — empty for top-level

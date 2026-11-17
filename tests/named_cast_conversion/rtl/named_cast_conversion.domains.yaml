@@ -1,0 +1,28 @@
+module_name: named_cast_conversion
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - u8
+    - s8
+    - u2
+    - s2
+    - u16
+    - en_trunc
+    - en_zext
+    - en_sext
+    - en_wide_u
+    - en_arith
+    - st_same
+    - st_trunc
+    - st_zext
+    - st_sext
+    - st_arith
+    - en_cs
+    - en_cz
+    - en_ssum

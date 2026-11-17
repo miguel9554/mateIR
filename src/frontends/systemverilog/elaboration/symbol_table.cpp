@@ -67,14 +67,6 @@ SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, T
     return syms_.back().id;
 }
 
-SymbolId SymbolTable::declareUntyped(ScopeId scopeId, std::string name, SymKind kind,
-                                     std::optional<SourceLoc> loc) {
-    const SymbolId id = declare(scopeId, std::move(name), kind, Type{}, SymbolTarget{},
-                                std::move(loc));
-    syms_[id].typed = false;
-    return id;
-}
-
 SymbolId SymbolTable::declareFunction(ScopeId scopeId, std::string name,
                                       const slang::syntax::FunctionDeclarationSyntax* decl,
                                       std::optional<SourceLoc> loc) {

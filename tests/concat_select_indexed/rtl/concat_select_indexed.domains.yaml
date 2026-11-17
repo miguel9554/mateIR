@@ -1,0 +1,15 @@
+module_name: concat_select_indexed
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - in
+    - k
+    - o_up
+    - o_dn
+    - o_rep

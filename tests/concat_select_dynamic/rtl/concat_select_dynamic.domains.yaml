@@ -1,0 +1,14 @@
+module_name: concat_select_dynamic
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - in
+    - k
+    - o_ar
+    - o_n

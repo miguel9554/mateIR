@@ -54,7 +54,7 @@ static ExprValue selectDynamicElement(const ExprValue& value,
                                        const std::optional<SourceLoc>& loc);
 static ExprValue selectDynamicPackedElement(const ExprValue& value,
                                               const SelectStep& step,
-                                              DFGNode* selectorExprNode,
+                                              const ExprValue& selector,
                                               ResolutionContext& ctx,
                                               const std::optional<SourceLoc>& loc);
 static ExprValue selectStructField(const ExprValue& value,
@@ -65,9 +65,6 @@ static ExprValue applySelector(const ExprValue& input,
                                ResolutionContext& ctx,
                                const std::optional<SourceLoc>& loc);
 static std::string frontendTypeName(const Type& type);
-static void validateNamedTypeCastWidth(const ExprValue& sourceValue,
-                                       const Type& targetType,
-                                       const std::optional<SourceLoc>& loc);
 static void validateEnumEquality(const ExprValue& lhs,
                                  const ExprValue& rhs,
                                  const std::optional<SourceLoc>& loc);
@@ -79,6 +76,7 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
                                            ResolutionContext& ctx);
 static ExprValue retagConstOrReturnValue(ExprValue value,
                                          const Type& targetType,
+                                         bool operandContextDetermined,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc);
 static void rejectFrontendEnum(const ExprValue& value,
@@ -98,20 +96,21 @@ static ExprValue buildPackedArrayPatternExprValue(
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc);
 
-DFGNode* lowerTruth(DFGNode* value,
+DFGNode* lowerTruth(const ExprValue& value,
                            ResolutionContext& ctx,
                            const std::optional<SourceLoc>& loc) {
-    if (value->hasType() && value->type->unpacked_dims.empty() && value->type->width == 1) {
-        return value;
+    if (!value.scalar || !value.type.unpacked_dims.empty()) {
+        throw CompilerError("Truth value of a non-scalar expression", loc);
     }
+    if (value.type.width == 1) return value.scalar;
 
-    auto* node = ctx.graph.reductionOr(value);
+    auto* node = ctx.graph.reductionOr(value.scalar);
     node->type = Type::makeInteger(1, false);
     if (loc) node->loc = *loc;
     return node;
 }
 
-DFGNode* lowerLogicalNot(DFGNode* value,
+DFGNode* lowerLogicalNot(const ExprValue& value,
                                 ResolutionContext& ctx,
                                 const std::optional<SourceLoc>& loc) {
     auto* node = ctx.graph.bitwiseNot(lowerTruth(value, ctx, loc));
@@ -121,8 +120,8 @@ DFGNode* lowerLogicalNot(DFGNode* value,
 }
 
 DFGNode* lowerLogicalBinary(DFGOp op,
-                                   DFGNode* lhs,
-                                   DFGNode* rhs,
+                                   const ExprValue& lhs,
+                                   const ExprValue& rhs,
                                    ResolutionContext& ctx,
                                    const std::optional<SourceLoc>& loc) {
     auto* truthLhs = lowerTruth(lhs, ctx, loc);
@@ -323,19 +322,6 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
 // wins, IEEE 1800-2023 23.9), then the value follows from Symbol.kind:
 //   Param / Localparam / Genvar / EnumMember / LoopVar  constant from the scope's ParameterContext
 //   Net / Var / Port / Flop / SubroutineLocal  current value (a Flop reads its .q leaf)
-// The type of a value held as a bare node (untyped symbol): the node's own type, else the IEEE
-// type recorded when the expression that built it was elaborated.
-static Type valueTypeOfNode(ResolutionContext& ctx, const DFGNode* node,
-                            const std::optional<SourceLoc>& loc) {
-    if (node->hasType()) return *node->type;
-    auto it = ctx.ieee_node_types->find(node);
-    if (it == ctx.ieee_node_types->end()) {
-        throw CompilerError("no IEEE type rule for a value held without a type (untyped symbol)",
-                            loc);
-    }
-    return it->second;
-}
-
 ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,
                                          ResolutionContext& ctx) {
@@ -406,15 +392,19 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
         if (it == ctx.combDrivers.end()) {
             throw CompilerError("Function local '" + baseName + "' is read before it is assigned", loc);
         }
-        Type type = declaredType ? *declaredType : valueTypeOfNode(ctx, it->second, loc);
-        return ExprValue{.type = type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
+        if (!declaredType) {
+            throw CompilerError("Function local '" + baseName + "' has no declared type", loc);
+        }
+        return ExprValue{.type = *declaredType, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
     }
 
     // An earlier write of the same combinational block wins over the storage node.
     if (!ctx.is_sequential && sym->kind != SymKind::Flop) {
         if (auto it = ctx.combDrivers.find(baseName); it != ctx.combDrivers.end()) {
-            Type type = declaredType ? *declaredType : valueTypeOfNode(ctx, it->second, loc);
-            return ExprValue{.type = type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
+            if (!declaredType) {
+                throw CompilerError("Symbol '" + baseName + "' has no declared type", loc);
+            }
+            return ExprValue{.type = *declaredType, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
         }
     }
     DFGNode* node = scalarStorageNode(ctx, *sym, baseName, loc);
@@ -535,18 +525,17 @@ static ExprValue selectDynamicElement(const ExprValue& value,
 // explicit in-range compare (same type/signedness as the selector) guards the mux.
 static ExprValue selectDynamicPackedElement(const ExprValue& value,
                                               const SelectStep& step,
-                                              DFGNode* selectorExprNode,
+                                              const ExprValue& selector,
                                               ResolutionContext& ctx,
                                               const std::optional<SourceLoc>& loc) {
     if (!value.scalar) {
         throw CompilerError("Dynamic packed index on non-packed scalar expression", loc);
     }
 
-    if (!selectorExprNode->hasType()) {
-        throw CompilerError("Dynamic packed bit-select requires a typed selector", loc);
-    }
-
-    const Type selType = *selectorExprNode->type;
+    // The selector is self-determined (IEEE 1800-2023 §11.6.1): its width and sign are the
+    // IEEE type of the index expression.
+    DFGNode* selectorExprNode = selector.scalar;
+    const Type selType = selector.type;
     const int selectorWidth = selType.width;
     if (selectorWidth <= 0 || selectorWidth > 64) {
         throw CompilerError(
@@ -747,7 +736,7 @@ static ExprValue applySelector(const ExprValue& input,
             // A constant index that is out of range throws here.
             return selectStaticElement(value, *constIdx);
         }
-        auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
+        auto* selectorExprNode = buildScalarExprValue(bitSelect.expr, ctx).scalar;
         return selectDynamicElement(value, selectorExprNode, ctx, loc);
     }
     if (selector.kind == SyntaxKind::BitSelect) {
@@ -781,8 +770,8 @@ static ExprValue applySelector(const ExprValue& input,
         return ExprValue{.type = step.after, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
     }
     if (step.op == SelectOp::Element) {
-        auto* selectorExprNode = buildExprDFG(step.index, ctx);
-        return selectDynamicPackedElement(value, step, selectorExprNode, ctx, loc);
+        const ExprValue selector = buildScalarExprValue(step.index, ctx);
+        return selectDynamicPackedElement(value, step, selector, ctx, loc);
     }
     DFGNode* node = lowerDynamicIndexedPart(value, step, ctx, loc);
     node->type = step.after;
@@ -793,18 +782,6 @@ static std::string frontendTypeName(const Type& type) {
     if (type.isEnum()) return type.enumInfo().type_name;
     if (type.isStruct()) return type.structInfo().type_name;
     return "integer";
-}
-
-static void validateNamedTypeCastWidth(const ExprValue& sourceValue,
-                                       const Type& targetType,
-                                       const std::optional<SourceLoc>& loc) {
-    if (!sourceValue.scalar || !sourceValue.scalar->hasType()) return;
-    if (sourceValue.scalar->kind() == DFGOp::CONST) return;
-    if (sourceValue.type.width > 0 && sourceValue.type.width != targetType.width) {
-        throw CompilerError(std::format(
-            "Type error: cast width mismatch: source is {} bits, target '{}' is {} bits",
-            sourceValue.type.width, frontendTypeName(targetType), targetType.width), loc);
-    }
 }
 
 static void validateEnumEquality(const ExprValue& lhs,
@@ -1041,28 +1018,107 @@ ExprValue buildConditionalExprValueForTarget(
     };
 }
 
+// IEEE 1800-2023 §6.24.1: `T'(x)` of an integral type converts as an assignment would: the
+// value is truncated to T's width, or extended by the operand's sign (sign-extended when the
+// operand is signed, else zero-extended). The result is a node of `width` bits typed
+// Integer(width, sign); extension uses existing ops only (zero: CONCAT(CONST 0, x);
+// sign: SLICE repeating the MSB index).
+ExprValue convertScalarWidth(ExprValue value,
+                                    int width,
+                                    bool resultSigned,
+                                    ResolutionContext& ctx,
+                                    const std::optional<SourceLoc>& loc) {
+    const int sourceWidth = value.type.width;
+    if (sourceWidth <= 0) {
+        throw CompilerError("Cast operand has no width", loc);
+    }
+    if (sourceWidth == width) return value;
+    DFGNode* node = nullptr;
+    if (sourceWidth > width) {
+        node = ctx.graph.slice(value.scalar, width - 1, 0);
+    } else if (value.type.isSigned()) {
+        std::vector<int64_t> indices;
+        indices.reserve(static_cast<size_t>(width));
+        for (int i = 0; i < sourceWidth; ++i) indices.push_back(i);
+        for (int i = sourceWidth; i < width; ++i) indices.push_back(sourceWidth - 1);
+        node = ctx.graph.slice(value.scalar, std::move(indices));
+    } else {
+        auto* pad = ctx.graph.constant(0);
+        pad->type = Type::makeInteger(width - sourceWidth, false);
+        if (loc) pad->loc = *loc;
+        node = ctx.graph.concat(std::vector<DFGNode*>{pad, value.scalar});
+    }
+    node->type = Type::makeInteger(width, resultSigned);
+    if (loc) node->loc = *loc;
+    value.scalar = node;
+    value.type = *node->type;
+    return value;
+}
+
+// True when the operand's width is context-determined (IEEE 1800-2023 §11.6.1): an arithmetic,
+// bitwise or shift operator, or a conditional with such an arm. A cast evaluates its operand as
+// an assignment to a variable of the casting type would (§6.24.1), so the operands of such an
+// expression are widened to the cast width BEFORE the operation; extending the narrower result
+// afterwards differs when the operation carries, overflows or inverts.
+bool operandWidthIsContextDetermined(const ExpressionSyntax* expr) {
+    while (expr->kind == SyntaxKind::ParenthesizedExpression) {
+        expr = expr->as<ParenthesizedExpressionSyntax>().expression;
+    }
+    switch (expr->kind) {
+        case SyntaxKind::AddExpression:
+        case SyntaxKind::SubtractExpression:
+        case SyntaxKind::MultiplyExpression:
+        case SyntaxKind::DivideExpression:
+        case SyntaxKind::ModExpression:
+        case SyntaxKind::PowerExpression:
+        case SyntaxKind::BinaryAndExpression:
+        case SyntaxKind::BinaryOrExpression:
+        case SyntaxKind::BinaryXorExpression:
+        case SyntaxKind::BinaryXnorExpression:
+        case SyntaxKind::UnaryMinusExpression:
+        case SyntaxKind::UnaryBitwiseNotExpression:
+        case SyntaxKind::LogicalShiftLeftExpression:
+        case SyntaxKind::ArithmeticShiftLeftExpression:
+        case SyntaxKind::LogicalShiftRightExpression:
+        case SyntaxKind::ArithmeticShiftRightExpression:
+            return true;
+        case SyntaxKind::ConditionalExpression: {
+            const auto& cond = expr->as<ConditionalExpressionSyntax>();
+            return operandWidthIsContextDetermined(cond.left) ||
+                   operandWidthIsContextDetermined(cond.right);
+        }
+        default:
+            return false;
+    }
+}
+
+// `operandContextDetermined`: the operand is one for which widening the result is not the
+// §6.24.1 value. Truncation is exact for it, but a narrower one is left at its own width, as
+// before Step T: the later type propagation widens arithmetic operands to the assignment
+// target. Converting it correctly needs the T3a context phase.
 static ExprValue retagConstOrReturnValue(ExprValue value,
                                          const Type& targetType,
+                                         bool operandContextDetermined,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc) {
     if (!value.scalar) {
         throw CompilerError("Named-type cast requires a scalar expression", loc);
     }
-    if (value.scalar->kind() == DFGOp::CONST) {
+    if (operandContextDetermined && value.type.width < targetType.width) {
+        // T3a guard (see above): keep the node as is.
+    } else if (value.scalar->kind() == DFGOp::CONST && value.type.width >= targetType.width) {
+        // A constant at least as wide as the target is retyped in place (its value is
+        // truncated by the target width).
         value.scalar->type = targetType;
-    } else if (value.scalar->hasType() &&
-               value.scalar->type->width == targetType.width &&
-               value.scalar->type->kind != targetType.kind) {
-        auto* highNode = ctx.graph.constant(targetType.width - 1);
-        auto* lowNode = ctx.graph.constant(0);
-        if (loc) {
-            highNode->loc = *loc;
-            lowNode->loc = *loc;
+    } else {
+        value = convertScalarWidth(std::move(value), targetType.width, targetType.isSigned(),
+                                   ctx, loc);
+        if (value.type.kind != targetType.kind) {
+            auto* retagged = ctx.graph.slice(value.scalar, targetType.width - 1, 0);
+            retagged->type = targetType;
+            if (loc) retagged->loc = *loc;
+            value.scalar = retagged;
         }
-        auto* retagged = ctx.graph.slice(value.scalar, highNode, lowNode);
-        retagged->type = targetType;
-        if (loc) retagged->loc = *loc;
-        value.scalar = retagged;
     }
     value.type = targetType;
     return value;
@@ -1233,79 +1289,37 @@ ExprValue buildExprValue(
         Type castType = castTarget.type;
         ExprValue inner = buildScalarExprValue(castExpr.right->expression, ctx);
         if (castTarget.kind == CastTargetResolution::Kind::NamedType) {
-            validateNamedTypeCastWidth(inner, castType, loc);
+            // No width-equality rule: the conversion truncates or extends (§6.24.1), for enum
+            // and packed struct targets alike; an enum target takes any value (static cast).
             if (castType.isStruct() && castType.unpacked_dims.empty()) {
+                if (!inner.scalar) {
+                    throw CompilerError("Named-type cast requires a scalar expression", loc);
+                }
+                if (inner.type.width < castType.width &&
+                    operandWidthIsContextDetermined(castExpr.right->expression)) {
+                    throw CompilerError(
+                        "Cast of a narrower arithmetic expression into a packed struct is not "
+                        "supported (its operands must be widened to the struct width first)",
+                        loc);
+                }
+                // An unsigned constant narrower than the struct is widened by
+                // buildAggregateLeavesFromScalar (a wider CONST), so no extension node is built.
+                if (!(inner.scalar->kind() == DFGOp::CONST && !inner.type.isSigned() &&
+                      inner.type.width < castType.width)) {
+                    inner = convertScalarWidth(std::move(inner), castType.width, false, ctx, loc);
+                }
                 return buildAggregateLeavesFromScalar(inner, castType, ctx, loc);
             }
-            return retagConstOrReturnValue(inner, castType, ctx, loc);
+            return retagConstOrReturnValue(
+                inner, castType, operandWidthIsContextDetermined(castExpr.right->expression),
+                ctx, loc);
         }
 
         if (!inner.scalar) {
             throw CompilerError("Width cast requires a scalar expression", loc);
         }
 
-        // Compute the bit-width of a DFG node when it may not be typed yet.
-        // Returns 0 if width cannot be determined without running type_propagation.
-        static const auto computeKnownWidth = [](auto& self, const DFGNode* node) -> int {
-            if (node->hasType()) return node->type->width;
-            if (node->kind() == DFGOp::CONCAT) {
-                int total = 0;
-                for (const auto& part : node->concatParts()) {
-                    int w = self(self, part.node);
-                    if (w <= 0) return 0;
-                    total += w;
-                }
-                return total;
-            }
-            if (node->kind() == DFGOp::ADD || node->kind() == DFGOp::SUB ||
-                node->kind() == DFGOp::MUL ||
-                node->kind() == DFGOp::BITWISE_AND ||
-                node->kind() == DFGOp::BITWISE_OR ||
-                node->kind() == DFGOp::BITWISE_XOR ||
-                node->kind() == DFGOp::BITWISE_XNOR) {
-                auto inputs = node->binaryInputs();
-                int lw = self(self, inputs.lhs.node);
-                int rw = self(self, inputs.rhs.node);
-                if (lw <= 0 || rw <= 0) return 0;
-                return std::max(lw, rw);
-            }
-            if (node->kind() == DFGOp::SHL || node->kind() == DFGOp::SHR ||
-                node->kind() == DFGOp::ASR) {
-                return self(self, node->binaryInputs().lhs.node);
-            }
-            if (node->kind() == DFGOp::BITWISE_NOT ||
-                node->kind() == DFGOp::UNARY_NEGATE) {
-                return self(self, node->unaryInputs().operand.node);
-            }
-            if (node->kind() == DFGOp::EQ || node->kind() == DFGOp::LT ||
-                node->kind() == DFGOp::LE || node->kind() == DFGOp::GT ||
-                node->kind() == DFGOp::GE ||
-                node->kind() == DFGOp::REDUCTION_AND ||
-                node->kind() == DFGOp::REDUCTION_NAND ||
-                node->kind() == DFGOp::REDUCTION_OR ||
-                node->kind() == DFGOp::REDUCTION_NOR ||
-                node->kind() == DFGOp::REDUCTION_XOR ||
-                node->kind() == DFGOp::REDUCTION_XNOR) {
-                return 1;
-            }
-            if (node->kind() == DFGOp::MUX) {
-                int width = 0;
-                for (size_t i = 0; i < node->muxArmCount(); ++i) {
-                    int armWidth = self(self, node->muxArmData(i).node);
-                    if (armWidth <= 0) return 0;
-                    width = std::max(width, armWidth);
-                }
-                return width;
-            }
-            if (node->kind() == DFGOp::SIGNAL) {
-                auto drv = node->driver();
-                if (drv) return self(self, drv->node);
-            }
-            return 0;
-        };
-
-        int sourceWidth = computeKnownWidth(computeKnownWidth, inner.scalar);
-        if (sourceWidth <= 0) sourceWidth = inner.type.width;
+        const int sourceWidth = inner.type.width;
         if (inner.scalar->kind() == DFGOp::CONST) {
             inner.scalar->type = castType;
         } else if (sourceWidth > castType.width) {
@@ -1330,84 +1344,19 @@ ExprValue buildExprValue(
         return inner;
     }
 
-    // Compute the bit-width of a DFG node when it may not be typed yet.
-    // Returns 0 if width cannot be determined without running type_propagation.
-    static const auto computeKnownWidth = [](auto& self, const DFGNode* node) -> int {
-        if (node->hasType()) return node->type->width;
-        if (node->kind() == DFGOp::CONCAT) {
-            int total = 0;
-            for (const auto& part : node->concatParts()) {
-                int w = self(self, part.node);
-                if (w <= 0) return 0;
-                total += w;
-            }
-            return total;
-        }
-        if (node->kind() == DFGOp::ADD || node->kind() == DFGOp::SUB ||
-            node->kind() == DFGOp::MUL ||
-            node->kind() == DFGOp::BITWISE_AND ||
-            node->kind() == DFGOp::BITWISE_OR ||
-            node->kind() == DFGOp::BITWISE_XOR ||
-            node->kind() == DFGOp::BITWISE_XNOR) {
-            auto inputs = node->binaryInputs();
-            int lw = self(self, inputs.lhs.node);
-            int rw = self(self, inputs.rhs.node);
-            if (lw <= 0 || rw <= 0) return 0;
-            return std::max(lw, rw);
-        }
-        if (node->kind() == DFGOp::SHL || node->kind() == DFGOp::SHR ||
-            node->kind() == DFGOp::ASR) {
-            return self(self, node->binaryInputs().lhs.node);
-        }
-        if (node->kind() == DFGOp::BITWISE_NOT ||
-            node->kind() == DFGOp::UNARY_NEGATE) {
-            return self(self, node->unaryInputs().operand.node);
-        }
-        if (node->kind() == DFGOp::EQ || node->kind() == DFGOp::LT ||
-            node->kind() == DFGOp::LE || node->kind() == DFGOp::GT ||
-            node->kind() == DFGOp::GE ||
-            node->kind() == DFGOp::REDUCTION_AND ||
-            node->kind() == DFGOp::REDUCTION_NAND ||
-            node->kind() == DFGOp::REDUCTION_OR ||
-            node->kind() == DFGOp::REDUCTION_NOR ||
-            node->kind() == DFGOp::REDUCTION_XOR ||
-            node->kind() == DFGOp::REDUCTION_XNOR) {
-            return 1;
-        }
-        if (node->kind() == DFGOp::MUX) {
-            int width = 0;
-            for (size_t i = 0; i < node->muxArmCount(); ++i) {
-                int armWidth = self(self, node->muxArmData(i).node);
-                if (armWidth <= 0) return 0;
-                width = std::max(width, armWidth);
-            }
-            return width;
-        }
-        if (node->kind() == DFGOp::SIGNAL) {
-            auto drv = node->driver();
-            if (drv) return self(self, drv->node);
-        }
-        return 0;
-    };
-
     if (expr->kind == SyntaxKind::SignedCastExpression) {
         auto& castExpr = expr->as<SignedCastExpressionSyntax>();
         bool makeSigned = castExpr.signing.valueText() == "signed";
         ExprValue inner = buildScalarExprValue(castExpr.inner->expression, ctx);
-        int knownWidth = computeKnownWidth(computeKnownWidth, inner.scalar);
-        int castWidth = knownWidth > 0 ? knownWidth : inner.type.width;
-        Type newType = Type::makeInteger(castWidth, makeSigned,
+        Type newType = Type::makeInteger(inner.type.width, makeSigned,
                                         inner.type.packed_dims, inner.type.unpacked_dims);
         if (inner.scalar->kind() == DFGOp::CONST) {
             inner.scalar->type = newType;
-        } else if (knownWidth > 0) {
+        } else {
             // Create a placeholder SIGNAL carrying the signedness override so
             // the simulator can sign- or zero-extend this node correctly when
-            // widening for arithmetic. Only possible when width is known now;
-            // for arith-op outputs (typed by type_propagation) the consuming
-            // context's own type handles the extension.
-            Type castType = Type::makeInteger(knownWidth, makeSigned,
-                                             inner.type.packed_dims, inner.type.unpacked_dims);
+            // widening for arithmetic (T2.3 replaces it with a SLICE retag).
+            Type castType = newType;
             auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
             cast->type = castType;
             if (inner.scalar->loc) cast->loc = inner.scalar->loc;
@@ -1427,15 +1376,12 @@ ExprValue buildExprValue(
                 bool makeSigned = (sysName == "$signed");
                 const auto* arg = singleOrderedSystemFunctionArg(invocation, sysName);
                 ExprValue inner = buildScalarExprValue(arg, ctx);
-                int knownWidth = computeKnownWidth(computeKnownWidth, inner.scalar);
-                int castWidth = knownWidth > 0 ? knownWidth : inner.type.width;
-                Type newType = Type::makeInteger(castWidth, makeSigned,
+                Type newType = Type::makeInteger(inner.type.width, makeSigned,
                                                 inner.type.packed_dims, inner.type.unpacked_dims);
                 if (inner.scalar->kind() == DFGOp::CONST) {
                     inner.scalar->type = newType;
-                } else if (knownWidth > 0) {
-                    Type castType = Type::makeInteger(knownWidth, makeSigned,
-                                                     inner.type.packed_dims, inner.type.unpacked_dims);
+                } else {
+                    Type castType = newType;
                     auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
                     cast->type = castType;
                     if (inner.scalar->loc) cast->loc = inner.scalar->loc;
@@ -1493,17 +1439,6 @@ ExprValue buildExprValue(
         ExprValue value = buildExprValue(selectExpr.left, ctx);
         if (!selectExpr.select->selector) {
             throw CompilerError("Empty selector not allowed.", resolveSourceLoc(*expr, ctx.sm));
-        }
-        // T2.1 keeps this rejection unchanged although the IEEE type is now known; T2.2
-        // removes the check so selects on expressions work.
-        const ExpressionSyntax* selected = selectExpr.left;
-        while (selected->kind == SyntaxKind::ParenthesizedExpression) {
-            selected = selected->as<ParenthesizedExpressionSyntax>().expression;
-        }
-        if (value.scalar && !value.scalar->hasType() &&
-            selected->kind != SyntaxKind::ConditionalExpression) {
-            throw CompilerError("Select on an expression without a known width is not supported",
-                                resolveSourceLoc(*expr, ctx.sm));
         }
         return applySelector(value, *selectExpr.select->selector, ctx, resolveSourceLoc(*expr, ctx.sm));
     }
@@ -1732,7 +1667,6 @@ ExprValue buildScalarExprValue(
         throw CompilerError("Expression did not produce a scalar DFG node",
                             resolveSourceLoc(*expr, ctx.sm));
     }
-    if (!value.scalar->hasType()) (*ctx.ieee_node_types)[value.scalar] = value.type;
     return value;
 }
 
@@ -1865,9 +1799,9 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         throw CompilerError("struct/vector assignment is not supported", loc);
     }
 
-    // For CONST sources, validateNamedTypeCastWidth skips the width check, so the
-    // CONST may be narrower than the target struct. Zero-extend to struct width so
-    // all field SLICEs are in-bounds (matches SV zero-extension semantics for casts).
+    // The source may be narrower than the target struct (a constant, or a value coerced by an
+    // assignment-pattern context). Zero-extend to struct width so all field SLICEs are
+    // in-bounds (matches SV zero-extension semantics).
     DFGNode* sourceScalar = scalarValue.scalar;
     if (sourceScalar->kind() == DFGOp::CONST &&
         scalarValue.type.width > 0 && scalarValue.type.width < targetType.width) {
@@ -1875,16 +1809,16 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         wider->type = Type::makeInteger(targetType.width, false);
         wider->loc = loc;
         sourceScalar = wider;
-    } else if (sourceScalar->kind() != DFGOp::CONST && sourceScalar->hasType() &&
-               sourceScalar->type->width > 0 && sourceScalar->type->width < targetType.width) {
+    } else if (sourceScalar->kind() != DFGOp::CONST &&
+               scalarValue.type.width > 0 && scalarValue.type.width < targetType.width) {
         // Non-constant narrower value: zero-extend so field SLICEs are in-bounds.
-        if (sourceScalar->type->isSigned()) {
+        if (scalarValue.type.isSigned()) {
             throw CompilerError(
                 "Sign extension of a narrower signed value into a packed struct is not supported",
                 loc);
         }
         auto* pad = ctx.graph.constant(0);
-        pad->type = Type::makeInteger(targetType.width - sourceScalar->type->width, false);
+        pad->type = Type::makeInteger(targetType.width - scalarValue.type.width, false);
         pad->loc = loc;
         auto* wider = ctx.graph.concat(std::vector<DFGNode*>{pad, sourceScalar});
         wider->type = Type::makeInteger(targetType.width, false);
@@ -2388,7 +2322,7 @@ ExprValue buildExprScalarImpl(
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
             return scalarValue(ieee::selfOneBit(),
-                               lowerLogicalNot(buildExprDFG(unary.operand, ctx), ctx, loc));
+                               lowerLogicalNot(buildScalarExprValue(unary.operand, ctx), ctx, loc));
         }
 
         case SyntaxKind::UnaryBitwiseNotExpression: {
@@ -2482,7 +2416,8 @@ ExprValue buildExprScalarImpl(
             if (lhs.type.isEnum() || rhs.type.isEnum()) {
                 eqNode->type = Type::makeInteger(1, false);
             }
-            return scalarValue(ieee::selfOneBit(), lowerLogicalNot(eqNode, ctx, loc));
+            return scalarValue(ieee::selfOneBit(),
+                               lowerLogicalNot(scalarValue(ieee::selfOneBit(), eqNode), ctx, loc));
         }
 
         case SyntaxKind::LessThanExpression: {
@@ -2579,8 +2514,8 @@ ExprValue buildExprScalarImpl(
             auto loc = resolveSourceLoc(*expr, ctx.sm);
             return scalarValue(ieee::selfOneBit(),
                                lowerLogicalBinary(DFGOp::BITWISE_AND,
-                                                  buildExprDFG(binary.left, ctx),
-                                                  buildExprDFG(binary.right, ctx),
+                                                  buildScalarExprValue(binary.left, ctx),
+                                                  buildScalarExprValue(binary.right, ctx),
                                                   ctx,
                                                   loc));
         }
@@ -2590,8 +2525,8 @@ ExprValue buildExprScalarImpl(
             auto loc = resolveSourceLoc(*expr, ctx.sm);
             return scalarValue(ieee::selfOneBit(),
                                lowerLogicalBinary(DFGOp::BITWISE_OR,
-                                                  buildExprDFG(binary.left, ctx),
-                                                  buildExprDFG(binary.right, ctx),
+                                                  buildScalarExprValue(binary.left, ctx),
+                                                  buildScalarExprValue(binary.right, ctx),
                                                   ctx,
                                                   loc));
         }

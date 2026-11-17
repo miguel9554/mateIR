@@ -3,6 +3,7 @@
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
+#include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/elaboration/generate_elaboration.h"
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
 #include "frontends/systemverilog/elaboration/select_path.h"
@@ -1103,10 +1104,9 @@ static void forEachMergedTarget(ResolutionContext& ctx,
     }
 }
 
-static int64_t selectorCodeCountOrThrow(DFGNode* selectorNode,
+// Number of selector codes of a case selector of IEEE self-determined width `width`.
+static int64_t selectorCodeCountOrThrow(int width,
                                         const std::optional<SourceLoc>& loc) {
-    Type selectorType = resolveNodeTypeNow(selectorNode);
-    int width = selectorType.width;
     if (width <= 0 || width >= 63) {
         throw CompilerError(
             "Case selector width " + std::to_string(width) + " is unsupported for mux lowering",
@@ -1119,9 +1119,9 @@ static int64_t selectorCodeCountOrThrow(DFGNode* selectorNode,
 
 
 static int64_t normalizeSelectorCode(int64_t value,
-                                     DFGNode* selectorNode,
+                                     int selectorWidth,
                                      const std::optional<SourceLoc>& loc) {
-    int64_t numValues = selectorCodeCountOrThrow(selectorNode, loc);
+    int64_t numValues = selectorCodeCountOrThrow(selectorWidth, loc);
     return value & (numValues - 1);
 }
 
@@ -1148,6 +1148,7 @@ static void mergeIfBranches(ResolutionContext& ctx,
 
 static void mergeCaseBranches(ResolutionContext& ctx,
                               DFGNode* selectorNode,
+                              int selectorWidth,
                               const std::vector<CaseBranch>& branches,
                               const std::optional<DriverMap>& fallbackBranch,
                               const std::optional<PartialDriverMap>& fallbackPartialBranch,
@@ -1158,7 +1159,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
     std::vector<const BranchDelta*> deltas;
     deltas.reserve(branches.size());
     for (const auto& branch : branches) deltas.push_back(&branch.delta);
-    int64_t numValues = selectorCodeCountOrThrow(selectorNode, loc);
+    int64_t numValues = selectorCodeCountOrThrow(selectorWidth, loc);
 
     auto mergePartial = [&](const std::string& signalName)
             -> std::optional<PartialTargetState> {
@@ -1296,14 +1297,15 @@ static DFGNode* normalizeCaseMatchExpr(ResolutionContext& ctx,
                                        const ExpressionSyntax* expr,
                                        int64_t selectorValue,
                                        const std::optional<SourceLoc>& loc) {
-    DFGNode* rawValue = buildExprDFG(expr, ctx);
-    Type rawType = resolveNodeTypeNow(rawValue);
-    if (rawType.width != 1 || !rawType.unpacked_dims.empty()) {
+    ExprValue raw = buildScalarExprValue(expr, ctx);
+    if (raw.type.width != 1 || !raw.type.unpacked_dims.empty()) {
         throw CompilerError("Constant-expression case items must be scalar 1-bit expressions", loc);
     }
-    DFGNode* value = lowerTruth(rawValue, ctx, loc);
+    DFGNode* value = lowerTruth(raw, ctx, loc);
     if (selectorValue == 0) {
-        value = lowerLogicalNot(value, ctx, loc);
+        value = lowerLogicalNot(
+            ExprValue{.type = ieee::selfOneBit(), .scalar = value, .leaves = {}, .leaf_paths = {}},
+            ctx, loc);
     }
     return value;
 }
@@ -2642,14 +2644,16 @@ DFGNode* inlineSubroutineCall(
     sub.currently_inlining.insert(funcName);
     sub.enterScope(ScopeKind::Function, sub.instance_path);
     sub.current_write_origin = "subroutine:" + funcName;
-    if (declaredReturn) {
+    // The implicit return variable has the declared return type (IEEE 1800-2023 §13.4.1; an
+    // omitted return type is implicit `logic`).
+    std::optional<Type> returnVarType;
+    {
         const auto& returnType = *decl->prototype->returnType;
-        if (returnType.kind == SyntaxKind::VoidType) {
-            declaredReturn->reset();
-        } else {
-            *declaredReturn = resolveType(returnType, sub.params, sub.constScope(), &sub.pkgRegistry);
+        if (returnType.kind != SyntaxKind::VoidType) {
+            returnVarType = resolveType(returnType, sub.params, sub.constScope(), &sub.pkgRegistry);
         }
     }
+    if (declaredReturn) *declaredReturn = returnVarType;
 
     // 4. Bind formals to actual argument DFG nodes.
     const auto* portList = decl->prototype->portList;
@@ -2658,18 +2662,43 @@ DFGNode* inlineSubroutineCall(
     struct FormalArg {
         std::string name;
         slang::parsing::TokenKind direction;
+        Type type;
     };
     std::vector<FormalArg> formals;
 
     if (portList) {
         slang::parsing::TokenKind curDir = slang::parsing::TokenKind::InputKeyword; // default
+        std::optional<Type> previousFormalType;
         for (const auto* portBase : portList->ports) {
             if (portBase->kind != SyntaxKind::FunctionPort) continue;
             auto& port = portBase->as<FunctionPortSyntax>();
 
             // Inherit direction if not specified (token is "missing"/invalid)
-            if (port.direction.kind != slang::parsing::TokenKind::Unknown)
+            const bool explicitDirection = port.direction.kind != slang::parsing::TokenKind::Unknown;
+            if (explicitDirection)
                 curDir = port.direction.kind;
+
+            // Formal data type (IEEE 1800-2023 §13.3, §13.4): declared, else `logic` for the
+            // first formal or one with an explicit direction, else inherited from the previous
+            // formal. The formal's value is typed here; the actual is not converted to it
+            // (Step T3a).
+            const bool implicitType = !port.dataType ||
+                (port.dataType->kind == SyntaxKind::ImplicitType &&
+                 port.dataType->as<ImplicitTypeSyntax>().signing.valueText().empty() &&
+                 port.dataType->as<ImplicitTypeSyntax>().dimensions.empty());
+            Type formalType = Type::makeInteger(1, false);
+            if (!implicitType) {
+                formalType = resolveType(*port.dataType, sub.params, sub.constScope(),
+                                         &sub.pkgRegistry, &sub.sm);
+            } else if (!explicitDirection && previousFormalType) {
+                formalType = *previousFormalType;
+            }
+            auto unpacked = ResolveDimensions(port.declarator->dimensions, sub.params,
+                                              &sub.pkgRegistry, &sub.sm, sub.constScope());
+            if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
+                unpacked.clear();
+            previousFormalType = formalType;
+            formalType = composeType(std::move(formalType), {}, unpacked);
 
             std::string formalName(port.declarator->name.valueText());
             if (std::any_of(formals.begin(), formals.end(),
@@ -2677,7 +2706,7 @@ DFGNode* inlineSubroutineCall(
                 throw CompilerError("Duplicate function formal: " + formalName,
                                     resolveSourceLoc(invoc, ctx.sm));
             }
-            formals.push_back({formalName, curDir});
+            formals.push_back({formalName, curDir, std::move(formalType)});
         }
     }
 
@@ -2750,14 +2779,43 @@ DFGNode* inlineSubroutineCall(
                 resolveSourceLoc(invoc, ctx.sm));
         }
 
-        // Formals and the return variable are innermost-scope names of the body; their value
-        // is the bound actual (combDrivers), so they carry no resolved declared type.
-        sub.declareUntypedSymbol(formal.name, SymKind::SubroutineLocal);
+        // Formals are innermost-scope names of the body; their value is the bound actual
+        // (combDrivers), typed by the formal's declared type.
         if (formal.direction == slang::parsing::TokenKind::InputKeyword) {
-            auto* argNode = buildExprDFG(actual, ctx);
-            sub.combDrivers[formal.name] = argNode;
+            // IEEE 1800-2023 §13.5: an input actual is assigned to the formal, so a scalar
+            // integral actual is converted to the formal's type (truncated, or extended by the
+            // actual's sign) and the formal's value and node agree on width.
+            ExprValue actualValue = buildScalarExprValue(actual, ctx);
+            Type boundType = formal.type;
+            const bool integralScalar =
+                formal.type.kind == TypeKind::Integer && formal.type.unpacked_dims.empty() &&
+                actualValue.type.kind == TypeKind::Integer && actualValue.type.unpacked_dims.empty();
+            if (formal.type.isStruct()) {
+                // The actual is bound flattened (buildScalarExprValue) and struct formals have no
+                // leaf storage in the sub-context, so the formal takes the flattened actual's type
+                // (HEAD behaviour). Member access on struct formals is not supported yet.
+                boundType = actualValue.type;
+            } else if (integralScalar && actualValue.type.width != formal.type.width) {
+                if (actualValue.type.width < formal.type.width &&
+                    operandWidthIsContextDetermined(actual)) {
+                    // Step T3a guard (HEAD behaviour): a narrower arithmetic/bitwise/shift actual
+                    // is evaluated in the formal's width by IEEE; extending its narrower result
+                    // would change carries. Until T3a sizes it in context, bind it unconverted
+                    // and type the formal with the actual's type so value and node agree.
+                    boundType = actualValue.type;
+                } else {
+                    actualValue = convertScalarWidth(std::move(actualValue), formal.type.width,
+                                                     formal.type.isSigned(), ctx,
+                                                     resolveSourceLoc(*actual, ctx.sm));
+                }
+            }
+            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{});
+            sub.combDrivers[formal.name] = actualValue.scalar;
             sub.subroutine_locals.insert(formal.name);  // input formals are locals in sub-ctx
-        } else if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
+            continue;
+        }
+        sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
+        if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
             outputBindings.emplace_back(formal.name, actual);
             sub.subroutine_locals.insert(formal.name);
         } else if (formal.direction == slang::parsing::TokenKind::InOutKeyword) {
@@ -2774,7 +2832,15 @@ DFGNode* inlineSubroutineCall(
     // 5. Elaborate body items
     std::string retName = getFuncName(*decl);
     sub.subroutine_locals.insert(retName);  // implicit return variable is a local
-    sub.declareUntypedSymbol(retName, SymKind::SubroutineLocal);
+    if (returnVarType) {
+        // A struct return variable has no leaf storage in the sub-context: declare it as the
+        // flattened unsigned integer the call's value already carries (HEAD behaviour), so
+        // `f = s;` assigns the packed value instead of expanding to member leaves.
+        const Type retVarType = returnVarType->isStruct()
+                                    ? Type::makeInteger(returnVarType->width, false)
+                                    : *returnVarType;
+        sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{});
+    }
     sub.current_return_var = retName;       // allows case/if arms to convert 'return' to assignment
     DFGNode* result = nullptr;
     try {
@@ -3097,11 +3163,12 @@ void resolveCaseStatementInPlace(
     }
 
     DFGNode* selectorNode = nullptr;
+    int selectorWidth = 0;
     bool uncoveredToX = uniqueCase && !defaultDrivers.has_value();
     if (selectorKind == CaseExpressionKind::Constant) {
-        int selectorWidth = constantExprWidth(caseStatement->expr, &ctx.sm, &ctx.params,
-                                              ctx.constScope(), &ctx.pkgRegistry);
-        if (selectorWidth != 1) {
+        const int constantSelectorWidth = constantExprWidth(
+            caseStatement->expr, &ctx.sm, &ctx.params, ctx.constScope(), &ctx.pkgRegistry);
+        if (constantSelectorWidth != 1) {
             throw CompilerError("Constant-expression case selector must be exactly 1 bit wide", caseLoc);
         }
         // A 1-bit selector is 0 or 1 by bit pattern; its int64 may be -1 when signed (1'sb1),
@@ -3115,7 +3182,12 @@ void resolveCaseStatementInPlace(
             DFGNode* itemMatch = nullptr;
             for (DFGNode* match : branch.matches) {
                 itemMatch = itemMatch
-                    ? lowerLogicalBinary(DFGOp::BITWISE_OR, itemMatch, match, ctx, caseLoc)
+                    ? lowerLogicalBinary(DFGOp::BITWISE_OR,
+                                         ExprValue{.type = ieee::selfOneBit(), .scalar = itemMatch,
+                                                   .leaves = {}, .leaf_paths = {}},
+                                         ExprValue{.type = ieee::selfOneBit(), .scalar = match,
+                                                   .leaves = {}, .leaf_paths = {}},
+                                         ctx, caseLoc)
                     : match;
             }
             if (!itemMatch) {
@@ -3140,7 +3212,10 @@ void resolveCaseStatementInPlace(
             selectorNode->loc = caseLoc;
         }
 
-        int64_t selectorPatterns = selectorCodeCountOrThrow(selectorNode, caseLoc);
+        // Every item bit is one bit wide (normalizeCaseMatchExpr / lowerLogicalBinary), so the
+        // selector is the concatenation of the item bits.
+        selectorWidth = static_cast<int>(std::max<size_t>(itemSelectorBits.size(), 1));
+        int64_t selectorPatterns = selectorCodeCountOrThrow(selectorWidth, caseLoc);
         for (int64_t pattern = 0; pattern < selectorPatterns; ++pattern) {
             int firstMatch = -1;
             int matchCount = 0;
@@ -3158,7 +3233,9 @@ void resolveCaseStatementInPlace(
             normalCases[static_cast<size_t>(firstMatch)].selectorValues.push_back(pattern);
         }
     } else {
-        selectorNode = buildExprDFG(caseStatement->expr, ctx);
+        const ExprValue selectorValue = buildScalarExprValue(caseStatement->expr, ctx);
+        selectorNode = selectorValue.scalar;
+        selectorWidth = selectorValue.type.width;
 
         if (isCasez && uniqueCase) {
             // unique casez: values claimed by multiple branches → X; others → first branch
@@ -3166,7 +3243,7 @@ void resolveCaseStatementInPlace(
             std::set<int64_t> conflicted;
             for (size_t i = 0; i < normalCases.size(); ++i) {
                 for (int64_t sv : normalCases[i].selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorNode, caseLoc);
+                    int64_t normalized = normalizeSelectorCode(sv, selectorWidth, caseLoc);
                     auto [it, inserted] = firstClaim.emplace(normalized, i);
                     if (!inserted && it->second != i)
                         conflicted.insert(normalized);
@@ -3175,7 +3252,7 @@ void resolveCaseStatementInPlace(
             for (auto& branch : normalCases) {
                 std::vector<int64_t> kept;
                 for (int64_t sv : branch.selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorNode, caseLoc);
+                    int64_t normalized = normalizeSelectorCode(sv, selectorWidth, caseLoc);
                     if (!conflicted.count(normalized)) kept.push_back(normalized);
                 }
                 branch.selectorValues = std::move(kept);
@@ -3186,7 +3263,7 @@ void resolveCaseStatementInPlace(
             for (auto& branch : normalCases) {
                 std::vector<int64_t> kept;
                 for (int64_t sv : branch.selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorNode, caseLoc);
+                    int64_t normalized = normalizeSelectorCode(sv, selectorWidth, caseLoc);
                     if (!seenCaseValues.insert(normalized).second) {
                         if (!isCasez) {
                             throw CompilerError(
@@ -3206,6 +3283,7 @@ void resolveCaseStatementInPlace(
     restoreDrivers(ctx, baselineDrivers);
     mergeCaseBranches(ctx,
                       selectorNode,
+                      selectorWidth,
                       normalCases,
                       defaultDrivers,
                       defaultPartialDrivers,
@@ -3344,6 +3422,16 @@ void resolveStatementInPlace(
         case SyntaxKind::ReturnStatement: {
             auto& ret = statement->as<ReturnStatementSyntax>();
             DFGNode* val = ret.returnValue ? buildExprDFG(ret.returnValue, ctx) : nullptr;
+            // `return x;` assigns the function result (IEEE 1800-2023 §13.4.1), so an enum
+            // return type gets the same check as `f = x;` (§6.19.3: no integer→enum without a
+            // cast). Other return types keep the existing unconverted binding.
+            if (val && !ctx.current_return_var.empty()) {
+                if (const Type* retType = lookupDeclaredType(ctx.current_return_var, ctx);
+                    retType && retType->isEnum()) {
+                    val = coerceAssignmentExprToWidth(ctx, val, *retType,
+                                                      resolveSourceLoc(*ret.returnValue, ctx.sm));
+                }
+            }
             throw ReturnValue{val};
         }
 

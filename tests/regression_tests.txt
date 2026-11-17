@@ -27,7 +27,11 @@ domains_internal_yaml_reject_fail FAIL main domains YAML is only supported for t
 domains_output_classification_fail FAIL is not classified in any clock
 enum_local_test PASS
 enum_top_test PASS
-enum_cast_width_fail FAIL cast width mismatch
+enum_cast_truncate PASS
+named_cast_conversion PASS
+function_formal_types PASS
+function_actual_conversion PASS
+enum_return_integer_fail FAIL cannot assign integer to enum type 'e_t' without cast
 full_then_partial_write_conflict FAIL Multiple drivers for target 'bus'
 func_test PASS
 general_features_test PASS
@@ -284,9 +288,10 @@ packed_chain_select_plain_read PASS
 packed_chain_select_plain_oob_fail FAIL out of bounds
 packed_chain_select_enum_read PASS
 packed_chain_select_signed_read PASS
-packed_chain_select_untyped_dyn_fail FAIL packed_chain_select_untyped_dyn_fail.v:6:16: Select on an expression without a known width is not supported
-packed_chain_select_untyped_static_fail FAIL packed_chain_select_untyped_static_fail.v:5:16: Select on an expression without a known width is not supported
-packed_chain_select_untyped_indexed_fail FAIL packed_chain_select_untyped_indexed_fail.v:6:16: Select on an expression without a known width is not supported
+concat_select_dynamic PASS
+concat_select_static PASS
+concat_select_indexed PASS
+concat_select_forms PASS
 packed_chain_select_multi_oob_fail FAIL packed_chain_select_multi_oob_fail.v:6:16: Packed index 4 out of bounds [3:0]
 packed_chain_select_plain_range_oob_fail FAIL packed_chain_select_plain_range_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]
 packed_chain_select_plain_indexed_oob_fail FAIL packed_chain_select_plain_indexed_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]

@@ -2991,6 +2991,14 @@ void resolveExpressionStatementInPlace(
         }
     }();
 
+    if (compoundOp && ctx.is_sequential) {
+        // A compound assignment is blocking, like `=`; both are rejected in a sequential block.
+        throw CompilerError(
+            "Compound assignments are blocking and are not supported in sequential blocks. Current: " +
+                std::string(toString(expr->kind)),
+            resolveSourceLoc(*exprStatement, ctx.sm));
+    }
+
     if (compoundOp) {
         const auto& assignExpr = expr->as<slang::syntax::BinaryExpressionSyntax>();
         auto loc = resolveSourceLoc(*exprStatement, ctx.sm);

@@ -44,7 +44,11 @@ tree_info() {
 DIFF $(git diff HEAD | sha256sum | cut -d' ' -f1)"
     local f
     while IFS= read -r f; do
-        body+=$'\n'"UNTRACKED $f $(sha256sum < "$f" | cut -d' ' -f1)"
+        if [[ -L "$f" ]]; then  # symlinks (e.g. tests/*/tb/common -> dir): hash the link target text
+            body+=$'\n'"UNTRACKED $f -> $(readlink "$f")"
+        else
+            body+=$'\n'"UNTRACKED $f $(sha256sum < "$f" | cut -d' ' -f1)"
+        fi
     done < <(git ls-files --others --exclude-standard -- tests src | LC_ALL=C sort)
     printf 'TREE %s\n%s\n' "$(printf '%s\n' "$body" | sha256sum | cut -d' ' -f1)" "$body"
 }

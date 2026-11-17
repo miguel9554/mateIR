@@ -631,6 +631,113 @@ static void resolveInterfacePortConnection(
     for (const auto& sig : info.idef->signal_decls) wireMember(sig.name, childDrives.at(sig.name));
 }
 
+// Scalar (non-aggregate) input port connection, shared by `.x(expr)`, `.x` and `.*`.
+// IEEE 1800-2023 23.3.3: an explicit actual is assigned to the port, so it is sized in the port's
+// type context and converted to it. 23.3.2.3 / 23.3.2.4: an implicit `.x` / `.*` connection
+// (expr == nullptr, `implicitDriver` is the same-named signal) requires equivalent types, so a
+// width mismatch is an error rather than a conversion.
+static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* implicitDriver,
+                                       const ModuleNode& port, const std::string& portName,
+                                       const std::optional<SourceLoc>& loc,
+                                       ResolutionContext& ctx) {
+    if (!expr) {
+        if (!implicitDriver)
+            throw CompilerError("[BUG] implicit input connection '" + portName + "' has no driver", loc);
+        if (implicitDriver->hasType() && implicitDriver->type->width != port.type.width)
+            throw CompilerError(
+                "Implicit port connection of input port '" + portName + "' (width " +
+                std::to_string(port.type.width) + ") to a signal of width " +
+                std::to_string(implicitDriver->type->width) +
+                ": implicit .name / .* connections require equivalent types (IEEE 1800-2023 "
+                "23.3.2.3); use an explicit connection", loc);
+        return implicitDriver;
+    }
+    ExprValue value;
+    if (port.type.isEnum()) {
+        // An enum port accepts an integral actual as before (no enum assignment check here);
+        // width and sign still follow the port.
+        const Type portInt = Type::makeInteger(port.type.width, port.type.integralSigned());
+        value = isContextChainRoot(expr) ? buildScalarInContext(expr, portInt, ctx)
+                                         : buildScalarExprValue(expr, ctx);
+        const bool valueSigned = value.type.isSigned();
+        value = convertScalarWidth(std::move(value), port.type.width, valueSigned, ctx, loc);
+    } else {
+        value = buildValueForTargetType(expr, port.type, ctx, loc);
+    }
+    if (!value.scalar || value.scalar->type->width != port.type.width)
+        throw CompilerError(
+            "Input port '" + portName + "' connection could not be converted to the "
+            "port width " + std::to_string(port.type.width), loc);
+    return value.scalar;
+}
+
+// Scalar (non-aggregate) output port driving the parent net `netName`, shared by `.x(net)`, `.x`
+// and `.*`. IEEE 1800-2023 23.3.3: the port is the source of an assignment to the net, so the value
+// is truncated to the net's width or extended by the PORT's sign; a packed-struct net is driven
+// through its field leaves. An implicit connection requires equal widths (23.3.2.3).
+static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
+                                     const ModuleNode& outputPort, const std::string& netName,
+                                     bool implicit, const std::optional<SourceLoc>& loc,
+                                     ResolutionContext& ctx) {
+    const std::string& portName = outputPort.name;
+    auto* placeholder = getOrCreateOutputPlaceholder(
+        graph, binding, portName, portName, {}, outputPort.type);
+    placeholder->loc = loc;
+    const std::string origin =
+        std::format("module-output:{}:{}", binding.instance_name, portName);
+
+    const Type* parentType = lookupDeclaredType(netName, ctx);
+    std::optional<Type> netType;  // the net viewed as one integral vector
+    if (parentType && parentType->isPackedStruct())
+        netType = Type::makeInteger(parentType->width, false);
+    else if (parentType && !parentType->isStruct() && parentType->unpacked_dims.empty() &&
+             parentType->width > 0)
+        netType = *parentType;
+
+    auto notDrivable = [&]() {
+        return CompilerError(
+            "Output port '" + portName + "' is connected to '" + netName +
+            "', which is not a drivable net or variable in the parent (for example, a parent "
+            "input port)", loc);
+    };
+
+    DFGNode* driven = placeholder;
+    if (netType) {
+        if (implicit && netType->width != outputPort.type.width)
+            throw CompilerError(
+                "Implicit port connection of output port '" + portName + "' (width " +
+                std::to_string(outputPort.type.width) + ") to signal '" + netName + "' of width " +
+                std::to_string(netType->width) +
+                ": implicit .name / .* connections require equivalent types (IEEE 1800-2023 "
+                "23.3.2.3); use an explicit connection", loc);
+        driven = coerceAssignmentExprToWidth(
+            ctx, ExprValue{.type = outputPort.type, .scalar = placeholder,
+                           .leaves = {}, .leaf_paths = {}},
+            *netType, loc).scalar;
+    }
+
+    if (parentType && parentType->isPackedStruct()) {
+        // Reinterpret the scalar port output into the struct's field signals via SLICE nodes,
+        // mirroring buildAggregateLeavesFromScalar on the input side.
+        ExprValue aggrValue = buildAggregateLeavesFromScalar(
+            ExprValue{.type = *netType, .scalar = driven, .leaves = {}, .leaf_paths = {}},
+            *parentType, ctx, loc);
+        std::vector<AggregateLeafBinding> plan;
+        collectAggregateLeafPlan(*parentType, netName, {}, plan);
+        for (size_t i = 0; i < plan.size(); ++i) {
+            recordFullWrite(ctx, plan[i].name, loc, origin);
+            auto* target = lookupTargetNode(ctx, plan[i].name);
+            if (!target) throw notDrivable();
+            graph.connectDriver(target, DFGOutput(aggrValue.leaves[i]));
+        }
+    } else {
+        recordFullWrite(ctx, netName, loc, origin);
+        auto* target = lookupTargetNode(ctx, netName);
+        if (!target) throw notDrivable();
+        graph.connectDriver(target, DFGOutput(driven));
+    }
+}
+
 void resolveNamedPortConnection(
         const NamedPortConnectionSyntax& named,
         DFG& graph, ModuleInstanceBinding& binding,
@@ -671,7 +778,8 @@ void resolveNamedPortConnection(
                 .port_name = portName,
                 .leaf_name = portName,
                 .path = {},
-                .driver = DFGOutput(driver),
+                .driver = DFGOutput(buildScalarInputDriver(
+                    nullptr, driver, *port, portName, resolveSourceLoc(named, ctx.sm), ctx)),
             });
             if (ctx.domain_facts) {
                 auto& facts = ctx.domain_facts->getOrCreate(ctx.occurrence);
@@ -697,7 +805,10 @@ void resolveNamedPortConnection(
                 expr, port->type, ctx, resolveSourceLoc(*expr, ctx.sm));
             bindInputPortLeaves(binding, *port, value, resolveSourceLoc(*expr, ctx.sm));
         } else {
-            auto* driver = buildExprDFG(expr, ctx);
+            // The parent driver has exactly the port's width (dfg_inline substitutes it for the
+            // child INPUT).
+            DFGNode* driver = buildScalarInputDriver(
+                expr, nullptr, *port, portName, resolveSourceLoc(*expr, ctx.sm), ctx);
             binding.inputs.push_back(ModuleInstanceInputBinding{
                 .port_name = portName,
                 .leaf_name = portName,
@@ -740,12 +851,7 @@ void resolveNamedPortConnection(
                 connectOutputPortLeaves(graph, binding, *outputPort, portName, *parentType, ctx, loc);
                 return;
             }
-            auto* placeholder = getOrCreateOutputPlaceholder(
-                graph, binding, portName, portName, {}, outputPort->type);
-            recordFullWrite(ctx, portName, loc,
-                std::format("module-output:{}:{}", binding.instance_name, portName));
-            if (auto* target = lookupTargetNode(ctx, portName))
-                graph.connectDriver(target, DFGOutput(placeholder));
+            connectScalarOutputToNet(graph, binding, *outputPort, portName, true, loc, ctx);
             return;
         }
         auto* expr = extractPortExpr(*named.expr);
@@ -766,37 +872,7 @@ void resolveNamedPortConnection(
         } else if (expr->kind == SyntaxKind::IdentifierName) {
             connectName = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
             auto eloc = resolveSourceLoc(*expr, ctx.sm);
-            auto* placeholder = getOrCreateOutputPlaceholder(
-                graph, binding, portName, portName, {}, outputPort->type);
-            placeholder->loc = eloc;
-
-            // When the parent variable is a packed struct but the port is a plain
-            // logic vector, reinterpret the scalar port output into individual struct
-            // field signals via SLICE nodes — mirroring buildAggregateLeavesFromScalar
-            // on the input side. Without this, field signals remain at their CONST 0
-            // defaults because lookupTargetNode on the aggregate name finds nothing.
-            const Type* parentType = lookupDeclaredType(connectName, ctx);
-            if (parentType && parentType->isPackedStruct()) {
-                ExprValue aggrValue = buildAggregateLeavesFromScalar(
-                    ExprValue{.type = outputPort->type, .scalar = placeholder,
-                              .leaves = {}, .leaf_paths = {}},
-                    *parentType, ctx, eloc);
-                std::vector<AggregateLeafBinding> plan;
-                collectAggregateLeafPlan(*parentType, connectName, {}, plan);
-                for (size_t i = 0; i < plan.size(); ++i) {
-                    recordFullWrite(ctx, plan[i].name, eloc,
-                                   std::format("module-output:{}:{}", binding.instance_name, portName));
-                    if (auto* target = lookupTargetNode(ctx, plan[i].name)) {
-                        graph.connectDriver(target, DFGOutput(aggrValue.leaves[i]));
-                    }
-                }
-            } else {
-                recordFullWrite(ctx, connectName, eloc,
-                                std::format("module-output:{}:{}", binding.instance_name, portName));
-                if (auto* target = lookupTargetNode(ctx, connectName)) {
-                    graph.connectDriver(target, DFGOutput(placeholder));
-                }
-            }
+            connectScalarOutputToNet(graph, binding, *outputPort, connectName, false, eloc, ctx);
             return;
         } else if (expr->kind == SyntaxKind::IdentifierSelectName ||
                    expr->kind == SyntaxKind::ElementSelectExpression ||
@@ -923,7 +999,8 @@ void resolveWildcardPortConnection(
                 .port_name = name,
                 .leaf_name = name,
                 .path = {},
-                .driver = DFGOutput(driver),
+                .driver = DFGOutput(buildScalarInputDriver(
+                    nullptr, driver, inp, name, binding.loc, ctx)),
             });
             if (ctx.domain_facts) {
                 auto& facts = ctx.domain_facts->getOrCreate(ctx.occurrence);
@@ -951,18 +1028,13 @@ void resolveWildcardPortConnection(
             connectOutputPortLeaves(graph, binding, out, name, *parentType, ctx, binding.loc);
             return;
         }
-        auto* target = lookupTargetNode(ctx, name);
-        if (!target) {
+        if (!lookupDeclaredType(name, ctx) && !lookupTargetNode(ctx, name)) {
             throw CompilerError(
                 "Implicit port connection '.*': output port '" + name + "' of '" +
                 resolvedSub.name + "' has no same-named signal in the instantiating scope",
                 binding.loc);
         }
-        auto* placeholder = getOrCreateOutputPlaceholder(graph, binding, name, name, {}, out.type);
-        recordFullWrite(
-            ctx, name, binding.loc,
-            std::format("module-output:{}:{}", binding.instance_name, name));
-        graph.connectDriver(target, DFGOutput(placeholder));
+        connectScalarOutputToNet(graph, binding, out, name, true, binding.loc, ctx);
     });
 }
 

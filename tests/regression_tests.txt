@@ -329,3 +329,6 @@ compound_assign_in_ff_fail FAIL Compound assignments are blocking and are not su
 context_chain_self_and_shift PASS
 enum_conditional_arith_fail FAIL enum type 'e_t' cannot be used with operator ADD
 compare_case_context PASS
+port_connection_context PASS
+port_implicit_width_mismatch_fail FAIL Implicit port connection of input port 'x'
+port_output_to_input_fail FAIL is connected to 'x', which is not a drivable net or variable in the parent

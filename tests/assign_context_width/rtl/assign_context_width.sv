@@ -38,7 +38,12 @@ module assign_context_width (
     output logic [15:0] zand16_o,
     output logic [8:0]  cat_o,
     output logic [8:0]  pst_o,
-    output logic signed [15:0] ys_o
+    output logic signed [15:0] ys_o,
+    output logic [7:0]  shl_o,
+    output logic signed [7:0] asr_o,
+    output logic        lt_cat_o,
+    output logic        lt_u2s_o,
+    output logic        lt_mux_o
 );
 
     typedef struct packed {
@@ -84,6 +89,14 @@ module assign_context_width (
     logic signed [15:0] ys;
     logic [7:0]  cnt;
     logic [7:0]  cnt_n;
+    logic [7:0]  shl;
+    logic signed [7:0] asr;
+    logic signed [3:0] t_cat;
+    logic signed [3:0] t_u2s;
+    logic signed [3:0] t_mux;
+    logic        lt_cat;
+    logic        lt_u2s;
+    logic        lt_mux;
 
     always_comb begin
         add9     = ua8 + ub8;
@@ -121,6 +134,18 @@ module assign_context_width (
         ys      += sa8 + sb8;
         cnt_n    = cnt;
         cnt_n   += 1;
+        // compound shift: the result takes the left operand's type
+        shl      = ua8;
+        shl    <<= 1;
+        asr      = sa8;
+        asr   >>>= 1;
+        // a signed target keeps its sign when read back, however the source was typed
+        t_cat    = {ua8[3:0]};
+        lt_cat   = t_cat < 4'sd0;
+        t_u2s    = ua8[3:0];
+        lt_u2s   = t_u2s < 0;
+        t_mux    = (ua8[3:0] == ub8[3:0]) ? ua8[3:0] : ub8[3:0];
+        lt_mux   = t_mux < 0;
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -162,6 +187,11 @@ module assign_context_width (
         cat_o      <= {co, cs};
         pst_o      <= p9;
         ys_o       <= ys;
+        shl_o      <= shl;
+        asr_o      <= asr;
+        lt_cat_o   <= lt_cat;
+        lt_u2s_o   <= lt_u2s;
+        lt_mux_o   <= lt_mux;
     end
 
     assign cnt_o = cnt;

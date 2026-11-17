@@ -34,3 +34,8 @@ clock_domains:
     - cat_o
     - pst_o
     - ys_o
+    - shl_o
+    - asr_o
+    - lt_cat_o
+    - lt_u2s_o
+    - lt_mux_o

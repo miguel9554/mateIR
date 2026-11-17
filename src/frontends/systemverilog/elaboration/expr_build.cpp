@@ -31,9 +31,21 @@ namespace mate {
 
 // Forward declarations for file-local helpers (definitions below, original order).
 
-// A scalar ExprValue carrying its IEEE self-determined type.
-static ExprValue scalarValue(const Type& type, DFGNode* node) {
+// A scalar ExprValue for a node reused from elsewhere (an operand, a call result): the node
+// keeps whatever type it already has.
+static ExprValue sharedScalarValue(const Type& type, DFGNode* node) {
     return ExprValue{.type = type, .scalar = node, .leaves = {}, .leaf_paths = {}};
+}
+
+// A scalar ExprValue carrying its IEEE self-determined type. A node freshly built by the
+// expression and still untyped takes that type here; a typed node (or a CONST, which carries
+// its own sign handling) is never retyped.
+static ExprValue scalarValue(const Type& type, DFGNode* node) {
+    if (node && !node->hasType() && node->kind() != DFGOp::CONST && type.width > 0 &&
+        type.unpacked_dims.empty() && !type.isStruct()) {
+        node->type = type;
+    }
+    return sharedScalarValue(type, node);
 }
 
 // True for `{0{...}}`; evaluates only the multiplier, never the operand.
@@ -909,9 +921,7 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
         Type mergedType = mergeFrontendDataTypes(trueValue, falseValue, loc);
         auto* node = ctx.graph.mux(condNode, trueValue.scalar, falseValue.scalar);
         node->loc = loc;
-        if (trueValue.type.isEnum() || falseValue.type.isEnum()) {
-            node->type = mergedType;
-        }
+        node->type = mergedType;
         return ExprValue{.type = mergedType, .scalar = node, .leaves = {}, .leaf_paths = {}};
     }
 
@@ -946,7 +956,7 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
                 .leaf_paths = {},
             };
             Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
-            if (mergedType.isEnum()) mux->type = mergedType;
+            mux->type = mergedType;
         }
         leaves.push_back(mux);
     }
@@ -1459,11 +1469,8 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
     }
 
     if (!expr->hasType()) {
-        if (targetType) {
-            expr->type = *targetType;
-            value.type = *targetType;
-        }
-        return value;
+        throw CompilerError(std::format("[BUG] untyped {} expression reached an assignment",
+                                        to_string(expr->kind())), loc);
     }
     if (targetType && expr->type->kind == targetType->kind &&
         expr->type->width == targetWidth && expr->type->isSigned() == targetSigned) {
@@ -1531,6 +1538,15 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         retagged->type = *targetType;
         if (loc) retagged->loc = *loc;
         value.scalar = retagged;
+        value.type = *targetType;
+        return value;
+    }
+
+    if (targetType && expr->type->kind == targetType->kind &&
+        expr->type->width == targetWidth && expr->type->isSigned() != targetSigned) {
+        // Only the sign differs: the node is retagged so a reader of the target sees its sign.
+        value.scalar = retagFullWidth(ctx, expr, *targetType);
+        if (loc) value.scalar->loc = *loc;
         value.type = *targetType;
         return value;
     }
@@ -2576,7 +2592,7 @@ ExprValue buildExprScalarImpl(
             }
             const Type replType =
                 ieee::selfConcat(N * operandWidth, resolveSourceLoc(*expr, ctx.sm));
-            if (parts.size() == 1) return scalarValue(replType, parts[0]);
+            if (parts.size() == 1) return sharedScalarValue(replType, parts[0]);
             auto* node = ctx.graph.concat(parts);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
             return scalarValue(replType, node);
@@ -2594,7 +2610,7 @@ ExprValue buildExprScalarImpl(
             const Type type = operand.scalar->hasType()
                 ? *operand.scalar->type
                 : ieee::selfUnary("+", operand.type, loc);
-            return scalarValue(type, operand.scalar);
+            return sharedScalarValue(type, operand.scalar);
         }
 
         case SyntaxKind::UnaryMinusExpression: {
@@ -2995,7 +3011,7 @@ ExprValue buildExprScalarImpl(
             // Enum and struct returns are used as plain integers by operators.
             const Type callType = (declaredReturn->isEnum() || declaredReturn->isStruct())
                 ? ieee::selfFlattened(*declaredReturn, callLoc) : *declaredReturn;
-            return scalarValue(callType, result);
+            return sharedScalarValue(callType, result);
         }
 
         default:

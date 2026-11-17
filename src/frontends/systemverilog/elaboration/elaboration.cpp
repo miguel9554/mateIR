@@ -1015,6 +1015,8 @@ static DFGNode* buildMergedDriver(ResolutionContext& ctx,
         mux->loc = loc;
         if (targetType) {
             mux->type = *targetType;
+        } else if (selected->hasType()) {
+            mux->type = *selected->type;  // subroutine local: arms are already coerced to it
         }
         result = mux;
     }
@@ -1268,8 +1270,10 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         DFGNode* result = ctx.graph.mux(selectorNode, selectorValues, dataValues);
         result->loc = loc;
         const Type* targetType = lookupTargetType(ctx, signalName);
-        if (targetType && targetType->isEnum()) {
+        if (targetType) {
             result->type = *targetType;
+        } else if (dataValues.front()->hasType()) {
+            result->type = *dataValues.front()->type;  // subroutine local: arms are already coerced
         }
         return result;
     };
@@ -1968,7 +1972,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 for (size_t j = 0; j < leavesPerElement; ++j) {
                     const size_t rhsIndex = i * leavesPerElement + j;
                     ExprValue rhsLeafValue{
-                        .type = lhsPlan[j].leaf_type,
+                        .type = RHSvalue.leaves[rhsIndex] && RHSvalue.leaves[rhsIndex]->hasType()
+                                    ? *RHSvalue.leaves[rhsIndex]->type : Type{},
                         .scalar = RHSvalue.leaves[rhsIndex],
                         .leaves = {},
                         .leaf_paths = {},
@@ -2284,7 +2289,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         for (size_t i = 0; i < lhsPlan.size(); ++i) {
             ExprValue rhsLeafValue{
-                .type = lhsPlan[i].leaf_type,
+                .type = RHSvalue.leaves[i] && RHSvalue.leaves[i]->hasType()
+                            ? *RHSvalue.leaves[i]->type : Type{},
                 .scalar = RHSvalue.leaves[i],
                 .leaves = {},
                 .leaf_paths = {},
@@ -3005,6 +3011,8 @@ void resolveExpressionStatementInPlace(
         DFGNode* combined = nullptr;
         if (isShift) {
             combined = (*compoundOp)(lhsValue.scalar, rhsValue.scalar);
+            // A shift result takes the left operand's type (§11.4.10).
+            combined->type = lhsValue.type;
         } else {
             // `x op= y` is `x = x op y`: the operation runs at x's width, both operands
             // converted by the chain sign (§11.8.2, signed only if x and y are both signed).

@@ -328,3 +328,4 @@ compound_assign_func_ff PASS
 compound_assign_in_ff_fail FAIL Compound assignments are blocking and are not supported in sequential blocks
 context_chain_self_and_shift PASS
 enum_conditional_arith_fail FAIL enum type 'e_t' cannot be used with operator ADD
+compare_case_context PASS

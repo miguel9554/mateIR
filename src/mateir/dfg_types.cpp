@@ -191,26 +191,10 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
             return derived(widenTypes(*lhs->type, *rhs->type));
         }
 
-        // EQ: allow enum == enum of same type; reject mixed enum/integer
-        case DFGOp::EQ: {
-            auto inputs = node->binaryInputs();
-            const DFGNode* lhs = inputs.lhs.node;
-            const DFGNode* rhs = inputs.rhs.node;
-            if (!lhs->hasType() || !rhs->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({lhs, rhs}, "EQ", false)) return *r;
-            bool lhsEnum = lhs->type->isEnum(), rhsEnum = rhs->type->isEnum();
-            if (lhsEnum || rhsEnum) {
-                if (!lhsEnum || !rhsEnum ||
-                    lhs->type->enumInfo().type_name != rhs->type->enumInfo().type_name)
-                    return rejected(std::format(
-                        "Type error: cannot compare '{}' and '{}' with ==",
-                        lhsEnum ? lhs->type->enumInfo().type_name : "integer",
-                        rhsEnum ? rhs->type->enumInfo().type_name : "integer"), node->loc);
-            }
-            return derived(makeOneBitUnsigned());
-        }
-
-        // Ordered comparisons: enums are not ordered
+        // Comparisons: an enum operand compares by value as its base integral type (IEEE
+        // 1800-2023 §6.19.3), so enum vs integer and enum vs the same enum are fine; two
+        // different enum types are rejected.
+        case DFGOp::EQ:
         case DFGOp::LT:
         case DFGOp::LE:
         case DFGOp::GT:
@@ -219,7 +203,14 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
             const DFGNode* lhs = inputs.lhs.node;
             const DFGNode* rhs = inputs.rhs.node;
             if (!lhs->hasType() || !rhs->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({lhs, rhs}, to_string(node->kind()), true)) return *r;
+            if (auto r = rejectOperands({lhs, rhs}, to_string(node->kind()), false)) return *r;
+            if (lhs->type->isEnum() && rhs->type->isEnum() &&
+                lhs->type->enumInfo().type_name != rhs->type->enumInfo().type_name) {
+                return rejected(std::format(
+                    "Type error: cannot compare '{}' and '{}' with {}",
+                    lhs->type->enumInfo().type_name, rhs->type->enumInfo().type_name,
+                    node->kind() == DFGOp::EQ ? "==" : "relational operator"), node->loc);
+            }
             return derived(makeOneBitUnsigned());
         }
 

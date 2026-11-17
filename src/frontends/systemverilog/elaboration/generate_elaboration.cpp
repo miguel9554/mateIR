@@ -431,10 +431,12 @@ static void registerGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
         if (syntax.type->kind == SyntaxKind::EnumType) {
             const auto& enumSyntax = syntax.type->as<EnumTypeSyntax>();
             int width = 32;
+            bool baseSigned = true;  // the default base type is int
             if (enumSyntax.baseType) {
                 Type base = resolveType(
                     *enumSyntax.baseType, scopeParams, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
                 width = base.width;
+                baseSigned = base.isSigned();
             }
 
             std::vector<EnumMember> members;
@@ -448,7 +450,7 @@ static void registerGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
                 nextValue = value + 1;
             }
 
-            Type enumType = Type::makeEnum(typeName, width, members);
+            Type enumType = Type::makeEnum(typeName, width, members, baseSigned);
             ctx.symbols->declareTypedef(
                 ctx.current_scope, typeName,
                 composeType(enumType, {}, typedefUnpackedDims(), typedefLoc), typedefLoc);

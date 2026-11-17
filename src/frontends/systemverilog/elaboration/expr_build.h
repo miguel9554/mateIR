@@ -4,6 +4,9 @@
 // Extracted verbatim from elaboration.cpp; internal to the elaboration pass.
 
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
+#include "util/bit_vector_value.h"
+
+#include <memory>
 
 namespace mate {
 
@@ -122,6 +125,46 @@ ExprValue buildScalarInContext(const slang::syntax::ExpressionSyntax* expr,
                                const Type& W,
                                ResolutionContext& ctx,
                                bool operandsSigned = true);
+
+// One shared context over several roots (IEEE 1800-2023 §11.6.1, §11.8.1): the operands of a
+// relational/equality operator, the expression and values of `inside`, a case selector and its
+// items. W = the widest self width among the roots; the context is signed only if every root is.
+// Roots are collected first (leaves built once at their self width, source order); after the last
+// add, type() fixes (W, S) and each root is emitted in it (a chain at W, a leaf converted by S).
+struct SharedContextState;
+class SharedContext {
+public:
+    explicit SharedContext(ResolutionContext& ctx);
+    ~SharedContext();
+    SharedContext(const SharedContext&) = delete;
+    SharedContext& operator=(const SharedContext&) = delete;
+
+    size_t add(const slang::syntax::ExpressionSyntax* root);
+    // A constant expression that is only an item value: a literal is parsed like add(); a
+    // constant name or concatenation gets its self type with no DFG node built; anything else
+    // falls back to add().
+    size_t addConstant(const slang::syntax::ExpressionSyntax* root);
+    // A root that has no expression: only a self type (a casez pattern, a constant item).
+    size_t addTyped(int width, bool isSigned);
+
+    // Fixes the context; no root can be added afterwards.
+    const Type& type();
+
+    int selfWidth(size_t i) const;
+    bool selfSigned(size_t i) const;
+    bool isFill(size_t i) const;  // '0 / '1: fills W, 1 bit self-determined
+    // The built leaf of a root that is a plain operand (no chain operator, not a literal) at its
+    // own width, else null.
+    const ExprValue* bareLeaf(size_t i) const;
+    // The root's value converted to (W, S) when it is a literal or a CONST leaf.
+    std::optional<BitVectorValue> constantValue(size_t i);
+    // The root built in (W, S): a chain at W, a leaf converted by S (a leaf already W wide is the
+    // node itself, never retyped). Memoized.
+    DFGNode* emit(size_t i);
+
+private:
+    std::unique_ptr<SharedContextState> state_;
+};
 
 // True when the expression's width is context-determined (§11.6.1: arithmetic, bitwise, or a
 // conditional with such an arm). Chains are built at the context width by buildScalarInContext;

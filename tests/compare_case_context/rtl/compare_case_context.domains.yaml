@@ -1,0 +1,55 @@
+module_name: compare_case_context
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - sa4
+    - ua4
+    - a4
+    - sb8
+    - a8
+    - b8
+    - ub8
+    - c9
+    - a16
+    - b16
+    - x2
+    - eq_s4u8_o
+    - lt_add9_o
+    - gt_add_o
+    - eq_and_o
+    - eq_fill_o
+    - ne_fill_o
+    - lt_s4u8_o
+    - lt_s4s8_o
+    - ge_s4s8_o
+    - inside_u_o
+    - inside_s_o
+    - enum_eq_o
+    - enum_lt_o
+    - enum_ge_o
+    - enum_same_o
+    - enum_int_gt_o
+    - enum_def_gt_o
+    - enum_u_lt_o
+    - enum_u_eq_o
+    - case_negu_o
+    - case_16_o
+    - case_negs_o
+    - case_ff_o
+    - case_add9_o
+    - case_add32_o
+    - case_casez_o
+    - case_s_o
+    - case_fill_o
+    - case_addm1_o
+    - case_subm1_o
+    - case_sparse_o
+    - case_sparse_e_o
+    - case_usub_o
+    - case_usum_o
+    - ext_bs4_o
+    - ext_u2_o

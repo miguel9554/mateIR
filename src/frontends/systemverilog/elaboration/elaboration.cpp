@@ -307,9 +307,17 @@ struct ConditionalBranch {
     BranchDelta delta;
 };
 
+// One constant case-item value: its root in the case's shared context and the value the constant
+// evaluator gave it (wrapped to the item's own self-determined type before conversion).
+struct CaseItemValue {
+    size_t root;
+    int64_t value;
+};
+
 struct CaseBranch {
     std::vector<int64_t> selectorValues;
     BranchDelta delta;
+    std::vector<CaseItemValue> items;  // variable selector: converted to selectorValues later
 };
 
 enum class CaseExpressionKind {
@@ -1109,7 +1117,10 @@ static void forEachMergedTarget(ResolutionContext& ctx,
 // Number of selector codes of a case selector of IEEE self-determined width `width`.
 static int64_t selectorCodeCountOrThrow(int width,
                                         const std::optional<SourceLoc>& loc) {
-    if (width <= 0 || width >= 63) {
+    // A mux table has one entry per code (per signal and slice), so it is bounded well below
+    // the int64 range.
+    constexpr int kMaxCaseTableBits = 26;
+    if (width <= 0 || width > kMaxCaseTableBits) {
         throw CompilerError(
             "Case selector width " + std::to_string(width) + " is unsupported for mux lowering",
             loc);
@@ -3149,6 +3160,15 @@ void resolveCaseStatementInPlace(
             "casez is not supported with a constant-expression selector", caseLoc);
     }
 
+    // A variable selector and all its items are one context (IEEE 1800-2023 §12.5.1, §11.8.1).
+    // The selector is built here, before any branch changes the driver state.
+    std::optional<SharedContext> sharedCtx;
+    size_t selectorRoot = 0;
+    if (selectorKind != CaseExpressionKind::Constant) {
+        sharedCtx.emplace(ctx);
+        selectorRoot = sharedCtx->add(caseStatement->expr);
+    }
+
     std::vector<CaseBranch> normalCases;
     std::optional<DriverMap> defaultDrivers;
     std::optional<PartialDriverMap> defaultPartialDrivers;
@@ -3199,14 +3219,16 @@ void resolveCaseStatementInPlace(
                 continue;
             }
 
-            std::vector<int64_t> caseValues;
+            std::vector<CaseItemValue> itemValues;
             if (isCasez) {
                 for (const auto* caseExpr : caseItem.expressions) {
                     auto pat = evaluateCasezPattern(
                         caseExpr, ctx, resolveSourceLoc(*caseExpr, ctx.sm));
                     if (pat.wildcard_mask == 0) {
-                        caseValues.push_back(pat.value);
+                        itemValues.push_back({sharedCtx->addConstant(caseExpr), pat.value});
                     } else {
+                        // A pattern with wildcard bits is an unsigned literal of its own width.
+                        const size_t root = sharedCtx->addTyped(pat.width ? pat.width : 32, false);
                         int numWildcards = __builtin_popcountll(
                             static_cast<uint64_t>(pat.wildcard_mask));
                         int64_t numCombinations = 1LL << numWildcards;
@@ -3220,30 +3242,31 @@ void resolveCaseStatementInPlace(
                                 remaining &= remaining - 1;
                                 ++comboIdx;
                             }
-                            caseValues.push_back(concrete);
+                            itemValues.push_back({root, concrete});
                         }
                     }
                 }
             } else {
-                caseValues.reserve(caseItem.expressions.size());
+                itemValues.reserve(caseItem.expressions.size());
                 for (const auto* caseExpr : caseItem.expressions) {
                     if (classifyCaseExpr(caseExpr, ctx) != CaseExpressionKind::Constant) {
                         throw CompilerError(
                             "Variable-expression case requires constant case items",
                             resolveSourceLoc(*caseExpr, ctx.sm));
                     }
-                    caseValues.push_back(evaluateConstantExpr(
+                    itemValues.push_back({sharedCtx->addConstant(caseExpr), evaluateConstantExpr(
                         caseExpr, ctx.params, ctx.sm, *caseExpr,
-                        &ctx.pkgRegistry, ctx.constScope()));
+                        &ctx.pkgRegistry, ctx.constScope())});
                 }
             }
 
             restoreDrivers(ctx, baselineDrivers);
             executeConditionalBranch(caseItem.clause->as<StatementSyntax>(), ctx);
             normalCases.push_back({
-                std::move(caseValues),
+                {},
                 {modifiedDriversSince(ctx, baselineDrivers),
-                 modifiedPartialDriversSince(ctx, baselineDrivers)}
+                 modifiedPartialDriversSince(ctx, baselineDrivers)},
+                std::move(itemValues)
             });
         } else {
             throw CompilerError(
@@ -3287,7 +3310,8 @@ void resolveCaseStatementInPlace(
             normalCases.push_back({
                 {},
                 {std::move(branch.modifiedDrivers),
-                 std::move(branch.modifiedPartialDrivers)}
+                 std::move(branch.modifiedPartialDrivers)},
+                {}
             });
         }
 
@@ -3323,9 +3347,192 @@ void resolveCaseStatementInPlace(
             normalCases[static_cast<size_t>(firstMatch)].selectorValues.push_back(pattern);
         }
     } else {
-        const ExprValue selectorValue = buildScalarExprValue(caseStatement->expr, ctx);
-        selectorNode = selectorValue.scalar;
-        selectorWidth = selectorValue.type.width;
+        SharedContext& shared = *sharedCtx;
+        const Type contextType = shared.type();
+        const bool contextSigned = contextType.isSigned();
+        const auto itemAtContext = [&](const CaseItemValue& item) {
+            if (shared.isFill(item.root)) return *shared.constantValue(item.root);
+            return BitVectorValue::fromI64(item.value, shared.selfWidth(item.root),
+                                           shared.selfSigned(item.root))
+                .resized(contextType.width, contextSigned);
+        };
+        const auto caseItemText = [](const BitVectorValue& v) {
+            if (v.width() > 64) return "0x" + v.toHexString();
+            return v.isSigned() ? std::to_string(v.toInt64("case item"))
+                                : std::to_string(v.lowU64());
+        };
+        // Duplicate items are detected at the context width, before any item is narrowed or
+        // dropped (casez: first match wins, handled with the codes below).
+        std::vector<std::vector<BitVectorValue>> itemsAtContext;
+        {
+            std::set<std::string> seen;
+            for (const auto& branch : normalCases) {
+                auto& values = itemsAtContext.emplace_back();
+                for (const auto& item : branch.items) {
+                    values.push_back(itemAtContext(item));
+                    if (!isCasez && !seen.insert(values.back().toBinaryString()).second) {
+                        throw CompilerError(std::format("Duplicate case item value {}",
+                                                        caseItemText(values.back())),
+                                            caseLoc);
+                    }
+                }
+            }
+        }
+
+        // A leaf selector keeps its own width: an item that is not that leaf extended to the
+        // context (by its sign) can never match and is dropped. Any other selector is built at
+        // the context width; its table is as narrow as the items need, and a flag bit routes
+        // a value with bits the table does not cover to the default.
+        int codeBits = 0;  // selector bits an item value is matched on
+        // A table wider than this is not built: the case is a priority chain of compares.
+        // `unique` keeps a table up to the mux-lowering limit (selectorCodeCountOrThrow); wider
+        // ones are a chain whose no-match arm is the table's: X without a default.
+        constexpr int kMaxCaseTableBitsBuilt = 16;
+        constexpr int kMaxUniqueTableWidth = 26;
+        const int maxTableWidth = uniqueCase ? kMaxUniqueTableWidth : kMaxCaseTableBitsBuilt;
+        bool priorityChain = false;
+        if (const ExprValue* leaf = shared.bareLeaf(selectorRoot)) {
+            selectorNode = leaf->scalar;
+            selectorWidth = codeBits = leaf->type.width;
+            priorityChain = codeBits > maxTableWidth;
+        } else {
+            selectorNode = shared.emit(selectorRoot);
+            int needed = 1;
+            for (const auto& values : itemsAtContext) {
+                for (const auto& v : values) {
+                    int n = 1;
+                    while (n < contextType.width &&
+                           !v.resized(n, contextSigned).resized(contextType.width, contextSigned)
+                                .eq(v)) {
+                        ++n;
+                    }
+                    needed = std::max(needed, n);
+                }
+            }
+            if (needed + 1 >= contextType.width) {
+                selectorWidth = codeBits = contextType.width;
+                priorityChain = codeBits > maxTableWidth;
+            } else if (needed + 1 > std::max(maxTableWidth, kMaxCaseTableBitsBuilt + 1)) {
+                selectorWidth = codeBits = contextType.width;
+                priorityChain = true;
+            } else {
+                auto* low = ctx.graph.slice(selectorNode, needed - 1, 0);
+                low->type = Type::makeInteger(needed, false);
+                low->loc = caseLoc;
+                // Unsigned: the bits above the table must be zero. Signed: the bits from the
+                // table's top bit up must all equal it.
+                const int highLsb = contextSigned ? needed - 1 : needed;
+                auto* high = ctx.graph.slice(selectorNode, contextType.width - 1, highLsb);
+                high->type = Type::makeInteger(contextType.width - highLsb, false);
+                high->loc = caseLoc;
+                auto* anySet = ctx.graph.reductionOr(high);
+                anySet->type = Type::makeInteger(1, false);
+                anySet->loc = caseLoc;
+                DFGNode* flag = anySet;
+                if (contextSigned) {
+                    auto* allSet = ctx.graph.reductionAnd(high);
+                    allSet->type = Type::makeInteger(1, false);
+                    allSet->loc = caseLoc;
+                    auto* notAll = ctx.graph.bitwiseNot(allSet);
+                    notAll->type = Type::makeInteger(1, false);
+                    notAll->loc = caseLoc;
+                    flag = ctx.graph.bitwiseAnd(anySet, notAll);
+                    flag->type = Type::makeInteger(1, false);
+                    flag->loc = caseLoc;
+                }
+                selectorNode = ctx.graph.concat(std::vector<DFGNode*>{flag, low});
+                selectorNode->type = Type::makeInteger(needed + 1, false);
+                selectorNode->loc = caseLoc;
+                selectorWidth = needed + 1;
+                codeBits = needed;
+            }
+        }
+        if (priorityChain) {
+            // The first item that equals the selector wins; the default is last. Items that do
+            // not fit `codeBits` (extended to the context) never equal the selector.
+            const Type oneBit = ieee::selfOneBit();
+            const auto bitValue = [&](DFGNode* node) {
+                return ExprValue{.type = oneBit, .scalar = node, .leaves = {}, .leaf_paths = {}};
+            };
+            const auto fits = [&](const BitVectorValue& v) {
+                return v.resized(codeBits, contextSigned)
+                           .resized(contextType.width, contextSigned).eq(v);
+            };
+            const auto eqTo = [&](const BitVectorValue& v) {
+                auto* constant = ctx.graph.constant(v.resized(codeBits, contextSigned));
+                constant->type = Type::makeInteger(codeBits, contextSigned);
+                constant->loc = caseLoc;
+                auto* eq = ctx.graph.eq(selectorNode, constant);
+                eq->type = oneBit;
+                eq->loc = caseLoc;
+                return static_cast<DFGNode*>(eq);
+            };
+            std::vector<ConditionalBranch> chain;
+            std::optional<DriverMap> fallback = defaultDrivers;
+            std::set<std::string> conflicted;
+            if (uniqueCase) {
+                // Same as the table: no match is X without a default; a code matched by items
+                // of two branches (only casez permits equal items) is X.
+                std::vector<const BranchDelta*> deltas;
+                for (const auto& branch : normalCases) deltas.push_back(&branch.delta);
+                DriverMap xDrivers;
+                for (const auto& name : collectAssignedSignals(deltas, std::nullopt, std::nullopt)) {
+                    xDrivers[name] = buildXValueForTarget(ctx, name, caseLoc);
+                }
+                if (!defaultDrivers) fallback = xDrivers;
+                std::map<std::string, size_t> owner;
+                std::vector<const BitVectorValue*> conflictValues;
+                for (size_t b = 0; b < itemsAtContext.size(); ++b) {
+                    for (const auto& v : itemsAtContext[b]) {
+                        if (!fits(v)) continue;
+                        auto [it, inserted] = owner.emplace(v.toBinaryString(), b);
+                        if (!inserted && it->second != b &&
+                            conflicted.insert(it->first).second) {
+                            conflictValues.push_back(&v);
+                        }
+                    }
+                }
+                DFGNode* conflictMatch = nullptr;
+                for (const auto* v : conflictValues) {
+                    DFGNode* eq = eqTo(*v);
+                    conflictMatch = conflictMatch
+                        ? lowerLogicalBinary(DFGOp::BITWISE_OR, bitValue(conflictMatch),
+                                             bitValue(eq), ctx, caseLoc)
+                        : eq;
+                }
+                if (conflictMatch) chain.push_back({conflictMatch, {xDrivers, {}}});
+            }
+            for (size_t b = 0; b < normalCases.size(); ++b) {
+                DFGNode* match = nullptr;
+                for (const auto& v : itemsAtContext[b]) {
+                    if (!fits(v)) continue;
+                    if (conflicted.contains(v.toBinaryString())) continue;
+                    DFGNode* eq = eqTo(v);
+                    match = match ? lowerLogicalBinary(DFGOp::BITWISE_OR, bitValue(match),
+                                                       bitValue(eq), ctx, caseLoc)
+                                  : eq;
+                }
+                if (match) chain.push_back({match, std::move(normalCases[b].delta)});
+            }
+            restoreDrivers(ctx, baselineDrivers);
+            mergeIfBranches(ctx, chain, fallback, defaultPartialDrivers, baselineDrivers,
+                            caseLoc);
+            return;
+        }
+        // The selector code an item matches is its low `codeBits` bits; an item that is not that
+        // value extended to the context never equals the selector.
+        for (size_t b = 0; b < normalCases.size(); ++b) {
+            auto& branch = normalCases[b];
+            branch.selectorValues.clear();
+            for (const auto& v : itemsAtContext[b]) {
+                if (!v.resized(codeBits, contextSigned)
+                         .resized(contextType.width, contextSigned).eq(v)) {
+                    continue;  // never equals the selector
+                }
+                branch.selectorValues.push_back(
+                    static_cast<int64_t>(v.slice(codeBits - 1, 0).lowU64()));
+            }
+        }
 
         if (isCasez && uniqueCase) {
             // unique casez: values claimed by multiple branches → X; others → first branch
@@ -3783,9 +3990,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
         auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
         int width = 32;
+        bool baseSigned = true;  // the default base type is int
         if (enumSyntax->baseType) {
-            width = resolveType(*enumSyntax->baseType, *localCtx,
-                                unitConstScope, &pkgRegistry).width;
+            const Type base = resolveType(*enumSyntax->baseType, *localCtx,
+                                          unitConstScope, &pkgRegistry);
+            width = base.width;
+            baseSigned = base.isSigned();
         }
         std::vector<EnumMember> members;
         int64_t nextValue = 0;
@@ -3796,7 +4006,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             members.push_back({std::string(decl->name.valueText()), val});
             nextValue = val + 1;
         }
-        Type enumType = Type::makeEnum(td.name, width, members);
+        Type enumType = Type::makeEnum(td.name, width, members, baseSigned);
         namedTypeRegistry[td.name] = composeType(
             enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
         symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
@@ -3850,9 +4060,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         std::string typeName = "$anon_enum_" +
             std::to_string(reinterpret_cast<uintptr_t>(enumSyntax));
         int width = 32;
+        bool baseSigned = true;  // the default base type is int
         if (enumSyntax->baseType) {
-            width = resolveType(
-                *enumSyntax->baseType, *mergedCtx, modScope, &pkgRegistry).width;
+            const Type base = resolveType(
+                *enumSyntax->baseType, *mergedCtx, modScope, &pkgRegistry);
+            width = base.width;
+            baseSigned = base.isSigned();
         }
         std::vector<EnumMember> members;
         int64_t nextValue = 0;
@@ -3863,7 +4076,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             members.push_back({std::string(decl->name.valueText()), value});
             nextValue = value + 1;
         }
-        Type enumType = Type::makeEnum(typeName, width, members);
+        Type enumType = Type::makeEnum(typeName, width, members, baseSigned);
         namedTypeRegistry[typeName] = enumType;
         for (const auto& member : members) {
             // localCtx too: mergedCtx is rebuilt from it, and the body reads these members.
@@ -4056,9 +4269,11 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             requireFreshTypeName(typeName);
             // Resolve the underlying base type width (e.g. logic [1:0] → width 2)
             int width = 32;  // default if no explicit base type
+            bool baseSigned = true;  // the default base type is int
             if (enumSyntax->baseType) {
                 Type base = resolveType(*enumSyntax->baseType, *localCtx, modScope, &pkgRegistry);
                 width = base.width;
+                baseSigned = base.isSigned();
             }
 
             // Walk members, auto-incrementing value unless overridden
@@ -4073,7 +4288,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 nextValue = val + 1;
             }
 
-            Type enumType = Type::makeEnum(typeName, width, members);
+            Type enumType = Type::makeEnum(typeName, width, members, baseSigned);
             namedTypeRegistry[typeName] = composeType(
                 enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
             symbolTable.declareTypedef(moduleScope, typeName, namedTypeRegistry[typeName],

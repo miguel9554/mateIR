@@ -19,6 +19,7 @@
 #include <format>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -78,9 +79,6 @@ static ExprValue applySelector(const ExprValue& input,
                                ResolutionContext& ctx,
                                const std::optional<SourceLoc>& loc);
 static std::string frontendTypeName(const Type& type);
-static void validateEnumEquality(const ExprValue& lhs,
-                                 const ExprValue& rhs,
-                                 const std::optional<SourceLoc>& loc);
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
                                    const ExprValue& rhs,
                                    const std::optional<SourceLoc>& loc);
@@ -796,22 +794,6 @@ static std::string frontendTypeName(const Type& type) {
     return "integer";
 }
 
-static void validateEnumEquality(const ExprValue& lhs,
-                                 const ExprValue& rhs,
-                                 const std::optional<SourceLoc>& loc) {
-    bool lhsEnum = lhs.type.isEnum();
-    bool rhsEnum = rhs.type.isEnum();
-    if (lhsEnum || rhsEnum) {
-        if (!lhsEnum || !rhsEnum ||
-            lhs.type.enumInfo().type_name != rhs.type.enumInfo().type_name) {
-            throw CompilerError(std::format(
-                "Type error: cannot compare '{}' and '{}' with ==",
-                lhsEnum ? lhs.type.enumInfo().type_name : "integer",
-                rhsEnum ? rhs.type.enumInfo().type_name : "integer"), loc);
-        }
-    }
-}
-
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
                                    const ExprValue& rhs,
                                    const std::optional<SourceLoc>& loc) {
@@ -1054,7 +1036,7 @@ ExprValue convertScalarWidth(ExprValue value,
     DFGNode* node = nullptr;
     if (sourceWidth > width) {
         node = ctx.graph.slice(value.scalar, width - 1, 0);
-    } else if (extendSigned.value_or(value.type.isSigned())) {
+    } else if (extendSigned.value_or(value.type.integralSigned())) {
         std::vector<int64_t> indices;
         indices.reserve(static_cast<size_t>(width));
         for (int i = 0; i < sourceWidth; ++i) indices.push_back(i);
@@ -1351,7 +1333,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
         default: {
             ExprValue leaf = buildScalarExprValue(expr, ctx);
             if (parentOp) rejectFrontendEnum(leaf, parentOp, resolveSourceLoc(*expr, ctx.sm));
-            chain.allSigned = chain.allSigned && leaf.type.isSigned();
+            chain.allSigned = chain.allSigned && leaf.type.integralSigned();
             chain.addLeaf(expr, ContextChain::Leaf{std::move(leaf), std::nullopt});
             return;
         }
@@ -1480,6 +1462,302 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
 
 }  // namespace
 
+// ---- shared context over several roots (IEEE 1800-2023 §11.6.1, §11.8.1) ----
+
+struct SharedContextState {
+    ResolutionContext& ctx;
+    struct Root {
+        const ExpressionSyntax* expr = nullptr;  // null for a typed root
+        std::unique_ptr<ContextChain> chain;
+        int typedWidth = 0;
+        bool typedSigned = false;
+        DFGNode* emitted = nullptr;
+    };
+    std::vector<Root> roots;
+    std::optional<Type> type;
+};
+
+SharedContext::SharedContext(ResolutionContext& ctx)
+    : state_(new SharedContextState{.ctx = ctx, .roots = {}, .type = std::nullopt}) {}
+SharedContext::~SharedContext() = default;
+
+size_t SharedContext::add(const ExpressionSyntax* root) {
+    auto& st = *state_;
+    if (st.type) {
+        throw CompilerError("[BUG] SharedContext::add after type()",
+                            resolveSourceLoc(*root, st.ctx.sm));
+    }
+    SharedContextState::Root r;
+    r.expr = root;
+    r.chain.reset(new ContextChain{.ctx = st.ctx, .width = 0});
+    collectContextChain(root, *r.chain, nullptr);
+    st.roots.push_back(std::move(r));
+    return st.roots.size() - 1;
+}
+
+size_t SharedContext::addTyped(int width, bool isSigned) {
+    auto& st = *state_;
+    if (st.type) throw CompilerError("[BUG] SharedContext::addTyped after type()", std::nullopt);
+    SharedContextState::Root r;
+    r.typedWidth = width;
+    r.typedSigned = isSigned;
+    st.roots.push_back(std::move(r));
+    return st.roots.size() - 1;
+}
+
+// The self type of a constant name or concatenation read without building a node, or nullopt.
+static std::optional<Type> constantItemSelfType(const ExpressionSyntax* expr,
+                                                ResolutionContext& ctx) {
+    expr = stripParens(expr);
+    const auto isScalar = [](const Type& t) { return !t.isStruct() && t.unpacked_dims.empty(); };
+    switch (expr->kind) {
+        case SyntaxKind::ConcatenationExpression:
+            return ieee::selfConcat(
+                constantExprWidth(expr, &ctx.sm, &ctx.params, ctx.constScope(), &ctx.pkgRegistry),
+                resolveSourceLoc(*expr, ctx.sm));
+        case SyntaxKind::IdentifierName: {
+            if (!ctx.symbols) return std::nullopt;
+            const std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
+            const Symbol* sym =
+                ctx.symbols->lookup(ctx.current_scope, name, resolveSourceLoc(*expr, ctx.sm));
+            if (!sym) return std::nullopt;
+            switch (sym->kind) {
+                case SymKind::Param:
+                case SymKind::Localparam:
+                case SymKind::Genvar:
+                case SymKind::EnumMember:
+                case SymKind::LoopVar: break;
+                default: return std::nullopt;
+            }
+            if (const Scope& declaring = ctx.symbols->scope(sym->scope);
+                declaring.kind == ScopeKind::Package) {
+                const PackageEntry& entry = ctx.pkgRegistry.at(declaring.package);
+                if (auto c = entry.constants.find(sym->name); c != entry.constants.end()) {
+                    return isScalar(c->second.type()) ? std::optional<Type>(c->second.type())
+                                                      : std::nullopt;
+                }
+                if (auto m = entry.enumMembers.find(sym->name); m != entry.enumMembers.end()) {
+                    return m->second.second;
+                }
+                return std::nullopt;
+            }
+            auto it = ctx.params.values.find(name);
+            if (it == ctx.params.values.end() || !isScalar(it->second.type())) return std::nullopt;
+            return it->second.type();
+        }
+        case SyntaxKind::ScopedName: {
+            const auto& scoped = expr->as<ScopedNameSyntax>();
+            if (scoped.separator.rawText() != "::" ||
+                scoped.left->kind != SyntaxKind::IdentifierName ||
+                scoped.right->kind != SyntaxKind::IdentifierName) {
+                return std::nullopt;
+            }
+            const std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
+            const std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+            auto pkgIt = ctx.pkgRegistry.find(pkgName);
+            if (pkgIt == ctx.pkgRegistry.end()) return std::nullopt;
+            if (auto m = pkgIt->second.enumMembers.find(itemName);
+                m != pkgIt->second.enumMembers.end()) {
+                return m->second.second;
+            }
+            if (auto c = pkgIt->second.constants.find(itemName);
+                c != pkgIt->second.constants.end() && isScalar(c->second.type())) {
+                return c->second.type();
+            }
+            return std::nullopt;
+        }
+        default: return std::nullopt;
+    }
+}
+
+size_t SharedContext::addConstant(const ExpressionSyntax* root) {
+    const auto* e = stripParens(root);
+    if (e->kind != SyntaxKind::IntegerLiteralExpression &&
+        e->kind != SyntaxKind::IntegerVectorExpression &&
+        e->kind != SyntaxKind::UnbasedUnsizedLiteralExpression) {
+        if (auto t = constantItemSelfType(e, state_->ctx)) {
+            return addTyped(t->width, t->integralSigned());
+        }
+    }
+    return add(root);
+}
+
+int SharedContext::selfWidth(size_t i) const {
+    const auto& r = state_->roots.at(i);
+    return r.chain ? r.chain->maxWidth : r.typedWidth;
+}
+
+bool SharedContext::selfSigned(size_t i) const {
+    const auto& r = state_->roots.at(i);
+    return r.chain ? r.chain->allSigned : r.typedSigned;
+}
+
+const Type& SharedContext::type() {
+    auto& st = *state_;
+    if (st.type) return *st.type;
+    if (st.roots.empty()) throw CompilerError("[BUG] SharedContext has no roots", std::nullopt);
+    int width = 0;
+    bool isSigned = true;
+    for (size_t i = 0; i < st.roots.size(); ++i) {
+        width = std::max(width, selfWidth(i));
+        isSigned = isSigned && selfSigned(i);
+    }
+    if (width <= 0) throw CompilerError("context-determined expression has no width", std::nullopt);
+    for (auto& r : st.roots) {
+        if (!r.chain) continue;
+        r.chain->chainSigned = isSigned;
+        r.chain->width = r.chain->hasRightShift ? std::max(width, r.chain->maxWidth) : width;
+    }
+    st.type = Type::makeInteger(width, isSigned);
+    return *st.type;
+}
+
+static const ContextChain::Leaf* rootLeaf(const SharedContextState::Root& r) {
+    if (!r.chain || !r.expr) return nullptr;
+    auto it = r.chain->leaves.find(stripParens(r.expr));
+    return it == r.chain->leaves.end() ? nullptr : &it->second;
+}
+
+bool SharedContext::isFill(size_t i) const {
+    const auto* leaf = rootLeaf(state_->roots.at(i));
+    return leaf && leaf->value.fill_literal;
+}
+
+const ExprValue* SharedContext::bareLeaf(size_t i) const {
+    const auto* leaf = rootLeaf(state_->roots.at(i));
+    if (!leaf || leaf->literal || leaf->value.fill_literal || !leaf->value.scalar) return nullptr;
+    return &leaf->value;
+}
+
+std::optional<BitVectorValue> SharedContext::constantValue(size_t i) {
+    const Type& W = type();
+    const auto* leaf = rootLeaf(state_->roots.at(i));
+    if (!leaf) return std::nullopt;
+    if (leaf->value.fill_literal) {
+        const bool zero = leaf->literal->isZero();
+        return zero ? BitVectorValue::zero(W.width, W.isSigned())
+                    : BitVectorValue::ones(W.width, W.isSigned());
+    }
+    if (leaf->literal) return leaf->literal->resized(W.width, W.isSigned());
+    if (leaf->value.scalar && leaf->value.scalar->kind() == DFGOp::CONST) {
+        return leaf->value.scalar->constValue().resized(W.width, W.isSigned());
+    }
+    return std::nullopt;
+}
+
+DFGNode* SharedContext::emit(size_t i) {
+    type();
+    auto& r = state_->roots.at(i);
+    if (!r.chain) throw CompilerError("[BUG] SharedContext::emit of a typed root", std::nullopt);
+    if (!r.emitted) r.emitted = emitContextChain(r.expr, *r.chain);
+    return r.emitted;
+}
+
+enum class CompareKind { Eq, Ne, Lt, Le, Gt, Ge };
+
+static const char* compareSymbol(CompareKind kind) {
+    switch (kind) {
+        case CompareKind::Eq: return "==";
+        case CompareKind::Ne: return "!=";
+        case CompareKind::Lt: return "<";
+        case CompareKind::Le: return "<=";
+        case CompareKind::Gt: return ">";
+        default: return ">=";
+    }
+}
+
+// One comparison between roots `li` and `ri` of `sc`, evaluated in the shared context (W, S): both
+// operands are converted to W by S (§11.8.2) and compared as S says. Enum operands compare by
+// value, as their base integral type (§6.19.3); two different enum types are rejected.
+// A leaf compared with a constant that fits the leaf's own width is compared at that width: the
+// extension by S is order-preserving, so the result is the same with no extension node. A
+// constant that does not fit never equals the leaf (== is 0, != is 1).
+static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, size_t ri,
+                               ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
+    const Type W = sc.type();
+    const ExprValue* lleaf = sc.bareLeaf(li);
+    const ExprValue* rleaf = sc.bareLeaf(ri);
+    const bool lEnum = lleaf && lleaf->type.isEnum();
+    const bool rEnum = rleaf && rleaf->type.isEnum();
+    if (lEnum && rEnum && lleaf->type.enumInfo().type_name != rleaf->type.enumInfo().type_name) {
+        throw CompilerError(std::format("Type error: cannot compare '{}' and '{}' with {}",
+                                        lleaf->type.enumInfo().type_name,
+                                        rleaf->type.enumInfo().type_name, compareSymbol(kind)),
+                            loc);
+    }
+    const bool enumInvolved = lEnum || rEnum;
+    const bool equality = kind == CompareKind::Eq || kind == CompareKind::Ne;
+    const Type one = ieee::selfOneBit();
+
+    auto freshConst = [&](const BitVectorValue& value, int width, bool isSigned) {
+        auto* node = ctx.graph.constant(value.resized(width, isSigned));
+        node->type = Type::makeInteger(width, isSigned);
+        if (loc) node->loc = *loc;
+        return node;
+    };
+    auto finish = [&](DFGNode* eqOrRel) -> DFGNode* {
+        if (!eqOrRel->hasType() || enumInvolved) eqOrRel->type = one;
+        if (loc) eqOrRel->loc = *loc;
+        if (kind == CompareKind::Ne) {
+            return lowerLogicalNot(
+                ExprValue{.type = one, .scalar = eqOrRel, .leaves = {}, .leaf_paths = {}}, ctx,
+                loc);
+        }
+        return eqOrRel;
+    };
+    auto build = [&](DFGNode* a, DFGNode* b) -> DFGNode* {
+        switch (kind) {
+            case CompareKind::Eq:
+            case CompareKind::Ne: return finish(ctx.graph.eq(a, b));
+            case CompareKind::Lt: return finish(ctx.graph.lt(a, b));
+            case CompareKind::Le: return finish(ctx.graph.le(a, b));
+            case CompareKind::Gt: return finish(ctx.graph.gt(a, b));
+            default: return finish(ctx.graph.ge(a, b));
+        }
+    };
+
+    // Leaf (non-constant, narrower than W) against a constant.
+    const auto lc = sc.constantValue(li);
+    const auto rc = sc.constantValue(ri);
+    auto leafAgainstConstant = [&](const ExprValue* leaf, const BitVectorValue& constant,
+                                   bool leafIsLeft) -> DFGNode* {
+        const int wx = leaf->type.width;
+        if (wx >= W.width) return nullptr;
+        if (!equality && leaf->type.isEnum()) return nullptr;  // the narrow compare would be unsigned
+        const bool fits =
+            constant.resized(wx, W.isSigned()).resized(W.width, W.isSigned()).eq(constant);
+        if (!fits) {
+            if (!equality) return nullptr;
+            auto* folded = ctx.graph.constant(kind == CompareKind::Ne ? 1 : 0);
+            folded->type = one;
+            if (loc) folded->loc = *loc;
+            return folded;
+        }
+        DFGNode* narrow = freshConst(constant, wx, W.isSigned());
+        return leafIsLeft ? build(leaf->scalar, narrow) : build(narrow, leaf->scalar);
+    };
+    if (lleaf && rc && !lc) {
+        if (auto* node = leafAgainstConstant(lleaf, *rc, true)) return node;
+    } else if (rleaf && lc && !rc) {
+        if (auto* node = leafAgainstConstant(rleaf, *lc, false)) return node;
+    }
+
+    DFGNode* a = sc.emit(li);
+    DFGNode* b = sc.emit(ri);
+    if (!equality) {
+        // The compare is signed only if both operand nodes are; make that agree with S by
+        // retyping (a fresh identity SLICE, never the shared node) only where it does not.
+        auto nodeSigned = [](const DFGNode* n) { return n->hasType() && n->type->isSigned(); };  // an enum node is not (retagged below)
+        if (W.isSigned()) {
+            if (!nodeSigned(a)) a = retagFullWidth(ctx, a, W);
+            if (!nodeSigned(b)) b = retagFullWidth(ctx, b, W);
+        } else if (nodeSigned(a) && nodeSigned(b)) {
+            a = retagFullWidth(ctx, a, Type::makeInteger(a->type->width, false));
+        }
+    }
+    return build(a, b);
+}
+
 ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
                                ResolutionContext& ctx, bool operandsSigned) {
     const auto loc = resolveSourceLoc(*expr, ctx.sm);
@@ -1530,7 +1808,7 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         // before; otherwise a fresh CONST carries the correct value (the original may be
         // shared with other readers, so it is left untouched).
         const Type newType = targetType ? *targetType : Type::makeInteger(targetWidth, targetSigned);
-        const bool ownSigned = expr->hasType() ? expr->type->isSigned() : value.type.isSigned();
+        const bool ownSigned = expr->hasType() ? expr->type->integralSigned() : value.type.integralSigned();
         const BitVectorValue own = expr->constValue();
         const std::optional<Type> savedType = expr->type;
         expr->type = newType;
@@ -1604,7 +1882,8 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
                 "[BUG] assignment operand type is {} bits but its node is {} bits",
                 value.type.width, expr->type->width), loc);
         }
-        value = convertScalarWidth(std::move(value), targetWidth, value.type.isSigned(), ctx, loc);
+        value = convertScalarWidth(std::move(value), targetWidth, value.type.isSigned(), ctx, loc,
+                                   value.type.integralSigned());
         if (value.type.kind != targetType->kind || value.type.isSigned() != targetSigned) {
             value.scalar = retagFullWidth(ctx, value.scalar, *targetType);
             if (loc) value.scalar->loc = *loc;
@@ -1761,7 +2040,8 @@ ExprValue buildExprValue(
                 inner.scalar = retagFullWidth(ctx, inner.scalar, castType);
             } else {
                 inner = convertScalarWidth(std::move(inner), castType.width,
-                                           inner.type.isSigned(), ctx, loc);
+                                           inner.type.isSigned(), ctx, loc,
+                                           inner.type.integralSigned());
             }
         }
         // §6.24.1: N'(x) keeps the operand's sign. The node above stays unsigned, as it
@@ -2694,13 +2974,9 @@ ExprValue buildExprScalarImpl(
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
             ExprValue operand = buildScalarExprValue(unary.operand, ctx);
-            // T2.1 guard (HEAD behaviour): unary plus returns its operand node, so a typed
-            // operand keeps its own type (enum, packed dims). IEEE types `+e` as the base
-            // integer, which would turn the legal `+e == e2` into an enum/integer compare
-            // error; T3a/T2.2 applies the enum rules and removes this guard.
-            const Type type = operand.scalar->hasType()
-                ? *operand.scalar->type
-                : ieee::selfUnary("+", operand.type, loc);
+            // IEEE types `+e` as the operand's base integral type (an enum operand included);
+            // the node is the operand's own.
+            const Type type = ieee::selfUnary("+", operand.type, loc);
             return sharedScalarValue(type, operand.scalar);
         }
 
@@ -2790,81 +3066,28 @@ ExprValue buildExprScalarImpl(
                                 resolveSourceLoc(*expr, ctx.sm));
         }
 
-        case SyntaxKind::EqualityExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            validateEnumEquality(lhs, rhs, loc);
-            auto* node = ctx.graph.eq(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            if (lhs.type.isEnum() || rhs.type.isEnum()) {
-                node->type = Type::makeInteger(1, false);
-            }
-            return scalarValue(ieee::selfOneBit(), node);
-        }
-
-        case SyntaxKind::InequalityExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            validateEnumEquality(lhs, rhs, loc);
-            auto* eqNode = ctx.graph.eq(lhs.scalar, rhs.scalar);
-            eqNode->loc = loc;
-            if (lhs.type.isEnum() || rhs.type.isEnum()) {
-                eqNode->type = Type::makeInteger(1, false);
-            }
-            return scalarValue(ieee::selfOneBit(),
-                               lowerLogicalNot(scalarValue(ieee::selfOneBit(), eqNode), ctx, loc));
-        }
-
-        case SyntaxKind::LessThanExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "LT", loc);
-            rejectFrontendEnum(rhs, "LT", loc);
-            auto* node = ctx.graph.lt(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return scalarValue(ieee::selfOneBit(), node);
-        }
-
-        case SyntaxKind::LessThanEqualExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "LE", loc);
-            rejectFrontendEnum(rhs, "LE", loc);
-            auto* node = ctx.graph.le(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return scalarValue(ieee::selfOneBit(), node);
-        }
-
-        case SyntaxKind::GreaterThanExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "GT", loc);
-            rejectFrontendEnum(rhs, "GT", loc);
-            auto* node = ctx.graph.gt(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return scalarValue(ieee::selfOneBit(), node);
-        }
-
+        case SyntaxKind::EqualityExpression:
+        case SyntaxKind::InequalityExpression:
+        case SyntaxKind::LessThanExpression:
+        case SyntaxKind::LessThanEqualExpression:
+        case SyntaxKind::GreaterThanExpression:
         case SyntaxKind::GreaterThanEqualExpression: {
+            // Both operands are one shared context (IEEE 1800-2023 §11.8.1), not each its own.
             auto& binary = expr->as<BinaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "GE", loc);
-            rejectFrontendEnum(rhs, "GE", loc);
-            auto* node = ctx.graph.ge(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return scalarValue(ieee::selfOneBit(), node);
+            CompareKind kind = CompareKind::Eq;
+            switch (expr->kind) {
+                case SyntaxKind::InequalityExpression: kind = CompareKind::Ne; break;
+                case SyntaxKind::LessThanExpression: kind = CompareKind::Lt; break;
+                case SyntaxKind::LessThanEqualExpression: kind = CompareKind::Le; break;
+                case SyntaxKind::GreaterThanExpression: kind = CompareKind::Gt; break;
+                case SyntaxKind::GreaterThanEqualExpression: kind = CompareKind::Ge; break;
+                default: break;
+            }
+            SharedContext sc(ctx);
+            const size_t li = sc.add(binary.left);
+            const size_t ri = sc.add(binary.right);
+            return scalarValue(ieee::selfOneBit(), emitComparison(sc, kind, li, ri, ctx, loc));
         }
 
         case SyntaxKind::PowerExpression: {
@@ -2900,13 +3123,14 @@ ExprValue buildExprScalarImpl(
         }
 
         case SyntaxKind::InsideExpression: {
+            // The expression and every value / range bound are one shared context (§11.8.1).
             auto& inside = expr->as<InsideExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            DFGNode* lhs = buildExprDFG(inside.expr, ctx);
-            DFGNode* result = nullptr;
-
+            SharedContext sc(ctx);
+            const size_t li = sc.add(inside.expr);
+            struct InsideItem { bool range; size_t a; size_t b; };
+            std::vector<InsideItem> items;
             for (const auto* rangeExpr : inside.ranges->valueRanges) {
-                DFGNode* match;
                 if (rangeExpr->kind == SyntaxKind::ValueRangeExpression) {
                     auto& vr = rangeExpr->as<ValueRangeExpressionSyntax>();
                     if (vr.op.kind != slang::parsing::TokenKind::Colon) {
@@ -2914,22 +3138,28 @@ ExprValue buildExprScalarImpl(
                             "inside: only [lo:hi] ranges are supported, not +/- forms",
                             loc);
                     }
-                    DFGNode* lo = buildExprDFG(vr.left, ctx);
-                    DFGNode* hi = buildExprDFG(vr.right, ctx);
-                    auto* geq = ctx.graph.ge(lhs, lo);
-                    geq->type = Type::makeInteger(1, false);
-                    auto* leq = ctx.graph.le(lhs, hi);
-                    leq->type = Type::makeInteger(1, false);
-                    match = ctx.graph.bitwiseAnd(geq, leq);
-                    match->type = Type::makeInteger(1, false);
+                    const size_t lo = sc.add(vr.left);
+                    const size_t hi = sc.add(vr.right);
+                    items.push_back({true, lo, hi});
                 } else {
-                    DFGNode* val = buildExprDFG(rangeExpr, ctx);
-                    match = ctx.graph.eq(lhs, val);
-                    match->type = Type::makeInteger(1, false);
+                    items.push_back({false, sc.add(rangeExpr), 0});
                 }
+            }
+            sc.type();
+            DFGNode* result = nullptr;
+            for (const auto& item : items) {
+                DFGNode* match;
+                if (item.range) {
+                    auto* geq = emitComparison(sc, CompareKind::Ge, li, item.a, ctx, loc);
+                    auto* leq = emitComparison(sc, CompareKind::Le, li, item.b, ctx, loc);
+                    match = ctx.graph.bitwiseAnd(geq, leq);
+                } else {
+                    match = emitComparison(sc, CompareKind::Eq, li, item.a, ctx, loc);
+                }
+                match->type = Type::makeInteger(1, false);
                 match->loc = loc;
                 result = result ? ctx.graph.bitwiseOr(result, match) : match;
-                if (result->type) result->type = Type::makeInteger(1, false);
+                result->type = Type::makeInteger(1, false);
             }
 
             if (!result) {

@@ -207,8 +207,11 @@ Type resolveType(
         std::string typeName = "$anon_enum_" +
             std::to_string(reinterpret_cast<uintptr_t>(&enumSyntax));
         int width = 32;
+        bool baseSigned = true;  // the default base type is int
         if (enumSyntax.baseType) {
-            width = resolveType(*enumSyntax.baseType, ctx, scope, pkgRegistry, sm).width;
+            const Type base = resolveType(*enumSyntax.baseType, ctx, scope, pkgRegistry, sm);
+            width = base.width;
+            baseSigned = base.isSigned();
         }
         std::vector<EnumMember> members;
         int64_t nextValue = 0;
@@ -219,7 +222,7 @@ Type resolveType(
             members.push_back({std::string(decl->name.valueText()), val});
             nextValue = val + 1;
         }
-        return Type::makeEnum(typeName, width, members);
+        return Type::makeEnum(typeName, width, members, baseSigned);
     }
 
     if (syntax.kind == SyntaxKind::StructType) {
@@ -551,8 +554,12 @@ PackageRegistry resolvePackages(
                 if (td.syntax->kind == SyntaxKind::EnumType) {
                     const auto& enumSyntax = td.syntax->as<EnumTypeSyntax>();
                     int width = 32;
-                    if (enumSyntax.baseType)
-                        width = resolveType(*enumSyntax.baseType, packageCtx, scope, &registry).width;
+                    bool baseSigned = true;  // the default base type is int
+                    if (enumSyntax.baseType) {
+                        const Type base = resolveType(*enumSyntax.baseType, packageCtx, scope, &registry);
+                        width = base.width;
+                        baseSigned = base.isSigned();
+                    }
                     std::vector<EnumMember> members;
                     int64_t nextValue = 0;
                     for (const auto* decl : enumSyntax.members) {
@@ -562,7 +569,7 @@ PackageRegistry resolvePackages(
                         members.push_back({std::string(decl->name.valueText()), value});
                         nextValue = value + 1;
                     }
-                    Type enumType = Type::makeEnum(td.name, width, members);
+                    Type enumType = Type::makeEnum(td.name, width, members, baseSigned);
                     entry.namedTypes[td.name] = composeType(
                         enumType, {}, typedefUnpackedDims(), typedefLoc);
                     table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);

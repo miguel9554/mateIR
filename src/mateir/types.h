@@ -48,6 +48,7 @@ struct EnumInfo {
     std::string                type_name;
     std::vector<EnumMember>    members;
     // width lives on Type::width, not here
+    bool is_signed = true;  // the base integral type's sign (a plain `enum` is int)
 };
 
 struct StructField {
@@ -83,12 +84,19 @@ struct Type {
                             std::vector<Dimension> unpacked_dims = {});
 
     static Type makeEnum(std::string type_name, int width,
-                         std::vector<EnumMember> members);
+                         std::vector<EnumMember> members, bool is_signed);
 
     static Type makeStruct(std::string type_name,
                            std::string type_identity,
                            bool is_packed,
                            std::vector<StructField> fields);
+
+    // The sign the value has once it becomes its base integral type: an enum's base sign
+    // (IEEE 1800-2023 §6.19.3), else isSigned(). isSigned() stays false for an enum.
+    bool integralSigned() const {
+        if (std::holds_alternative<EnumInfo>(metadata)) return std::get<EnumInfo>(metadata).is_signed;
+        return isSigned();
+    }
 
     bool isSigned() const {
         if (std::holds_alternative<IntegerInfo>(metadata)) {

@@ -1,0 +1,28 @@
+module_name: assign_width_conversion
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - in
+    - ua8
+    - sa8
+    - ki_o
+    - u_from_s_o
+    - s_from_u_o
+    - s_from_s_o
+    - u_from_u_o
+    - ret_o
+    - cast_s_o
+    - cast_u_o
+    - cast_ss_o
+    - narrow_o
+    - const_o
+    - sconst_o
+    - sconst_u_o
+    - carry_o
+    - trunc_const_o
+    - unsigned_const_o
+    - t12_o

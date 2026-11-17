@@ -1165,8 +1165,33 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
                     targetType->enumInfo().type_name), loc);
             }
         }
-        expr->type = targetType ? *targetType : Type::makeInteger(targetWidth, targetSigned);
-        value.type = *expr->type;
+        // The value is resized by the constant's OWN sign (§10.7); retyping in place lets the
+        // target's sign decide the extension. When the two agree the node is retyped as
+        // before; otherwise a fresh CONST carries the correct value (the original may be
+        // shared with other readers, so it is left untouched).
+        const Type newType = targetType ? *targetType : Type::makeInteger(targetWidth, targetSigned);
+        const bool ownSigned = expr->hasType() ? expr->type->isSigned() : value.type.isSigned();
+        const BitVectorValue own = expr->constValue();
+        const std::optional<Type> savedType = expr->type;
+        expr->type = newType;
+        const BitVectorValue inPlace = expr->constValue();
+        expr->type = savedType;
+        // A fill literal ('0/'1) keeps its 32-bit unsigned type but stores all ones; its width
+        // is context-determined (T3a), so it keeps filling the target as before. Identified by
+        // the syntax-set flag, never by the stored bits (a cast can leave stale high bits).
+        const bool storedBeyondWidth = value.fill_literal;
+        const BitVectorValue wanted =
+            own.resized(targetWidth, ownSigned).resized(targetWidth, newType.isSigned());
+        if (storedBeyondWidth || wanted.toHexString() == inPlace.toHexString()) {
+            expr->type = newType;
+            value.type = newType;
+            return value;
+        }
+        auto* fresh = ctx.graph.constant(wanted);
+        fresh->type = newType;
+        fresh->loc = expr->loc;
+        value.scalar = fresh;
+        value.type = newType;
         return value;
     }
 
@@ -1210,6 +1235,22 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
             throw CompilerError(std::format(
                 "Type error: cannot assign integer to enum type '{}' without cast",
                 targetType->enumInfo().type_name), loc);
+        }
+        value.type = *targetType;
+        return value;
+    }
+
+    if (targetType && value.type.width > 0 && value.type.width < targetWidth) {
+        // A narrower typed scalar is extended by its OWN sign (§10.7), not the target's.
+        if (value.type.width != expr->type->width) {
+            throw CompilerError(std::format(
+                "[BUG] assignment operand type is {} bits but its node is {} bits",
+                value.type.width, expr->type->width), loc);
+        }
+        value = convertScalarWidth(std::move(value), targetWidth, value.type.isSigned(), ctx, loc);
+        if (value.type.kind != targetType->kind || value.type.isSigned() != targetSigned) {
+            value.scalar = retagFullWidth(ctx, value.scalar, *targetType);
+            if (loc) value.scalar->loc = *loc;
         }
         value.type = *targetType;
         return value;
@@ -1296,6 +1337,7 @@ ExprValue buildExprValue(
             *castExpr.left, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
         Type castType = castTarget.type;
         ExprValue inner = buildScalarExprValue(castExpr.right->expression, ctx);
+        inner.fill_literal = false;
         if (castTarget.kind == CastTargetResolution::Kind::NamedType) {
             // No width-equality rule: the conversion truncates or extends (§6.24.1), for enum
             // and packed struct targets alike; an enum target takes any value (static cast).
@@ -1340,16 +1382,23 @@ ExprValue buildExprValue(
             truncated->loc = loc;
             inner.scalar = truncated;
         } else {
-            // Equal width: identity retag SLICE. A narrower operand needs the SIGNAL's
-            // extension, which a SLICE cannot express.
+            // Equal width: identity retag SLICE. A narrower operand is extended by its own
+            // sign (§6.24.1).
             if (sourceWidth == castType.width) {
                 inner.scalar = retagFullWidth(ctx, inner.scalar, castType);
-            } else {
+            } else if (operandWidthIsContextDetermined(castExpr.right->expression)) {
+                // Step T3a/T2.4b guard (HEAD behaviour): a narrower arithmetic/bitwise/shift
+                // operand is evaluated at the cast width by IEEE (9'(a+b) keeps the carry).
+                // Extending the narrower result would lose it; until T2.4b sizes the operand
+                // in context, keep the placeholder retype.
                 auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
                 cast->type = castType;
                 if (inner.scalar->loc) cast->loc = inner.scalar->loc;
                 ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
                 inner.scalar = cast;
+            } else {
+                inner = convertScalarWidth(std::move(inner), castType.width,
+                                           inner.type.isSigned(), ctx, loc);
             }
         }
         // §6.24.1: N'(x) keeps the operand's sign. The node above stays unsigned, as it
@@ -1362,6 +1411,7 @@ ExprValue buildExprValue(
         auto& castExpr = expr->as<SignedCastExpressionSyntax>();
         bool makeSigned = castExpr.signing.valueText() == "signed";
         ExprValue inner = buildScalarExprValue(castExpr.inner->expression, ctx);
+        inner.fill_literal = false;
         Type newType = Type::makeInteger(inner.type.width, makeSigned,
                                         inner.type.packed_dims, inner.type.unpacked_dims);
         if (inner.scalar->kind() == DFGOp::CONST) {
@@ -2153,7 +2203,9 @@ ExprValue buildExprScalarImpl(
             node->loc = resolveSourceLoc(*expr, ctx.sm);
             // Context sizing is Step T3a; the fill literal keeps the 32-bit unsigned type
             // DFG::constant() stamps.
-            return scalarValue(*node->type, node);
+            ExprValue fill = scalarValue(*node->type, node);
+            fill.fill_literal = true;
+            return fill;
         }
 
         case SyntaxKind::ScopedName: {

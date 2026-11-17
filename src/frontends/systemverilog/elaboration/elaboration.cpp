@@ -3424,10 +3424,11 @@ void resolveStatementInPlace(
             DFGNode* val = ret.returnValue ? buildExprDFG(ret.returnValue, ctx) : nullptr;
             // `return x;` assigns the function result (IEEE 1800-2023 §13.4.1), so an enum
             // return type gets the same check as `f = x;` (§6.19.3: no integer→enum without a
-            // cast). Other return types keep the existing unconverted binding.
+            // cast). Every scalar integral return type converts like an assignment (§10.7:
+            // extended by the value's own sign); struct return variables stay flattened.
             if (val && !ctx.current_return_var.empty()) {
                 if (const Type* retType = lookupDeclaredType(ctx.current_return_var, ctx);
-                    retType && retType->isEnum()) {
+                    retType && !retType->isStruct() && retType->unpacked_dims.empty()) {
                     val = coerceAssignmentExprToWidth(ctx, val, *retType,
                                                       resolveSourceLoc(*ret.returnValue, ctx.sm));
                 }

@@ -335,6 +335,9 @@ struct ExprValue {
     DFGNode* scalar = nullptr;      // valid when type.unpacked_dims is empty
     std::vector<DFGNode*> leaves;   // valid when type.unpacked_dims is non-empty
     std::vector<AggregatePath> leaf_paths;
+    // Set only by an unbased unsized literal ('0/'1/'x/'z): its width is context-determined,
+    // so coercion fills the whole target. Any cast clears it.
+    bool fill_literal = false;
 };
 
 // Cross-TU functions defined in elaboration.cpp, used by expr_build.cpp.

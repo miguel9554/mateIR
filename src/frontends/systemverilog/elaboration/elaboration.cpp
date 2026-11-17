@@ -2227,8 +2227,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             RHSvalue = buildScalarInContext(right, *assignmentTargetType, ctx);
         } else if (assignmentTargetType && !hasRangeSelect && assignmentTargetType->isPackedStruct() &&
                    assignmentTargetType->unpacked_dims.empty() &&
-                   right->kind != SyntaxKind::ConditionalExpression) {
-            // (a bare `c ? x : y` keeps the self-determined struct-conditional path below)
+                   (right->kind != SyntaxKind::ConditionalExpression ||
+                    conditionalHasChainArm(right->as<ConditionalExpressionSyntax>()))) {
+            // (a bare `c ? x : y` of leaves keeps the struct-conditional path below)
             RHSvalue = buildValueForTargetType(right, *assignmentTargetType, ctx, assignLoc, false);
         } else if (!assignmentTargetType) {
             throw CompilerError("Cannot determine the assignment target type of '" + baseName +

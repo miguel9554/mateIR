@@ -1074,7 +1074,7 @@ ExprValue convertScalarWidth(ExprValue value,
 }
 
 // True when the operand's width is context-determined (IEEE 1800-2023 §11.6.1): an arithmetic,
-// bitwise or shift operator, or a conditional with such an arm. A cast evaluates its operand as
+// bitwise operator, or a conditional with such an arm. A cast evaluates its operand as
 // an assignment to a variable of the casting type would (§6.24.1), so the operands of such an
 // expression are widened to the cast width BEFORE the operation; extending the narrower result
 // afterwards differs when the operation carries, overflows or inverts.
@@ -1095,10 +1095,6 @@ bool operandWidthIsContextDetermined(const ExpressionSyntax* expr) {
         case SyntaxKind::BinaryXnorExpression:
         case SyntaxKind::UnaryMinusExpression:
         case SyntaxKind::UnaryBitwiseNotExpression:
-        case SyntaxKind::LogicalShiftLeftExpression:
-        case SyntaxKind::ArithmeticShiftLeftExpression:
-        case SyntaxKind::LogicalShiftRightExpression:
-        case SyntaxKind::ArithmeticShiftRightExpression:
             return true;
         case SyntaxKind::ConditionalExpression: {
             const auto& cond = expr->as<ConditionalExpressionSyntax>();
@@ -1172,11 +1168,29 @@ static bool isContextChainKind(SyntaxKind kind) {
         case SyntaxKind::BinaryOrExpression:
         case SyntaxKind::BinaryXorExpression:
         case SyntaxKind::BinaryXnorExpression:
+        case SyntaxKind::LogicalShiftLeftExpression:
+        case SyntaxKind::ArithmeticShiftLeftExpression:
+        case SyntaxKind::LogicalShiftRightExpression:
+        case SyntaxKind::ArithmeticShiftRightExpression:
         case SyntaxKind::ConditionalExpression:
             return true;
         default:
             return false;
     }
+}
+
+// A conditional whose arms (through parentheses and nested conditionals) include an arithmetic,
+// bitwise or shift operator: its arms share one context width (§11.6.1). A conditional of plain
+// leaves keeps the leaf path (also used for enum and whole-struct arms).
+bool conditionalHasChainArm(const ConditionalExpressionSyntax& cond) {
+    auto armHasChain = [](const ExpressionSyntax* arm) {
+        arm = stripParens(arm);
+        if (arm->kind == SyntaxKind::ConditionalExpression) {
+            return conditionalHasChainArm(arm->as<ConditionalExpressionSyntax>());
+        }
+        return arm->kind != SyntaxKind::UnaryPlusExpression && isContextChainKind(arm->kind);
+    };
+    return armHasChain(cond.left) || armHasChain(cond.right);
 }
 
 bool isContextChainRoot(const ExpressionSyntax* expr) {
@@ -1229,8 +1243,17 @@ struct ContextChain {
     };
     std::unordered_map<const ExpressionSyntax*, Leaf> leaves;
     std::unordered_map<const ExpressionSyntax*, DFGNode*> conditions;
+    std::unordered_map<const ExpressionSyntax*, DFGNode*> shiftCounts;  // self-determined
     bool allSigned = true;
     bool chainSigned = false;
+    bool hasRightShift = false;
+    int maxWidth = 0;  // widest leaf: the chain's self-determined width (§11.6.1)
+
+    void addLeaf(const ExpressionSyntax* expr, Leaf leaf) {
+        // A fill literal is 1 bit self-determined and fills the chain width (§5.7.1).
+        maxWidth = std::max(maxWidth, leaf.value.fill_literal ? 1 : leaf.value.type.width);
+        leaves.emplace(expr, std::move(leaf));
+    }
 };
 
 const char* chainOpName(SyntaxKind kind) {
@@ -1240,6 +1263,10 @@ const char* chainOpName(SyntaxKind kind) {
         case SyntaxKind::MultiplyExpression: return "MUL";
         case SyntaxKind::UnaryMinusExpression: return "UNARY_NEGATE";
         case SyntaxKind::UnaryBitwiseNotExpression: return "BITWISE_NOT";
+        case SyntaxKind::LogicalShiftLeftExpression:
+        case SyntaxKind::ArithmeticShiftLeftExpression: return "SHL";
+        case SyntaxKind::LogicalShiftRightExpression: return "SHR";
+        case SyntaxKind::ArithmeticShiftRightExpression: return "ASR";
         case SyntaxKind::BinaryAndExpression: return "BITWISE_AND";
         case SyntaxKind::BinaryOrExpression: return "BITWISE_OR";
         case SyntaxKind::BinaryXorExpression: return "BITWISE_XOR";
@@ -1249,7 +1276,7 @@ const char* chainOpName(SyntaxKind kind) {
 }
 
 // `parentOp`: the operator a leaf is the direct operand of (enum operands are rejected, as in
-// the self-determined builders); null for a conditional arm or a transparent unary plus.
+// the self-determined builders); a conditional arm inherits its parent's; null for a transparent unary plus.
 void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, const char* parentOp) {
     expr = stripParens(expr);
     auto& ctx = chain.ctx;
@@ -1267,6 +1294,21 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
             collectContextChain(binary.right, chain, op);
             return;
         }
+        case SyntaxKind::LogicalShiftLeftExpression:
+        case SyntaxKind::ArithmeticShiftLeftExpression:
+        case SyntaxKind::LogicalShiftRightExpression:
+        case SyntaxKind::ArithmeticShiftRightExpression: {
+            // The left operand is part of the chain; the count is self-determined, never
+            // converted and does not take part in the chain sign (§11.4.10).
+            const auto& binary = expr->as<BinaryExpressionSyntax>();
+            if (expr->kind == SyntaxKind::LogicalShiftRightExpression ||
+                expr->kind == SyntaxKind::ArithmeticShiftRightExpression) {
+                chain.hasRightShift = true;
+            }
+            collectContextChain(binary.left, chain, chainOpName(expr->kind));
+            chain.shiftCounts[expr] = buildExprDFG(binary.right, ctx);
+            return;
+        }
         case SyntaxKind::UnaryMinusExpression:
         case SyntaxKind::UnaryBitwiseNotExpression:
             collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain,
@@ -1279,8 +1321,8 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
             const auto& cond = expr->as<ConditionalExpressionSyntax>();
             const auto loc = resolveSourceLoc(cond, ctx.sm);
             chain.conditions[expr] = buildConditionalPredicate(cond, ctx, loc);
-            collectContextChain(cond.left, chain, nullptr);
-            collectContextChain(cond.right, chain, nullptr);
+            collectContextChain(cond.left, chain, parentOp);
+            collectContextChain(cond.right, chain, parentOp);
             return;
         }
         case SyntaxKind::IntegerLiteralExpression:
@@ -1290,7 +1332,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
             ExprValue value;
             value.type = lit.type();
             chain.allSigned = chain.allSigned && value.type.isSigned();
-            chain.leaves.emplace(expr, ContextChain::Leaf{std::move(value), lit.toBitVectorValue()});
+            chain.addLeaf(expr, ContextChain::Leaf{std::move(value), lit.toBitVectorValue()});
             return;
         }
         case SyntaxKind::UnbasedUnsizedLiteralExpression: {
@@ -1301,7 +1343,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
             value.type = Type::makeInteger(32, false);
             value.fill_literal = true;
             chain.allSigned = false;
-            chain.leaves.emplace(
+            chain.addLeaf(
                 expr, ContextChain::Leaf{std::move(value),
                                          BitVectorValue::fromI64(ch == '1' ? -1 : 0, 32, false)});
             return;
@@ -1310,7 +1352,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
             ExprValue leaf = buildScalarExprValue(expr, ctx);
             if (parentOp) rejectFrontendEnum(leaf, parentOp, resolveSourceLoc(*expr, ctx.sm));
             chain.allSigned = chain.allSigned && leaf.type.isSigned();
-            chain.leaves.emplace(expr, ContextChain::Leaf{std::move(leaf), std::nullopt});
+            chain.addLeaf(expr, ContextChain::Leaf{std::move(leaf), std::nullopt});
             return;
         }
     }
@@ -1345,6 +1387,25 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
                 case SyntaxKind::BinaryOrExpression: return finish(ctx.graph.bitwiseOr(lhs, rhs));
                 case SyntaxKind::BinaryXorExpression: return finish(ctx.graph.bitwiseXor(lhs, rhs));
                 default: return finish(ctx.graph.bitwiseXnor(lhs, rhs));
+            }
+        }
+        case SyntaxKind::LogicalShiftLeftExpression:
+        case SyntaxKind::ArithmeticShiftLeftExpression:
+        case SyntaxKind::LogicalShiftRightExpression:
+        case SyntaxKind::ArithmeticShiftRightExpression: {
+            const auto& binary = expr->as<BinaryExpressionSyntax>();
+            DFGNode* lhs = emitContextChain(binary.left, chain);
+            DFGNode* count = chain.shiftCounts.at(expr);
+            switch (expr->kind) {
+                case SyntaxKind::LogicalShiftLeftExpression:
+                case SyntaxKind::ArithmeticShiftLeftExpression:
+                    return finish(ctx.graph.shl(lhs, count));
+                case SyntaxKind::LogicalShiftRightExpression:
+                    return finish(ctx.graph.shr(lhs, count));
+                default:
+                    // `>>>` is arithmetic only in a signed chain (§11.4.10).
+                    return finish(chain.chainSigned ? ctx.graph.asr(lhs, count)
+                                                    : ctx.graph.shr(lhs, count));
             }
         }
         case SyntaxKind::UnaryMinusExpression:
@@ -1388,6 +1449,35 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
     }
 }
 
+// Builds `expr` as one chain. `contextWidth` is the width of the context; without one the chain is
+// self-determined: its width is the widest leaf (`selfChainType`: collect phase only, which equals
+// the IEEE self type of the root) and its sign is signed iff every leaf is.
+static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> contextWidth,
+                            ResolutionContext& ctx, bool operandsSigned) {
+    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+    ContextChain chain{.ctx = ctx, .width = 0};
+    chain.allSigned = operandsSigned;
+    collectContextChain(expr, chain, nullptr);
+    chain.chainSigned = chain.allSigned;
+    const int resultWidth = contextWidth ? *contextWidth : chain.maxWidth;
+    if (resultWidth <= 0) {
+        throw CompilerError("context-determined expression has no width", loc);
+    }
+    // +-*&|^~ and left shifts are exact at the context width (their low bits depend only on low
+    // operand bits). A right shift needs the operand bits above it, so a chain with one is
+    // evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
+    chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth) : resultWidth;
+    DFGNode* root = emitContextChain(expr, chain);
+    const Type result = Type::makeInteger(resultWidth, chain.chainSigned);
+    if (!root->hasType() || root->type->kind != result.kind || root->type->width != result.width ||
+        root->type->isSigned() != result.isSigned()) {
+        // A passthrough leaf (unary plus of a leaf already W wide) keeps its own node type; a
+        // right-shift chain is truncated to the context width.
+        root = retagFullWidth(ctx, root, result);
+    }
+    return ExprValue{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
+}
+
 }  // namespace
 
 ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
@@ -1401,18 +1491,15 @@ ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
         throw CompilerError("[BUG] buildScalarInContext on an expression that is not a "
                             "context-determined chain", loc);
     }
-    ContextChain chain{.ctx = ctx, .width = W.width};
-    chain.allSigned = operandsSigned;
-    collectContextChain(expr, chain, nullptr);
-    chain.chainSigned = chain.allSigned;
-    DFGNode* root = emitContextChain(expr, chain);
-    const Type result = Type::makeInteger(W.width, chain.chainSigned);
-    if (!root->hasType() || root->type->kind != result.kind || root->type->width != result.width ||
-        root->type->isSigned() != result.isSigned()) {
-        // A passthrough leaf (unary plus of a leaf already W wide) keeps its own node type.
-        root = retagFullWidth(ctx, root, result);
+    return buildChain(expr, W.width, ctx, operandsSigned);
+}
+
+ExprValue buildSelfDeterminedChain(const ExpressionSyntax* expr, ResolutionContext& ctx) {
+    if (!isContextChainRoot(expr)) {
+        throw CompilerError("[BUG] buildSelfDeterminedChain on an expression that is not a "
+                            "context-determined chain", resolveSourceLoc(*expr, ctx.sm));
     }
-    return ExprValue{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
+    return buildChain(expr, std::nullopt, ctx, true);
 }
 
 ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
@@ -1722,7 +1809,9 @@ ExprValue buildExprValue(
     }
 
     if (expr->kind == SyntaxKind::ConditionalExpression) {
-        return buildConditionalExprValue(expr->as<ConditionalExpressionSyntax>(), ctx);
+        const auto& cond = expr->as<ConditionalExpressionSyntax>();
+        if (conditionalHasChainArm(cond)) return buildSelfDeterminedChain(expr, ctx);
+        return buildConditionalExprValue(cond, ctx);
     }
 
     if (expr->kind == SyntaxKind::AssignmentPatternExpression) {
@@ -2200,7 +2289,9 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             return buildAssignmentPatternExprValueForTarget(
                 expr->as<AssignmentPatternExpressionSyntax>(), targetType, ctx, loc);
         }
-        if (targetType.isStruct() && expr->kind == SyntaxKind::ConditionalExpression) {
+        if (targetType.isStruct() && expr->kind == SyntaxKind::ConditionalExpression &&
+            !(targetType.isPackedStruct() && targetType.unpacked_dims.empty() &&
+              conditionalHasChainArm(expr->as<ConditionalExpressionSyntax>()))) {
             return buildConditionalExprValueForTarget(
                 expr->as<ConditionalExpressionSyntax>(),
                 targetType,
@@ -2613,15 +2704,6 @@ ExprValue buildExprScalarImpl(
             return sharedScalarValue(type, operand.scalar);
         }
 
-        case SyntaxKind::UnaryMinusExpression: {
-            auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            auto operand = buildScalarExprValue(unary.operand, ctx);
-            rejectFrontendEnum(operand, "UNARY_NEGATE", resolveSourceLoc(*expr, ctx.sm));
-            auto* node = ctx.graph.unaryNegate(operand.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return scalarValue(ieee::selfUnary("-", operand.type, node->loc), node);
-        }
-
         case SyntaxKind::UnaryBitwiseAndExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionAnd(buildExprDFG(unary.operand, ctx));
@@ -2671,51 +2753,22 @@ ExprValue buildExprScalarImpl(
                                lowerLogicalNot(buildScalarExprValue(unary.operand, ctx), ctx, loc));
         }
 
-        case SyntaxKind::UnaryBitwiseNotExpression: {
-            auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            auto operand = buildScalarExprValue(unary.operand, ctx);
-            rejectFrontendEnum(operand, "BITWISE_NOT", resolveSourceLoc(*expr, ctx.sm));
-            auto* node = ctx.graph.bitwiseNot(operand.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return scalarValue(ieee::selfUnary("~", operand.type, node->loc), node);
-        }
-
         // Binary operations
-        case SyntaxKind::AddExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "ADD", loc);
-            rejectFrontendEnum(rhs, "ADD", loc);
-            auto* node = ctx.graph.add(lhs.scalar, rhs.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return scalarValue(ieee::selfArithmetic("+", lhs.type, rhs.type, loc), node);
-        }
-
-        case SyntaxKind::SubtractExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "SUB", loc);
-            rejectFrontendEnum(rhs, "SUB", loc);
-            auto* node = ctx.graph.sub(lhs.scalar, rhs.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return scalarValue(ieee::selfArithmetic("-", lhs.type, rhs.type, loc), node);
-        }
-
-        case SyntaxKind::MultiplyExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "MUL", loc);
-            rejectFrontendEnum(rhs, "MUL", loc);
-            auto* node = ctx.graph.mul(lhs.scalar, rhs.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return scalarValue(ieee::selfArithmetic("*", lhs.type, rhs.type, loc), node);
-        }
+        // Context-determined chains are sized as a whole at their own (self-determined) width.
+        case SyntaxKind::AddExpression:
+        case SyntaxKind::SubtractExpression:
+        case SyntaxKind::MultiplyExpression:
+        case SyntaxKind::UnaryMinusExpression:
+        case SyntaxKind::UnaryBitwiseNotExpression:
+        case SyntaxKind::BinaryAndExpression:
+        case SyntaxKind::BinaryOrExpression:
+        case SyntaxKind::BinaryXorExpression:
+        case SyntaxKind::BinaryXnorExpression:
+        case SyntaxKind::LogicalShiftLeftExpression:
+        case SyntaxKind::ArithmeticShiftLeftExpression:
+        case SyntaxKind::LogicalShiftRightExpression:
+        case SyntaxKind::ArithmeticShiftRightExpression:
+            return buildSelfDeterminedChain(expr, ctx);
 
         case SyntaxKind::DivideExpression: {
             if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
@@ -2814,37 +2867,6 @@ ExprValue buildExprScalarImpl(
             return scalarValue(ieee::selfOneBit(), node);
         }
 
-        case SyntaxKind::LogicalShiftLeftExpression:
-        case SyntaxKind::ArithmeticShiftLeftExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            rejectFrontendEnum(lhs, "SHL", loc);
-            auto* node = ctx.graph.shl(lhs.scalar, buildExprDFG(binary.right, ctx));
-            node->loc = loc;
-            return scalarValue(ieee::selfShift("<<", lhs.type, loc), node);
-        }
-
-        case SyntaxKind::LogicalShiftRightExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            rejectFrontendEnum(lhs, "SHR", loc);
-            auto* node = ctx.graph.shr(lhs.scalar, buildExprDFG(binary.right, ctx));
-            node->loc = loc;
-            return scalarValue(ieee::selfShift(">>", lhs.type, loc), node);
-        }
-
-        case SyntaxKind::ArithmeticShiftRightExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            rejectFrontendEnum(lhs, "ASR", loc);
-            auto* node = ctx.graph.asr(lhs.scalar, buildExprDFG(binary.right, ctx));
-            node->loc = loc;
-            return scalarValue(ieee::selfShift(">>>", lhs.type, loc), node);
-        }
-
         case SyntaxKind::PowerExpression: {
             if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
                 // The constant evaluator returns an int64 with no operand types, so the
@@ -2875,54 +2897,6 @@ ExprValue buildExprScalarImpl(
                                                   buildScalarExprValue(binary.right, ctx),
                                                   ctx,
                                                   loc));
-        }
-
-        case SyntaxKind::BinaryAndExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "BITWISE_AND", loc);
-            rejectFrontendEnum(rhs, "BITWISE_AND", loc);
-            auto* node = ctx.graph.bitwiseAnd(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return scalarValue(ieee::selfArithmetic("&", lhs.type, rhs.type, loc), node);
-        }
-
-        case SyntaxKind::BinaryOrExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "BITWISE_OR", loc);
-            rejectFrontendEnum(rhs, "BITWISE_OR", loc);
-            auto* node = ctx.graph.bitwiseOr(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return scalarValue(ieee::selfArithmetic("|", lhs.type, rhs.type, loc), node);
-        }
-
-        case SyntaxKind::BinaryXorExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "BITWISE_XOR", loc);
-            rejectFrontendEnum(rhs, "BITWISE_XOR", loc);
-            auto* node = ctx.graph.bitwiseXor(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return scalarValue(ieee::selfArithmetic("^", lhs.type, rhs.type, loc), node);
-        }
-
-        case SyntaxKind::BinaryXnorExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "BITWISE_XNOR", loc);
-            rejectFrontendEnum(rhs, "BITWISE_XNOR", loc);
-            auto* node = ctx.graph.bitwiseXnor(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return scalarValue(ieee::selfArithmetic("~^", lhs.type, rhs.type, loc), node);
         }
 
         case SyntaxKind::InsideExpression: {

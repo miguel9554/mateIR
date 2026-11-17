@@ -7,6 +7,14 @@ All tools run from the host, wrap docker themselves (they re-exec through
 `scripts/docker-run.sh`; inside the container they run directly) and fail loudly with a message.
 Each has `--help`. Never use git stash/checkout/reset in the main tree to get a reference build.
 
+**Run them on the build server, not locally**: `scripts/remote.sh <tool> <args>` syncs the tree
+(uncommitted changes included) to the LAN server and runs the command there (see
+`build_server.md`). E.g. `scripts/remote.sh tools/fuzz/check.py`,
+`scripts/remote.sh tools/probe.py build/x/p.sv --top m --ref HEAD`; copy artifacts back with
+`scripts/remote.sh --fetch build/<path>`. Probe snippets go in `build/snippets/` (synced by
+remote.sh; the rest of `build/` is not). Only one agent may use the server at a time. Perf numbers are only comparable on the
+same machine.
+
 ## Tools
 
 `scripts/ref_build.sh <rev>` prints `build/ref/<hash>/mate`. `<rev>` is resolved to a 7-char hash;

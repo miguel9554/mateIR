@@ -8,6 +8,9 @@
 # afterwards), not into tests/ibex_core. --mate BIN must be named `mate` and sit next to the three
 # DPI link libs; a src/ next to it (build/ref/<rev>/ has one) supplies the headers, else the
 # working tree's. Warns when the 1-minute loadavg exceeds half the core count (noisy timings).
+# Guard (host side, before the container starts): waits up to MATE_PERF_WAIT_TIMEOUT s (default 900)
+# while other mate-dev containers run or the 1-min load exceeds MATE_PERF_MAX_LOAD (default 2.0),
+# then fails with a clear message. Prints the load at start and records start/end load in the output.
 # Exits nonzero if any mate run fails. Reference: 13.34 s at f0e2a9e; accept within 10%.
 # Runs from the host (re-executes itself through scripts/docker-run.sh).
 set -euo pipefail
@@ -15,6 +18,24 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ ! -d /opt/slang ]; then  # /opt/slang exists only inside the mate-dev image
   cd "$ROOT"
+  case " $* " in *" -h "*|*" --help "*) ;; *)
+    max_load="${MATE_PERF_MAX_LOAD:-2.0}"; limit="${MATE_PERF_WAIT_TIMEOUT:-900}"; waited=0
+    while :; do
+      load="$(cut -d' ' -f1 /proc/loadavg)"
+      busy="$(docker ps -q --filter ancestor=mate-dev | wc -l)"
+      reason=""
+      [ "$busy" -eq 0 ] || reason="$busy other mate-dev container(s) running"
+      if awk -v l="$load" -v m="$max_load" 'BEGIN{exit !(l > m)}'; then reason="${reason:+$reason, }1-min load $load > $max_load"; fi
+      [ -n "$reason" ] || break
+      if [ "$waited" -ge "$limit" ]; then
+        echo "perf_ibex: machine still busy after ${limit}s ($reason); timings would be unreliable. Retry later or raise MATE_PERF_WAIT_TIMEOUT / MATE_PERF_MAX_LOAD." >&2
+        exit 1
+      fi
+      [ "$waited" -gt 0 ] || echo "perf_ibex: waiting for a quiet machine ($reason; limit ${limit}s)" >&2
+      sleep 10; waited=$((waited + 10))
+    done
+    echo "perf_ibex: load at start $load (waited ${waited}s)" ;;
+  esac
   exec "$ROOT/scripts/docker-run.sh" "$ROOT/scripts/perf_ibex.sh" "$@"
 fi
 
@@ -24,7 +45,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --mate) [ $# -ge 2 ] || { echo "perf_ibex: --mate needs a value" >&2; exit 2; }; mate="$(realpath "$2")"; shift 2 ;;
     --runs) [ $# -ge 2 ] || { echo "perf_ibex: --runs needs a value" >&2; exit 2; }; runs="$2"; shift 2 ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "perf_ibex: unknown argument '$1' (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -67,5 +88,6 @@ for i in $(seq 1 "$runs"); do
   echo "run $i: ${t}s"
   times+=("$t")
 done
+load_end="$(cut -d' ' -f1 /proc/loadavg)"
 median=$(printf '%s\n' "${times[@]}" | sort -n | awk '{a[NR]=$1} END{print (NR%2) ? a[(NR+1)/2] : (a[NR/2]+a[NR/2+1])/2}')
-echo "median: ${median}s (reference 13.34s; accept within 10%)"
+echo "median: ${median}s (reference 13.34s; accept within 10%; load at start $load, at end $load_end)"

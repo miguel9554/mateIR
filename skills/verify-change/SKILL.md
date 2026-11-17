@@ -15,6 +15,29 @@ Each has `--help`. Never use git stash/checkout/reset in the main tree to get a 
 remote.sh; the rest of `build/` is not). Only one agent may use the server at a time. Perf numbers are only comparable on the
 same machine.
 
+## Jobs (acceptance on the server)
+
+Anything longer than a minute runs as a detached job; do not poll. One `--job`, one `--wait`:
+
+```sh
+P=scripts/job_phase.sh
+scripts/remote.sh --job accept bash -c "rc=0
+  $P build scripts/docker-run.sh make dev || exit 1
+  $P regression scripts/docker-run.sh python3 tests/regression.py || rc=1
+  $P fuzz scripts/docker-run.sh python3 tools/fuzz/check.py || rc=1
+  exit \$rc"
+scripts/remote.sh --wait accept --timeout 3600   # phases, log tail, exit code = job's
+```
+
+`--wait` uses one ssh session (reconnects on drops; the job survives) and prints
+`PHASE <name> end rc=.. secs=..` lines plus whether the local tree is SAME as the job's recorded
+tree. Judge regression by its `PASS: 100% match` lines / summary in the log, not just the exit code
+(`--log accept`, or `--fetch-job accept`). The job's tree hash is HEAD + sha256(git diff HEAD) +
+untracked tests/src files; `scripts/remote.sh --tree` prints the current one. Reviewer rule: rerun
+acceptance only if `--tree` differs from the job's recorded tree; keep your own targeted probes
+either way. `scripts/perf_ibex.sh` waits (default 15 min) until no other mate-dev container runs and
+the load is <= `MATE_PERF_MAX_LOAD` (2.0), prints the load, and fails clearly on timeout.
+
 ## Tools
 
 `scripts/ref_build.sh <rev>` prints `build/ref/<hash>/mate`. `<rev>` is resolved to a 7-char hash;

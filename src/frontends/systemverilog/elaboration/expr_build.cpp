@@ -1092,6 +1092,14 @@ bool operandWidthIsContextDetermined(const ExpressionSyntax* expr) {
     }
 }
 
+// Identity SLICE of `operand` typed `type` (same width): carries a sign/width override.
+static DFGNode* retagFullWidth(ResolutionContext& ctx, DFGNode* operand, const Type& type) {
+    auto* retagged = ctx.graph.slice(operand, type.width - 1, 0);
+    retagged->type = type;
+    if (operand->loc) retagged->loc = operand->loc;
+    return retagged;
+}
+
 // `operandContextDetermined`: the operand is one for which widening the result is not the
 // §6.24.1 value. Truncation is exact for it, but a narrower one is left at its own width, as
 // before Step T: the later type propagation widens arithmetic operands to the assignment
@@ -1332,11 +1340,17 @@ ExprValue buildExprValue(
             truncated->loc = loc;
             inner.scalar = truncated;
         } else {
-            auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
-            cast->type = castType;
-            if (inner.scalar->loc) cast->loc = inner.scalar->loc;
-            ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
-            inner.scalar = cast;
+            // Equal width: identity retag SLICE. A narrower operand needs the SIGNAL's
+            // extension, which a SLICE cannot express.
+            if (sourceWidth == castType.width) {
+                inner.scalar = retagFullWidth(ctx, inner.scalar, castType);
+            } else {
+                auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
+                cast->type = castType;
+                if (inner.scalar->loc) cast->loc = inner.scalar->loc;
+                ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
+                inner.scalar = cast;
+            }
         }
         // §6.24.1: N'(x) keeps the operand's sign. The node above stays unsigned, as it
         // always was (constant_eval.cpp types the width cast unsigned); T2.2 reconciles.
@@ -1353,15 +1367,7 @@ ExprValue buildExprValue(
         if (inner.scalar->kind() == DFGOp::CONST) {
             inner.scalar->type = newType;
         } else {
-            // Create a placeholder SIGNAL carrying the signedness override so
-            // the simulator can sign- or zero-extend this node correctly when
-            // widening for arithmetic (T2.3 replaces it with a SLICE retag).
-            Type castType = newType;
-            auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
-            cast->type = castType;
-            if (inner.scalar->loc) cast->loc = inner.scalar->loc;
-            ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
-            inner.scalar = cast;
+            inner.scalar = retagFullWidth(ctx, inner.scalar, newType);
         }
         inner.type = newType;
         return inner;
@@ -1381,12 +1387,7 @@ ExprValue buildExprValue(
                 if (inner.scalar->kind() == DFGOp::CONST) {
                     inner.scalar->type = newType;
                 } else {
-                    Type castType = newType;
-                    auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
-                    cast->type = castType;
-                    if (inner.scalar->loc) cast->loc = inner.scalar->loc;
-                    ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
-                    inner.scalar = cast;
+                    inner.scalar = retagFullWidth(ctx, inner.scalar, newType);
                 }
                 inner.type = newType;
                 return inner;

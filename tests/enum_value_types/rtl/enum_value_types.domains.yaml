@@ -1,0 +1,19 @@
+module_name: enum_value_types
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - u
+    - small_o
+    - int_o
+    - ibits_o
+    - sgn_o
+    - wide_o
+    - wflags_o
+    - xall_o
+    - scast_o

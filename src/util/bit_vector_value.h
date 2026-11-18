@@ -166,6 +166,8 @@ public:
     // Lowercase hex digits of the bits, MSB first, no prefix and no leading
     // zeros beyond one digit ("0" for zero).
     std::string toHexString() const;
+    // Decimal digits of the value read with its sign ("-" before a negative signed value).
+    std::string toDecimalString() const;
 
 private:
     int width_ = 0;

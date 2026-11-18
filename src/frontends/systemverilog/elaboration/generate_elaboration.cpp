@@ -26,6 +26,24 @@ using namespace slang::syntax;
 
 namespace mate {
 
+// A genvar is a 32-bit signed integer (IEEE 1800-2023 27.4, 6.20.2).
+static const Type genvarType = Type::makeInteger(32, true);
+
+// A generate loop's initial genvar value: its initializer converted to the genvar type in
+// assignment context.
+static ConstantValue genvarInitialValue(const LoopGenerateSyntax& loopGen,
+                                        const ParameterContext& ctx,
+                                        const PackageRegistry& pkgRegistry,
+                                        const ConstScope& scope,
+                                        const slang::SourceManager& sm) {
+    try {
+        return evaluateConstant(loopGen.initialExpr, genvarType, ctx, &pkgRegistry, scope, &sm);
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(loopGen, sm));
+    }
+}
+
 // The block a generate case selects: the first item equal to the selector, else the default
 // (null when neither). IEEE 1800-2023 §12.5 / §11.8.1: the selector and every item are one shared
 // context (max self width; signed only if all are signed, ieee::compareContext), and each is
@@ -155,6 +173,12 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                                                 SymbolTable& symbols,
                                                 ScopeId scope,
                                                 std::set<std::string>& out);
+static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
+                                        SymbolTable& symbols, ScopeId scope,
+                                        const slang::SourceManager& sm,
+                                        const PackageRegistry& pkgRegistry,
+                                        const std::string& structScopeName,
+                                        ParameterContext& scopeParams);
 
 static void collectGenerateNBATargetsFromMembers(const SyntaxList<MemberSyntax>& members,
                                                  const ParameterContext& ctx,
@@ -219,35 +243,44 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
             // The genvar and the body's localparams are declared in transient scopes of the
             // module's table, where the loop's constant expressions resolve them.
             const ScopeId loopScope = symbols.addScope(scope, ScopeKind::Block, "");
-            symbols.declare(loopScope, genvarName, SymKind::Genvar, Type::makeInteger(32, true),
-                            SymbolTarget{});
+            symbols.declare(loopScope, genvarName, SymKind::Genvar, genvarType, SymbolTarget{});
             const ConstScope loopConst{&symbols, loopScope};
             ParameterContext iterCtx = ctx;
-            iterCtx.values[genvarName] =
-                integerConstant(evaluateConstantExpr(loopGen.initialExpr, ctx, sm, loopGen, &pkgRegistry, ConstScope{&symbols, scope}));
+            iterCtx.values[genvarName] = genvarInitialValue(
+                loopGen, ctx, pkgRegistry, ConstScope{&symbols, scope}, sm);
+            LoopUnrollGuard guard(genvarName, resolveSourceLoc(loopGen, sm));
 
             while (evaluateConstantExpr(loopGen.stopExpr, iterCtx, sm, loopGen, &pkgRegistry, loopConst)) {
+                guard.enter(iterCtx.values.at(genvarName));
                 const ScopeId iterScope = symbols.addScope(loopScope, ScopeKind::Block, "");
-                // Inject localparams declared in the loop body before scanning the block.
+                // Inject the typedefs and localparams declared in the loop body before scanning
+                // the block, in source order and at their declared types, as the elaboration
+                // pass declares them (registerGenerateLocalDecls). The scan scope is transient;
+                // a struct typedef here is qualified by the genvar name.
                 if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
                     for (const auto* m : loopGen.block->as<GenerateBlockSyntax>().members) {
+                        if (m->kind == SyntaxKind::TypedefDeclaration) {
+                            declareGenerateLocalTypedef(m->as<TypedefDeclarationSyntax>(), symbols,
+                                                        iterScope, sm, pkgRegistry, genvarName,
+                                                        iterCtx);
+                            continue;
+                        }
                         if (m->kind != SyntaxKind::ParameterDeclarationStatement) continue;
                         for (const auto& param : extractParameter(
                                 m->as<ParameterDeclarationStatementSyntax>().parameter, {})) {
                             if (param.defaultValue) {
-                                iterCtx.values[param.name] =
-                                    integerConstant(evaluateConstantExpr(
-                                        param.defaultValue, iterCtx, sm, *m, &pkgRegistry,
-                                        ConstScope{&symbols, iterScope}));
+                                const Param resolved = resolveParameter(
+                                    param, ParameterContext{}, iterCtx, true,
+                                    ConstScope{&symbols, iterScope}, &pkgRegistry, &sm);
                                 symbols.declare(iterScope, param.name, SymKind::Localparam,
-                                                Type::makeInteger(64, true), SymbolTarget{});
+                                                resolved.type, SymbolTarget{});
                             }
                         }
                     }
                 }
                 collectGenerateNBATargetsFromSelectedBlock(loopGen.block, iterCtx, sm, pkgRegistry, symbols, iterScope, out);
-                iterCtx.values[genvarName] =
-                    integerConstant(evaluateStepExpr(loopGen.iterationExpr, genvarName, iterCtx, &pkgRegistry, loopConst, &sm));
+                iterCtx.values[genvarName] = evaluateStepExpr(
+                    loopGen.iterationExpr, genvarName, genvarType, iterCtx, &pkgRegistry, loopConst, &sm);
             }
             break;
         }
@@ -430,56 +463,41 @@ static void resolveGenerateScopeDecls(
     const std::set<std::string>& nbaTargets,
     ResolutionContext& ctx);
 
-// Declares one typedef (and the members of an enum typedef) of a generate scope in `ctx`'s
-// current scope, which `ctx.params` is the parameter context of (`scopeParams`).
-static void registerGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
-                                         const ResolutionContext& ctx,
-                                         ParameterContext& scopeParams) {
+// Declares one typedef (and the members of an enum typedef) of a generate scope in `scope` of
+// `symbols`, which `scopeParams` is the parameter context of. A struct typedef is qualified by
+// `structScopeName`.
+static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
+                                        SymbolTable& symbols, ScopeId scope,
+                                        const slang::SourceManager& sm,
+                                        const PackageRegistry& pkgRegistry,
+                                        const std::string& structScopeName,
+                                        ParameterContext& scopeParams) {
+    const ConstScope constScope{&symbols, scope};
     {
         std::string typeName(syntax.name.valueText());
-        if (ctx.symbols->findInScope(ctx.current_scope, typeName)) {
+        if (symbols.findInScope(scope, typeName)) {
             throw CompilerError(
                 "Duplicate typedef in generate scope: " + typeName,
-                resolveSourceLoc(syntax, ctx.sm));
+                resolveSourceLoc(syntax, sm));
         }
 
         const auto typedefUnpackedDims = [&]() -> std::vector<Dimension> {
             if (syntax.dimensions.empty()) return {};
             return ResolveDimensions(
-                syntax.dimensions, scopeParams, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
+                syntax.dimensions, scopeParams, &pkgRegistry, &sm, constScope);
         };
-        const auto typedefLoc = std::optional<SourceLoc>(resolveSourceLoc(syntax, ctx.sm));
+        const auto typedefLoc = std::optional<SourceLoc>(resolveSourceLoc(syntax, sm));
 
         if (syntax.type->kind == SyntaxKind::EnumType) {
-            const auto& enumSyntax = syntax.type->as<EnumTypeSyntax>();
-            int width = 32;
-            bool baseSigned = true;  // the default base type is int
-            if (enumSyntax.baseType) {
-                Type base = resolveType(
-                    *enumSyntax.baseType, scopeParams, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
-                width = base.width;
-                baseSigned = base.isSigned();
-            }
-
-            std::vector<EnumMember> members;
-            int64_t nextValue = 0;
-            for (const auto* decl : enumSyntax.members) {
-                int64_t value = nextValue;
-                if (decl->initializer) {
-                    value = evaluateConstantExpr(decl->initializer->expr, scopeParams, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
-                }
-                members.push_back({std::string(decl->name.valueText()), value});
-                nextValue = value + 1;
-            }
-
-            Type enumType = Type::makeEnum(typeName, width, members, baseSigned);
-            ctx.symbols->declareTypedef(
-                ctx.current_scope, typeName,
+            const Type enumType = resolveEnumType(
+                syntax.type->as<EnumTypeSyntax>(), typeName, scopeParams, constScope,
+                &pkgRegistry, &sm);
+            symbols.declareTypedef(
+                scope, typeName,
                 composeType(enumType, {}, typedefUnpackedDims(), typedefLoc), typedefLoc);
-            for (const auto& enumMember : members) {
-                scopeParams.values[enumMember.name] =
-                    ConstantValue::bits(enumType, enumMember.value);
-                ctx.symbols->declare(ctx.current_scope, enumMember.name, SymKind::EnumMember,
+            for (const auto& enumMember : enumType.enumInfo().members) {
+                scopeParams.values[enumMember.name] = enumMemberConstant(enumType, enumMember);
+                symbols.declare(scope, enumMember.name, SymKind::EnumMember,
                                      enumType, ParamRef{enumMember.name}, typedefLoc);
             }
             return;
@@ -493,36 +511,35 @@ static void registerGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
                 if (fieldMember->type->kind == SyntaxKind::StructType ||
                     fieldMember->type->kind == SyntaxKind::UnionType) {
                     throw CompilerError("anonymous struct declarations are not supported",
-                                        resolveSourceLoc(*fieldMember, ctx.sm));
+                                        resolveSourceLoc(*fieldMember, sm));
                 }
                 Type memberType = resolveType(
-                    *fieldMember->type, scopeParams, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
+                    *fieldMember->type, scopeParams, constScope, &pkgRegistry, &sm);
                 for (const auto* declarator : fieldMember->declarators) {
                     if (declarator->initializer) {
                         throw CompilerError("struct member initializers/defaults are not supported",
-                                            resolveSourceLoc(*declarator, ctx.sm));
+                                            resolveSourceLoc(*declarator, sm));
                     }
                     if (!declarator->dimensions.empty()) {
                         throw CompilerError("struct fields cannot be unpacked arrays",
-                                            resolveSourceLoc(*declarator, ctx.sm));
+                                            resolveSourceLoc(*declarator, sm));
                     }
                     std::string fieldName(declarator->name.valueText());
                     if (!seenNames.insert(fieldName).second) {
                         throw CompilerError(
                             "duplicate field name in struct typedef '" + typeName + "': " + fieldName,
-                            resolveSourceLoc(*declarator, ctx.sm));
+                            resolveSourceLoc(*declarator, sm));
                     }
                     fields.push_back({.name = fieldName, .type = std::make_shared<Type>(memberType)});
                 }
             }
 
-            ctx.symbols->declareTypedef(
-                ctx.current_scope, typeName,
+            symbols.declareTypedef(
+                scope, typeName,
                 composeType(
                     Type::makeStruct(
                         typeName,
-                        std::format("{}::{}", ctx.instance_path.empty() ? ctx.thisModule->name : ctx.instance_path,
-                                    typeName),
+                        std::format("{}::{}", structScopeName, typeName),
                         !structSyntax.packed.isMissing(),
                         std::move(fields)),
                     {}, typedefUnpackedDims(), typedefLoc),
@@ -532,8 +549,18 @@ static void registerGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
 
         throw CompilerError(
             "Only enum and struct typedefs are supported in generate scope",
-            resolveSourceLoc(syntax, ctx.sm));
+            resolveSourceLoc(syntax, sm));
     }
+}
+
+// Declares one typedef of a generate scope in `ctx`'s current scope, which `ctx.params` is the
+// parameter context of (`scopeParams`).
+static void registerGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
+                                         const ResolutionContext& ctx,
+                                         ParameterContext& scopeParams) {
+    declareGenerateLocalTypedef(
+        syntax, *ctx.symbols, ctx.current_scope, ctx.sm, ctx.pkgRegistry,
+        ctx.instance_path.empty() ? ctx.thisModule->name : ctx.instance_path, scopeParams);
 }
 
 // Resolves one localparam declaration of a generate scope and declares its names in `ctx`'s
@@ -697,16 +724,18 @@ void resolveGenerateMemberInPlace(
             // expressions resolve it.
             const ScopeId loopScope =
                 ctx.symbols->addScope(ctx.current_scope, ScopeKind::Block, "");
-            ctx.symbols->declare(loopScope, genvarName, SymKind::Genvar,
-                                 Type::makeInteger(32, true), SymbolTarget{});
+            ctx.symbols->declare(loopScope, genvarName, SymKind::Genvar, genvarType,
+                                 SymbolTarget{});
             const ConstScope loopConst{ctx.symbols, loopScope};
 
             // Build per-iteration context with the genvar bound
             ParameterContext iterCtx = ctx.params;
-            iterCtx.values[genvarName] =
-                integerConstant(evaluateConstantExpr(loopGen.initialExpr, ctx.params, ctx.sm, loopGen, &ctx.pkgRegistry, ctx.constScope()));
+            iterCtx.values[genvarName] = genvarInitialValue(
+                loopGen, ctx.params, ctx.pkgRegistry, ctx.constScope(), ctx.sm);
+            LoopUnrollGuard guard(genvarName, resolveSourceLoc(loopGen, ctx.sm));
 
             while (evaluateConstantExpr(loopGen.stopExpr, iterCtx, ctx.sm, loopGen, &ctx.pkgRegistry, loopConst)) {
+                guard.enter(iterCtx.values.at(genvarName));
                 int64_t genval =
                     iterCtx.values.at(genvarName).requireInt64("Generate loop variable '" + genvarName + "'");
                 std::string childPath = (ctx.instance_path.empty() ? "" : ctx.instance_path + ".")
@@ -716,8 +745,7 @@ void resolveGenerateMemberInPlace(
                 ResolutionContext iterResCtx = ctx.child(iterCtx);
                 iterResCtx.instance_path = childPath;
                 iterResCtx.enterScope(ScopeKind::GenIter, childPath);
-                iterResCtx.declareSymbol(genvarName, SymKind::Genvar,
-                                         Type::makeInteger(32, true), SymbolTarget{});
+                iterResCtx.declareSymbol(genvarName, SymKind::Genvar, genvarType, SymbolTarget{});
                 iterResCtx.is_sequential = false;
                 iterResCtx.triggers = {};
                 iterResCtx.combDrivers = {};
@@ -731,8 +759,9 @@ void resolveGenerateMemberInPlace(
                 ctx.partial_drivers = iterResCtx.partial_drivers;
                 ctx.write_states = iterResCtx.write_states;
 
-                iterCtx.values[genvarName] =
-                    integerConstant(evaluateStepExpr(loopGen.iterationExpr, genvarName, iterCtx, &ctx.pkgRegistry, loopConst, &ctx.sm));
+                iterCtx.values[genvarName] = evaluateStepExpr(
+                    loopGen.iterationExpr, genvarName, genvarType, iterCtx, &ctx.pkgRegistry,
+                    loopConst, &ctx.sm);
             }
             break;
         }

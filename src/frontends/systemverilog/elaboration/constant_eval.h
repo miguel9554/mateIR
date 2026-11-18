@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <source_location>
 #include <string>
 #include <string_view>
@@ -195,14 +196,36 @@ std::vector<int64_t> flattenConstantToLeaves(const ConstantValue& value,
                                              const std::optional<SourceLoc>& loc);
 
 
-// Evaluate the next genvar value from a for-loop iteration expression.
-// Supports: i = expr, i++, i--, ++i, --i
-int64_t evaluateStepExpr(
+// The next value of an unrolled loop's variable (a genvar or a procedural loop variable) of
+// type `varType`, a flat integral type, from the loop's step expression: `v = expr` converts
+// expr to the type in assignment context; v++, v--, ++v and --v add or subtract 1 at the
+// variable's width, wrapping (IEEE 1800-2023 11.4.2). Other step forms are an error.
+ConstantValue evaluateStepExpr(
     const slang::syntax::ExpressionSyntax* iterExpr,
-    const std::string& genvarName,
+    const std::string& loopVar,
+    const Type& varType,
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,
     const ConstScope& scope,
     const slang::SourceManager* sm);
+
+// Guards an unrolled loop (generate or procedural) against non-termination. The loop variable
+// is the loop's only state, so a value it takes twice means the loop never ends; a hard
+// iteration limit bounds a loop that does not repeat. Both are errors located at the loop.
+class LoopUnrollGuard {
+public:
+    static constexpr int kMaxIterations = 1 << 24;
+
+    LoopUnrollGuard(std::string loopVar, std::optional<SourceLoc> loc)
+        : loopVar_(std::move(loopVar)), loc_(std::move(loc)) {}
+
+    // Records one iteration, entered with the loop variable at `value`.
+    void enter(const ConstantValue& value);
+
+private:
+    std::string loopVar_;
+    std::optional<SourceLoc> loc_;
+    std::set<std::string> seen_;
+};
 
 } // namespace mate

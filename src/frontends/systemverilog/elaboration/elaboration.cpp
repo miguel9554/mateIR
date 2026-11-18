@@ -3708,32 +3708,58 @@ void resolveForLoopStatementInPlace(
         throw CompilerError(
             "For loop variable '" + loopVar + "' must have an initializer",
             resolveSourceLoc(*forLoop, ctx.sm));
-    int64_t initVal = evaluateConstantExpr(
-        decl.declarator->initializer->expr.get(), ctx.params, ctx.sm, *forLoop, &ctx.pkgRegistry, ctx.constScope());
+    // The loop variable has its declared type (IEEE 1800-2023 12.7.1): `int` is 32-bit signed,
+    // `logic [3:0]` is 4-bit unsigned and wraps.
+    if (!decl.type) {
+        throw CompilerError("For loop variable '" + loopVar + "' must have a declared type",
+                            resolveSourceLoc(*forLoop, ctx.sm));
+    }
+    Type loopVarType;
+    try {
+        loopVarType =
+            resolveType(*decl.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(decl, ctx.sm));
+    }
+    if (loopVarType.kind != TypeKind::Integer || !loopVarType.unpacked_dims.empty() ||
+        loopVarType.width <= 0) {
+        throw CompilerError("For loop variable '" + loopVar +
+                                "' must have an integral (non-enum, non-struct) type",
+                            resolveSourceLoc(decl, ctx.sm));
+    }
+    ConstantValue initVal;
+    try {
+        initVal = evaluateConstant(decl.declarator->initializer->expr.get(), loopVarType,
+                                   ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(*forLoop, ctx.sm));
+    }
 
     // The loop's own scope declares the loop variable, where the stop / step expressions
     // resolve it.
     const ScopeId loopScope = ctx.symbols->addScope(ctx.current_scope, ScopeKind::Block, "");
-    ctx.symbols->declare(loopScope, loopVar, SymKind::LoopVar, Type::makeInteger(32, true),
-                         ParamRef{loopVar});
+    ctx.symbols->declare(loopScope, loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar});
     const ConstScope loopConst{ctx.symbols, loopScope};
 
     ParameterContext iterCtx = ctx.params;
-    iterCtx.values[loopVar] = integerConstant(initVal);
+    iterCtx.values[loopVar] = std::move(initVal);
+    LoopUnrollGuard guard(loopVar, resolveSourceLoc(*forLoop, ctx.sm));
 
     while (evaluateConstantExpr(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop, &ctx.pkgRegistry, loopConst)) {
+        guard.enter(iterCtx.values.at(loopVar));
         ResolutionContext iterBodyCtx = ctx.child(iterCtx);
         iterBodyCtx.enterScope(ScopeKind::Block, ctx.instance_path);
-        iterBodyCtx.declareSymbol(loopVar, SymKind::LoopVar, Type::makeInteger(32, true),
-                                  ParamRef{loopVar});
+        iterBodyCtx.declareSymbol(loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar});
         resolveStatementInPlace(forLoop->statement.get(), iterBodyCtx);
         ctx.combDrivers = iterBodyCtx.combDrivers;
         ctx.partial_drivers = iterBodyCtx.partial_drivers;
         ctx.write_states = iterBodyCtx.write_states;
         ctx.block_drivers = std::move(iterBodyCtx.block_drivers);
 
-        iterCtx.values[loopVar] =
-            integerConstant(evaluateStepExpr(forLoop->steps[0], loopVar, iterCtx, &ctx.pkgRegistry, loopConst, &ctx.sm));
+        iterCtx.values[loopVar] = evaluateStepExpr(
+            forLoop->steps[0], loopVar, loopVarType, iterCtx, &ctx.pkgRegistry, loopConst, &ctx.sm);
     }
 }
 
@@ -4040,30 +4066,13 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             throw CompilerError(
                 "Duplicate compilation-unit typedef: " + td.name);
         }
-        auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
-        int width = 32;
-        bool baseSigned = true;  // the default base type is int
-        if (enumSyntax->baseType) {
-            const Type base = resolveType(*enumSyntax->baseType, *localCtx,
-                                          unitConstScope, &pkgRegistry);
-            width = base.width;
-            baseSigned = base.isSigned();
-        }
-        std::vector<EnumMember> members;
-        int64_t nextValue = 0;
-        for (const auto* decl : enumSyntax->members) {
-            int64_t val = nextValue;
-            if (decl->initializer)
-                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry, unitConstScope, &sourceManager);
-            members.push_back({std::string(decl->name.valueText()), val});
-            nextValue = val + 1;
-        }
-        Type enumType = Type::makeEnum(td.name, width, members, baseSigned);
+        const Type enumType = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, *localCtx,
+                                              unitConstScope, &pkgRegistry, &sourceManager);
         namedTypeRegistry[td.name] = composeType(
             enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
         symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
-        for (const auto& member : members) {
-            localCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
+        for (const auto& member : enumType.enumInfo().members) {
+            localCtx->values[member.name] = enumMemberConstant(enumType, member);
             symbolTable.declare(unitScope, member.name, SymKind::EnumMember, enumType,
                                 ParamRef{member.name});
         }
@@ -4111,29 +4120,13 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if (!seenInlineEnums.insert(enumSyntax).second) return;
         std::string typeName = "$anon_enum_" +
             std::to_string(reinterpret_cast<uintptr_t>(enumSyntax));
-        int width = 32;
-        bool baseSigned = true;  // the default base type is int
-        if (enumSyntax->baseType) {
-            const Type base = resolveType(
-                *enumSyntax->baseType, *mergedCtx, modScope, &pkgRegistry);
-            width = base.width;
-            baseSigned = base.isSigned();
-        }
-        std::vector<EnumMember> members;
-        int64_t nextValue = 0;
-        for (const auto* decl : enumSyntax->members) {
-            int64_t value = nextValue;
-            if (decl->initializer)
-                value = evaluateConstantExpr(decl->initializer->expr, *mergedCtx, &pkgRegistry, modScope, &sourceManager);
-            members.push_back({std::string(decl->name.valueText()), value});
-            nextValue = value + 1;
-        }
-        Type enumType = Type::makeEnum(typeName, width, members, baseSigned);
+        const Type enumType = resolveEnumType(*enumSyntax, typeName, *mergedCtx, modScope,
+                                              &pkgRegistry, &sourceManager);
         namedTypeRegistry[typeName] = enumType;
-        for (const auto& member : members) {
+        for (const auto& member : enumType.enumInfo().members) {
             // localCtx too: mergedCtx is rebuilt from it, and the body reads these members.
-            localCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
-            mergedCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
+            localCtx->values[member.name] = enumMemberConstant(enumType, member);
+            mergedCtx->values[member.name] = localCtx->values[member.name];
             symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
                                 ParamRef{member.name});
         }
@@ -4319,28 +4312,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             const auto& typeName = td.name;
             auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
             requireFreshTypeName(typeName);
-            // Resolve the underlying base type width (e.g. logic [1:0] → width 2)
-            int width = 32;  // default if no explicit base type
-            bool baseSigned = true;  // the default base type is int
-            if (enumSyntax->baseType) {
-                Type base = resolveType(*enumSyntax->baseType, *localCtx, modScope, &pkgRegistry);
-                width = base.width;
-                baseSigned = base.isSigned();
-            }
-
-            // Walk members, auto-incrementing value unless overridden
-            std::vector<EnumMember> members;
-            int64_t nextValue = 0;
-            for (const auto* decl : enumSyntax->members) {
-                int64_t val = nextValue;
-                if (decl->initializer) {
-                    val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry, modScope, &sourceManager);
-                }
-                members.push_back({std::string(decl->name.valueText()), val});
-                nextValue = val + 1;
-            }
-
-            Type enumType = Type::makeEnum(typeName, width, members, baseSigned);
+            const Type enumType = resolveEnumType(*enumSyntax, typeName, *localCtx, modScope,
+                                                  &pkgRegistry, &sourceManager);
             namedTypeRegistry[typeName] = composeType(
                 enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
             symbolTable.declareTypedef(moduleScope, typeName, namedTypeRegistry[typeName],
@@ -4348,8 +4321,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
             // Inject member names as integer constants (for evaluateConstantExpr in localparams)
             // and as typed entries (for buildExprDFG)
-            for (const auto& member : members) {
-                localCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
+            for (const auto& member : enumType.enumInfo().members) {
+                localCtx->values[member.name] = enumMemberConstant(enumType, member);
                 symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
                                     ParamRef{member.name});
             }

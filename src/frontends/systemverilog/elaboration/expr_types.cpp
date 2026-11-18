@@ -122,7 +122,7 @@ Type selfConcat(int64_t totalWidth, const std::optional<SourceLoc>& loc) {
 }
 
 Type selfSizeCast(int width, const Type& operand) {
-    return Type::makeInteger(width, operand.isSigned());
+    return Type::makeInteger(width, operand.integralSigned());
 }
 
 Type selfFlattened(const Type& type, const std::optional<SourceLoc>& loc) {

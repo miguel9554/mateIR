@@ -355,9 +355,7 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
                     return exprValueFromConstantParam(sym->name, c->second, loc, ctx.graph);
                 }
                 if (auto m = entry.enumMembers.find(sym->name); m != entry.enumMembers.end()) {
-                    return exprValueFromConstantParam(
-                        sym->name, ConstantValue::bits(m->second.second, m->second.first), loc,
-                        ctx.graph);
+                    return exprValueFromConstantParam(sym->name, m->second, loc, ctx.graph);
                 }
                 throw CompilerError("Package '" + declaring.package + "' has no value for '" +
                                     sym->name + "'", loc);
@@ -1018,6 +1016,21 @@ static DFGNode* retagFullWidth(ResolutionContext& ctx, DFGNode* operand, const T
     return retagged;
 }
 
+// Retypes CONST `node`, typed `from`, to `to` as a conversion: its value, read at `from` with
+// its integral sign (an enum's base sign, IEEE 1800-2023 6.19.3), is truncated or extended to
+// `to`'s width and stored at `to`'s sign. The node keeps its name.
+static void retypeConst(DFGNode* node, const Type& from, const Type& to) {
+    const bool fromSigned = from.integralSigned();
+    const BitVectorValue value = node->constValue()
+                                     .resized(from.width, fromSigned)
+                                     .resized(to.width, fromSigned)
+                                     .resized(to.width, to.isSigned());
+    const std::string name = node->name;
+    node->rewriteToConst(value);
+    node->name = name;
+    node->type = to;
+}
+
 static ExprValue retagConstOrReturnValue(ExprValue value,
                                          const Type& targetType,
                                          ResolutionContext& ctx,
@@ -1512,7 +1525,7 @@ static std::optional<Type> constantItemSelfType(const ExpressionSyntax* expr,
                                                       : std::nullopt;
                 }
                 if (auto m = entry.enumMembers.find(sym->name); m != entry.enumMembers.end()) {
-                    return m->second.second;
+                    return m->second.type();
                 }
                 return std::nullopt;
             }
@@ -1533,7 +1546,7 @@ static std::optional<Type> constantItemSelfType(const ExpressionSyntax* expr,
             if (pkgIt == ctx.pkgRegistry.end()) return std::nullopt;
             if (auto m = pkgIt->second.enumMembers.find(itemName);
                 m != pkgIt->second.enumMembers.end()) {
-                return m->second.second;
+                return m->second.type();
             }
             if (auto c = pkgIt->second.constants.find(itemName);
                 c != pkgIt->second.constants.end() && isScalar(c->second.type())) {
@@ -1987,7 +2000,7 @@ ExprValue buildExprValue(
 
         const int sourceWidth = inner.type.width;
         if (inner.scalar->kind() == DFGOp::CONST) {
-            inner.scalar->type = castType;
+            retypeConst(inner.scalar, inner.type, castType);
         } else if (sourceWidth > castType.width) {
             auto* highNode = ctx.graph.constant(castType.width - 1);
             auto* lowNode = ctx.graph.constant(0);
@@ -2022,7 +2035,7 @@ ExprValue buildExprValue(
         Type newType = Type::makeInteger(inner.type.width, makeSigned,
                                         inner.type.packed_dims, inner.type.unpacked_dims);
         if (inner.scalar->kind() == DFGOp::CONST) {
-            inner.scalar->type = newType;
+            retypeConst(inner.scalar, inner.type, newType);
         } else {
             inner.scalar = retagFullWidth(ctx, inner.scalar, newType);
         }
@@ -2042,7 +2055,7 @@ ExprValue buildExprValue(
                 Type newType = Type::makeInteger(inner.type.width, makeSigned,
                                                 inner.type.packed_dims, inner.type.unpacked_dims);
                 if (inner.scalar->kind() == DFGOp::CONST) {
-                    inner.scalar->type = newType;
+                    retypeConst(inner.scalar, inner.type, newType);
                 } else {
                     inner.scalar = retagFullWidth(ctx, inner.scalar, newType);
                 }
@@ -2866,8 +2879,8 @@ ExprValue buildExprScalarImpl(
                 n->loc  = resolveSourceLoc(*expr, ctx.sm);
                 return scalarValue(*n->type, n);
             }
-            auto* n = ctx.graph.constant(mit->second.first);
-            n->type = mit->second.second;
+            auto* n = ctx.graph.constant(mit->second.toBitVectorValue());
+            n->type = mit->second.type();
             n->loc  = resolveSourceLoc(*expr, ctx.sm);
             return scalarValue(*n->type, n);
         }

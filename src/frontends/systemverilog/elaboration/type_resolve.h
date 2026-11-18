@@ -16,6 +16,9 @@
 namespace slang {
 class SourceManager;
 }
+namespace slang::syntax {
+struct EnumTypeSyntax;
+}
 
 namespace mate {
 
@@ -50,6 +53,22 @@ std::vector<Dimension> ResolveDimensions(
     const PackageRegistry* pkgRegistry,
     const slang::SourceManager* sm,
     const ConstScope& scope);
+
+// The one enum resolver (IEEE 1800-2023 6.19): the base type (int by default) and the member
+// values at it. A member without an initializer is the previous value + 1 (the first is 0); an
+// increment past the base type's maximum is an error. An initializer is evaluated in assignment
+// context at the base type; it is an error if the value does not fit the base width as a signed
+// or an unsigned value, or if it is a sized literal whose size is not the base width. Two
+// members with the same value are an error. Errors are located at the member when `sm` is given.
+Type resolveEnumType(const slang::syntax::EnumTypeSyntax& syntax,
+                     std::string typeName,
+                     const ParameterContext& ctx,
+                     const ConstScope& scope,
+                     const PackageRegistry* pkgRegistry,
+                     const slang::SourceManager* sm);
+
+// An enum member's value as a constant typed `enumType`.
+ConstantValue enumMemberConstant(const Type& enumType, const EnumMember& member);
 
 // Resolve an UnresolvedParam to Param
 // TODO: Actually evaluate the type syntax and dimension expressions

@@ -326,6 +326,14 @@ struct_array_range_port_fail FAIL Range-select on a packed array of structs is n
 literal_types PASS
 param_literal_types PASS
 param_override_types PASS
+generate_int_types PASS
+enum_value_types PASS
+enum_overflow_fail FAIL overflows the 2-bit base type
+enum_duplicate_value_fail FAIL have the same value 1
+enum_literal_size_fail FAIL sized literal of 3 bits does not match the 2-bit base type
+enum_value_range_fail FAIL enum value -1 is out of range for base type 'logic[3:0]'
+enum_value_range_signed_fail FAIL enum value 15 is out of range for base type 'logic signed[3:0]'
+loop_var_wrap_fail FAIL Loop never terminates: loop variable 'j' repeats the value 0
 const_eval_ieee PASS
 compound_assign_func_ff PASS
 compound_assign_in_ff_fail FAIL Compound assignments are blocking and are not supported in sequential blocks

@@ -169,6 +169,18 @@ void power() {
             "2**100 at 128 bits");
 }
 
+void decimalString() {
+    require(u8(0).toDecimalString() == "0", "0");
+    require(u8(255).toDecimalString() == "255", "8'd255");
+    require(s8(-1).toDecimalString() == "-1", "8'sd-1");
+    require(s8(-128).toDecimalString() == "-128", "most negative 8-bit");
+    require(BitVectorValue::ones(64, false).toDecimalString() == "18446744073709551615", "2^64-1");
+    require(BitVectorValue::fromU64(1, 71, false).shl(70).toDecimalString() ==
+                "1180591620717411303424", "2^70");
+    require(BitVectorValue::fromU64(1, 128, false).shl(127).resized(128, true).toDecimalString() ==
+                "-170141183460469231731687303715884105728", "most negative 128-bit");
+}
+
 }  // namespace
 
 int main() {
@@ -181,6 +193,7 @@ int main() {
         {"wide_matches_native", wideMatchesNative},
         {"wide_signed", wideSigned},
         {"power", power},
+        {"decimal_string", decimalString},
     };
     int failures = 0;
     for (const auto& [name, fn] : tests) {

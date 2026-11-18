@@ -214,7 +214,7 @@ ConstName resolveConstName(const ConstScope& scope, const ParameterContext* ctx,
                 if (auto c = entry.constants.find(name); c != entry.constants.end()) {
                     out.stored = &c->second;
                 } else if (auto m = entry.enumMembers.find(name); m != entry.enumMembers.end()) {
-                    out.ownedValue = ConstantValue::bits(m->second.second, m->second.first);
+                    out.stored = &m->second;
                 }
             } else if (ctx) {
                 if (auto it = ctx->values.find(name); it != ctx->values.end()) out.stored = &it->second;
@@ -596,7 +596,7 @@ std::optional<int64_t> staticBitsWidth(
         auto constantIt = pkgIt->second.constants.find(itemName);
         if (constantIt != pkgIt->second.constants.end()) return bitstreamWidth(constantIt->second.type());
         auto enumIt = pkgIt->second.enumMembers.find(itemName);
-        if (enumIt != pkgIt->second.enumMembers.end()) return bitstreamWidth(enumIt->second.second);
+        if (enumIt != pkgIt->second.enumMembers.end()) return bitstreamWidth(enumIt->second.type());
     }
     return std::nullopt;
 }
@@ -1149,7 +1149,7 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
             }
             auto memberIt = pkgIt->second.enumMembers.find(itemName);
             if (memberIt != pkgIt->second.enumMembers.end()) {
-                return ConstantValue::bits(memberIt->second.second, memberIt->second.first);
+                return memberIt->second;
             }
             auto constantIt = pkgIt->second.constants.find(itemName);
             if (constantIt != pkgIt->second.constants.end()) return constantIt->second;
@@ -1544,7 +1544,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             if (constantIt != pkgIt->second.constants.end()) return constantIt->second;
             auto enumIt = pkgIt->second.enumMembers.find(itemName);
             if (enumIt != pkgIt->second.enumMembers.end()) {
-                return ConstantValue::bits(enumIt->second.second, enumIt->second.first);
+                return enumIt->second;
             }
             throwConstantError(
                 "Unknown package member: " + pkgName + "::" + itemName,
@@ -1783,35 +1783,59 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
 
 // Evaluate the next genvar value from a for-loop iteration expression.
 // Supports: i = expr, i++, i--, ++i, --i
-int64_t evaluateStepExpr(
+ConstantValue evaluateStepExpr(
         const ExpressionSyntax* iterExpr,
         const std::string& loopVar,
+        const Type& varType,
         const ParameterContext& ctx,
         const PackageRegistry* pkgRegistry,
         const ConstScope& scope,
         const slang::SourceManager* sm) {
+    const auto step = [&](bool increment) {
+        auto it = ctx.values.find(loopVar);
+        if (it == ctx.values.end()) {
+            throwConstantError("Loop variable '" + loopVar + "' not found in context during " +
+                                   (increment ? "increment" : "decrement"),
+                               constantExprLoc(iterExpr, sm));
+        }
+        const BitVectorValue current =
+            it->second.toBitVectorValue().resized(varType.width, varType.integralSigned());
+        const BitVectorValue one = BitVectorValue::fromU64(1, varType.width, varType.integralSigned());
+        const BitVectorValue next = increment ? current.add(one) : current.sub(one);
+        return bitsToConstant(next.resized(varType.width, varType.integralSigned()), varType);
+    };
     switch (iterExpr->kind) {
         case SyntaxKind::AssignmentExpression: {
             auto& assign = iterExpr->as<BinaryExpressionSyntax>();
-            return evaluateConstantExpr(assign.right, ctx, pkgRegistry, scope, sm);
+            return bitsToConstant(
+                evaluateConstant(assign.right, varType, ctx, pkgRegistry, scope, sm)
+                    .toBitVectorValue(),
+                varType);
         }
         case SyntaxKind::PostincrementExpression:
-        case SyntaxKind::UnaryPreincrementExpression: {
-            auto it = ctx.values.find(loopVar);
-            if (it == ctx.values.end())
-                throwConstantError("Loop variable '" + loopVar + "' not found in context during increment");
-            return it->second.requireInt64("Loop variable '" + loopVar + "'") + 1;
-        }
+        case SyntaxKind::UnaryPreincrementExpression:
+            return step(true);
         case SyntaxKind::PostdecrementExpression:
-        case SyntaxKind::UnaryPredecrementExpression: {
-            auto it = ctx.values.find(loopVar);
-            if (it == ctx.values.end())
-                throwConstantError("Loop variable '" + loopVar + "' not found in context during decrement");
-            return it->second.requireInt64("Loop variable '" + loopVar + "'") - 1;
-        }
+        case SyntaxKind::UnaryPredecrementExpression:
+            return step(false);
         default:
             throwConstantError(
-                "Unsupported loop step expression: " + std::string(toString(iterExpr->kind)));
+                "Unsupported loop step expression: " + std::string(toString(iterExpr->kind)),
+                constantExprLoc(iterExpr, sm));
+    }
+}
+
+void LoopUnrollGuard::enter(const ConstantValue& value) {
+    const BitVectorValue bits = value.toBitVectorValue();
+    if (!seen_.insert(bits.toHexString()).second) {
+        throwConstantError(std::format(
+            "Loop never terminates: loop variable '{}' repeats the value {}", loopVar_,
+            bits.toDecimalString()), loc_);
+    }
+    if (seen_.size() > static_cast<size_t>(kMaxIterations)) {
+        throwConstantError(std::format(
+            "Loop over '{}' exceeds the unroll limit of {} iterations (resource limit)", loopVar_,
+            kMaxIterations), loc_);
     }
 }
 

@@ -322,7 +322,7 @@ std::string typeToJson(const Type& t) {
         for (size_t i = 0; i < ei.members.size(); ++i) {
             if (i) ss << ", ";
             ss << "{\"name\": \"" << ei.members[i].name
-               << "\", \"value\": " << ei.members[i].value << "}";
+               << "\", \"value\": " << ei.members[i].value.toDecimalString() << "}";
         }
         ss << "]";
     } else if (t.kind == TypeKind::Struct) {

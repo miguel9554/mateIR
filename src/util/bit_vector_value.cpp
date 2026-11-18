@@ -478,6 +478,38 @@ bool BitVectorValue::reductionXor() const {
     return wordops::reductionXor(words_.data(), words_.size(), width_);
 }
 
+std::string BitVectorValue::toDecimalString() const {
+    if (aggregate_) {
+        throw CompilerError("toDecimalString: aggregate value");
+    }
+    const bool negative = signed_ && width_ > 0 && getBit(width_ - 1);
+    // The magnitude as unsigned words (the most negative value's negation is itself, which
+    // read unsigned is its magnitude).
+    const BitVectorValue magnitude = negative ? negated() : *this;
+    std::vector<uint64_t> words(magnitude.words().begin(), magnitude.words().end());
+    constexpr uint64_t kChunk = 10000000000000000000ULL;  // 10^19
+    std::vector<uint64_t> chunks;  // base-10^19 digits, least significant first
+    const auto isZero = [&] {
+        return std::all_of(words.begin(), words.end(), [](uint64_t w) { return w == 0; });
+    };
+    do {
+        unsigned __int128 rem = 0;
+        for (size_t i = words.size(); i-- > 0;) {
+            const unsigned __int128 cur = (rem << 64) | words[i];
+            words[i] = static_cast<uint64_t>(cur / kChunk);
+            rem = cur % kChunk;
+        }
+        chunks.push_back(static_cast<uint64_t>(rem));
+    } while (!isZero());
+    std::string result = negative ? "-" : "";
+    result += std::to_string(chunks.back());
+    for (size_t i = chunks.size() - 1; i-- > 0;) {
+        const std::string digits = std::to_string(chunks[i]);
+        result += std::string(19 - digits.size(), '0') + digits;
+    }
+    return result;
+}
+
 std::string BitVectorValue::toHexString() const {
     if (aggregate_) {
         throw CompilerError("toHexString: aggregate value");

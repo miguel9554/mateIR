@@ -7,12 +7,15 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
 
+#include <cctype>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -218,23 +221,7 @@ Type resolveType(
         auto& enumSyntax = syntax.as<EnumTypeSyntax>();
         std::string typeName = "$anon_enum_" +
             std::to_string(reinterpret_cast<uintptr_t>(&enumSyntax));
-        int width = 32;
-        bool baseSigned = true;  // the default base type is int
-        if (enumSyntax.baseType) {
-            const Type base = resolveType(*enumSyntax.baseType, ctx, scope, pkgRegistry, sm);
-            width = base.width;
-            baseSigned = base.isSigned();
-        }
-        std::vector<EnumMember> members;
-        int64_t nextValue = 0;
-        for (const auto* decl : enumSyntax.members) {
-            int64_t val = nextValue;
-            if (decl->initializer)
-                val = evaluateConstantExpr(decl->initializer->expr, ctx, pkgRegistry, scope, sm);
-            members.push_back({std::string(decl->name.valueText()), val});
-            nextValue = val + 1;
-        }
-        return Type::makeEnum(typeName, width, members, baseSigned);
+        return resolveEnumType(enumSyntax, std::move(typeName), ctx, scope, pkgRegistry, sm);
     }
 
     if (syntax.kind == SyntaxKind::StructType) {
@@ -391,6 +378,125 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
     throw CompilerError("Parameter '" + param.name + "': override value " + value.debugString() +
                             " cannot convert to its unpacked declared type",
                         loc());
+}
+
+namespace {
+
+// True when `value`, read with its own sign, lies in the range of a `width`-bit base type of
+// sign `baseSigned` (IEEE 1800-2023 6.19): 0..2^w-1 for an unsigned base, -2^(w-1)..2^(w-1)-1
+// for a signed one. `value` is at least `width` bits wide.
+bool inBaseRange(const BitVectorValue& value, int width, bool baseSigned) {
+    const int have = value.width();
+    const bool negative = value.isSigned() && value.getBit(have - 1);
+    if (negative && !baseSigned) return false;
+    // Every bit from the base's sign bit (signed) or past its top (unsigned) must extend the
+    // value's sign.
+    for (int bit = baseSigned ? width - 1 : width; bit < have; ++bit) {
+        if (value.getBit(bit) != negative) return false;
+    }
+    return true;
+}
+
+// The base type as written, whitespace-normalized ("logic[3:0]", "bit signed[3:0]"); "int" for
+// the default base.
+std::string enumBaseTypeText(const EnumTypeSyntax& syntax) {
+    if (!syntax.baseType) return "int";
+    std::string words;  // whitespace runs collapsed to one space, trimmed
+    for (const char c : syntax.baseType->toString()) {
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            words += c;
+        } else if (!words.empty() && words.back() != ' ') {
+            words += ' ';
+        }
+    }
+    if (!words.empty() && words.back() == ' ') words.pop_back();
+    const auto isBracket = [](char c) {
+        return std::string_view("[:]").find(c) != std::string_view::npos;
+    };
+    std::string text;  // no space next to '[', ':' or ']'
+    for (size_t i = 0; i < words.size(); ++i) {
+        const bool bracketNext = i + 1 < words.size() && isBracket(words[i + 1]);
+        const bool bracketPrev = !text.empty() && isBracket(text.back()) && text.back() != ']';
+        if (words[i] == ' ' && (bracketNext || bracketPrev)) continue;
+        text += words[i];
+    }
+    return text;
+}
+
+}  // namespace
+
+Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
+                     const ParameterContext& ctx, const ConstScope& scope,
+                     const PackageRegistry* pkgRegistry, const slang::SourceManager* sm) {
+    int width = 32;
+    bool baseSigned = true;  // the default base type is int
+    if (syntax.baseType) {
+        const Type base = resolveType(*syntax.baseType, ctx, scope, pkgRegistry, sm);
+        width = base.width;
+        baseSigned = base.isSigned();
+    }
+    std::vector<EnumMember> members;
+    for (const auto* decl : syntax.members) {
+        const std::string name(decl->name.valueText());
+        const std::optional<SourceLoc> loc =
+            sm ? std::optional<SourceLoc>(resolveSourceLoc(*decl, *sm)) : std::nullopt;
+        BitVectorValue value;
+        if (decl->initializer) {
+            const ExpressionSyntax* expr = decl->initializer->expr;
+            if (expr->kind == SyntaxKind::IntegerVectorExpression) {
+                const auto sizeText = expr->as<IntegerVectorExpressionSyntax>().size.rawText();
+                if (!sizeText.empty() && parseLiteralSize(sizeText, loc) != width) {
+                    throw CompilerError(std::format(
+                        "Enum member '{}': sized literal of {} bits does not match the {}-bit "
+                        "base type (IEEE 1800-2023 6.19)",
+                        name, parseLiteralSize(sizeText, loc), width), loc);
+                }
+            }
+            // Assignment context: evaluated at max(base, self) width with its own sign.
+            const Type self = constantSelfType(expr, ctx, pkgRegistry, scope, sm);
+            const BitVectorValue wide = evaluateConstantAt(
+                expr, std::max(width, self.width), self.isSigned(), ctx, pkgRegistry, scope, sm);
+            // The value must lie in the base type's range, read with its own sign; an unsigned
+            // value exactly as wide as the base is taken as its bit pattern (as slang does).
+            const bool bitPattern = !self.isSigned() && self.width == width;
+            if (!bitPattern && !inBaseRange(wide, width, baseSigned)) {
+                throw CompilerError(std::format(
+                    "Enum member '{}': enum value {} is out of range for base type '{}' "
+                    "(IEEE 1800-2023 6.19)",
+                    name, wide.toDecimalString(), enumBaseTypeText(syntax)), loc);
+            }
+            value = wide.resized(width, baseSigned);
+        } else if (members.empty()) {
+            value = BitVectorValue::zero(width, baseSigned);
+        } else {
+            const BitVectorValue& previous = members.back().value;
+            value = previous.add(BitVectorValue::fromU64(1, width, baseSigned))
+                        .resized(width, baseSigned);
+            const bool overflow = baseSigned
+                ? (!previous.getBit(width - 1) && value.getBit(width - 1))
+                : value.isZero();
+            if (overflow) {
+                throw CompilerError(std::format(
+                    "Enum member '{}': the value after '{}' ({}) overflows the {}-bit base type "
+                    "(IEEE 1800-2023 6.19)",
+                    name, members.back().name, previous.toDecimalString(), width), loc);
+            }
+        }
+        for (const auto& prior : members) {
+            if (prior.value.eq(value)) {
+                throw CompilerError(std::format(
+                    "Enum members '{}' and '{}' have the same value {} (IEEE 1800-2023 6.19)",
+                    prior.name, name, value.toDecimalString()), loc);
+            }
+        }
+        members.push_back({name, std::move(value)});
+    }
+    return Type::makeEnum(std::move(typeName), width, std::move(members), baseSigned);
+}
+
+ConstantValue enumMemberConstant(const Type& enumType, const EnumMember& member) {
+    const auto words = member.value.words();
+    return ConstantValue::bitWords(enumType, std::vector<uint64_t>(words.begin(), words.end()));
 }
 
 // Resolve an UnresolvedParam to Param
@@ -614,31 +720,15 @@ PackageRegistry resolvePackages(
                     throw CompilerError("Duplicate typedef in package '" + pkg->name + "': " + td.name);
                 }
                 if (td.syntax->kind == SyntaxKind::EnumType) {
-                    const auto& enumSyntax = td.syntax->as<EnumTypeSyntax>();
-                    int width = 32;
-                    bool baseSigned = true;  // the default base type is int
-                    if (enumSyntax.baseType) {
-                        const Type base = resolveType(*enumSyntax.baseType, packageCtx, scope, &registry);
-                        width = base.width;
-                        baseSigned = base.isSigned();
-                    }
-                    std::vector<EnumMember> members;
-                    int64_t nextValue = 0;
-                    for (const auto* decl : enumSyntax.members) {
-                        int64_t value = nextValue;
-                        if (decl->initializer)
-                            value = evaluateConstantExpr(decl->initializer->expr, packageCtx, &registry, scope, &sourceManager);
-                        members.push_back({std::string(decl->name.valueText()), value});
-                        nextValue = value + 1;
-                    }
-                    Type enumType = Type::makeEnum(td.name, width, members, baseSigned);
+                    const Type enumType = resolveEnumType(
+                        td.syntax->as<EnumTypeSyntax>(), td.name, packageCtx, scope, &registry,
+                        &sourceManager);
                     entry.namedTypes[td.name] = composeType(
                         enumType, {}, typedefUnpackedDims(), typedefLoc);
                     table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);
-                    for (const auto& enumMember : members) {
-                        entry.enumMembers[enumMember.name] = {enumMember.value, enumType};
-                        packageCtx.values[enumMember.name] =
-                            ConstantValue::bits(enumType, enumMember.value);
+                    for (const auto& enumMember : enumType.enumInfo().members) {
+                        entry.enumMembers[enumMember.name] = enumMemberConstant(enumType, enumMember);
+                        packageCtx.values[enumMember.name] = entry.enumMembers[enumMember.name];
                         table.declare(pkgScope, enumMember.name, SymKind::EnumMember, enumType,
                                       ParamRef{enumMember.name});
                     }
@@ -682,7 +772,7 @@ ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry
         symbols.declare(id, name, SymKind::Localparam, value.type(), ParamRef{name});
     }
     for (const auto& [name, member] : entry.enumMembers) {
-        symbols.declare(id, name, SymKind::EnumMember, member.second, ParamRef{name});
+        symbols.declare(id, name, SymKind::EnumMember, member.type(), ParamRef{name});
     }
     for (const auto& [name, type] : entry.namedTypes) symbols.declareTypedef(id, name, type);
     for (const auto& [name, fn] : entry.functions) symbols.declareFunction(id, name, fn);

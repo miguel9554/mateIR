@@ -34,8 +34,8 @@ namespace mate {
 
 // Named type registry: typedef name → Type (enum/struct)
 using NamedTypeRegistry  = std::map<std::string, Type>;
-// Map from enum member/enum-typed-localparam name → (integer value, enum Type)
-using EnumMemberMap = std::map<std::string, std::pair<int64_t, Type>>;
+// Map from enum member name → its value, typed as its enum
+using EnumMemberMap = std::map<std::string, ConstantValue>;
 
 // The scope constant evaluation and type resolution resolve names in. Every name (constant,
 // enum member, genvar, typedef) is looked up through the symbol table from `scope`: own

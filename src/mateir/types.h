@@ -1,5 +1,7 @@
 #pragma once
 
+#include "util/bit_vector_value.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <ostream>
@@ -40,8 +42,10 @@ struct IntegerInfo {
 };
 
 struct EnumMember {
-    std::string name;
-    int64_t     value;
+    std::string    name;
+    // The member's value at the enum's base type: Type::width bits, EnumInfo::is_signed
+    // (IEEE 1800-2023 6.19).
+    BitVectorValue value;
 };
 
 struct EnumInfo {

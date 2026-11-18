@@ -127,8 +127,10 @@ struct FixedValue {
         wordops::setBit(w, kWords, Width, bit, value);
     }
 
+    // Direct and branch-free (no wordops::requireBuffer throw edge): the buffer is the
+    // fixed member array, and a call here keeps -O1 from inlining fromU64/fromWords.
     void maskTopWord() {
-        wordops::maskTopWord(w, kWords, Width);
+        w[kWords - 1] &= kTopWordMask;
     }
 
     template <int NewWidth, bool NewSigned = Signed>

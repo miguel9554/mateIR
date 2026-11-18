@@ -333,10 +333,11 @@ enum class CaseNoMatch {
 };
 
 // The arms of a case MUX besides the branches': X (unique overlap / multi-hot) and the
-// `default` item (unique case (1'b1) with no bit set).
+// `default` item or the retained value (unique/unique0 case (1'b1) with no bit set).
 struct CaseMuxPlan {
     std::vector<DFGMuxKey> xKeys;
     std::vector<DFGMuxKey> defaultItemKeys;
+    std::vector<DFGMuxKey> retainedKeys;  // unique0 case (1'b1) with no bit set and no `default`
     CaseNoMatch noMatch = CaseNoMatch::Retained;
 };
 
@@ -1319,6 +1320,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         if (!fallbackBranch) throw CompilerError("[BUG] case default-item keys without a default item", loc);
         armSources.push_back({kDefaultItemState, &plan.defaultItemKeys});
     }
+    if (!plan.retainedKeys.empty()) armSources.push_back({kRetainedState, &plan.retainedKeys});
     for (size_t i = 0; i < branches.size(); ++i) {
         if (!branches[i].keys.empty()) armSources.push_back({kFirstBranchState + i, &branches[i].keys});
     }
@@ -3320,16 +3322,18 @@ void resolveConditionalStatementInPlace(
 void resolveCaseStatementInPlace(
         const CaseStatementSyntax* caseStatement,
         ResolutionContext& ctx) {
+    // unique and unique0 both make overlapping items X; only unique makes no match X (IEEE 12.5.3).
     bool uniqueCase = false;
+    bool unique0Case = false;
     if (caseStatement->uniqueOrPriority) {
         auto keyword = caseStatement->uniqueOrPriority.kind;
         if (keyword == slang::parsing::TokenKind::UniqueKeyword) {
             uniqueCase = true;
         } else if (keyword == slang::parsing::TokenKind::Unique0Keyword) {
-            throw CompilerError("unique0 modifiers are not supported on case",
-                                resolveSourceLoc(*caseStatement, ctx.sm));
+            unique0Case = true;
         }
     }
+    const bool overlapIsX = uniqueCase || unique0Case;
 
     auto caseKeyword = caseStatement->caseKeyword.kind;
     bool isCasez = (caseKeyword == slang::parsing::TokenKind::CaseZKeyword);
@@ -3511,13 +3515,15 @@ void resolveCaseStatementInPlace(
             claims.emplace(n, kMuxKeyBudget, caseLoc, "case statement");
             for (int i = 0; i < n; ++i) {
                 normalCases[static_cast<size_t>(i)].keys = claims->claim(
-                    uniqueCase ? muxExactOneHotKey(i, n) : muxPriorityOneHotKey(i, n));
+                    overlapIsX ? muxExactOneHotKey(i, n) : muxPriorityOneHotKey(i, n));
             }
-            if (uniqueCase && hasDefault) {
+            if (overlapIsX && hasDefault) {
                 plan.defaultItemKeys = claims->claim(DFGMuxKey::exact(BitVectorValue::zero(n, false)));
+            } else if (unique0Case) {
+                plan.retainedKeys = claims->claim(DFGMuxKey::exact(BitVectorValue::zero(n, false)));
             }
         }
-        plan.noMatch = (uniqueCase && n > 0) ? CaseNoMatch::X
+        plan.noMatch = (overlapIsX && n > 0) ? CaseNoMatch::X
             : hasDefault ? CaseNoMatch::DefaultItem
             : uniqueCase ? CaseNoMatch::X
             : CaseNoMatch::Retained;
@@ -3597,8 +3603,8 @@ void resolveCaseStatementInPlace(
             }
         }
         claims.emplace(w, kMuxKeyBudget, caseLoc, "case statement");
-        if (uniqueCase && isCasez) {
-            // unique: a value matched by items of two branches is X; those keys claim first.
+        if (overlapIsX && isCasez) {
+            // unique/unique0: a value matched by items of two branches is X; those keys claim first.
             for (size_t a = 0; a < itemKeys.size(); ++a) {
                 for (size_t b = a + 1; b < itemKeys.size(); ++b) {
                     for (const auto& ka : itemKeys[a]) {

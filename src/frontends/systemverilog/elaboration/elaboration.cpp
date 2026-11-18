@@ -1699,6 +1699,59 @@ static void writeWholeTargetAsPartial(ResolutionContext& ctx,
 // Shared assignment lowering. `left` is the LHS syntax; when it is null,
 // `netTarget` names a whole-signal target instead (net declaration assignment,
 // `wire x = expr;`, which is a continuous assign to the plain identifier).
+// Index-compare operands must have equal widths. `idxNode` is the dynamic index; `maxConst`
+// is the largest magnitude of any literal it is compared/added with. Returns the index extended
+// (never truncated) to at least `minWidth` and to a width that holds `maxConst`. An unsigned index
+// is zero-extended; a signed one is sign-extended and kept one bit wider than `maxConst` needs, so
+// a negative value never lands inside the constants' unsigned range (it compares out of range).
+static DFGNode* indexAtCompareWidth(ResolutionContext& ctx, DFGNode* idxNode, int64_t maxConst,
+                                    int minWidth, const std::optional<SourceLoc>& loc) {
+    if (!idxNode->hasType()) throw CompilerError("dynamic select index has no type", loc);
+    int need = 1;
+    while (need < 62 && (maxConst >> need) != 0) ++need;
+    const int idxWidth = idxNode->type->width;
+    const bool isSigned = idxNode->type->isSigned();
+    if (isSigned) ++need;
+    const int target = std::max({idxWidth, need, minWidth});
+    if (target == idxWidth) return idxNode;
+    const int extra = target - idxWidth;
+    if (isSigned) {
+        std::vector<int64_t> indices;
+        indices.reserve(static_cast<size_t>(target));
+        for (int b = 0; b < idxWidth; ++b) indices.push_back(b);
+        for (int b = 0; b < extra; ++b) indices.push_back(idxWidth - 1);
+        auto* ext = ctx.graph.slice(idxNode, std::move(indices));
+        ext->type = Type::makeInteger(target, true);
+        ext->loc = loc;
+        return ext;
+    }
+    auto* pad = ctx.graph.constant(BitVectorValue::fromU64(0, extra, false));
+    pad->type = Type::makeInteger(extra, false);
+    pad->loc = loc;
+    auto* ext = ctx.graph.concat(std::vector<DFGNode*>{pad, idxNode});
+    ext->type = Type::makeInteger(target, false);
+    ext->loc = loc;
+    return ext;
+}
+
+// Constant node of exactly `width` bits (two's complement when negative); throws if `value`
+// cannot be represented at that width.
+static DFGNode* constantAtWidth(ResolutionContext& ctx, int64_t value, int width,
+                                const std::optional<SourceLoc>& loc) {
+    const bool fits = value >= 0
+        ? (width >= 63 || (value >> width) == 0)
+        : (width >= 64 || value >= -(int64_t(1) << (width - 1)));
+    if (!fits) {
+        throw CompilerError(std::format("constant {} does not fit in {} bits", value, width), loc);
+    }
+    uint64_t raw = static_cast<uint64_t>(value);
+    if (width < 64) raw &= (uint64_t(1) << width) - 1;
+    auto* c = ctx.graph.constant(BitVectorValue::fromU64(raw, width, false));
+    c->type = Type::makeInteger(width, value < 0);
+    c->loc = loc;
+    return c;
+}
+
 static void resolveAssignImpl(const ExpressionSyntax* left,
         const ExpressionSyntax* right,
         const SourceLoc& assignLoc,
@@ -2293,8 +2346,13 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             }
             dynamicIndexNode = buildExprDFG(dynamicStep.index, ctx);
             if (dynamicStep.indexBase != 0) {
+                // Subtract at (at least) 32 bits, result signed so the base may go negative.
+                DFGNode* wideIndex = indexAtCompareWidth(ctx, dynamicIndexNode,
+                                                         std::abs(dynamicStep.indexBase), 32, assignLoc);
+                const int subWidth = wideIndex->type->width;
                 dynamicIndexNode = ctx.graph.sub(
-                    dynamicIndexNode, ctx.graph.constant(dynamicStep.indexBase));
+                    wideIndex, constantAtWidth(ctx, dynamicStep.indexBase, subWidth, assignLoc));
+                dynamicIndexNode->type = Type::makeInteger(subWidth, true);
                 dynamicIndexNode->loc = assignLoc;
             }
         }
@@ -2578,10 +2636,13 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         // Per-element MUX nodes keyed by the element's LSB offset.
         std::map<int64_t, DFGNode*> elementDrivers;
+        DFGNode* eqIndexNode = indexAtCompareWidth(ctx, dynamicBitSelectorNode,
+                                                   std::max<int64_t>(dynamicStep.indexHi, 0), 1, assignLoc);
+        const int eqWidth = eqIndexNode->type->width;
         for (int64_t k = dynamicStep.indexLo; k <= dynamicStep.indexHi; ++k) {
             const int64_t offset = dynamicBase + dynamicElementOffset(dynamicStep, k) * stride;
 
-            auto* condNode = ctx.graph.eq(dynamicBitSelectorNode, ctx.graph.constant(k));
+            auto* condNode = ctx.graph.eq(eqIndexNode, constantAtWidth(ctx, k, eqWidth, assignLoc));
             condNode->type = Type::makeInteger(1, false);
             condNode->loc = assignLoc;
 
@@ -2668,10 +2729,20 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             shifted->loc = assignLoc;
         }
 
+        // Compare/add operands share one width wide enough for every literal and for
+        // base + width without wrapping.
+        const int64_t rangeMaxConst = totalWidth + dynamicRangeWidth;
+        DFGNode* rangeBase = indexAtCompareWidth(
+            ctx, dynamicRangeBaseNode, rangeMaxConst,
+            dynamicRangeBaseNode->hasType() && dynamicRangeBaseNode->type->width < 32
+                ? dynamicRangeBaseNode->type->width + 1 : 1,
+            assignLoc);
+        const int rangeWidth = rangeBase->type->width;
         DFGNode* windowEnd = nullptr;
         if (dynamicRangeIsAscending) {
             windowEnd = ctx.graph.add(
-                dynamicRangeBaseNode, ctx.graph.constant(dynamicRangeWidth));
+                rangeBase, constantAtWidth(ctx, dynamicRangeWidth, rangeWidth, assignLoc));
+            windowEnd->type = Type::makeInteger(rangeWidth, false);
             windowEnd->loc = assignLoc;
         }
 
@@ -2680,7 +2751,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         std::vector<DFGNode*> parts;
         parts.reserve(static_cast<size_t>(totalWidth));
         for (int64_t i = totalWidth - 1; i >= 0; --i) {
-            auto* idxConst = ctx.graph.constant(i);
+            auto* idxConst = constantAtWidth(ctx, i, rangeWidth, assignLoc);
 
             // Ascending window is [base, base + width);
             // descending window is (base - width, base], phrased without
@@ -2688,12 +2759,12 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             DFGNode* condA = nullptr;
             DFGNode* condB = nullptr;
             if (dynamicRangeIsAscending) {
-                condA = ctx.graph.ge(idxConst, dynamicRangeBaseNode);
+                condA = ctx.graph.ge(idxConst, rangeBase);
                 condB = ctx.graph.lt(idxConst, windowEnd);
             } else {
-                condA = ctx.graph.ge(dynamicRangeBaseNode, idxConst);
-                condB = ctx.graph.lt(dynamicRangeBaseNode,
-                                     ctx.graph.constant(i + dynamicRangeWidth));
+                condA = ctx.graph.ge(rangeBase, idxConst);
+                condB = ctx.graph.lt(rangeBase,
+                                     constantAtWidth(ctx, i + dynamicRangeWidth, rangeWidth, assignLoc));
             }
             condA->type = bitType;
             condA->loc = assignLoc;

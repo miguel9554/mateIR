@@ -339,6 +339,12 @@ std::optional<Type> dfgResultType(const DFGNode& node) {
     throw CompilerError("dfgResultType: invalid rule status", node.loc);
 }
 
+std::optional<Type> dfgBuildTimeType(const DFGNode& node) {
+    DfgTypeRuleResult r = dfgTypeRule(node);
+    if (r.status == DfgTypeRuleResult::Status::Derived) return std::move(r.type);
+    return std::nullopt;
+}
+
 // ---------------------------------------------------------------------------
 // Checker
 // ---------------------------------------------------------------------------

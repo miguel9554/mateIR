@@ -791,6 +791,11 @@ struct std::formatter<mate::DFGNode*> : std::formatter<std::string> {
 
 namespace mate {
 
+// Build-time type for a freshly created operator node (dfg_types.cpp): the forward rule's
+// result when it derives one from the already-typed operands, nullopt otherwise (the creator
+// then authors the type itself).
+std::optional<Type> dfgBuildTimeType(const DFGNode& node);
+
 struct DFG {
     std::vector<std::unique_ptr<DFGNode>> nodes;
 
@@ -991,6 +996,8 @@ public:
         auto n = name.empty()
             ? makeNode(DFGSlicePayload{DFGOutput(source), std::move(bit_indices)})
             : makeNode(DFGSlicePayload{DFGOutput(source), std::move(bit_indices)}, name);
+        // Contiguous slices are typed at build; others are typed by their creator.
+        if (n->sliceIsContiguous()) n->type = dfgBuildTimeType(*n);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
@@ -1106,6 +1113,7 @@ public:
         auto n = name.empty()
             ? makeNode(std::move(payload))
             : makeNode(std::move(payload), name);
+        n->type = dfgBuildTimeType(*n);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }

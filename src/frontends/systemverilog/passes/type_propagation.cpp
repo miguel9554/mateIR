@@ -77,6 +77,15 @@ bool inferNodeType(DFGNode* node) {
 // ---------------------------------------------------------------------------
 
 bool propagateTypes(DFG& graph) {
+    // Every node is typed when built; an untyped node here is a producer bug.
+    for (const auto& node : graph.nodes) {
+        if (node->hasType()) continue;
+        // A rejected rule (illegal operands) reports its own located message.
+        (void)dfgResultType(*node);
+        throw CompilerError(std::format(
+            "Type propagation: node {} reached type propagation untyped (producer bug)",
+            node->str()), node->loc);
+    }
     bool anyChanged = false;
     bool changed;
     do {

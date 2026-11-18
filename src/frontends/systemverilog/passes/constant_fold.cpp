@@ -35,29 +35,22 @@ static int widthOf(const DFGNode* n) {
     return n->type->width;
 }
 
-// Replacing every use of `node` by `replacement` preserves semantics only
-// when both carry the same type: each node resizes its own result to its
-// type, and consumers extend operands by the operand's width and signedness.
+// Replacing every use of `node` by `replacement` preserves semantics when both
+// have the same width: operands are never extended and every op reads its
+// signedness from the op itself, not from operand node types.
 static bool sameValueType(const DFGNode* node, const DFGNode* replacement) {
     return hasEvaluableType(node) && hasEvaluableType(replacement) &&
-           node->type->width == replacement->type->width &&
-           node->type->isSigned() == replacement->type->isSigned();
-}
-
-static bool bothSigned(const DFGNode* a, const DFGNode* b) {
-    return a->type->isSigned() && b->type->isSigned();
+           node->type->width == replacement->type->width;
 }
 
 static bool isConstZero(const DFGNode* n) {
     return isConst(n) && hasEvaluableType(n) && constNodeValue(*n).isZero();
 }
 
-// True when CONST `n`, extended the way an ADD/SUB/MUL of `width` and
-// signedness `is_signed` extends its operands, equals `expected`.
-static bool constOperandEquals(const DFGNode* n, int width, bool is_signed,
-                               const BitVectorValue& expected) {
+// True when CONST `n` has exactly the bits of `expected` (same width).
+static bool constOperandEquals(const DFGNode* n, const BitVectorValue& expected) {
     if (!isConst(n) || !hasEvaluableType(n)) return false;
-    return constNodeValue(*n).resized(width, is_signed).eq(expected);
+    return constNodeValue(*n).eq(expected);
 }
 
 static DFGNode* unaryNode(const DFGNode* n) {
@@ -80,22 +73,18 @@ static bool rewriteToConstValue(DFGNode* n, const BitVectorValue& value) {
     return true;
 }
 
-// Rewrite `n` to the CONST its op produces when the op's own result (before
-// the resize every node applies to its type) is `opResult`. Comparisons
-// produce 1-bit unsigned results; resizing matters because a wider signed
-// node type sign-extends that bit.
-static bool makeConstFromOpResult(DFGNode* n, const BitVectorValue& opResult) {
+// Rewrite `n` to the CONST of `n`'s own width holding zero.
+static bool makeZero(DFGNode* n) {
     if (!n->hasType()) inferNodeType(n);
     if (!hasEvaluableType(n)) return false;
-    return rewriteToConstValue(n, opResult.resized(n->type->width, n->type->isSigned()));
+    return rewriteToConstValue(n, BitVectorValue::zero(n->type->width, n->type->isSigned()));
 }
 
-static bool makeZero(DFGNode* n) {
-    return makeConstFromOpResult(n, BitVectorValue::zero(1, false));
-}
-
+// Comparisons are 1 bit wide; any other width is a producer bug.
 static bool makeCompareResult(DFGNode* n, bool value) {
-    return makeConstFromOpResult(n, BitVectorValue::fromU64(value ? 1 : 0, 1, false));
+    if (!n->hasType()) inferNodeType(n);
+    if (!hasEvaluableType(n)) return false;
+    return rewriteToConstValue(n, BitVectorValue::fromU64(value ? 1 : 0, 1, false));
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +249,17 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
     };
     const int width = widthOf(node);
 
+    // Equal-width contract: operands of ADD/SUB/MUL are already as wide as the node.
+    if (node->kind() == DFGOp::ADD || node->kind() == DFGOp::SUB ||
+        node->kind() == DFGOp::MUL) {
+        auto [a, b] = binaryNodes(node);
+        if (widthOf(a) != width || widthOf(b) != width) {
+            throw CompilerError(std::format(
+                "[BUG] constant_fold: {} operand widths {},{} differ from node width {}",
+                node->str(), widthOf(a), widthOf(b), width), node);
+        }
+    }
+
     switch (node->kind()) {
         case DFGOp::ADD: {
             auto [lhs, rhs] = binaryNodes(node);
@@ -288,12 +288,10 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
                 return true;
             }
             // x - UNARY_NEGATE(y) -> x + y: y and its negation must be as wide
-            // as the node, and x must extend the same way under both ops.
+            // as the node.
             if (rhs->kind() == DFGOp::UNARY_NEGATE) {
                 DFGNode* y = unaryNode(rhs);
-                const bool xExtendsSame =
-                    widthOf(lhs) >= width || bothSigned(lhs, rhs) == bothSigned(lhs, y);
-                if (widthOf(y) == width && widthOf(rhs) == width && xExtendsSame) {
+                if (widthOf(y) == width && widthOf(rhs) == width) {
                     node->rewriteToBinary(DFGOp::ADD, DFGOutput(lhs), DFGOutput(y));
                     return true;
                 }
@@ -302,21 +300,20 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
         }
         case DFGOp::MUL: {
             auto [lhs, rhs] = binaryNodes(node);
-            const bool is_signed = bothSigned(lhs, rhs);
-            const BitVectorValue one = BitVectorValue::fromU64(1, width, is_signed);
-            const BitVectorValue allOnes = BitVectorValue::ones(width, is_signed);
+            const BitVectorValue one = BitVectorValue::fromU64(1, width, false);
+            const BitVectorValue allOnes = BitVectorValue::ones(width, false);
             // x * 0 or 0 * x -> 0
             if ((isConstZero(rhs) || isConstZero(lhs)) && makeZero(node)) return true;
             // x * 1 -> x, 1 * x -> x
-            if (constOperandEquals(rhs, width, is_signed, one) && redirectTo(lhs)) return true;
-            if (constOperandEquals(lhs, width, is_signed, one) && redirectTo(rhs)) return true;
+            if (constOperandEquals(rhs, one) && redirectTo(lhs)) return true;
+            if (constOperandEquals(lhs, one) && redirectTo(rhs)) return true;
             // x * -1 -> UNARY_NEGATE(x), -1 * x -> UNARY_NEGATE(x): negation
             // runs at x's width, so x must be as wide as the product.
-            if (constOperandEquals(rhs, width, is_signed, allOnes) && widthOf(lhs) == width) {
+            if (constOperandEquals(rhs, allOnes) && widthOf(lhs) == width) {
                 node->rewriteToUnary(DFGOp::UNARY_NEGATE, DFGOutput(lhs));
                 return true;
             }
-            if (constOperandEquals(lhs, width, is_signed, allOnes) && widthOf(rhs) == width) {
+            if (constOperandEquals(lhs, allOnes) && widthOf(rhs) == width) {
                 node->rewriteToUnary(DFGOp::UNARY_NEGATE, DFGOutput(rhs));
                 return true;
             }

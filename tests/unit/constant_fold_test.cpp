@@ -675,40 +675,38 @@ void wideResultThatFitsFolds() {
     requireFoldsTo(g, output(g, "y", sum), u(11, 128));
 }
 
-void mulByMinusOneThatWidensIsNotNegation() {
-    // x (4 bits) * -1 (32-bit signed) in a 32-bit unsigned product is
-    // x * 32'hFFFF_FFFF, not the 4-bit negation of x.
+// Mixed-width operands violate the equal-width contract: the interpreters and
+// the pass throw instead of extending.
+void mulWithUnequalOperandWidthsThrows() {
     DFG g;
     auto* x = input(g, "x", 4, false);
     auto* m = typed(g.mul(x, constant(g, -1, 32, true)), 32, false);
-    requirePreserved(g, output(g, "y", m), allValues(x));
+    output(g, "y", m);
+    requireCompilerError([&] { constantFold(g); }, "operand widths");
 }
 
-void addZeroThatChangesTypeIsNotRedirected() {
-    // (x + 8'd0) typed 8-bit signed has bit 7 clear, so a 16-bit signed
-    // consumer sees it zero-extended; x itself would be sign-extended.
+void addWithUnequalOperandWidthsThrows() {
     DFG g;
     auto* x = input(g, "x", 4, false);
     auto* a = typed(g.add(x, constant(g, 0, 8, false)), 8, true);
-    requirePreserved(g, output(g, "y", a, 16, true), allValues(x));
+    output(g, "y", a, 16, true);
+    requireCompilerError([&] { constantFold(g); }, "operand widths");
 }
 
-void doubleNegationThroughNarrowerStepIsNotRemoved() {
-    // -(-x) where the inner negation is typed narrower than x truncates.
+void unaryResultNarrowerThanOperandThrows() {
     DFG g;
     auto* x = input(g, "x", 4, false);
     auto* inner = typed(g.unaryNegate(x), 2, false);
-    auto* outer = typed(g.unaryNegate(inner), 4, false);
-    requirePreserved(g, output(g, "y", outer), allValues(x));
+    auto* y = output(g, "y", inner);
+    requireCompilerError([&] { evaluate(y, {{x, u(3, 4)}}); }, "computes 4 bits");
 }
 
-void selfCompareTypedWiderSignedSignExtends() {
-    // x >= x is the 1-bit value 1; a node typed 8-bit signed sign-extends it
-    // to 8'hFF, exactly as the generated model resizes the comparison.
+void compareTypedWiderThanOneBitThrows() {
     DFG g;
     auto* x = input(g, "x", 4, false);
     auto* ge = typed(g.ge(x, x), 8, true);
-    requireFoldsTo(g, output(g, "y", ge), s(-1, 8));
+    output(g, "y", ge);
+    requireCompilerError([&] { constantFold(g); }, "does not match");
 }
 
 void wideMinusOnePayloadIsNotAllOnes() {
@@ -777,45 +775,64 @@ struct RandomGraphBuilder {
         return pick();
     }
 
-    void assignType(DFGNode* node) {
-        if (coin(50)) {
-            try {
-                inferNodeType(node);
-            } catch (const std::exception&) {
-            }
-        }
-        if (!node->hasType()) typed(node, randomWidth(), coin(50));
+    // A pool node of exactly `width` bits (equal-width contract), made when none exists.
+    DFGNode* operandOfWidth(int width) {
+        std::vector<DFGNode*> same;
+        for (auto* n : pool) if (n->type->width == width) same.push_back(n);
+        if (!same.empty() && coin(75)) return same[rng() % same.size()];
+        DFGNode* c = constant(g, randomPayload(), width, coin(50));
+        pool.push_back(c);
+        return c;
     }
 
+    // Every node is typed at build, as elaboration does; widths follow the op's contract.
     DFGNode* makeOp() {
-        static constexpr DFGOp kBinary[] = {
-            DFGOp::ADD, DFGOp::SUB, DFGOp::MUL, DFGOp::EQ, DFGOp::LT, DFGOp::LE,
-            DFGOp::GT, DFGOp::GE, DFGOp::SLT, DFGOp::SLE, DFGOp::SGT, DFGOp::SGE,
-            DFGOp::SHL, DFGOp::SHR, DFGOp::ASR,
+        static constexpr DFGOp kEqualWidth[] = {
+            DFGOp::ADD, DFGOp::SUB, DFGOp::MUL,
             DFGOp::BITWISE_AND, DFGOp::BITWISE_OR, DFGOp::BITWISE_XOR, DFGOp::BITWISE_XNOR,
         };
-        static constexpr DFGOp kUnary[] = {
-            DFGOp::UNARY_NEGATE, DFGOp::BITWISE_NOT, DFGOp::REDUCTION_AND,
-            DFGOp::REDUCTION_NAND, DFGOp::REDUCTION_OR, DFGOp::REDUCTION_NOR,
-            DFGOp::REDUCTION_XOR, DFGOp::REDUCTION_XNOR,
+        static constexpr DFGOp kCompare[] = {
+            DFGOp::EQ, DFGOp::LT, DFGOp::LE, DFGOp::GT, DFGOp::GE,
+            DFGOp::SLT, DFGOp::SLE, DFGOp::SGT, DFGOp::SGE,
+        };
+        static constexpr DFGOp kShift[] = {DFGOp::SHL, DFGOp::SHR, DFGOp::ASR};
+        static constexpr DFGOp kUnary[] = {DFGOp::UNARY_NEGATE, DFGOp::BITWISE_NOT};
+        static constexpr DFGOp kReduction[] = {
+            DFGOp::REDUCTION_AND, DFGOp::REDUCTION_NAND, DFGOp::REDUCTION_OR,
+            DFGOp::REDUCTION_NOR, DFGOp::REDUCTION_XOR, DFGOp::REDUCTION_XNOR,
         };
         switch (rng() % 10) {
-            case 0: case 1: case 2: case 3: {
-                DFGOp op = kBinary[rng() % std::size(kBinary)];
+            case 0: case 1: {
+                DFGOp op = kEqualWidth[rng() % std::size(kEqualWidth)];
                 DFGNode* lhs = pickOperand();
-                DFGNode* rhs = coin(15) ? lhs : pickOperand();
-                return g.binaryOp(op, lhs, rhs);
+                DFGNode* rhs = coin(15) ? lhs : operandOfWidth(lhs->type->width);
+                return typed(g.binaryOp(op, lhs, rhs), lhs->type->width, coin(50));
             }
-            case 4: case 5: {
+            case 2: {
+                DFGOp op = kCompare[rng() % std::size(kCompare)];
+                DFGNode* lhs = pickOperand();
+                DFGNode* rhs = coin(15) ? lhs : operandOfWidth(lhs->type->width);
+                return typed(g.binaryOp(op, lhs, rhs), 1, false);
+            }
+            case 3: {
+                DFGOp op = kShift[rng() % std::size(kShift)];
+                DFGNode* lhs = pickOperand();
+                return typed(g.binaryOp(op, lhs, pickOperand()), lhs->type->width, coin(50));
+            }
+            case 4: {
                 DFGOp op = kUnary[rng() % std::size(kUnary)];
                 DFGNode* operand = pickOperand();
+                const int width = operand->type->width;
                 // Exercise -(-x) and ~(~x).
-                if (coin(20) && (op == DFGOp::UNARY_NEGATE || op == DFGOp::BITWISE_NOT)) {
-                    DFGNode* inner = g.unaryOp(op, operand);
-                    assignType(inner);
-                    return g.unaryOp(op, inner);
+                if (coin(20)) {
+                    DFGNode* inner = typed(g.unaryOp(op, operand), width, coin(50));
+                    return typed(g.unaryOp(op, inner), width, coin(50));
                 }
-                return g.unaryOp(op, operand);
+                return typed(g.unaryOp(op, operand), width, coin(50));
+            }
+            case 5: {
+                DFGOp op = kReduction[rng() % std::size(kReduction)];
+                return typed(g.unaryOp(op, pickOperand()), 1, false);
             }
             case 6: {
                 DFGNode* source = pickOperand();
@@ -829,8 +846,7 @@ struct RandomGraphBuilder {
                     indices.push_back(contiguous ? base + static_cast<int64_t>(j)
                                                  : static_cast<int64_t>(rng() % width));
                 }
-                DFGNode* slice = g.slice(source, indices);
-                return coin(70) ? typed(slice, static_cast<int>(count), false) : slice;
+                return typed(g.slice(source, indices), static_cast<int>(count), false);
             }
             case 7: {
                 std::vector<DFGNode*> parts;
@@ -842,11 +858,14 @@ struct RandomGraphBuilder {
                     total += part->type->width;
                     parts.push_back(part);
                 }
-                if (parts.empty()) parts.push_back(pickOperand());
-                return g.concat(parts);
+                if (parts.empty()) {
+                    parts.push_back(pickOperand());
+                    total = parts.front()->type->width;
+                }
+                return typed(g.concat(parts), total, false);
             }
             default: {
-                // Exhaustive MUX over a 1-3 bit selector.
+                // Exhaustive MUX over a 1-3 bit selector; every arm as wide as the MUX.
                 const int selWidth = 1 + static_cast<int>(rng() % 3);
                 DFGNode* selSource = pickOperand();
                 std::vector<int64_t> bitsOfSel;
@@ -854,12 +873,13 @@ struct RandomGraphBuilder {
                     bitsOfSel.push_back(static_cast<int64_t>(rng() % selSource->type->width));
                 }
                 DFGNode* sel = typed(g.slice(selSource, bitsOfSel), selWidth, coin(30));
-                std::vector<DFGNode*> arms;
                 DFGNode* shared = pickOperand();
+                const int armWidth = shared->type->width;
+                std::vector<DFGNode*> arms;
                 for (int64_t code = 0; code < (int64_t{1} << selWidth); ++code) {
-                    arms.push_back(coin(40) ? shared : pickOperand());
+                    arms.push_back(coin(40) ? shared : operandOfWidth(armWidth));
                 }
-                return denseTable(g, sel, arms);
+                return typed(denseTable(g, sel, arms), armWidth, coin(50));
             }
         }
     }
@@ -878,16 +898,14 @@ struct RandomGraphBuilder {
         const int opCount = 3 + static_cast<int>(rng() % 12);
         for (int i = 0; i < opCount; ++i) {
             DFGNode* node = makeOp();
-            assignType(node);
             pool.push_back(node);
         }
         std::vector<DFGNode*> outputs;
         const int outputCount = 1 + static_cast<int>(rng() % 3);
         for (int i = 0; i < outputCount; ++i) {
             DFGNode* driver = pool[pool.size() - 1 - (rng() % std::min<size_t>(pool.size(), 6))];
-            outputs.push_back(coin(50)
-                ? output(g, "out" + std::to_string(i), driver)
-                : output(g, "out" + std::to_string(i), driver, randomWidth(), coin(50)));
+            outputs.push_back(output(g, "out" + std::to_string(i), driver,
+                                     driver->type->width, coin(50)));
         }
         return outputs;
     }
@@ -997,11 +1015,10 @@ int main() {
         {"mux_one_hot_keys", muxOneHotKeys},
         {"wide_result_above_bit_64_folds", wideResultAboveBit64Folds},
         {"wide_result_that_fits_folds", wideResultThatFitsFolds},
-        {"mul_by_minus_one_that_widens_is_not_negation", mulByMinusOneThatWidensIsNotNegation},
-        {"add_zero_that_changes_type_is_not_redirected", addZeroThatChangesTypeIsNotRedirected},
-        {"double_negation_through_narrower_step_is_not_removed",
-         doubleNegationThroughNarrowerStepIsNotRemoved},
-        {"self_compare_typed_wider_signed_sign_extends", selfCompareTypedWiderSignedSignExtends},
+        {"mul_with_unequal_operand_widths_throws", mulWithUnequalOperandWidthsThrows},
+        {"add_with_unequal_operand_widths_throws", addWithUnequalOperandWidthsThrows},
+        {"unary_result_narrower_than_operand_throws", unaryResultNarrowerThanOperandThrows},
+        {"compare_typed_wider_than_one_bit_throws", compareTypedWiderThanOneBitThrows},
         {"wide_minus_one_payload_is_not_all_ones", wideMinusOnePayloadIsNotAllOnes},
         {"identities_that_are_safe_still_apply", identitiesThatAreSafeStillApply},
         {"random_graphs_preserve_semantics", randomGraphsPreserveSemantics},

@@ -34,10 +34,15 @@ BitVectorValue bit(bool value) {
     return BitVectorValue::fromU64(value ? 1 : 0, 1, false);
 }
 
-// Mirrors dpi_codegen compareIsSigned: an operation is signed only when both
-// operands are.
-bool bothSigned(const DFGNode* lhs, const DFGNode* rhs) {
-    return evaluableType(lhs).isSigned() && evaluableType(rhs).isSigned();
+// Equal-width contract (dfg_types checkDfgOperandContracts): the producer must
+// already have made both operands the same width; nothing is extended here.
+void requireEqualWidths(const DFGNode& node, const BitVectorValue& lhs,
+                        const BitVectorValue& rhs) {
+    if (lhs.width() != rhs.width()) {
+        throw CompilerError(std::format(
+            "[BUG] evaluateDFGNode: {} operand widths differ ({} vs {})",
+            node.str(), lhs.width(), rhs.width()), &node);
+    }
 }
 
 // Result of `node`'s own operation before the final resize to its type.
@@ -67,10 +72,9 @@ BitVectorValue evaluateOp(const DFGNode& node, const DFGOperandValueFn& operandV
         case DFGOp::SUB:
         case DFGOp::MUL: {
             const auto inputs = node.binaryInputs();
-            const int width = node.type->width;
-            const bool is_signed = bothSigned(inputs.lhs.node, inputs.rhs.node);
-            const BitVectorValue lhs = value(inputs.lhs.node).resized(width, is_signed);
-            const BitVectorValue rhs = value(inputs.rhs.node).resized(width, is_signed);
+            const BitVectorValue lhs = value(inputs.lhs.node);
+            const BitVectorValue rhs = value(inputs.rhs.node);
+            requireEqualWidths(node, lhs, rhs);
             if (kind == DFGOp::ADD) return lhs.add(rhs);
             if (kind == DFGOp::SUB) return lhs.sub(rhs);
             return lhs.mul(rhs);
@@ -78,7 +82,10 @@ BitVectorValue evaluateOp(const DFGNode& node, const DFGOperandValueFn& operandV
 
         case DFGOp::EQ: {
             const auto inputs = node.binaryInputs();
-            return bit(value(inputs.lhs.node).eq(value(inputs.rhs.node)));
+            const BitVectorValue lhs = value(inputs.lhs.node);
+            const BitVectorValue rhs = value(inputs.rhs.node);
+            requireEqualWidths(node, lhs, rhs);
+            return bit(lhs.eq(rhs));
         }
 
         case DFGOp::LT:
@@ -93,6 +100,7 @@ BitVectorValue evaluateOp(const DFGNode& node, const DFGOperandValueFn& operandV
             const auto inputs = node.binaryInputs();
             const BitVectorValue lhs = value(inputs.lhs.node);
             const BitVectorValue rhs = value(inputs.rhs.node);
+            requireEqualWidths(node, lhs, rhs);
             const bool is_signed = kind == DFGOp::SLT || kind == DFGOp::SLE ||
                                    kind == DFGOp::SGT || kind == DFGOp::SGE;
             auto less = [&](const BitVectorValue& a, const BitVectorValue& b) {
@@ -139,6 +147,7 @@ BitVectorValue evaluateOp(const DFGNode& node, const DFGOperandValueFn& operandV
             const auto inputs = node.binaryInputs();
             const BitVectorValue lhs = value(inputs.lhs.node);
             const BitVectorValue rhs = value(inputs.rhs.node);
+            requireEqualWidths(node, lhs, rhs);
             if (kind == DFGOp::BITWISE_AND) return lhs.bitwiseAnd(rhs);
             if (kind == DFGOp::BITWISE_OR) return lhs.bitwiseOr(rhs);
             if (kind == DFGOp::BITWISE_XOR) return lhs.bitwiseXor(rhs);
@@ -202,7 +211,14 @@ BitVectorValue constNodeValue(const DFGNode& node) {
 
 BitVectorValue evaluateDFGNode(const DFGNode& node, const DFGOperandValueFn& operandValue) {
     const Type& type = evaluableType(&node);
-    return evaluateOp(node, operandValue).resized(type.width, type.isSigned());
+    BitVectorValue result = evaluateOp(node, operandValue);
+    if (result.width() != type.width) {
+        throw CompilerError(std::format(
+            "[BUG] evaluateDFGNode: {} computes {} bits but its type is {} bits",
+            node.str(), result.width(), type.width), &node);
+    }
+    // Same width: only the sign label follows the node type; no bit changes.
+    return result.resized(type.width, type.isSigned());
 }
 
 } // namespace mate

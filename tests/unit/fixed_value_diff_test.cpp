@@ -213,17 +213,6 @@ void runAllChecks() {
     checkBothSignsForWidth<128>();
     checkBothSignsForWidth<129>();
 
-    checkPair<1, false, 7, false>();
-    checkPair<7, true, 8, false>();
-    checkPair<31, false, 32, true>();
-    checkPair<32, true, 33, true>();
-    checkPair<63, false, 64, false>();
-    checkPair<64, true, 65, false>();
-    checkPair<65, true, 127, true>();
-    checkPair<127, false, 128, true>();
-    checkPair<128, true, 129, false>();
-    checkPair<129, true, 1, false>();
-
     checkConcat<1, false, 7, true, 33, false>();
     checkConcat<32, true, 65, false, 129, true>();
 }

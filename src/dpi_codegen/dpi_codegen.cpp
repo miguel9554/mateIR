@@ -2302,10 +2302,6 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         return *node->type;
     };
 
-    auto compareIsSigned = [&](const DFGNode* lhs, const DFGNode* rhs) {
-        return checkedType(lhs).isSigned() && checkedType(rhs).isSigned();
-    };
-
     constexpr std::string_view kChunkParams =
         "std::span<const mate::abi::NativeWordSlot> inputs,\n"
         "                           std::span<mate::abi::NativeWordSlot> outputs,\n"
@@ -2401,6 +2397,20 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                            boolLiteral(type.isSigned()));
     };
 
+    // `expr` is the value of `src`, used where a value of `type` is required. The widths
+    // must already be equal (the DFG equal-width contract); only a sign label can differ,
+    // because FixedValue carries signedness in its C++ type.
+    auto sameWidthExpr = [&](const std::string& expr, const DFGNode* src, const Type& type,
+                             const DFGNode* user) {
+        const Type& src_type = checkedType(src);
+        if (src_type.width != type.width) {
+            throw CompilerError(std::format(
+                "[BUG] mate-dpi-codegen: {} reads {} ({} bits) where {} bits are required",
+                user->str(), src->str(), src_type.width, type.width));
+        }
+        return src_type.isSigned() == type.isSigned() ? expr : resizeExpr(expr, type);
+    };
+
     auto loadExpr = [&](std::string_view slots_name, size_t index, const Type& type) {
         return std::format("{}::fromWords({}[{}].words, {}[{}].nwords)",
                            fixedValueType(type),
@@ -2485,6 +2495,52 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             // mateir/dfg_eval.cpp, which compile-time rewrites
             // (constant_fold) evaluate through.
             std::string expr;
+            {
+                // Equal-width contract (dfg_types checkDfgOperandContracts): the
+                // producer made the widths equal; nothing is extended here.
+                auto requireWidth = [&](const DFGNode* operand, int want) {
+                    if (checkedType(operand).width != want) {
+                        throw CompilerError(std::format(
+                            "[BUG] mate-dpi-codegen: {} operand {} is {} bits, expected {}",
+                            node->str(), operand->str(), checkedType(operand).width, want));
+                    }
+                };
+                switch (kind) {
+                    case DFGOp::ADD: case DFGOp::SUB: case DFGOp::MUL:
+                    case DFGOp::BITWISE_AND: case DFGOp::BITWISE_OR:
+                    case DFGOp::BITWISE_XOR: case DFGOp::BITWISE_XNOR: {
+                        auto in = node->binaryInputs();
+                        requireWidth(in.lhs.node, type.width);
+                        requireWidth(in.rhs.node, type.width);
+                        break;
+                    }
+                    case DFGOp::EQ: case DFGOp::LT: case DFGOp::LE: case DFGOp::GT:
+                    case DFGOp::GE: case DFGOp::SLT: case DFGOp::SLE: case DFGOp::SGT:
+                    case DFGOp::SGE: {
+                        auto in = node->binaryInputs();
+                        requireWidth(in.rhs.node, checkedType(in.lhs.node).width);
+                        requireWidth(node, 1);
+                        break;
+                    }
+                    case DFGOp::SHL: case DFGOp::SHR: case DFGOp::ASR:
+                        requireWidth(node->binaryInputs().lhs.node, type.width);
+                        break;
+                    case DFGOp::UNARY_NEGATE: case DFGOp::BITWISE_NOT:
+                        requireWidth(node->unaryInputs().operand.node, type.width);
+                        break;
+                    case DFGOp::SIGNAL: case DFGOp::OUTPUT:
+                        if (auto driver = node->driver()) requireWidth(driver->node, type.width);
+                        break;
+                    case DFGOp::MUX:
+                        for (size_t i = 0; i < node->muxArmCount(); ++i) {
+                            requireWidth(node->muxArmData(i).node, type.width);
+                        }
+                        if (node->muxDefault()) requireWidth(node->muxDefault(), type.width);
+                        break;
+                    default:
+                        break;
+                }
+            }
             switch (kind) {
                 case DFGOp::SIGNAL:
                 case DFGOp::OUTPUT:
@@ -2502,16 +2558,10 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                     auto inputs = node->binaryInputs();
                     const char* op =
                         kind == DFGOp::ADD ? "add" : (kind == DFGOp::SUB ? "sub" : "mul");
-                    const bool operands_signed =
-                        compareIsSigned(inputs.lhs.node, inputs.rhs.node);
-                    expr = std::format("{}.resized<{}, {}>().{}({}.resized<{}, {}>())",
+                    expr = std::format("{}.{}({})",
                                        nodeValue(inputs.lhs.node),
-                                       type.width,
-                                       boolLiteral(operands_signed),
                                        op,
-                                       nodeValue(inputs.rhs.node),
-                                       type.width,
-                                       boolLiteral(operands_signed));
+                                       nodeValue(inputs.rhs.node));
                     break;
                 }
 
@@ -2583,7 +2633,8 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                         ? plan.default_data
                         : node->muxArmData(plan.groups.at(*plan.default_group).representative_arm).node;
                     auto groupData = [&](const MuxEmissionGroup& group) {
-                        return resizeExpr(nodeValue(node->muxArmData(group.representative_arm).node), type);
+                        const DFGNode* arm = node->muxArmData(group.representative_arm).node;
+                        return sameWidthExpr(nodeValue(arm), arm, type, node);
                     };
                     auto emitted = [&](size_t g) { return !(plan.default_group && *plan.default_group == g); };
                     expr = std::format("[&]() -> {} {{\n", fixedValueType(type));
@@ -2641,17 +2692,17 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                                 expr += std::format("           {} return {};\n", labels, groupData(plan.groups[g]));
                             }
                             expr += std::format("            default: return {};\n",
-                                                resizeExpr(nodeValue(default_data), type));
+                                                sameWidthExpr(nodeValue(default_data), default_data, type, node));
                             expr += "        }\n";
                         } else {
-                            expr += std::format("        return {};\n", resizeExpr(nodeValue(default_data), type));
+                            expr += std::format("        return {};\n", sameWidthExpr(nodeValue(default_data), default_data, type, node));
                         }
                     } else {
                         // Wider than 64 bits: a key whose mask fits one 64-bit window compares
                         // that window; any other key compares the whole selector.
                         const Type key_type = Type::makeInteger(key_width, false);
                         expr += std::format("        const auto selector = {};\n",
-                                            resizeExpr(nodeValue(node->muxSelector().node), key_type));
+                                            sameWidthExpr(nodeValue(node->muxSelector().node), node->muxSelector().node, key_type, node));
                         for (size_t g = 0; g < plan.groups.size(); ++g) {
                             if (!emitted(g)) continue;
                             for (const DFGMuxKey& key : plan.groups[g].keys) {
@@ -2676,7 +2727,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                                 expr += std::format("        if ({}) return {};\n", test, groupData(plan.groups[g]));
                             }
                         }
-                        expr += std::format("        return {};\n", resizeExpr(nodeValue(default_data), type));
+                        expr += std::format("        return {};\n", sameWidthExpr(nodeValue(default_data), default_data, type, node));
                     }
                     expr += "    }()";
                     break;

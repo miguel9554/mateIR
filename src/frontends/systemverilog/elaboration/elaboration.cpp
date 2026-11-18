@@ -1704,13 +1704,13 @@ static void writeWholeTargetAsPartial(ResolutionContext& ctx,
 // (never truncated) to at least `minWidth` and to a width that holds `maxConst`. An unsigned index
 // is zero-extended; a signed one is sign-extended and kept one bit wider than `maxConst` needs, so
 // a negative value never lands inside the constants' unsigned range (it compares out of range).
-static DFGNode* indexAtCompareWidth(ResolutionContext& ctx, DFGNode* idxNode, int64_t maxConst,
-                                    int minWidth, const std::optional<SourceLoc>& loc) {
-    if (!idxNode->hasType()) throw CompilerError("dynamic select index has no type", loc);
+static DFGNode* indexAtCompareWidth(ResolutionContext& ctx, DFGNode* idxNode, const Type& idxType,
+                                    int64_t maxConst, int minWidth,
+                                    const std::optional<SourceLoc>& loc) {
     int need = 1;
     while (need < 62 && (maxConst >> need) != 0) ++need;
-    const int idxWidth = idxNode->type->width;
-    const bool isSigned = idxNode->type->isSigned();
+    const int idxWidth = idxType.width;
+    const bool isSigned = idxType.isSigned();
     if (isSigned) ++need;
     const int target = std::max({idxWidth, need, minWidth});
     if (target == idxWidth) return idxNode;
@@ -1756,7 +1756,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         const ExpressionSyntax* right,
         const SourceLoc& assignLoc,
         ResolutionContext& ctx,
-        DFGNode* prebuiltRhs,
+        const ExprValue* prebuiltRhs,
         const std::string* netTarget){
 
     // Helper: is this name a flop (module-level or generate-scope)?
@@ -1837,7 +1837,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
     auto connectWholeUnpackedArray = [&](const std::string& baseName,
                                          const Type& arrayType,
-                                         const std::vector<DFGNode*>& elementDrivers) {
+                                         const std::vector<ExprValue>& elementDrivers) {
         const auto suffixes = unpackedIndexSuffixes(arrayType);
         if (suffixes.size() != elementDrivers.size()) {
             throw CompilerError("Whole-array assignment element count mismatch", assignLoc);
@@ -1848,7 +1848,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         for (size_t i = 0; i < suffixes.size(); ++i) {
             DFGNode* elemNode = coerceAssignmentExprToWidth(ctx, elementDrivers[i],
-                                                            elementType, assignLoc);
+                                                            elementType, assignLoc).scalar;
             writeTarget(seqWriteName(baseName, suffixes[i]), elemNode);
         }
 
@@ -1874,18 +1874,18 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
             const auto suffixes = unpackedIndexSuffixes(*declaredType);
             const auto indices = enumerateIndices(declaredType->unpacked_dims.front());
-            std::vector<DFGNode*> elementDrivers(suffixes.size(), nullptr);
+            std::vector<ExprValue> elementDrivers(suffixes.size());
             auto& patternExpr = right->as<AssignmentPatternExpressionSyntax>();
 
             if (patternExpr.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
                 // Multi-dimensional arrays use nested ordered patterns
                 // ('{'{...}, '{...}}); recurse one dimension at a time and
                 // flatten into leaf order.
-                std::vector<DFGNode*> collected;
+                std::vector<ExprValue> collected;
                 std::function<void(const ExpressionSyntax*, const Type&)> collectLeafDrivers =
                     [&](const ExpressionSyntax* elemExpr, const Type& elemType) {
                         if (elemType.unpacked_dims.empty()) {
-                            collected.push_back(buildExprDFG(elemExpr, ctx));
+                            collected.push_back(buildScalarExprValue(elemExpr, ctx));
                             return;
                         }
                         if (elemExpr->kind != SyntaxKind::AssignmentPatternExpression) {
@@ -1930,8 +1930,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                         assignLoc);
                 }
                 auto& pattern = patternExpr.pattern->as<StructuredAssignmentPatternSyntax>();
-                std::map<int64_t, DFGNode*> keyedDrivers;
-                DFGNode* defaultDriver = nullptr;
+                std::map<int64_t, ExprValue> keyedDrivers;
+                std::optional<ExprValue> defaultDriver;
 
                 for (const auto* item : pattern.items) {
                     if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression ||
@@ -1941,7 +1941,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                             throw CompilerError("Assignment pattern has multiple default keys",
                                                 assignLoc);
                         }
-                        defaultDriver = buildExprDFG(item->expr, ctx);
+                        defaultDriver = buildScalarExprValue(item->expr, ctx);
                         continue;
                     }
 
@@ -1952,7 +1952,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                             std::format("Assignment pattern has multiple keys for index {}", idx),
                             assignLoc);
                     }
-                    keyedDrivers[idx] = buildExprDFG(item->expr, ctx);
+                    keyedDrivers.insert_or_assign(idx, buildScalarExprValue(item->expr, ctx));
                 }
 
                 for (size_t i = 0; i < indices.size(); ++i) {
@@ -1960,7 +1960,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     if (it != keyedDrivers.end()) {
                         elementDrivers[i] = it->second;
                     } else if (defaultDriver) {
-                        elementDrivers[i] = defaultDriver;
+                        elementDrivers[i] = *defaultDriver;
                     } else {
                         throw CompilerError(
                             std::format("Assignment pattern for '{}' does not cover index {}",
@@ -1987,8 +1987,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     const bool rhsChainNeedsTarget =
         !prebuiltRhs && !rhsNeedsAssignmentPatternContext && right && isContextChainRoot(right);
     ExprValue RHSvalue = prebuiltRhs
-        ? ExprValue{.type = prebuiltRhs->type ? *prebuiltRhs->type : Type{},
-                    .scalar = prebuiltRhs, .leaves = {}, .leaf_paths = {}}
+        ? *prebuiltRhs
         : (rhsNeedsAssignmentPatternContext || rhsChainNeedsTarget)
             ? ExprValue{.type = Type{}, .scalar = nullptr, .leaves = {}, .leaf_paths = {}}
             : buildExprValue(right, ctx);
@@ -2210,7 +2209,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             }
 
             if (!typeContainsStructValue(*declaredType)) {
-                connectWholeUnpackedArray(baseName, *declaredType, RHSvalue.leaves);
+                // Aggregate leaves carry no per-leaf IEEE type in ExprValue (only DFG nodes).
+                std::vector<ExprValue> leafValues;
+                for (DFGNode* leaf : RHSvalue.leaves) {
+                    leafValues.push_back(ExprValue{
+                        .type = leaf && leaf->hasType() ? *leaf->type : Type{},
+                        .scalar = leaf, .leaves = {}, .leaf_paths = {}});
+                }
+                connectWholeUnpackedArray(baseName, *declaredType, leafValues);
                 return;
             }
 
@@ -2279,6 +2285,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     bool hasDynamicRangeSelect = false;
     SelectStep dynamicStep;              // the trailing dynamic step of the run
     DFGNode* dynamicIndexNode = nullptr;
+    Type dynamicIndexType;  // IEEE type of dynamicIndexNode
     Type dynamicBeforeType;              // type the dynamic step selects from
     int64_t dynamicBase = 0;             // static offset of the dynamic window inside the target
     Type dynamicTargetType;              // indexed target the dynamic write rebuilds
@@ -2320,7 +2327,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             rangeHigh = staticLow + last.width - 1;
         } else if (dynamicStep.op == SelectOp::Element) {
             hasDynamicBitSelect = true;
-            dynamicIndexNode = buildExprDFG(dynamicStep.index, ctx);
+            {
+                ExprValue indexValue = buildScalarExprValue(dynamicStep.index, ctx);
+                dynamicIndexNode = indexValue.scalar;
+                dynamicIndexType = indexValue.type;
+            }
         } else {
             hasDynamicRangeSelect = true;
             if (dynamicStep.stride != 1) {
@@ -2344,15 +2355,20 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
                     assignLoc);
             }
-            dynamicIndexNode = buildExprDFG(dynamicStep.index, ctx);
+            {
+                ExprValue indexValue = buildScalarExprValue(dynamicStep.index, ctx);
+                dynamicIndexNode = indexValue.scalar;
+                dynamicIndexType = indexValue.type;
+            }
             if (dynamicStep.indexBase != 0) {
                 // Subtract at (at least) 32 bits, result signed so the base may go negative.
-                DFGNode* wideIndex = indexAtCompareWidth(ctx, dynamicIndexNode,
+                DFGNode* wideIndex = indexAtCompareWidth(ctx, dynamicIndexNode, dynamicIndexType,
                                                          std::abs(dynamicStep.indexBase), 32, assignLoc);
                 const int subWidth = wideIndex->type->width;
                 dynamicIndexNode = ctx.graph.sub(
                     wideIndex, constantAtWidth(ctx, dynamicStep.indexBase, subWidth, assignLoc));
                 dynamicIndexNode->type = Type::makeInteger(subWidth, true);
+                dynamicIndexType = *dynamicIndexNode->type;
                 dynamicIndexNode->loc = assignLoc;
             }
         }
@@ -2596,6 +2612,10 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
     if (assignmentTargetType && assignmentTargetType->width > 0) {
         RHSvalue.scalar = RHSexprNode;
+        // A struct value assigned to an integral target is read as an unsigned integral vector.
+        if (typeContainsStructValue(RHSvalue.type)) {
+            RHSvalue.type = Type::makeInteger(RHSvalue.type.width, false);
+        }
         RHSvalue = coerceAssignmentExprToWidth(ctx, RHSvalue, assignmentTargetType, assignLoc);
         RHSexprNode = RHSvalue.scalar;
     }
@@ -2636,7 +2656,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         // Per-element MUX nodes keyed by the element's LSB offset.
         std::map<int64_t, DFGNode*> elementDrivers;
-        DFGNode* eqIndexNode = indexAtCompareWidth(ctx, dynamicBitSelectorNode,
+        DFGNode* eqIndexNode = indexAtCompareWidth(ctx, dynamicBitSelectorNode, dynamicIndexType,
                                                    std::max<int64_t>(dynamicStep.indexHi, 0), 1, assignLoc);
         const int eqWidth = eqIndexNode->type->width;
         for (int64_t k = dynamicStep.indexLo; k <= dynamicStep.indexHi; ++k) {
@@ -2733,9 +2753,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         // base + width without wrapping.
         const int64_t rangeMaxConst = totalWidth + dynamicRangeWidth;
         DFGNode* rangeBase = indexAtCompareWidth(
-            ctx, dynamicRangeBaseNode, rangeMaxConst,
-            dynamicRangeBaseNode->hasType() && dynamicRangeBaseNode->type->width < 32
-                ? dynamicRangeBaseNode->type->width + 1 : 1,
+            ctx, dynamicRangeBaseNode, dynamicIndexType, rangeMaxConst,
+            dynamicIndexType.width < 32 ? dynamicIndexType.width + 1 : 1,
             assignLoc);
         const int rangeWidth = rangeBase->type->width;
         DFGNode* windowEnd = nullptr;
@@ -2829,15 +2848,15 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
 void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         ResolutionContext& ctx,
-        DFGNode* prebuiltRhs = nullptr){
+        const ExprValue* prebuiltRhs = nullptr){
     resolveAssignImpl(assignExpr.left, assignExpr.right,
                       resolveSourceLoc(assignExpr, ctx.sm), ctx, prebuiltRhs, nullptr);
 }
 
-void resolveAssignToTarget(const ExpressionSyntax* left, DFGNode* value,
+void resolveAssignToTarget(const ExpressionSyntax* left, const ExprValue& value,
         const SourceLoc& loc, ResolutionContext& ctx){
-    if (!left || !value) throw CompilerError("Null target or value in assignment to target", loc);
-    resolveAssignImpl(left, nullptr, loc, ctx, value, nullptr);
+    if (!left || !value.scalar) throw CompilerError("Null target or value in assignment to target", loc);
+    resolveAssignImpl(left, nullptr, loc, ctx, &value, nullptr);
 }
 
 // A write origin identifies the elaborated driver: the same source text in
@@ -3250,6 +3269,7 @@ void resolveExpressionStatementInPlace(
                                                   SyntaxKind::AssignmentExpression;
 
     // Compound assignment: x op= y  →  x = x op y
+    bool lhsDeclaredSigned = false;  // sign of the LHS's IEEE type, set before compoundOp runs
     auto compoundOp = [&]() -> std::optional<std::function<DFGNode*(DFGNode*, DFGNode*)>> {
         switch (expr->kind) {
             case SyntaxKind::AddAssignmentExpression:
@@ -3270,11 +3290,7 @@ void resolveExpressionStatementInPlace(
             case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
                 return [&](DFGNode* a, DFGNode* b){
                     // `>>>=` is arithmetic only for a signed left operand (§11.4.10).
-                    if (!a->hasType()) {
-                        throw CompilerError("[BUG] `>>>=` left operand has no type",
-                                            resolveSourceLoc(*exprStatement, ctx.sm));
-                    }
-                    return a->type->isSigned() ? ctx.graph.asr(a, b) : ctx.graph.shr(a, b);
+                    return lhsDeclaredSigned ? ctx.graph.asr(a, b) : ctx.graph.shr(a, b);
                 };
             default:
                 return std::nullopt;
@@ -3293,6 +3309,7 @@ void resolveExpressionStatementInPlace(
         const auto& assignExpr = expr->as<slang::syntax::BinaryExpressionSyntax>();
         auto loc = resolveSourceLoc(*exprStatement, ctx.sm);
         ExprValue lhsValue = buildScalarExprValue(assignExpr.left, ctx);
+        lhsDeclaredSigned = lhsValue.type.isSigned();
         const bool isShift =
             expr->kind == SyntaxKind::LogicalLeftShiftAssignmentExpression ||
             expr->kind == SyntaxKind::ArithmeticLeftShiftAssignmentExpression ||
@@ -3307,10 +3324,12 @@ void resolveExpressionStatementInPlace(
                                    ctx, lhsValue.type.isSigned())
             : buildScalarExprValue(assignExpr.right, ctx);
         DFGNode* combined = nullptr;
+        Type combinedType;
         if (isShift) {
             combined = (*compoundOp)(lhsValue.scalar, rhsValue.scalar);
             // A shift result takes the left operand's type (§11.4.10).
-            combined->type = lhsValue.type;
+            combinedType = lhsValue.type;
+            combined->type = combinedType;
         } else {
             // `x op= y` is `x = x op y`: the operation runs at x's width, both operands
             // converted by the chain sign (§11.8.2, signed only if x and y are both signed).
@@ -3321,10 +3340,13 @@ void resolveExpressionStatementInPlace(
             DFGNode* rhsNode =
                 convertOperandToContext(std::move(rhsValue), width, chainSigned, ctx, loc).scalar;
             combined = (*compoundOp)(lhsNode, rhsNode);
-            combined->type = Type::makeInteger(width, chainSigned);
+            combinedType = Type::makeInteger(width, chainSigned);
+            combined->type = combinedType;
         }
         combined->loc = loc;
-        resolveAssignExpression(assignExpr, ctx, combined);
+        const ExprValue combinedValue{.type = combinedType, .scalar = combined,
+                                      .leaves = {}, .leaf_paths = {}};
+        resolveAssignExpression(assignExpr, ctx, &combinedValue);
         return;
     }
 
@@ -3875,21 +3897,22 @@ void resolveStatementInPlace(
                 : nullptr;
             const bool retScalar = retType && !retType->isStruct() && retType->unpacked_dims.empty();
             // A chain return value is evaluated at the return variable's width (§11.6.1).
-            DFGNode* val = nullptr;
+            std::optional<ExprValue> returnValue;
             if (retScalar && !retType->isEnum() && retType->width > 0 &&
                 isContextChainRoot(ret.returnValue)) {
-                val = buildScalarInContext(ret.returnValue, *retType, ctx).scalar;
+                returnValue = buildScalarInContext(ret.returnValue, *retType, ctx);
             } else if (ret.returnValue) {
-                val = buildExprDFG(ret.returnValue, ctx);
+                returnValue = buildScalarExprValue(ret.returnValue, ctx);
             }
             // `return x;` assigns the function result (IEEE 1800-2023 §13.4.1), so an enum
             // return type gets the same check as `f = x;` (§6.19.3: no integer→enum without a
             // cast). Every scalar integral return type converts like an assignment (§10.7:
             // extended by the value's own sign); struct return variables stay flattened.
-            if (val && retScalar) {
-                val = coerceAssignmentExprToWidth(ctx, val, *retType,
-                                                  resolveSourceLoc(*ret.returnValue, ctx.sm));
+            if (returnValue && retScalar) {
+                returnValue = coerceAssignmentExprToWidth(ctx, std::move(*returnValue), *retType,
+                                                          resolveSourceLoc(*ret.returnValue, ctx.sm));
             }
+            DFGNode* val = returnValue ? returnValue->scalar : nullptr;
             throw ReturnValue{val};
         }
 

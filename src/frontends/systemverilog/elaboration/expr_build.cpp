@@ -1791,8 +1791,8 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
 
     if (expr->kind() == DFGOp::CONST) {
         if (targetType && targetType->isEnum()) {
-            if (!expr->hasType() || !expr->type->isEnum() ||
-                expr->type->enumInfo().type_name != targetType->enumInfo().type_name) {
+            if (!value.type.isEnum() ||
+                value.type.enumInfo().type_name != targetType->enumInfo().type_name) {
                 throw CompilerError(std::format(
                     "Type error: cannot assign integer to enum type '{}' without cast",
                     targetType->enumInfo().type_name), loc);
@@ -1803,7 +1803,7 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         // before; otherwise a fresh CONST carries the correct value (the original may be
         // shared with other readers, so it is left untouched).
         const Type newType = targetType ? *targetType : Type::makeInteger(targetWidth, targetSigned);
-        const bool ownSigned = expr->hasType() ? expr->type->integralSigned() : value.type.integralSigned();
+        const bool ownSigned = value.type.integralSigned();
         const BitVectorValue own = expr->constValue();
         const std::optional<Type> savedType = expr->type;
         expr->type = newType;
@@ -1833,13 +1833,13 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         throw CompilerError(std::format("[BUG] untyped {} expression reached an assignment",
                                         to_string(expr->kind())), loc);
     }
-    if (targetType && expr->type->kind == targetType->kind &&
-        expr->type->width == targetWidth && expr->type->isSigned() == targetSigned) {
+    if (targetType && value.type.kind == targetType->kind &&
+        value.type.width == targetWidth && value.type.isSigned() == targetSigned) {
         value.type = *targetType;
         return value;
     }
 
-    if (expr->type->width > targetWidth) {
+    if (value.type.width > targetWidth) {
         auto* highNode = ctx.graph.constant(targetWidth - 1);
         auto* lowNode = ctx.graph.constant(0);
         if (loc) {
@@ -1851,18 +1851,17 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         if (loc) truncated->loc = *loc;
         expr = truncated;
         value.scalar = expr;
-        value.type = *expr->type;
+        value.type = Type::makeInteger(targetWidth, targetSigned);
     }
 
     if (targetType && targetType->isEnum()) {
-        if (!expr->hasType() || expr->type->width != targetWidth) {
-            int sourceWidth = expr->hasType() ? expr->type->width : value.type.width;
+        if (value.type.width != targetWidth) {
             throw CompilerError(std::format(
                 "Type error: cast width mismatch: source is {} bits, target '{}' is {} bits",
-                sourceWidth, targetType->enumInfo().type_name, targetWidth), loc);
+                value.type.width, targetType->enumInfo().type_name, targetWidth), loc);
         }
-        if (!expr->type->isEnum() ||
-            expr->type->enumInfo().type_name != targetType->enumInfo().type_name) {
+        if (!value.type.isEnum() ||
+            value.type.enumInfo().type_name != targetType->enumInfo().type_name) {
             throw CompilerError(std::format(
                 "Type error: cannot assign integer to enum type '{}' without cast",
                 targetType->enumInfo().type_name), loc);
@@ -1888,8 +1887,8 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         return value;
     }
 
-    if (targetType && expr->type->kind != targetType->kind &&
-        expr->type->width == targetWidth && expr->type->isSigned() == targetSigned) {
+    if (targetType && value.type.kind != targetType->kind &&
+        value.type.width == targetWidth && value.type.isSigned() == targetSigned) {
         auto* highNode = ctx.graph.constant(targetWidth - 1);
         auto* lowNode = ctx.graph.constant(0);
         if (loc) {
@@ -1904,8 +1903,8 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         return value;
     }
 
-    if (targetType && expr->type->kind == targetType->kind &&
-        expr->type->width == targetWidth && expr->type->isSigned() != targetSigned) {
+    if (targetType && value.type.kind == targetType->kind &&
+        value.type.width == targetWidth && value.type.isSigned() != targetSigned) {
         // Only the sign differs: the node is retagged so a reader of the target sees its sign.
         value.scalar = retagFullWidth(ctx, expr, *targetType);
         if (loc) value.scalar->loc = *loc;
@@ -1913,22 +1912,7 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         return value;
     }
 
-    if (expr->type->width == targetWidth && expr->type->isSigned() == targetSigned) {
-        value.type = *expr->type;
-        return value;
-    }
-
     return value;
-}
-
-DFGNode* coerceAssignmentExprToWidth(ResolutionContext& ctx,
-                                            DFGNode* expr,
-                                            const std::optional<Type>& targetType,
-                                            const std::optional<SourceLoc>& loc) {
-    Type exprType = expr && expr->hasType() ? *expr->type : Type{};
-    ExprValue coerced = coerceAssignmentExprToWidth(
-        ctx, ExprValue{.type = exprType, .scalar = expr, .leaves = {}, .leaf_paths = {}}, targetType, loc);
-    return coerced.scalar;
 }
 
 static ExprValue constantValueToExprValue(const ConstantValue& value,

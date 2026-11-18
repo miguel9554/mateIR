@@ -61,11 +61,6 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
                                              const std::optional<Type>& targetType,
                                              const std::optional<SourceLoc>& loc);
 
-DFGNode* coerceAssignmentExprToWidth(ResolutionContext& ctx,
-                                            DFGNode* expr,
-                                            const std::optional<Type>& targetType,
-                                            const std::optional<SourceLoc>& loc);
-
 ExprValue buildExprValue(
         const slang::syntax::ExpressionSyntax* expr,
         ResolutionContext& ctx

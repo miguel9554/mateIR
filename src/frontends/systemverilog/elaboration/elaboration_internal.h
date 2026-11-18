@@ -387,7 +387,7 @@ void writePartialTargetSlice(ResolutionContext& ctx,
                              const std::optional<SourceLoc>& loc);
 // Drives the lvalue `left` (any form a continuous assign accepts) with an already built
 // value; selects and members resolve exactly as on the left of an assignment.
-void resolveAssignToTarget(const slang::syntax::ExpressionSyntax* left, DFGNode* value,
+void resolveAssignToTarget(const slang::syntax::ExpressionSyntax* left, const ExprValue& value,
         const SourceLoc& loc, ResolutionContext& ctx);
 void resolveAssignInPlace(
         const slang::syntax::ContinuousAssignSyntax* syntax,

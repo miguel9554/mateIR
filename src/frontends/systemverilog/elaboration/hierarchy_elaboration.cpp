@@ -998,7 +998,10 @@ void resolveNamedPortConnection(
             const bool oldSequential = ctx.is_sequential;
             ctx.is_sequential = false;
             try {
-                resolveAssignToTarget(expr, placeholder, eloc, ctx);
+                resolveAssignToTarget(
+                    expr, ExprValue{.type = outputPort->type, .scalar = placeholder,
+                                    .leaves = {}, .leaf_paths = {}},
+                    eloc, ctx);
             } catch (...) {
                 ctx.current_write_origin = oldOrigin;
                 ctx.is_sequential = oldSequential;

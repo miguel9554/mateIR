@@ -353,15 +353,51 @@ static Type resolveImplicitParamType(const UnresolvedParam& param,
 // A real value is kept. Anything else is a located error.
 static ConstantValue convertParamOverride(const ConstantValue& value, const Type& declared,
                                           const UnresolvedParam& param,
-                                          const slang::SourceManager* sm) {
+                                          const slang::SourceManager* sm,
+                                          const SourceLoc* overrideSite) {
+    // The override's own site; without one (a --params value) the parameter's declaration.
     auto loc = [&]() -> std::optional<SourceLoc> {
+        if (overrideSite) return *overrideSite;
         if (!sm) return std::nullopt;
         if (param.defaultValue) return resolveSourceLoc(*param.defaultValue, *sm);
         return resolveSourceLoc(*param.type.syntax, *sm);
     };
     if (value.isReal()) return value;
+    // An enum-typed parameter takes only a value of that enum (IEEE 1800-2023 6.19.3: any other
+    // integral value needs an explicit cast).
+    if (declared.isEnum()) {
+        const Type& given = value.type();
+        if (!given.isEnum() || given.enumInfo().type_name != declared.enumInfo().type_name) {
+            throw CompilerError("Parameter '" + param.name + "': override value " +
+                                    value.debugString() + " is not of enum type '" +
+                                    declared.enumInfo().type_name +
+                                    "'; an explicit cast is required (IEEE 1800-2023 6.19.3)",
+                                loc());
+        }
+    }
     const bool packed = declared.unpacked_dims.empty() &&
                         !(declared.isStruct() && !declared.isPackedStruct());
+    // An aggregate override must have the declared struct type or unpacked array shape.
+    if (value.isAggregate() && (declared.isStruct() || !declared.unpacked_dims.empty())) {
+        const Type& given = value.type();
+        bool same = given.isStruct() == declared.isStruct() &&
+                    given.unpacked_dims.size() == declared.unpacked_dims.size() &&
+                    given.packed_dims == declared.packed_dims;
+        for (size_t i = 0; same && i < given.unpacked_dims.size(); ++i) {
+            same = given.unpacked_dims[i].size() == declared.unpacked_dims[i].size();
+        }
+        if (same && declared.isStruct()) {
+            same = given.structInfo().type_identity == declared.structInfo().type_identity;
+        } else if (same) {
+            same = given.kind == declared.kind && given.width == declared.width;
+        }
+        if (!same) {
+            throw CompilerError("Parameter '" + param.name + "': override value " +
+                                    value.debugString() +
+                                    " does not match the declared aggregate type",
+                                loc());
+        }
+    }
     try {
         if (packed) {
             if (value.isAggregate() && declared.isStruct()) return value;
@@ -505,7 +541,8 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
                                ParameterContext& localCtx, bool isLocal,
                                const ConstScope& scope,
                                const PackageRegistry* pkgRegistry,
-                               const slang::SourceManager* sm) {
+                               const slang::SourceManager* sm,
+                               const ParamOverrideSites* overrideSites) {
     Param resolved;
     resolved.name = param.name;
 
@@ -561,7 +598,13 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
     // An override, converted to the declared type. The local context, which later lookups prefer
     // over the parent's, holds the converted value.
     if (overrideValue) {
-        resolved.value = convertParamOverride(*overrideValue, resolved.type, param, sm);
+        const SourceLoc* site = nullptr;
+        if (overrideSites) {
+            if (auto it = overrideSites->find(param.name); it != overrideSites->end()) {
+                site = &it->second;
+            }
+        }
+        resolved.value = convertParamOverride(*overrideValue, resolved.type, param, sm, site);
         localCtx.values[param.name] = resolved.value;
     } else if (param.defaultValue) {
         // Evaluate the default value expression

@@ -398,6 +398,10 @@ void resolveProceduralComboInPlace(
 void resolveProceduralTimingInPlace(
         const UnresolvedTypes::ProceduralTiming& timingStatement,
         ResolutionContext& ctx);
+// Where each #(...) override of an instantiation was written, by parameter name, so an override
+// that cannot convert to the child's declared type is reported at the override.
+using ParamOverrideSites = std::map<std::string, SourceLoc>;
+
 Module resolveModule(const UnresolvedModule& unresolved,
                      const ParameterContext& topCtx,
                      const ModuleLookup& moduleLookup,
@@ -408,6 +412,7 @@ Module resolveModule(const UnresolvedModule& unresolved,
                      const InstancePath& occurrencePath,
                      FrontendDomainFacts* domainFacts,
                      LangMetadata* langMeta,
-                     bool allowFlopInitialValues);
+                     bool allowFlopInitialValues,
+                     const ParamOverrideSites* overrideSites = nullptr);
 
 } // namespace mate

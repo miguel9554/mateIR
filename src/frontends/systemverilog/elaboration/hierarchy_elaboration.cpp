@@ -205,7 +205,17 @@ static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
         return integerConstant(evaluateConstantExpr(expr, evalCtx, &pkgRegistry, scope, &sm));
     }
     try {
-        return evaluateConstant(expr, std::nullopt, evalCtx, &pkgRegistry, scope, &sm);
+        ConstantValue value = evaluateConstant(expr, std::nullopt, evalCtx, &pkgRegistry, scope, &sm);
+        // The evaluator takes a cast to an enum type as its base integer; an `E'(x)` override
+        // is of that enum type (IEEE 1800-2023 6.19.3).
+        if (stripped->kind == SyntaxKind::CastExpression) {
+            const auto target = resolveCastTarget(
+                *stripped->as<CastExpressionSyntax>().left, evalCtx, &pkgRegistry, scope, &sm);
+            if (target.kind == CastTargetResolution::Kind::NamedType && target.type.isEnum()) {
+                return ConstantValue::resizedBits(value, target.type);
+            }
+        }
+        return value;
     } catch (const NotConstant& error) {
         if (error.loc) throw;
         throw NotConstant(error.what(), resolveSourceLoc(*expr, sm));
@@ -217,28 +227,44 @@ static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
 
 ParameterContext parseParameterValueAssignment(
         const ParameterValueAssignmentSyntax& paramAssign,
+        const UnresolvedModule& child,
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const ConstScope& scope) {
+        const ConstScope& scope,
+        ParamOverrideSites& sites) {
     ParameterContext result;
     for (const auto* param : paramAssign.parameters) {
         if (param->kind == SyntaxKind::OrderedParamAssignment) {
             throw CompilerError(
-                "Ordered parameter assignments not yet supported in instantiation");
+                "Ordered parameter assignments not yet supported in instantiation",
+                resolveSourceLoc(*param, sm));
         } else if (param->kind == SyntaxKind::NamedParamAssignment) {
             const auto& named = param->as<NamedParamAssignmentSyntax>();
             std::string paramName(named.name.valueText());
+            const SourceLoc loc = resolveSourceLoc(*param, sm);
+            const auto declares = [&](const UnresolvedParam& p) { return p.name == paramName; };
+            if (!std::any_of(child.parameters.begin(), child.parameters.end(), declares)) {
+                const bool isLocal =
+                    std::any_of(child.localparams.begin(), child.localparams.end(), declares);
+                throw CompilerError(
+                    "Module '" + child.name + "' has no parameter '" + paramName + "'" +
+                        (isLocal ? " to override: it is a localparam, which cannot be overridden"
+                                 : ""),
+                    loc);
+            }
             if (!named.expr) {
                 throw CompilerError(
-                    "Named parameter '" + paramName + "' has no value");
+                    "Named parameter '" + paramName + "' has no value", loc);
             }
             result.values[paramName] =
                 evaluateParamOverride(named.expr, evalCtx, pkgRegistry, sm, scope);
+            sites.emplace(paramName, resolveSourceLoc(*named.expr, sm));
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +
-                std::string(toString(param->kind)));
+                std::string(toString(param->kind)),
+                resolveSourceLoc(*param, sm));
         }
     }
     return result;
@@ -1102,6 +1128,7 @@ void instantiateSubmoduleInstance(
         const HierarchicalInstanceSyntax& instanceSyntax,
         const std::string& effectiveInstanceName,
         const ParameterContext& instCtx,
+        const ParamOverrideSites& instSites,
         const InstancePath& childOccurrencePath,
         ResolutionContext& ctx) {
     // The submodule's port dimensions evaluate its parameter overrides (`instCtx`) in the
@@ -1178,7 +1205,7 @@ void instantiateSubmoduleInstance(
                                      ctx.pkgRegistry, ctx.globalImports,
                                      childOccurrencePath,
                                      ctx.domain_facts, ctx.lang_meta,
-                                     ctx.allow_flop_initial_values);
+                                     ctx.allow_flop_initial_values, &instSites);
 
     std::set<std::string> subInputNames, subOutputNames;
     forEachInputNode(resolvedSub, [&](const ModuleNode& inp) { subInputNames.insert(inp.name); });

@@ -91,7 +91,8 @@ Module resolveModule(const UnresolvedModule& unresolved,
                                     const InstancePath& occurrencePath,
                                     FrontendDomainFacts* domainFacts,
                                     LangMetadata* langMeta,
-                                    bool allowFlopInitialValues);
+                                    bool allowFlopInitialValues,
+                                    const ParamOverrideSites* overrideSites);
 
 // (anonymous namespace removed: split across elaboration TUs)
 
@@ -4002,7 +4003,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                              const InstancePath& occurrencePath,
                              FrontendDomainFacts* domainFacts,
                              LangMetadata* langMeta,
-                             bool allowFlopInitialValues) {
+                             bool allowFlopInitialValues,
+                             const ParamOverrideSites* overrideSites) {
     const std::string langMetaModulePath = [&] {
         std::string path;
         for (const auto& elem : occurrencePath.elems) {
@@ -4093,7 +4095,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Resolve header parameters before body imports and body-local typedefs.
     for (const auto& param : unresolved.parameters) {
         resolved.parameters.push_back(resolveParameter(
-            param, topCtx, *localCtx, false, modScope, &pkgRegistry, &sourceManager));
+            param, topCtx, *localCtx, false, modScope, &pkgRegistry, &sourceManager,
+            overrideSites));
         const Param& declared = resolved.parameters.back();
         symbolTable.declare(moduleScope, declared.name, SymKind::Param, declared.type,
                             ParamRef{declared.name}, paramLoc(param));
@@ -4721,9 +4724,11 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
 
         ParameterContext instCtx;
+        ParamOverrideSites instSites;
         if (moduleInst->parameters) {
             instCtx = parseParameterValueAssignment(
-                *moduleInst->parameters, *mergedCtx, pkgRegistry, sourceManager, modScope);
+                *moduleInst->parameters, *it->second, *mergedCtx, pkgRegistry, sourceManager,
+                modScope, instSites);
         }
 
         // Process each instance: resolve the submodule fresh per instance so
@@ -4736,7 +4741,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
             InstancePath childOccurrencePath = appendInstancePath(occurrencePath, instanceName);
             instantiateSubmoduleInstance(*it->second, submoduleName, *inst,
-                                         instanceName, instCtx,
+                                         instanceName, instCtx, instSites,
                                          childOccurrencePath, resCtx);
         }
     }
@@ -4818,6 +4823,19 @@ Module resolveModules(
     if (it == moduleLookup.end()) {
         throw CompilerError(std::format(
             "Top module '{}' not found in input files", topModuleName));
+    }
+
+    // A --params name must be a parameter of the top module.
+    for (const auto& [name, value] : topParams.values) {
+        const bool known = std::any_of(it->second->parameters.begin(), it->second->parameters.end(),
+                                       [&](const UnresolvedParam& p) { return p.name == name; });
+        if (!known) {
+            throw CompilerError(std::format(
+                "--params {}: top module '{}' has no parameter '{}'{}", name, topModuleName, name,
+                std::any_of(it->second->localparams.begin(), it->second->localparams.end(),
+                            [&](const UnresolvedParam& p) { return p.name == name; })
+                    ? " (it is a localparam, which cannot be overridden)" : ""));
+        }
     }
 
     return resolveModule(*it->second, topParams, moduleLookup, interfaceLookup,

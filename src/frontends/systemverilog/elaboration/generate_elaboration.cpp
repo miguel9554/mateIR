@@ -843,9 +843,11 @@ void resolveGenerateMemberInPlace(
                     resolveSourceLoc(*member, ctx.sm));
 
             ParameterContext instCtx;
+            ParamOverrideSites instSites;
             if (moduleInst.parameters)
                 instCtx = parseParameterValueAssignment(
-                    *moduleInst.parameters, ctx.params, ctx.pkgRegistry, ctx.sm, ctx.constScope());
+                    *moduleInst.parameters, *it->second, ctx.params, ctx.pkgRegistry, ctx.sm,
+                    ctx.constScope(), instSites);
 
             for (const auto* inst : moduleInst.instances) {
                 std::string baseName;
@@ -859,7 +861,7 @@ void resolveGenerateMemberInPlace(
                 InstancePath childOccurrencePath =
                     appendInstancePath(ctx.occurrence.instance_path, qualifiedName);
                 instantiateSubmoduleInstance(*it->second, submoduleName, *inst,
-                                             qualifiedName, instCtx,
+                                             qualifiedName, instCtx, instSites,
                                              childOccurrencePath, ctx);
             }
             break;

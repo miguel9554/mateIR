@@ -21,12 +21,16 @@ void prePopulateExternalOutput(DFG& graph, ModuleNode& sig);
 void prePopulateModuleNode(DFG& graph, ModuleNode& sig);
 void prePopulateFlopNodes(DFG& graph, FlopInfo& flop);
 
+// The overrides of a #(...) at an instantiation of `child`; `sites` receives where each was
+// written. A name that is not a header parameter of `child` is a located error.
 ParameterContext parseParameterValueAssignment(
         const slang::syntax::ParameterValueAssignmentSyntax& paramAssign,
+        const UnresolvedModule& child,
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const ConstScope& scope);
+        const ConstScope& scope,
+        ParamOverrideSites& sites);
 
 const UnresolvedModport* findModport(const UnresolvedInterface& iface,
                                      const std::string& modportName);
@@ -53,6 +57,7 @@ void instantiateSubmoduleInstance(
         const slang::syntax::HierarchicalInstanceSyntax& inst,
         const std::string& instanceName,
         const ParameterContext& instCtx,
+        const ParamOverrideSites& instSites,
         const InstancePath& childOccurrencePath,
         ResolutionContext& ctx);
 

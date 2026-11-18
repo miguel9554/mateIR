@@ -76,7 +76,8 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
                        ParameterContext& localCtx, bool isLocal,
                        const ConstScope& scope,
                        const PackageRegistry* pkgRegistry,
-                       const slang::SourceManager* sm);
+                       const slang::SourceManager* sm,
+                       const ParamOverrideSites* overrideSites = nullptr);
 
 std::vector<StructField> resolveStructFields(
     const slang::syntax::StructUnionTypeSyntax& structSyntax,

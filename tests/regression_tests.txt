@@ -358,3 +358,9 @@ case_onehot_many PASS
 case_full_coverage PASS
 casez_unique_overlap PASS
 casez_key_budget_fail FAIL case statement needs more than 65536 MUX keys
+param_override_typed_ok PASS
+param_override_localparam_fail FAIL is a localparam, which cannot be overridden
+param_override_unknown_name_fail FAIL has no parameter 'NOPE'
+param_override_enum_int_fail FAIL an explicit cast is required
+param_override_struct_mismatch_fail FAIL does not match the declared aggregate type
+param_override_array_shape_fail FAIL does not match the declared aggregate type

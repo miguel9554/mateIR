@@ -148,6 +148,143 @@ std::vector<DFGMuxArm> DFGNode::canonicalMuxArms() const {
     return arms;
 }
 
+bool muxKeysOverlap(const DFGMuxKey& a, const DFGMuxKey& b) {
+    if (a.width() <= 64) {
+        return ((a.value.lowU64() ^ b.value.lowU64()) & a.mask.lowU64() & b.mask.lowU64()) == 0;
+    }
+    return a.value.bitwiseXor(b.value).bitwiseAnd(a.mask).bitwiseAnd(b.mask).isZero();
+}
+
+DFGMuxKey muxKeyIntersect(const DFGMuxKey& a, const DFGMuxKey& b) {
+    if (!muxKeysOverlap(a, b)) {
+        throw CompilerError(std::format("[BUG] muxKeyIntersect: keys {} and {} are disjoint",
+                                        a.str(), b.str()));
+    }
+    return {a.value.bitwiseOr(b.value), a.mask.bitwiseOr(b.mask)};
+}
+
+// j - i over the bits b_1 < ... < b_k of D = m_i & ~m_j: piece t agrees with i
+// on b_1..b_{t-1} and differs from it on b_t.
+void muxKeySubtract(const DFGMuxKey& j, const DFGMuxKey& i, std::vector<DFGMuxKey>& out) {
+    if (!muxKeysOverlap(j, i)) {
+        out.push_back(j);
+        return;
+    }
+    const int width = j.width();
+    const BitVectorValue d = i.mask.bitwiseAnd(j.mask.bitwiseNot());
+    const BitVectorValue notVi = i.value.bitwiseNot();
+    BitVectorValue prefix = BitVectorValue::zero(width, false);
+    for (int bit = 0; bit < width; ++bit) {
+        if (!d.getBit(bit)) continue;
+        BitVectorValue bt = BitVectorValue::zero(width, false);
+        bt.setBit(bit, true);
+        out.push_back({j.value.bitwiseOr(i.value.bitwiseAnd(prefix)).bitwiseOr(notVi.bitwiseAnd(bt)),
+                       j.mask.bitwiseOr(prefix).bitwiseOr(bt)});
+        prefix.setBit(bit, true);
+    }
+}
+
+BitVectorValue muxKeyValueCount(const DFGMuxKey& key) {
+    const int width = key.width();
+    return BitVectorValue::fromU64(1, width + 1, false)
+        .shl(static_cast<uint64_t>(width - muxKeyPopcount(key.mask)));
+}
+
+DFGMuxKey muxPriorityOneHotKey(int branch, int width) {
+    if (branch < 0 || branch >= width) {
+        throw CompilerError(std::format("[BUG] muxPriorityOneHotKey: branch {} of {}", branch, width));
+    }
+    BitVectorValue value = BitVectorValue::zero(width, false);
+    value.setBit(branch, true);
+    BitVectorValue mask = BitVectorValue::zero(width, false);
+    for (int bit = 0; bit <= branch; ++bit) mask.setBit(bit, true);
+    return {value, mask};
+}
+
+DFGMuxKey muxExactOneHotKey(int branch, int width) {
+    if (branch < 0 || branch >= width) {
+        throw CompilerError(std::format("[BUG] muxExactOneHotKey: branch {} of {}", branch, width));
+    }
+    BitVectorValue value = BitVectorValue::zero(width, false);
+    value.setBit(branch, true);
+    return DFGMuxKey::exact(value);
+}
+
+MuxKeyClaims::MuxKeyClaims(int width, size_t budget, std::optional<SourceLoc> loc, std::string what)
+    : width_(width), budget_(budget), loc_(std::move(loc)), what_(std::move(what)),
+      covered_(BitVectorValue::zero(width + 1, false)) {
+    if (width <= 0) throw CompilerError(std::format("[BUG] MuxKeyClaims: width {}", width));
+}
+
+void MuxKeyClaims::checkBudget(size_t pending) const {
+    if (size() + pending > budget_) {
+        throw CompilerError(std::format("{} needs more than {} MUX keys (resource limit)",
+                                        what_, budget_), loc_);
+    }
+}
+
+std::vector<DFGMuxKey> MuxKeyClaims::unclaimed(const DFGMuxKey& key) const {
+    if (key.width() != width_ || key.mask.width() != width_) {
+        throw CompilerError(std::format("[BUG] MuxKeyClaims: key {} is not {} bits wide",
+                                        key.str(), width_), loc_);
+    }
+    std::vector<DFGMuxKey> pieces{key};
+    if (key.isExact()) {
+        if (exactValues_.contains(key.value.toHexString())) return {};
+    } else {
+        // Each claimed exact value lies in at most one piece; split that piece around it.
+        for (const DFGMuxKey& e : exact_) {
+            for (size_t p = 0; p < pieces.size(); ++p) {
+                if (!muxKeysOverlap(pieces[p], e)) continue;
+                std::vector<DFGMuxKey> rest;
+                muxKeySubtract(pieces[p], e, rest);
+                if (p + 1 != pieces.size()) pieces[p] = std::move(pieces.back());
+                pieces.pop_back();
+                pieces.insert(pieces.end(), rest.begin(), rest.end());
+                checkBudget(pieces.size());
+                break;
+            }
+        }
+    }
+    for (const DFGMuxKey& m : masked_) {
+        // Pieces split off `m` are disjoint from it, so they need no second look.
+        std::vector<DFGMuxKey> split;
+        for (size_t p = 0; p < pieces.size();) {
+            if (!muxKeysOverlap(pieces[p], m)) {
+                ++p;
+                continue;
+            }
+            muxKeySubtract(pieces[p], m, split);
+            if (p + 1 != pieces.size()) pieces[p] = std::move(pieces.back());
+            pieces.pop_back();
+            checkBudget(pieces.size() + split.size());
+        }
+        pieces.insert(pieces.end(), std::make_move_iterator(split.begin()),
+                      std::make_move_iterator(split.end()));
+        checkBudget(pieces.size());
+        if (pieces.empty()) break;
+    }
+    return pieces;
+}
+
+std::vector<DFGMuxKey> MuxKeyClaims::claim(const DFGMuxKey& key) {
+    std::vector<DFGMuxKey> pieces = unclaimed(key);
+    for (const DFGMuxKey& piece : pieces) {
+        covered_ = covered_.add(muxKeyValueCount(piece));
+        if (piece.isExact()) {
+            exactValues_.insert(piece.value.toHexString());
+            exact_.push_back(piece);
+        } else {
+            masked_.push_back(piece);
+        }
+    }
+    return pieces;
+}
+
+bool MuxKeyClaims::coversAll() const {
+    return covered_.eq(BitVectorValue::fromU64(1, width_ + 1, false).shl(static_cast<uint64_t>(width_)));
+}
+
 namespace {
 
 std::string typeToJson(const Type& t) {

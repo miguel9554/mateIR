@@ -11,6 +11,7 @@
 #include "frontends/systemverilog/passes/type_propagation.h"
 #include "mateir/dfg_eval.h"
 
+#include <bit>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -353,6 +354,135 @@ void muxRejectsMalformedKeys() {
     requireCompilerError([&] { g.validate(); }, "2-bit keys for selector width 3");
 }
 
+// A random key of `width` bits: random mask, value bits only under it.
+DFGMuxKey randomKey(std::mt19937_64& rng, int width) {
+    const uint64_t ones = (uint64_t{1} << width) - 1;
+    const uint64_t mask = rng() & ones;
+    return {u(rng() & mask, width), u(mask, width)};
+}
+
+void muxKeySubtractIsExact() {
+    // j - i: disjoint pieces whose union is exactly the values matching j and not i, at most
+    // popcount(m_i & ~m_j) of them. Checked against every 6-bit value.
+    std::mt19937_64 rng(7);
+    constexpr int w = 6;
+    for (int trial = 0; trial < 2000; ++trial) {
+        const DFGMuxKey j = randomKey(rng, w);
+        const DFGMuxKey i = randomKey(rng, w);
+        std::vector<DFGMuxKey> pieces;
+        muxKeySubtract(j, i, pieces);
+        const uint64_t d = i.mask.lowU64() & ~j.mask.lowU64();
+        require(!muxKeysOverlap(j, i) ? pieces.size() == 1
+                                      : pieces.size() <= static_cast<size_t>(std::popcount(d)),
+                "subtraction piece count");
+        for (uint64_t v = 0; v < (uint64_t{1} << w); ++v) {
+            const BitVectorValue sel = u(v, w);
+            int hits = 0;
+            for (const auto& piece : pieces) hits += piece.matches(sel) ? 1 : 0;
+            const bool expected = j.matches(sel) && !i.matches(sel);
+            require(hits == (expected ? 1 : 0),
+                    "j " + j.str() + " - i " + i.str() + " at " + std::to_string(v));
+        }
+    }
+}
+
+void muxKeyIntersectIsExact() {
+    std::mt19937_64 rng(11);
+    constexpr int w = 5;
+    for (int trial = 0; trial < 1000; ++trial) {
+        const DFGMuxKey a = randomKey(rng, w);
+        const DFGMuxKey b = randomKey(rng, w);
+        bool any = false;
+        for (uint64_t v = 0; v < (uint64_t{1} << w); ++v) any |= a.matches(u(v, w)) && b.matches(u(v, w));
+        require(any == muxKeysOverlap(a, b), "overlap test " + a.str() + " " + b.str());
+        if (!any) continue;
+        const DFGMuxKey both = muxKeyIntersect(a, b);
+        for (uint64_t v = 0; v < (uint64_t{1} << w); ++v) {
+            const BitVectorValue sel = u(v, w);
+            require(both.matches(sel) == (a.matches(sel) && b.matches(sel)), "intersection");
+        }
+    }
+}
+
+void muxKeyClaimsFirstMatch() {
+    // Claiming keys in order gives each value to the first key that matches it, with every
+    // claimed piece disjoint; coversAll is exact. Checked against every 7-bit value.
+    std::mt19937_64 rng(3);
+    constexpr int w = 7;
+    for (int trial = 0; trial < 300; ++trial) {
+        MuxKeyClaims claims(w, kMuxKeyBudget, std::nullopt, "test");
+        std::vector<DFGMuxKey> keys;
+        std::vector<std::vector<DFGMuxKey>> owned;
+        const int count = 1 + static_cast<int>(rng() % 8);
+        for (int k = 0; k < count; ++k) {
+            keys.push_back(randomKey(rng, w));
+            owned.push_back(claims.claim(keys.back()));
+        }
+        bool all = true;
+        for (uint64_t v = 0; v < (uint64_t{1} << w); ++v) {
+            const BitVectorValue sel = u(v, w);
+            int first = -1;
+            for (int k = 0; k < count && first < 0; ++k) {
+                if (keys[static_cast<size_t>(k)].matches(sel)) first = k;
+            }
+            all &= first >= 0;
+            int hits = 0;
+            int owner = -1;
+            for (int k = 0; k < count; ++k) {
+                for (const auto& piece : owned[static_cast<size_t>(k)]) {
+                    if (piece.matches(sel)) {
+                        ++hits;
+                        owner = k;
+                    }
+                }
+            }
+            require(hits == (first >= 0 ? 1 : 0) && owner == first,
+                    "first match at " + std::to_string(v));
+        }
+        require(claims.coversAll() == all, "coversAll");
+    }
+    // An exact key already claimed, or inside a claimed masked key, claims nothing.
+    MuxKeyClaims claims(4, kMuxKeyBudget, std::nullopt, "test");
+    require(claims.claim(exactKey(3, 4)).size() == 1, "first exact claim");
+    require(claims.claim(exactKey(3, 4)).empty(), "repeated exact claim");
+    require(claims.claim(maskedKey(u(8, 4), u(8, 4))).size() == 1, "masked claim");
+    require(claims.claim(exactKey(9, 4)).empty(), "exact inside masked claim");
+}
+
+void muxKeyClaimsBudget() {
+    // Six items caring disjoint 8-bit fields, then a 48-bit all-wildcard key: the remainder
+    // multiplies by 8 per field (8^6 pieces) and throws at the budget.
+    constexpr int w = 48;
+    MuxKeyClaims claims(w, kMuxKeyBudget, std::nullopt, "test case");
+    for (int field = 0; field < 6; ++field) {
+        claims.claim(maskedKey(u(0, w), u(uint64_t{0xff} << (8 * field), w)));
+    }
+    requireCompilerError([&] { claims.claim(maskedKey(u(0, w), u(0, w))); }, "MUX keys");
+}
+
+void muxOneHotKeys() {
+    // Priority key i: bit i set and the bits below clear (lowest set bit wins). Exact one-hot
+    // key i: only bit i set. Checked against every 5-bit value.
+    constexpr int n = 5;
+    for (uint64_t v = 0; v < (uint64_t{1} << n); ++v) {
+        const BitVectorValue sel = u(v, n);
+        for (int i = 0; i < n; ++i) {
+            const bool lowest = v != 0 && std::countr_zero(v) == i;
+            require(muxPriorityOneHotKey(i, n).matches(sel) == lowest, "priority one-hot");
+            require(muxExactOneHotKey(i, n).matches(sel) == (v == (uint64_t{1} << i)), "exact one-hot");
+        }
+    }
+    // Priority keys are disjoint and leave exactly the all-zero value uncovered.
+    MuxKeyClaims claims(n, kMuxKeyBudget, std::nullopt, "test");
+    for (int i = 0; i < n; ++i) require(claims.claim(muxPriorityOneHotKey(i, n)).size() == 1, "disjoint");
+    require(!claims.coversAll(), "zero is uncovered");
+    require(claims.claim(exactKey(0, n)).size() == 1 && claims.coversAll(), "zero completes coverage");
+    // Wider than 64 bits.
+    require(muxPriorityOneHotKey(70, 72).matches(u(1, 72).shl(70)), "wide priority one-hot");
+    require(!muxExactOneHotKey(70, 72).matches(u(1, 72).shl(70).bitwiseOr(u(1, 72).shl(71))),
+            "wide exact one-hot");
+}
+
 void wideResultAboveBit64Folds() {
     // 128'hFFFF_FFFF_FFFF_FFFF + 1 == 2**64: CONSTs hold any width, so the
     // ADD folds to a constant with only bit 64 set.
@@ -677,6 +807,11 @@ int main() {
         {"mux_key_match_rejects_width_mismatch", muxKeyMatchRejectsWidthMismatch},
         {"mux_rejects_incomplete_coverage", muxRejectsIncompleteCoverage},
         {"mux_rejects_malformed_keys", muxRejectsMalformedKeys},
+        {"mux_key_subtract_is_exact", muxKeySubtractIsExact},
+        {"mux_key_intersect_is_exact", muxKeyIntersectIsExact},
+        {"mux_key_claims_first_match", muxKeyClaimsFirstMatch},
+        {"mux_key_claims_budget", muxKeyClaimsBudget},
+        {"mux_one_hot_keys", muxOneHotKeys},
         {"wide_result_above_bit_64_folds", wideResultAboveBit64Folds},
         {"wide_result_that_fits_folds", wideResultThatFitsFolds},
         {"mul_by_minus_one_that_widens_is_not_negation", mulByMinusOneThatWidensIsNotNegation},

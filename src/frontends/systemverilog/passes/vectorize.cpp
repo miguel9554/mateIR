@@ -2,6 +2,9 @@
 
 #include "frontends/systemverilog/passes/constant_fold.h"
 
+#include <format>
+#include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace mate {
@@ -192,8 +195,141 @@ DFGNode* buildBitwiseMerge(DFG& graph, const std::vector<DFGNode*>& lanes, const
     return wide;
 }
 
-// R3a: every lane is a MUX on one shared selector with equal keys arm by arm
-// (and a default in every lane or in none) -> one wide MUX with vectorized arms.
+// R3a over lanes whose keys differ: the arms are the common refinement of the
+// lanes' keys. Each piece is a set of selector values on which every lane
+// selects one fixed data input (an arm, or its default); pieces with the same
+// per-lane data share one arm whose data is the vector of those lanes. The
+// default exists iff every lane has one. No size cap: the refinement is
+// subject to the MUX key budget (located throw).
+DFGNode* buildRefinedSharedSelectorMux(DFG& graph, const std::vector<DFGNode*>& lanes,
+                                       const DFGNode* site) {
+    const DFGNode* first = lanes.front();
+    DFGNode* selector = first->muxSelector().node;
+    const int lane_width = typedWidth(first);
+    const int key_width = first->muxKeyWidth();
+    for (DFGNode* lane : lanes) {
+        if (lane->muxKeyWidth() != key_width) return nullptr;
+    }
+    struct Piece {
+        DFGMuxKey key;
+        std::vector<DFGNode*> data;  // one per lane merged so far
+    };
+    auto overBudget = [&](size_t count) {
+        if (count > kMuxKeyBudget) {
+            throw CompilerError(std::format(
+                "vectorize: the common refinement of {} MUX lanes on one selector needs more than "
+                "{} MUX keys (resource limit)", lanes.size(), kMuxKeyBudget), site);
+        }
+    };
+    auto allKeys = [&](const DFGNode* lane) {
+        MuxKeyClaims claims(key_width, kMuxKeyBudget, site->loc, "vectorize: MUX lane");
+        for (size_t a = 0; a < lane->muxArmCount(); ++a) {
+            for (const DFGMuxKey& key : lane->muxArmKeys(a)) claims.claim(key);
+        }
+        return claims;
+    };
+
+    std::vector<Piece> pieces;
+    for (size_t a = 0; a < first->muxArmCount(); ++a) {
+        for (const DFGMuxKey& key : first->muxArmKeys(a)) pieces.push_back({key, {first->muxArmData(a).node}});
+    }
+    bool has_default = first->muxDefault() != nullptr;
+    std::vector<DFGNode*> default_data;
+    if (has_default) default_data.push_back(first->muxDefault());
+
+    for (size_t l = 1; l < lanes.size(); ++l) {
+        const DFGNode* lane = lanes[l];
+        DFGNode* lane_default = lane->muxDefault();
+        std::vector<Piece> next;
+        auto add = [&](DFGMuxKey key, const std::vector<DFGNode*>& data, DFGNode* lane_data) {
+            std::vector<DFGNode*> merged = data;
+            merged.push_back(lane_data);
+            next.push_back({std::move(key), std::move(merged)});
+            overBudget(next.size());
+        };
+        // Pieces in a key of this lane. Exact pieces are found by value.
+        std::unordered_map<std::string, size_t> exact_piece;
+        std::vector<size_t> masked_pieces;
+        for (size_t p = 0; p < pieces.size(); ++p) {
+            if (pieces[p].key.isExact()) exact_piece.emplace(pieces[p].key.value.toHexString(), p);
+            else masked_pieces.push_back(p);
+        }
+        for (size_t a = 0; a < lane->muxArmCount(); ++a) {
+            DFGNode* data = lane->muxArmData(a).node;
+            for (const DFGMuxKey& key : lane->muxArmKeys(a)) {
+                if (key.isExact()) {
+                    if (auto it = exact_piece.find(key.value.toHexString()); it != exact_piece.end()) {
+                        add(key, pieces[it->second].data, data);
+                    }
+                    for (size_t p : masked_pieces) {
+                        if (muxKeysOverlap(pieces[p].key, key)) add(key, pieces[p].data, data);
+                    }
+                    continue;
+                }
+                for (const Piece& piece : pieces) {
+                    if (muxKeysOverlap(piece.key, key)) add(muxKeyIntersect(piece.key, key), piece.data, data);
+                }
+            }
+        }
+        // Pieces outside every key of this lane take its default.
+        if (lane_default) {
+            const MuxKeyClaims lane_keys = allKeys(lane);
+            for (const Piece& piece : pieces) {
+                for (DFGMuxKey& rest : lane_keys.unclaimed(piece.key)) add(std::move(rest), piece.data, lane_default);
+            }
+        }
+        // This lane's keys outside every piece: the lanes so far take their defaults.
+        if (has_default) {
+            MuxKeyClaims piece_keys(key_width, kMuxKeyBudget, site->loc, "vectorize: MUX refinement");
+            for (const Piece& piece : pieces) piece_keys.claim(piece.key);
+            for (size_t a = 0; a < lane->muxArmCount(); ++a) {
+                for (const DFGMuxKey& key : lane->muxArmKeys(a)) {
+                    for (DFGMuxKey& rest : piece_keys.unclaimed(key)) {
+                        add(std::move(rest), default_data, lane->muxArmData(a).node);
+                    }
+                }
+            }
+        }
+        has_default = has_default && lane_default;
+        if (has_default) default_data.push_back(lane_default);
+        else default_data.clear();
+        pieces = std::move(next);
+    }
+
+    // One arm per distinct per-lane data.
+    std::map<std::vector<DFGNode*>, size_t> arm_for_data;
+    std::vector<std::vector<DFGNode*>> arm_data;
+    std::vector<std::vector<DFGMuxKey>> arm_keys;
+    for (Piece& piece : pieces) {
+        auto [it, inserted] = arm_for_data.try_emplace(piece.data, arm_keys.size());
+        if (inserted) {
+            arm_keys.emplace_back();
+            arm_data.push_back(piece.data);
+        }
+        arm_keys[it->second].push_back(std::move(piece.key));
+    }
+    std::vector<DFGMuxArm> arms;
+    arms.reserve(arm_keys.size());
+    for (size_t a = 0; a < arm_keys.size(); ++a) {
+        arms.push_back({std::move(arm_keys[a]),
+                        DFGOutput(materializeVector(graph, arm_data[a], lane_width, site))});
+    }
+    std::optional<DFGOutput> wide_default;
+    if (has_default) wide_default = DFGOutput(materializeVector(graph, default_data, lane_width, site));
+    const int total = lane_width * static_cast<int>(lanes.size());
+    if (arms.empty() || (arms.size() == 1 && !wide_default)) {
+        DFGNode* only = arms.empty() ? wide_default->node : arms.front().data.node;
+        return only;
+    }
+    DFGNode* wide = graph.mux(selector, std::move(arms), wide_default, "", site->loc);
+    wide->type = Type::makeInteger(total, false);
+    adoptIdentity(wide, site);
+    return wide;
+}
+
+// R3a: every lane is a MUX on one shared selector -> one wide MUX with
+// vectorized arms. Equal keys arm by arm (and a default in every lane or in
+// none) merge arm by arm; otherwise the arms are the lanes' common refinement.
 DFGNode* buildSharedSelectorMux(DFG& graph, const std::vector<DFGNode*>& lanes,
                                 const DFGNode* site) {
     const DFGNode* first = lanes.front();
@@ -202,15 +338,20 @@ DFGNode* buildSharedSelectorMux(DFG& graph, const std::vector<DFGNode*>& lanes,
     const bool has_default = first->muxDefault() != nullptr;
     const int lane_width = typedWidth(first);
     if (lane_width <= 0) return nullptr;
+    bool equal_keys = true;
     for (DFGNode* lane : lanes) {
         if (lane->muxSelector().node != selector) return nullptr;
-        if (lane->muxArmCount() != arm_count) return nullptr;
-        if ((lane->muxDefault() != nullptr) != has_default) return nullptr;
-        for (size_t a = 0; a < arm_count; ++a) {
-            if (lane->muxArmKeys(a) != first->muxArmKeys(a)) return nullptr;
-        }
         if (typedWidth(lane) != lane_width) return nullptr;
+        if (!equal_keys) continue;
+        if (lane->muxArmCount() != arm_count || (lane->muxDefault() != nullptr) != has_default) {
+            equal_keys = false;
+            continue;
+        }
+        for (size_t a = 0; a < arm_count && equal_keys; ++a) {
+            equal_keys = lane->muxArmKeys(a) == first->muxArmKeys(a);
+        }
     }
+    if (!equal_keys) return buildRefinedSharedSelectorMux(graph, lanes, site);
 
     const int total = lane_width * static_cast<int>(lanes.size());
     std::vector<DFGMuxArm> arms;

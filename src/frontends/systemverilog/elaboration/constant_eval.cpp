@@ -479,9 +479,9 @@ CasezItemPattern parseCasezItemPattern(
 {
     int64_t value = 0;
     int64_t wildcard_mask = 0;
+    int bit = 0;  // digits parsed so far, in bits
 
     if (base == 2) {
-        int bit = 0;
         for (int i = static_cast<int>(valueText.size()) - 1; i >= 0; --i) {
             char c = valueText[i];
             if (bit >= 64)
@@ -502,7 +502,6 @@ CasezItemPattern parseCasezItemPattern(
             ++bit;
         }
     } else if (base == 16) {
-        int bit = 0;
         for (int i = static_cast<int>(valueText.size()) - 1; i >= 0; --i) {
             char c = valueText[i];
             if (bit >= 64)
@@ -529,12 +528,27 @@ CasezItemPattern parseCasezItemPattern(
     }
 
     int width = explicitWidth.value_or(0);
+    // A leftmost `?`/`z` pads the bits above the digits with `?` up to the literal's width
+    // (IEEE 1800-2023 5.7.1). An unsized literal's width is that of the expression it is in:
+    // the caller pads from `fill_from` at the case's context width.
+    int fill_from = 0;
+    const char leftmost = valueText.empty() ? '0' : valueText.front();
+    if (leftmost == '?' || leftmost == 'z' || leftmost == 'Z') {
+        if (width == 0) {
+            fill_from = bit;
+        } else {
+            if (width > 64) {
+                throwUnsupported("casez pattern with a leftmost '?' wider than 64 bits", loc);
+            }
+            for (; bit < width; ++bit) wildcard_mask |= int64_t(uint64_t{1} << bit);
+        }
+    }
     if (width > 0 && width < 64) {
         int64_t mask = (1LL << width) - 1;
         value &= mask;
         wildcard_mask &= mask;
     }
-    return {value, wildcard_mask, width};
+    return {value, wildcard_mask, width, fill_from};
 }
 
 // One constant selector over a constant of type `type`: offsets and the result type come from

@@ -309,15 +309,35 @@ struct ConditionalBranch {
 
 // One constant case-item value: its root in the case's shared context and the value the constant
 // evaluator gave it (wrapped to the item's own self-determined type before conversion).
+// A casez pattern with wildcard bits is an unsigned literal of its own width: `wildcard` holds
+// its `?`/`z` bits (value is 0 there); 0 for every other item.
 struct CaseItemValue {
     size_t root;
     int64_t value;
+    int64_t wildcard = 0;
+    int fillFrom = 0;  // > 0: bits [fillFrom, context width) are wildcards too (unsized `'b?...`)
 };
 
 struct CaseBranch {
-    std::vector<int64_t> selectorValues;
+    std::vector<DFGMuxKey> keys;  // disjoint across and within branches (first match resolved)
     BranchDelta delta;
-    std::vector<CaseItemValue> items;  // variable selector: converted to selectorValues later
+    std::vector<CaseItemValue> items;  // variable selector: converted to keys later
+};
+
+// The value of a case target when no key matches the selector.
+enum class CaseNoMatch {
+    None,         // the keys cover every selector value (no MUX default)
+    DefaultItem,  // the `default` item's state
+    X,            // unique case without a `default` item
+    Retained,     // plain / priority case without a `default` item
+};
+
+// The arms of a case MUX besides the branches': X (unique overlap / multi-hot) and the
+// `default` item (unique case (1'b1) with no bit set).
+struct CaseMuxPlan {
+    std::vector<DFGMuxKey> xKeys;
+    std::vector<DFGMuxKey> defaultItemKeys;
+    CaseNoMatch noMatch = CaseNoMatch::Retained;
 };
 
 enum class CaseExpressionKind {
@@ -854,12 +874,86 @@ static std::optional<PartialTargetState> getRetainedPartialState(
     return makeWholeDriverState(targetType, retained);
 }
 
-static std::optional<PartialTargetState> buildXPartialState(ResolutionContext& ctx,
-                                                            const Type& targetType,
-                                                            const std::optional<SourceLoc>& loc) {
-    auto* x = ctx.graph.x(targetType);
-    if (loc) x->loc = *loc;
-    return makeWholeDriverState(targetType, x);
+// True when `slice` of a branch state carries the retained value over its bits unchanged: its
+// expression is a retained slice's own expression at the same offset, possibly through the
+// contiguous SLICEs a later partial write split it with.
+static bool sliceIsRetained(const PartialSliceDriver& slice,
+                            const std::optional<PartialTargetState>& retained) {
+    if (!retained) return false;
+    const DFGNode* node = slice.expr;
+    int64_t base = 0;  // slice bit j is node bit base + j
+    while (true) {
+        for (const auto& kept : retained->slices) {
+            if (kept.expr == node && kept.low <= slice.low && kept.high >= slice.high &&
+                    base == slice.low - kept.low) {
+                return true;
+            }
+        }
+        if (node->kind() != DFGOp::SLICE || !node->sliceIsContiguous()) return false;
+        base += node->sliceIndices().front();
+        node = node->sliceSource().node;
+    }
+}
+
+// The X state of a partial case target (unique no-match, or an overlapping casez/unique key):
+// X over the bits some state of this case writes, the retained value elsewhere. Bits the case
+// never writes keep the value earlier statements gave them.
+static std::optional<PartialTargetState> buildXPartialState(
+        ResolutionContext& ctx,
+        const Type& targetType,
+        const std::vector<std::optional<PartialTargetState>>& writerStates,
+        const std::optional<PartialTargetState>& retained,
+        const std::optional<SourceLoc>& loc) {
+    std::vector<std::pair<int64_t, int64_t>> written;
+    for (const auto& state : writerStates) {
+        if (!state) continue;
+        for (const auto& slice : state->slices) {
+            if (!sliceIsRetained(slice, retained)) written.emplace_back(slice.low, slice.high);
+        }
+    }
+    std::sort(written.begin(), written.end());
+    std::vector<std::pair<int64_t, int64_t>> merged;
+    for (const auto& [lo, hi] : written) {
+        if (!merged.empty() && lo <= merged.back().second + 1) {
+            merged.back().second = std::max(merged.back().second, hi);
+        } else {
+            merged.emplace_back(lo, hi);
+        }
+    }
+    auto makeX = [&](int64_t lo, int64_t hi) {
+        const bool whole = lo == 0 && hi == targetType.width - 1;
+        auto* x = ctx.graph.x(whole ? targetType
+                                    : Type::makeInteger(static_cast<int>(hi - lo + 1), targetType.isSigned()));
+        if (loc) x->loc = *loc;
+        return x;
+    };
+    if (merged.size() == 1 && merged.front().first == 0 && merged.front().second == targetType.width - 1) {
+        return makeWholeDriverState(targetType, makeX(0, targetType.width - 1));
+    }
+    if (merged.empty()) return retained;
+    PartialTargetState state{retained ? retained->type : targetType, {}};
+    for (const auto& [lo, hi] : merged) state.slices.push_back({lo, hi, makeX(lo, hi), std::nullopt, std::nullopt});
+    if (retained) {
+        for (const auto& kept : retained->slices) {
+            // The parts of `kept` outside every written interval.
+            int64_t next = kept.low;
+            for (const auto& [lo, hi] : merged) {
+                if (hi < next || lo > kept.high) continue;
+                if (lo > next) {
+                    state.slices.push_back({next, lo - 1, buildRelativeSliceExpr(ctx, kept, next, lo - 1, loc),
+                                            kept.origin, kept.loc});
+                }
+                next = hi + 1;
+            }
+            if (next <= kept.high) {
+                state.slices.push_back({next, kept.high, buildRelativeSliceExpr(ctx, kept, next, kept.high, loc),
+                                        kept.origin, kept.loc});
+            }
+        }
+    }
+    std::sort(state.slices.begin(), state.slices.end(),
+              [](const auto& a, const auto& b) { return a.high > b.high; });
+    return state;
 }
 
 static std::optional<PartialTargetState> branchPartialStateValue(
@@ -1114,30 +1208,6 @@ static void forEachMergedTarget(ResolutionContext& ctx,
     }
 }
 
-// Number of selector codes of a case selector of IEEE self-determined width `width`.
-static int64_t selectorCodeCountOrThrow(int width,
-                                        const std::optional<SourceLoc>& loc) {
-    // A mux table has one entry per code (per signal and slice), so it is bounded well below
-    // the int64 range.
-    constexpr int kMaxCaseTableBits = 26;
-    if (width <= 0 || width > kMaxCaseTableBits) {
-        throw CompilerError(
-            "Case selector width " + std::to_string(width) + " is unsupported for mux lowering",
-            loc);
-    }
-    return int64_t(1) << width;
-}
-
-
-
-
-static int64_t normalizeSelectorCode(int64_t value,
-                                     int selectorWidth,
-                                     const std::optional<SourceLoc>& loc) {
-    int64_t numValues = selectorCodeCountOrThrow(selectorWidth, loc);
-    return value & (numValues - 1);
-}
-
 static void mergeIfBranches(ResolutionContext& ctx,
                             const std::vector<ConditionalBranch>& branches,
                             const std::optional<DriverMap>& fallbackBranch,
@@ -1159,7 +1229,17 @@ static void mergeIfBranches(ResolutionContext& ctx,
         });
 }
 
-static std::string formatBitRange(int64_t high, int64_t low) {
+// Bits [high:low] (0-based from the LSB) of a value of `type`, in its declared numbering when it
+// is a vector with one packed dimension (bits [4:1] of `logic [8:1]` print as [5:2]).
+static std::string formatBitRange(const Type& type, int64_t high, int64_t low) {
+    if (type.packed_dims.size() == 1 && type.packed_dims.front().size() == type.width) {
+        const Dimension& dim = type.packed_dims.front();
+        const auto declared = [&](int64_t bit) {
+            return dim.left >= dim.right ? dim.right + bit : dim.right - bit;
+        };
+        high = declared(high);
+        low = declared(low);
+    }
     return "[" + std::to_string(high) + ":" + std::to_string(low) + "]";
 }
 
@@ -1175,7 +1255,7 @@ static DFGNode* caseArmDataOverRange(ResolutionContext& ctx,
                                      int64_t high,
                                      const std::optional<SourceLoc>& loc) {
     auto undriven = [&](int64_t h, int64_t l) {
-        return CompilerError("case leaves bits " + formatBitRange(h, l) + " of '" + targetName +
+        return CompilerError("case leaves bits " + formatBitRange(targetType, h, l) + " of '" + targetName +
                              "' undriven in some branch", loc);
     };
     if (!state) throw undriven(high, low);
@@ -1189,9 +1269,9 @@ static DFGNode* caseArmDataOverRange(ResolutionContext& ctx,
     int64_t next = high;
     for (const auto* slice : slices) {
         if (slice->low < low || slice->high > next) {
-            throw CompilerError("Case merge: partial slice " + formatBitRange(slice->high, slice->low) +
+            throw CompilerError("Case merge: partial slice " + formatBitRange(targetType, slice->high, slice->low) +
                                 " of '" + targetName + "' is outside or overlaps the merged range " +
-                                formatBitRange(high, low), loc);
+                                formatBitRange(targetType, high, low), loc);
         }
         if (slice->high < next) throw undriven(next, slice->high + 1);
         parts.push_back(slice->expr);
@@ -1207,86 +1287,129 @@ static DFGNode* caseArmDataOverRange(ResolutionContext& ctx,
     return concat;
 }
 
+// One MUX per target over the case's arms: the X keys, the `default` item's keys and each
+// branch's keys (all disjoint, first match already resolved). The no-match value is the MUX
+// default; there is none when the keys cover every selector value. Each source state builds its
+// data once, and arms with the same data node share one key list. Zero arms, or one data value
+// and no default, build no MUX: the target takes that value.
 static void mergeCaseBranches(ResolutionContext& ctx,
                               DFGNode* selectorNode,
-                              int selectorWidth,
                               const std::vector<CaseBranch>& branches,
+                              const CaseMuxPlan& plan,
                               const std::optional<DriverMap>& fallbackBranch,
                               const std::optional<PartialDriverMap>& fallbackPartialBranch,
                               const DriverSnapshot& baseline,
-                              const std::optional<SourceLoc>& loc,
-                              const std::vector<int64_t>& xSelectorValues = {},
-                              bool uncoveredToX = false) {
+                              const std::optional<SourceLoc>& loc) {
     std::vector<const BranchDelta*> deltas;
     deltas.reserve(branches.size());
     for (const auto& branch : branches) deltas.push_back(&branch.delta);
-    int64_t numValues = selectorCodeCountOrThrow(selectorWidth, loc);
 
-    // Source state of every selector code: the default slot, the X state, or branch i. The X
-    // codes claim first, then the branches in source order (first claim wins). Built once per
-    // case, on first use, and shared by every target.
-    constexpr int32_t kDefaultState = 0;
-    constexpr int32_t kXState = 1;
-    constexpr int32_t kFirstBranchState = 2;
-    const size_t stateCount = static_cast<size_t>(kFirstBranchState) + branches.size();
-    std::vector<int32_t> codeStates;
-    std::vector<bool> stateUsed;
-    auto ensureCodeStates = [&]() {
-        if (!codeStates.empty()) return;
-        constexpr int32_t kUnclaimed = -1;
-        codeStates.assign(static_cast<size_t>(numValues), kUnclaimed);
-        auto claim = [&](int64_t selectorValue, int32_t state) {
-            if (selectorValue < 0 || selectorValue >= numValues) {
-                throw CompilerError("Case selector code " + std::to_string(selectorValue) +
-                                    " is outside the " + std::to_string(numValues) + "-code table", loc);
-            }
-            auto& slot = codeStates[static_cast<size_t>(selectorValue)];
-            if (slot == kUnclaimed) slot = state;
-        };
-        for (int64_t selectorValue : xSelectorValues) claim(selectorValue, kXState);
-        for (size_t i = 0; i < branches.size(); ++i) {
-            for (int64_t selectorValue : branches[i].selectorValues) {
-                claim(selectorValue, kFirstBranchState + static_cast<int32_t>(i));
-            }
-        }
-        stateUsed.assign(stateCount, false);
-        for (auto& slot : codeStates) {
-            if (slot == kUnclaimed) slot = kDefaultState;
-            stateUsed[static_cast<size_t>(slot)] = true;
-        }
+    constexpr size_t kDefaultItemState = 0;
+    constexpr size_t kXState = 1;
+    constexpr size_t kRetainedState = 2;
+    constexpr size_t kFirstBranchState = 3;
+    const size_t stateCount = kFirstBranchState + branches.size();
+    struct ArmSource {
+        size_t state;
+        const std::vector<DFGMuxKey>* keys;
     };
-    auto codeTable = [&]() {
-        std::vector<int64_t> selectorValues(static_cast<size_t>(numValues));
-        for (int64_t selectorValue = 0; selectorValue < numValues; ++selectorValue) {
-            selectorValues[static_cast<size_t>(selectorValue)] = selectorValue;
+    std::vector<ArmSource> armSources;
+    if (!plan.xKeys.empty()) armSources.push_back({kXState, &plan.xKeys});
+    if (!plan.defaultItemKeys.empty()) {
+        if (!fallbackBranch) throw CompilerError("[BUG] case default-item keys without a default item", loc);
+        armSources.push_back({kDefaultItemState, &plan.defaultItemKeys});
+    }
+    for (size_t i = 0; i < branches.size(); ++i) {
+        if (!branches[i].keys.empty()) armSources.push_back({kFirstBranchState + i, &branches[i].keys});
+    }
+    std::optional<size_t> defaultState;
+    switch (plan.noMatch) {
+        case CaseNoMatch::None: break;
+        case CaseNoMatch::DefaultItem:
+            if (!fallbackBranch) throw CompilerError("[BUG] case no-match on a missing default item", loc);
+            defaultState = kDefaultItemState;
+            break;
+        case CaseNoMatch::X: defaultState = kXState; break;
+        case CaseNoMatch::Retained: defaultState = kRetainedState; break;
+    }
+    if (armSources.empty() && !defaultState) {
+        throw CompilerError("[BUG] case MUX with no arms and no default", loc);
+    }
+    std::vector<bool> stateUsed(stateCount, false);
+    for (const auto& source : armSources) stateUsed[source.state] = true;
+    if (defaultState) stateUsed[*defaultState] = true;
+    // The one state every selector value takes, when there is only one (M1).
+    std::optional<size_t> onlyState;
+    if (armSources.empty()) onlyState = defaultState;
+    else if (!defaultState && armSources.size() == 1) onlyState = armSources.front().state;
+
+    struct Built {
+        DFGNode* node;
+        bool isMux;
+    };
+    auto build = [&](const std::vector<DFGNode*>& stateData) -> Built {
+        DFGNode* defaultData = defaultState ? stateData[*defaultState] : nullptr;
+        std::vector<DFGMuxArm> arms;
+        std::unordered_map<DFGNode*, size_t> armForData;
+        for (const auto& source : armSources) {
+            DFGNode* data = stateData[source.state];
+            // An arm selecting the default's own node is the default (node identity only).
+            if (data == defaultData) continue;
+            auto [it, inserted] = armForData.try_emplace(data, arms.size());
+            if (inserted) arms.push_back({{}, DFGOutput(data)});
+            auto& keys = arms[it->second].keys;
+            keys.insert(keys.end(), source.keys->begin(), source.keys->end());
         }
-        return selectorValues;
+        if (arms.empty()) return {defaultData, false};
+        if (!defaultData && arms.size() == 1) return {arms.front().data.node, false};
+        std::optional<DFGOutput> muxDefault;
+        if (defaultData) muxDefault = DFGOutput(defaultData);
+        DFGNode* result = ctx.graph.mux(selectorNode, std::move(arms), muxDefault, "", loc);
+        result->loc = loc;
+        return {result, true};
     };
 
     // One MUX per target over the union [lo, hi] of the bits the participating states drive;
     // each state's arm data (its whole value over [lo, hi]) is built once.
     auto mergePartial = [&](const std::string& signalName)
             -> std::optional<PartialTargetState> {
-        ensureCodeStates();
         const Type& targetType =
             partialMergeTargetType(signalName, deltas, fallbackPartialBranch, baseline, loc);
         auto retained = getRetainedPartialState(ctx, signalName, targetType, baseline, loc);
-        auto defaultValue = fallbackPartialStateValue(
-            ctx, signalName, targetType, fallbackBranch, fallbackPartialBranch, retained, loc);
-        if (!defaultValue && uncoveredToX) {
-            defaultValue = buildXPartialState(ctx, targetType, loc);
-        }
         std::vector<std::optional<PartialTargetState>> states(stateCount);
-        states[kDefaultState] = defaultValue;
-        if (stateUsed[kXState]) states[kXState] = buildXPartialState(ctx, targetType, loc);
+        if (stateUsed[kDefaultItemState]) {
+            states[kDefaultItemState] = fallbackPartialStateValue(
+                ctx, signalName, targetType, fallbackBranch, fallbackPartialBranch, retained, loc);
+        }
+        if (stateUsed[kRetainedState]) states[kRetainedState] = retained;
         for (size_t i = 0; i < branches.size(); ++i) {
             if (!stateUsed[kFirstBranchState + i]) continue;
             states[kFirstBranchState + i] = branchPartialStateValue(
                 ctx, signalName, targetType, branches[i].delta, retained, loc);
         }
+        if (stateUsed[kXState]) {
+            // Every branch and the `default` item, reachable or not: the bits this case writes.
+            std::vector<std::optional<PartialTargetState>> writers;
+            writers.reserve(branches.size() + 1);
+            for (const auto& branch : branches) {
+                writers.push_back(branchPartialStateValue(ctx, signalName, targetType, branch.delta, retained, loc));
+            }
+            if (fallbackBranch || fallbackPartialBranch) {
+                writers.push_back(fallbackPartialStateValue(
+                    ctx, signalName, targetType, fallbackBranch, fallbackPartialBranch, retained, loc));
+            }
+            states[kXState] = buildXPartialState(ctx, targetType, writers, retained, loc);
+        }
+        if (onlyState) {
+            if (!states[*onlyState]) {
+                caseArmDataOverRange(ctx, signalName, std::nullopt, targetType, 0,
+                                     targetType.width - 1, loc);  // throws: undriven
+            }
+            return states[*onlyState];
+        }
 
         PartialTargetState merged;
-        if (defaultValue) merged.type = defaultValue->type;
+        if (defaultState && states[*defaultState]) merged.type = states[*defaultState]->type;
         else if (retained) merged.type = retained->type;
         else merged.type = targetType;
 
@@ -1317,19 +1440,11 @@ static void mergeCaseBranches(ResolutionContext& ctx,
             }
             stateData[s] = it->second;
         }
-
-        std::vector<DFGNode*> dataValues(static_cast<size_t>(numValues));
-        for (size_t code = 0; code < dataValues.size(); ++code) {
-            dataValues[code] = stateData[static_cast<size_t>(codeStates[code])];
-        }
-        DFGNode* result = ctx.graph.denseMux(selectorNode, codeTable(), dataValues);
-        result->loc = loc;
-        merged.slices.push_back({low, high, result, std::nullopt, std::nullopt});
+        merged.slices.push_back({low, high, build(stateData).node, std::nullopt, std::nullopt});
         return merged;
     };
 
     auto mergeWhole = [&](const std::string& signalName) -> DFGNode* {
-        ensureCodeStates();
         DFGNode* retained = getRetainedDriver(ctx, signalName, baseline, loc);
         auto branchValue = [&](const DriverMap& modified) -> DFGNode* {
             if (auto it = modified.find(signalName); it != modified.end()) {
@@ -1338,15 +1453,11 @@ static void mergeCaseBranches(ResolutionContext& ctx,
             return retained;
         };
         std::vector<DFGNode*> stateData(stateCount, nullptr);
-        if (fallbackBranch) {
-            stateData[kDefaultState] = branchValue(*fallbackBranch);
-        } else if (uncoveredToX) {
-            stateData[kDefaultState] = buildXValueForTarget(ctx, signalName, loc);
-        } else {
-            stateData[kDefaultState] = retained;
-        }
+        if (stateUsed[kDefaultItemState]) stateData[kDefaultItemState] = branchValue(*fallbackBranch);
         if (stateUsed[kXState]) stateData[kXState] = buildXValueForTarget(ctx, signalName, loc);
+        if (stateUsed[kRetainedState]) stateData[kRetainedState] = retained;
         for (size_t i = 0; i < branches.size(); ++i) {
+            if (!stateUsed[kFirstBranchState + i]) continue;
             stateData[kFirstBranchState + i] = branchValue(branches[i].delta.drivers);
         }
         for (size_t s = 0; s < stateCount; ++s) {
@@ -1356,18 +1467,14 @@ static void mergeCaseBranches(ResolutionContext& ctx,
                     loc);
             }
         }
-
-        std::vector<DFGNode*> dataValues(static_cast<size_t>(numValues));
-        for (size_t code = 0; code < dataValues.size(); ++code) {
-            dataValues[code] = stateData[static_cast<size_t>(codeStates[code])];
-        }
-        DFGNode* result = ctx.graph.denseMux(selectorNode, codeTable(), dataValues);
-        result->loc = loc;
+        const Built built = build(stateData);
+        if (!built.isMux) return built.node;
+        DFGNode* result = built.node;
         const Type* targetType = lookupTargetType(ctx, signalName);
         if (targetType) {
             result->type = *targetType;
-        } else if (dataValues.front()->hasType()) {
-            result->type = *dataValues.front()->type;  // subroutine local: arms are already coerced
+        } else if (result->muxArmData(0).node->hasType()) {
+            result->type = *result->muxArmData(0).node->type;  // subroutine local: arms are already coerced
         }
         return result;
     };
@@ -3255,7 +3362,6 @@ void resolveCaseStatementInPlace(
     std::vector<CaseBranch> normalCases;
     std::optional<DriverMap> defaultDrivers;
     std::optional<PartialDriverMap> defaultPartialDrivers;
-    std::vector<int64_t> xSelectorValues;
 
     struct PendingConstantSelectorBranch {
         std::vector<DFGNode*> matches;
@@ -3312,21 +3418,8 @@ void resolveCaseStatementInPlace(
                     } else {
                         // A pattern with wildcard bits is an unsigned literal of its own width.
                         const size_t root = sharedCtx->addTyped(pat.width ? pat.width : 32, false);
-                        int numWildcards = __builtin_popcountll(
-                            static_cast<uint64_t>(pat.wildcard_mask));
-                        int64_t numCombinations = 1LL << numWildcards;
-                        for (int64_t combo = 0; combo < numCombinations; ++combo) {
-                            int64_t concrete = pat.value;
-                            int64_t remaining = pat.wildcard_mask;
-                            int comboIdx = 0;
-                            while (remaining) {
-                                int bit = __builtin_ctzll(static_cast<uint64_t>(remaining));
-                                if ((combo >> comboIdx) & 1) concrete |= (1LL << bit);
-                                remaining &= remaining - 1;
-                                ++comboIdx;
-                            }
-                            itemValues.push_back({root, concrete});
-                        }
+                        itemValues.push_back(
+                            {root, pat.value & ~pat.wildcard_mask, pat.wildcard_mask, pat.fill_from});
                     }
                 }
             } else {
@@ -3359,8 +3452,10 @@ void resolveCaseStatementInPlace(
     }
 
     DFGNode* selectorNode = nullptr;
-    int selectorWidth = 0;
-    bool uncoveredToX = uniqueCase && !defaultDrivers.has_value();
+    const bool hasDefault = defaultDrivers.has_value();
+    CaseMuxPlan plan;
+    // Every key of one case MUX, disjoint (first claim wins) and budgeted while it is built.
+    std::optional<MuxKeyClaims> claims;
     if (selectorKind == CaseExpressionKind::Constant) {
         const int constantSelectorWidth = constantExprWidth(
             caseStatement->expr, &ctx.sm, &ctx.params, ctx.constScope(), &ctx.pkgRegistry);
@@ -3370,8 +3465,9 @@ void resolveCaseStatementInPlace(
         // A 1-bit selector is 0 or 1 by bit pattern; its int64 may be -1 when signed (1'sb1),
         // so there is no further value check (case (1'sb1) is legal).
 
-        std::vector<DFGNode*> itemSelectorBits;
-        itemSelectorBits.reserve(pendingConstantBranches.size());
+        // One selector bit per branch: the OR of the branch's item matches.
+        std::vector<DFGNode*> branchBits;
+        branchBits.reserve(pendingConstantBranches.size());
         normalCases.clear();
         normalCases.reserve(pendingConstantBranches.size());
         for (auto& branch : pendingConstantBranches) {
@@ -3389,7 +3485,7 @@ void resolveCaseStatementInPlace(
             if (!itemMatch) {
                 throw CompilerError("Case item must have at least one expression", caseLoc);
             }
-            itemSelectorBits.push_back(itemMatch);
+            branchBits.push_back(itemMatch);
             normalCases.push_back({
                 {},
                 {std::move(branch.modifiedDrivers),
@@ -3398,37 +3494,33 @@ void resolveCaseStatementInPlace(
             });
         }
 
-        if (itemSelectorBits.empty()) {
-            selectorNode = ctx.graph.constant(0);
-            selectorNode->type = Type::makeInteger(1, false);
-            selectorNode->loc = caseLoc;
-        } else if (itemSelectorBits.size() == 1) {
-            selectorNode = itemSelectorBits.front();
-        } else {
-            selectorNode = ctx.graph.concat(itemSelectorBits);
-            selectorNode->loc = caseLoc;
-        }
-
-        // Every item bit is one bit wide (normalizeCaseMatchExpr / lowerLogicalBinary), so the
-        // selector is the concatenation of the item bits.
-        selectorWidth = static_cast<int>(std::max<size_t>(itemSelectorBits.size(), 1));
-        int64_t selectorPatterns = selectorCodeCountOrThrow(selectorWidth, caseLoc);
-        for (int64_t pattern = 0; pattern < selectorPatterns; ++pattern) {
-            int firstMatch = -1;
-            int matchCount = 0;
-            for (size_t itemIndex = 0; itemIndex < itemSelectorBits.size(); ++itemIndex) {
-                bool matched = ((pattern >> (itemSelectorBits.size() - 1 - itemIndex)) & 1LL) != 0;
-                if (!matched) continue;
-                if (firstMatch < 0) firstMatch = static_cast<int>(itemIndex);
-                ++matchCount;
+        // Branch i is selector bit i (the CONCAT lists bits MSB first). Every bit is one bit wide
+        // (normalizeCaseMatchExpr / lowerLogicalBinary). unique: exactly one bit set selects its
+        // branch, none selects the `default` item, several are X (the no-match value). Otherwise
+        // the lowest set bit's branch wins.
+        const int n = static_cast<int>(branchBits.size());
+        if (n > 0) {
+            if (n == 1) {
+                selectorNode = branchBits.front();
+            } else {
+                selectorNode = ctx.graph.concat(
+                    std::vector<DFGNode*>(branchBits.rbegin(), branchBits.rend()));
+                selectorNode->type = Type::makeInteger(n, false);
+                selectorNode->loc = caseLoc;
             }
-            if (matchCount == 0) continue;
-            if (uniqueCase && matchCount > 1) {
-                xSelectorValues.push_back(pattern);
-                continue;
+            claims.emplace(n, kMuxKeyBudget, caseLoc, "case statement");
+            for (int i = 0; i < n; ++i) {
+                normalCases[static_cast<size_t>(i)].keys = claims->claim(
+                    uniqueCase ? muxExactOneHotKey(i, n) : muxPriorityOneHotKey(i, n));
             }
-            normalCases[static_cast<size_t>(firstMatch)].selectorValues.push_back(pattern);
+            if (uniqueCase && hasDefault) {
+                plan.defaultItemKeys = claims->claim(DFGMuxKey::exact(BitVectorValue::zero(n, false)));
+            }
         }
+        plan.noMatch = (uniqueCase && n > 0) ? CaseNoMatch::X
+            : hasDefault ? CaseNoMatch::DefaultItem
+            : uniqueCase ? CaseNoMatch::X
+            : CaseNoMatch::Retained;
     } else {
         SharedContext& shared = *sharedCtx;
         const Type contextType = shared.type();
@@ -3445,232 +3537,103 @@ void resolveCaseStatementInPlace(
                                 : std::to_string(v.lowU64());
         };
         // Duplicate items are detected at the context width, before any item is narrowed or
-        // dropped (casez: first match wins, handled with the codes below).
-        std::vector<std::vector<BitVectorValue>> itemsAtContext;
-        {
+        // dropped (casez: first match wins).
+        if (!isCasez) {
             std::set<std::string> seen;
             for (const auto& branch : normalCases) {
-                auto& values = itemsAtContext.emplace_back();
                 for (const auto& item : branch.items) {
-                    values.push_back(itemAtContext(item));
-                    if (!isCasez && !seen.insert(values.back().toBinaryString()).second) {
-                        throw CompilerError(std::format("Duplicate case item value {}",
-                                                        caseItemText(values.back())),
+                    const BitVectorValue v = itemAtContext(item);
+                    if (!seen.insert(v.toBinaryString()).second) {
+                        throw CompilerError(std::format("Duplicate case item value {}", caseItemText(v)),
                                             caseLoc);
                     }
                 }
             }
         }
 
-        // A leaf selector keeps its own width: an item that is not that leaf extended to the
-        // context (by its sign) can never match and is dropped. Any other selector is built at
-        // the context width; its table is as narrow as the items need, and a flag bit routes
-        // a value with bits the table does not cover to the default.
-        int codeBits = 0;  // selector bits an item value is matched on
-        // A table wider than this is not built: the case is a priority chain of compares.
-        // `unique` keeps a table up to the mux-lowering limit (selectorCodeCountOrThrow); wider
-        // ones are a chain whose no-match arm is the table's: X without a default.
-        constexpr int kMaxCaseTableBitsBuilt = 16;
-        constexpr int kMaxUniqueTableWidth = 26;
-        const int maxTableWidth = uniqueCase ? kMaxUniqueTableWidth : kMaxCaseTableBitsBuilt;
-        bool priorityChain = false;
+        // A leaf selector keeps its own width w; any other selector is built at the context
+        // width W.
+        const int W = contextType.width;
+        int w = W;
         if (const ExprValue* leaf = shared.bareLeaf(selectorRoot)) {
             selectorNode = leaf->scalar;
-            selectorWidth = codeBits = leaf->type.width;
-            priorityChain = codeBits > maxTableWidth;
+            w = leaf->type.width;
         } else {
             selectorNode = shared.emit(selectorRoot);
-            int needed = 1;
-            for (const auto& values : itemsAtContext) {
-                for (const auto& v : values) {
-                    int n = 1;
-                    while (n < contextType.width &&
-                           !v.resized(n, contextSigned).resized(contextType.width, contextSigned)
-                                .eq(v)) {
-                        ++n;
-                    }
-                    needed = std::max(needed, n);
-                }
-            }
-            if (needed + 1 >= contextType.width) {
-                selectorWidth = codeBits = contextType.width;
-                priorityChain = codeBits > maxTableWidth;
-            } else if (needed + 1 > std::max(maxTableWidth, kMaxCaseTableBitsBuilt + 1)) {
-                selectorWidth = codeBits = contextType.width;
-                priorityChain = true;
-            } else {
-                auto* low = ctx.graph.slice(selectorNode, needed - 1, 0);
-                low->type = Type::makeInteger(needed, false);
-                low->loc = caseLoc;
-                // Unsigned: the bits above the table must be zero. Signed: the bits from the
-                // table's top bit up must all equal it.
-                const int highLsb = contextSigned ? needed - 1 : needed;
-                auto* high = ctx.graph.slice(selectorNode, contextType.width - 1, highLsb);
-                high->type = Type::makeInteger(contextType.width - highLsb, false);
-                high->loc = caseLoc;
-                auto* anySet = ctx.graph.reductionOr(high);
-                anySet->type = Type::makeInteger(1, false);
-                anySet->loc = caseLoc;
-                DFGNode* flag = anySet;
-                if (contextSigned) {
-                    auto* allSet = ctx.graph.reductionAnd(high);
-                    allSet->type = Type::makeInteger(1, false);
-                    allSet->loc = caseLoc;
-                    auto* notAll = ctx.graph.bitwiseNot(allSet);
-                    notAll->type = Type::makeInteger(1, false);
-                    notAll->loc = caseLoc;
-                    flag = ctx.graph.bitwiseAnd(anySet, notAll);
-                    flag->type = Type::makeInteger(1, false);
-                    flag->loc = caseLoc;
-                }
-                selectorNode = ctx.graph.concat(std::vector<DFGNode*>{flag, low});
-                selectorNode->type = Type::makeInteger(needed + 1, false);
-                selectorNode->loc = caseLoc;
-                selectorWidth = needed + 1;
-                codeBits = needed;
-            }
         }
-        if (priorityChain) {
-            // The first item that equals the selector wins; the default is last. Items that do
-            // not fit `codeBits` (extended to the context) never equal the selector.
-            const Type oneBit = ieee::selfOneBit();
-            const auto bitValue = [&](DFGNode* node) {
-                return ExprValue{.type = oneBit, .scalar = node, .leaves = {}, .leaf_paths = {}};
-            };
-            const auto fits = [&](const BitVectorValue& v) {
-                return v.resized(codeBits, contextSigned)
-                           .resized(contextType.width, contextSigned).eq(v);
-            };
-            const auto eqTo = [&](const BitVectorValue& v) {
-                auto* constant = ctx.graph.constant(v.resized(codeBits, contextSigned));
-                constant->type = Type::makeInteger(codeBits, contextSigned);
-                constant->loc = caseLoc;
-                auto* eq = ctx.graph.eq(selectorNode, constant);
-                eq->type = oneBit;
-                eq->loc = caseLoc;
-                return static_cast<DFGNode*>(eq);
-            };
-            std::vector<ConditionalBranch> chain;
-            std::optional<DriverMap> fallback = defaultDrivers;
-            std::set<std::string> conflicted;
-            if (uniqueCase) {
-                // Same as the table: no match is X without a default; a code matched by items
-                // of two branches (only casez permits equal items) is X.
-                std::vector<const BranchDelta*> deltas;
-                for (const auto& branch : normalCases) deltas.push_back(&branch.delta);
-                DriverMap xDrivers;
-                for (const auto& name : collectAssignedSignals(deltas, std::nullopt, std::nullopt)) {
-                    xDrivers[name] = buildXValueForTarget(ctx, name, caseLoc);
+        // An item's key at the selector width, or none when no selector value equals it.
+        const auto itemKey = [&](const CaseItemValue& item) -> std::optional<DFGMuxKey> {
+            if (item.wildcard != 0) {
+                // An unsigned literal of its own width, zero-extended to W: the bits above it are
+                // cared with value 0. A cared 1 above the leaf width never matches.
+                const int patternWidth = shared.selfWidth(item.root);
+                BitVectorValue wild = BitVectorValue::fromU64(
+                    static_cast<uint64_t>(item.wildcard), patternWidth, false).resized(W, false);
+                // An unsized literal with a leftmost `?` is wildcard up to the context width.
+                if (item.fillFrom > 0) {
+                    for (int bit = item.fillFrom; bit < W; ++bit) wild.setBit(bit, true);
                 }
-                if (!defaultDrivers) fallback = xDrivers;
-                std::map<std::string, size_t> owner;
-                std::vector<const BitVectorValue*> conflictValues;
-                for (size_t b = 0; b < itemsAtContext.size(); ++b) {
-                    for (const auto& v : itemsAtContext[b]) {
-                        if (!fits(v)) continue;
-                        auto [it, inserted] = owner.emplace(v.toBinaryString(), b);
-                        if (!inserted && it->second != b &&
-                            conflicted.insert(it->first).second) {
-                            conflictValues.push_back(&v);
-                        }
-                    }
+                BitVectorValue mask = wild.bitwiseNot();
+                BitVectorValue value = BitVectorValue::fromU64(
+                    static_cast<uint64_t>(item.value), patternWidth, false).resized(W, false)
+                    .bitwiseAnd(mask);
+                if (w < W) {
+                    if (value.shr(static_cast<uint64_t>(w), false).reductionOr()) return std::nullopt;
+                    value = value.slice(w - 1, 0);
+                    mask = mask.slice(w - 1, 0);
                 }
-                DFGNode* conflictMatch = nullptr;
-                for (const auto* v : conflictValues) {
-                    DFGNode* eq = eqTo(*v);
-                    conflictMatch = conflictMatch
-                        ? lowerLogicalBinary(DFGOp::BITWISE_OR, bitValue(conflictMatch),
-                                             bitValue(eq), ctx, caseLoc)
-                        : eq;
-                }
-                if (conflictMatch) chain.push_back({conflictMatch, {xDrivers, {}}});
+                return DFGMuxKey{value, mask};
             }
-            for (size_t b = 0; b < normalCases.size(); ++b) {
-                DFGNode* match = nullptr;
-                for (const auto& v : itemsAtContext[b]) {
-                    if (!fits(v)) continue;
-                    if (conflicted.contains(v.toBinaryString())) continue;
-                    DFGNode* eq = eqTo(v);
-                    match = match ? lowerLogicalBinary(DFGOp::BITWISE_OR, bitValue(match),
-                                                       bitValue(eq), ctx, caseLoc)
-                                  : eq;
-                }
-                if (match) chain.push_back({match, std::move(normalCases[b].delta)});
-            }
-            restoreDrivers(ctx, baselineDrivers);
-            mergeIfBranches(ctx, chain, fallback, defaultPartialDrivers, baselineDrivers,
-                            caseLoc);
-            return;
-        }
-        // The selector code an item matches is its low `codeBits` bits; an item that is not that
-        // value extended to the context never equals the selector.
-        for (size_t b = 0; b < normalCases.size(); ++b) {
-            auto& branch = normalCases[b];
-            branch.selectorValues.clear();
-            for (const auto& v : itemsAtContext[b]) {
-                if (!v.resized(codeBits, contextSigned)
-                         .resized(contextType.width, contextSigned).eq(v)) {
-                    continue;  // never equals the selector
-                }
-                branch.selectorValues.push_back(
-                    static_cast<int64_t>(v.slice(codeBits - 1, 0).lowU64()));
-            }
-        }
+            // The item is kept iff it is the leaf value extended to the context by its sign.
+            const BitVectorValue v = itemAtContext(item);
+            if (!v.resized(w, contextSigned).resized(W, contextSigned).eq(v)) return std::nullopt;
+            return DFGMuxKey::exact(v.slice(w - 1, 0));
+        };
 
-        if (isCasez && uniqueCase) {
-            // unique casez: values claimed by multiple branches → X; others → first branch
-            std::map<int64_t, size_t> firstClaim;
-            std::set<int64_t> conflicted;
-            for (size_t i = 0; i < normalCases.size(); ++i) {
-                for (int64_t sv : normalCases[i].selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorWidth, caseLoc);
-                    auto [it, inserted] = firstClaim.emplace(normalized, i);
-                    if (!inserted && it->second != i)
-                        conflicted.insert(normalized);
-                }
-            }
-            for (auto& branch : normalCases) {
-                std::vector<int64_t> kept;
-                for (int64_t sv : branch.selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorWidth, caseLoc);
-                    if (!conflicted.count(normalized)) kept.push_back(normalized);
-                }
-                branch.selectorValues = std::move(kept);
-            }
-            for (int64_t sv : conflicted) xSelectorValues.push_back(sv);
-        } else {
-            std::set<int64_t> seenCaseValues;
-            for (auto& branch : normalCases) {
-                std::vector<int64_t> kept;
-                for (int64_t sv : branch.selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorWidth, caseLoc);
-                    if (!seenCaseValues.insert(normalized).second) {
-                        if (!isCasez) {
-                            throw CompilerError(
-                                std::format("Duplicate case item value {}", normalized),
-                                caseLoc);
-                        }
-                        // casez priority: first match wins, skip later claims
-                    } else {
-                        kept.push_back(normalized);
-                    }
-                }
-                branch.selectorValues = std::move(kept);
+        std::vector<std::vector<DFGMuxKey>> itemKeys(normalCases.size());
+        for (size_t b = 0; b < normalCases.size(); ++b) {
+            for (const auto& item : normalCases[b].items) {
+                if (auto key = itemKey(item)) itemKeys[b].push_back(std::move(*key));
             }
         }
+        claims.emplace(w, kMuxKeyBudget, caseLoc, "case statement");
+        if (uniqueCase && isCasez) {
+            // unique: a value matched by items of two branches is X; those keys claim first.
+            for (size_t a = 0; a < itemKeys.size(); ++a) {
+                for (size_t b = a + 1; b < itemKeys.size(); ++b) {
+                    for (const auto& ka : itemKeys[a]) {
+                        for (const auto& kb : itemKeys[b]) {
+                            if (!muxKeysOverlap(ka, kb)) continue;
+                            auto pieces = claims->claim(muxKeyIntersect(ka, kb));
+                            plan.xKeys.insert(plan.xKeys.end(), pieces.begin(), pieces.end());
+                        }
+                    }
+                }
+            }
+        }
+        // First match: each item keeps only the values no earlier item (or X key) claimed.
+        for (size_t b = 0; b < normalCases.size(); ++b) {
+            for (const auto& key : itemKeys[b]) {
+                auto pieces = claims->claim(key);
+                normalCases[b].keys.insert(normalCases[b].keys.end(), pieces.begin(), pieces.end());
+            }
+        }
+        plan.noMatch = hasDefault ? CaseNoMatch::DefaultItem
+            : uniqueCase ? CaseNoMatch::X
+            : CaseNoMatch::Retained;
     }
+    // Keys that cover every selector value leave no no-match value: the MUX has no default.
+    if (claims && claims->coversAll()) plan.noMatch = CaseNoMatch::None;
 
     restoreDrivers(ctx, baselineDrivers);
     mergeCaseBranches(ctx,
                       selectorNode,
-                      selectorWidth,
                       normalCases,
+                      plan,
                       defaultDrivers,
                       defaultPartialDrivers,
                       baselineDrivers,
-                      caseLoc,
-                      xSelectorValues,
-                      uncoveredToX);
+                      caseLoc);
 }
 
 void resolveSequentialBlockStatementInPlace(

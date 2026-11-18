@@ -2203,16 +2203,17 @@ constexpr size_t kCombinationalChunkCostBudget = 4000;
 
 // MUX arms sharing a data value share one generated `case` body. With no MUX
 // default the keys cover every selector value (DFG invariant), so the largest
-// group becomes the switch `default:` (first on ties, groups in
-// first-appearance order); with a MUX default every group's labels are
+// group (most keys) becomes the switch `default:` (first on ties, groups in
+// first-appearance order); with a MUX default every group's keys are
 // emitted and the default data is the `default:`. Wide decode muxes (e.g. a
 // 4096-arm CSR read mux with ~130 distinct values) therefore emit — and cost
 // — per distinct value, not per arm. Arms group by value identity: CONSTs by
-// (value, width, sign), anything else by data node. Only exact keys of at
-// most 62 bits are emitted (int64 labels); other keys throw.
+// (value, width, sign), anything else by data node. Exact keys are labels of
+// one `switch (selector)`; masked keys get one `switch (selector & M)` per
+// distinct mask M (keys are disjoint, so the switches' order is free).
 struct MuxEmissionGroup {
     size_t representative_arm = 0;
-    std::vector<int64_t> selector_codes;
+    std::vector<DFGMuxKey> keys;
 };
 
 struct MuxEmissionPlan {
@@ -2224,11 +2225,15 @@ struct MuxEmissionPlan {
 
     size_t generatedLineCount() const {
         size_t labels = 0;
+        std::set<std::string> masks;
         for (size_t i = 0; i < groups.size(); ++i) {
             if (default_group && *default_group == i) continue;
-            labels += groups[i].selector_codes.size();
+            labels += groups[i].keys.size();
+            for (const DFGMuxKey& key : groups[i].keys) {
+                if (!key.isExact()) masks.insert(key.mask.toHexString());
+            }
         }
-        return labels + groups.size() + (default_data ? 1 : 0);
+        return labels + groups.size() + masks.size() + (default_data ? 1 : 0);
     }
 };
 
@@ -2245,24 +2250,16 @@ MuxEmissionPlan muxEmissionPlan(const DFGNode* node) {
             : ArmKey{data, std::string(), 0, false};
         auto [it, inserted] = group_for_key.try_emplace(key, plan.groups.size());
         if (inserted) plan.groups.push_back({i, {}});
-        for (const DFGMuxKey& mux_key : node->muxArmKeys(i)) {
-            if (!mux_key.isExact() || mux_key.width() > 62) {
-                throw CompilerError(std::format(
-                    "DPI codegen: MUX {} key {} ({} bits) is not supported: only exact keys of "
-                    "at most 62 bits are emitted", node->str(), mux_key.str(), mux_key.width()),
-                    node);
-            }
-            plan.groups[it->second].selector_codes.push_back(
-                static_cast<int64_t>(mux_key.value.lowU64()));
-        }
+        const auto& keys = node->muxArmKeys(i);
+        auto& group_keys = plan.groups[it->second].keys;
+        group_keys.insert(group_keys.end(), keys.begin(), keys.end());
     }
 
     plan.default_data = node->muxDefault();
     if (!plan.default_data) {
         size_t largest = 0;
         for (size_t i = 1; i < plan.groups.size(); ++i) {
-            if (plan.groups[i].selector_codes.size() >
-                plan.groups[largest].selector_codes.size()) largest = i;
+            if (plan.groups[i].keys.size() > plan.groups[largest].keys.size()) largest = i;
         }
         plan.default_group = largest;
     }
@@ -2575,26 +2572,106 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
 
                 case DFGOp::MUX: {
                     const auto plan = muxEmissionPlan(node);
-                    expr = std::format("[&]() -> {} {{\n", fixedValueType(type));
-                    expr += std::format("        const int64_t selector = static_cast<int64_t>({}.lowU64());\n",
-                                        nodeValue(node->muxSelector().node));
-                    expr += "        switch (selector) {\n";
-                    for (size_t g = 0; g < plan.groups.size(); ++g) {
-                        if (plan.default_group && *plan.default_group == g) continue;
-                        const auto& group = plan.groups[g];
-                        expr += "           ";
-                        for (int64_t code : group.selector_codes) {
-                            expr += std::format(" case {}:", code);
-                        }
-                        expr += std::format(" return {};\n",
-                                            resizeExpr(nodeValue(node->muxArmData(group.representative_arm).node), type));
-                    }
+                    const int key_width = node->muxKeyWidth();
                     const DFGNode* default_data = plan.default_data
                         ? plan.default_data
                         : node->muxArmData(plan.groups.at(*plan.default_group).representative_arm).node;
-                    expr += std::format("            default: return {};\n",
-                                        resizeExpr(nodeValue(default_data), type));
-                    expr += "        }\n";
+                    auto groupData = [&](const MuxEmissionGroup& group) {
+                        return resizeExpr(nodeValue(node->muxArmData(group.representative_arm).node), type);
+                    };
+                    auto emitted = [&](size_t g) { return !(plan.default_group && *plan.default_group == g); };
+                    expr = std::format("[&]() -> {} {{\n", fixedValueType(type));
+                    if (key_width <= 64) {
+                        // Masks in first-appearance order; labels >= 2^63 need an unsigned switch.
+                        std::vector<std::string> masks;
+                        std::map<std::string, uint64_t> mask_bits;
+                        bool unsigned_labels = false;
+                        for (size_t g = 0; g < plan.groups.size(); ++g) {
+                            if (!emitted(g)) continue;
+                            for (const DFGMuxKey& key : plan.groups[g].keys) {
+                                unsigned_labels |= (key.value.lowU64() >> 63) != 0 ||
+                                                   (!key.isExact() && (key.mask.lowU64() >> 63) != 0);
+                                if (key.isExact()) continue;
+                                const std::string m = key.mask.toHexString();
+                                if (mask_bits.try_emplace(m, key.mask.lowU64()).second) masks.push_back(m);
+                            }
+                        }
+                        const std::string ctype = unsigned_labels ? "uint64_t" : "int64_t";
+                        auto label = [&](uint64_t v) {
+                            return unsigned_labels ? std::format("{}ULL", v)
+                                                   : std::format("{}", static_cast<int64_t>(v));
+                        };
+                        expr += std::format("        const {} selector = static_cast<{}>({}.lowU64());\n",
+                                            ctype, ctype, nodeValue(node->muxSelector().node));
+                        for (const std::string& m : masks) {
+                            expr += std::format("        switch (selector & {}) {{\n", label(mask_bits.at(m)));
+                            for (size_t g = 0; g < plan.groups.size(); ++g) {
+                                if (!emitted(g)) continue;
+                                std::string labels;
+                                for (const DFGMuxKey& key : plan.groups[g].keys) {
+                                    if (key.isExact() || key.mask.toHexString() != m) continue;
+                                    labels += std::format(" case {}:", label(key.value.lowU64()));
+                                }
+                                if (labels.empty()) continue;
+                                expr += std::format("           {} return {};\n", labels, groupData(plan.groups[g]));
+                            }
+                            expr += "            default: break;\n";
+                            expr += "        }\n";
+                        }
+                        bool any_exact = false;
+                        for (size_t g = 0; g < plan.groups.size(); ++g) {
+                            if (!emitted(g)) continue;
+                            for (const DFGMuxKey& key : plan.groups[g].keys) any_exact |= key.isExact();
+                        }
+                        if (masks.empty() || any_exact) {
+                            expr += "        switch (selector) {\n";
+                            for (size_t g = 0; g < plan.groups.size(); ++g) {
+                                if (!emitted(g)) continue;
+                                std::string labels;
+                                for (const DFGMuxKey& key : plan.groups[g].keys) {
+                                    if (key.isExact()) labels += std::format(" case {}:", label(key.value.lowU64()));
+                                }
+                                if (labels.empty()) continue;
+                                expr += std::format("           {} return {};\n", labels, groupData(plan.groups[g]));
+                            }
+                            expr += std::format("            default: return {};\n",
+                                                resizeExpr(nodeValue(default_data), type));
+                            expr += "        }\n";
+                        } else {
+                            expr += std::format("        return {};\n", resizeExpr(nodeValue(default_data), type));
+                        }
+                    } else {
+                        // Wider than 64 bits: a key whose mask fits one 64-bit window compares
+                        // that window; any other key compares the whole selector.
+                        const Type key_type = Type::makeInteger(key_width, false);
+                        expr += std::format("        const auto selector = {};\n",
+                                            resizeExpr(nodeValue(node->muxSelector().node), key_type));
+                        for (size_t g = 0; g < plan.groups.size(); ++g) {
+                            if (!emitted(g)) continue;
+                            for (const DFGMuxKey& key : plan.groups[g].keys) {
+                                int lo = 0;
+                                while (lo < key_width && !key.mask.getBit(lo)) ++lo;
+                                int hi = key_width - 1;
+                                while (hi > lo && !key.mask.getBit(hi)) --hi;
+                                std::string test;
+                                if (lo == key_width) {
+                                    test = "true";
+                                } else if (hi - lo < 64 && !key.isExact()) {
+                                    test = std::format("(selector.shr({}, false).lowU64() & 0x{:x}ULL) == 0x{:x}ULL",
+                                                       lo, key.mask.slice(hi, lo).lowU64(),
+                                                       key.value.slice(hi, lo).lowU64());
+                                } else if (key.isExact()) {
+                                    test = std::format("selector.eq({})", fixedValueFromTypeExpr(key.value, key_type));
+                                } else {
+                                    test = std::format("selector.bitwiseAnd({}).eq({})",
+                                                       fixedValueFromTypeExpr(key.mask, key_type),
+                                                       fixedValueFromTypeExpr(key.value, key_type));
+                                }
+                                expr += std::format("        if ({}) return {};\n", test, groupData(plan.groups[g]));
+                            }
+                        }
+                        expr += std::format("        return {};\n", resizeExpr(nodeValue(default_data), type));
+                    }
                     expr += "    }()";
                     break;
                 }

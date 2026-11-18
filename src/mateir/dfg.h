@@ -254,6 +254,56 @@ struct DFGMuxPayload {
 void validateMuxPayload(const DFGMuxPayload& payload, const DFGNode* where,
                         const std::optional<SourceLoc>& loc = std::nullopt);
 
+// Most keys one MUX built from a case (or a vectorize refinement) may hold;
+// more is a located resource-limit error.
+inline constexpr size_t kMuxKeyBudget = size_t{1} << 16;
+
+// Masked-key algebra over keys of one width.
+// Some value matches both keys: (v1 ^ v2) & m1 & m2 == 0.
+bool muxKeysOverlap(const DFGMuxKey& a, const DFGMuxKey& b);
+// The values matching both keys; requires muxKeysOverlap(a, b).
+DFGMuxKey muxKeyIntersect(const DFGMuxKey& a, const DFGMuxKey& b);
+// Appends to `out` disjoint keys whose union is j minus i (at most
+// popcount(m_i & ~m_j) keys; j itself when the keys do not overlap).
+void muxKeySubtract(const DFGMuxKey& j, const DFGMuxKey& i, std::vector<DFGMuxKey>& out);
+// Number of selector values the key matches, 2^(w - popcount(mask)), as a
+// (w + 1)-bit unsigned value.
+BitVectorValue muxKeyValueCount(const DFGMuxKey& key);
+
+// Case (1'b1) branch keys over an n-bit selector whose bit i is branch i's
+// match. Priority (first match): bit i set, bits below it clear. Exactly
+// one-hot (unique): bit i set, every other bit clear.
+DFGMuxKey muxPriorityOneHotKey(int branch, int width);
+DFGMuxKey muxExactOneHotKey(int branch, int width);
+
+// A growing set of pairwise-disjoint keys of one width. claim(key) returns
+// the part of `key` no earlier claim covers, as disjoint keys, and adds it to
+// the set (first claim wins). The running key count is checked as each piece
+// is produced: more than `budget` keys throws `what` at `loc` before the full
+// remainder exists.
+class MuxKeyClaims {
+public:
+    MuxKeyClaims(int width, size_t budget, std::optional<SourceLoc> loc, std::string what);
+    std::vector<DFGMuxKey> claim(const DFGMuxKey& key);
+    // The part of `key` not claimed yet, without claiming it.
+    std::vector<DFGMuxKey> unclaimed(const DFGMuxKey& key) const;
+    size_t size() const { return exact_.size() + masked_.size(); }
+    // The claimed keys cover every selector value.
+    bool coversAll() const;
+
+private:
+    void checkBudget(size_t pending) const;
+
+    int width_;
+    size_t budget_;
+    std::optional<SourceLoc> loc_;
+    std::string what_;
+    std::vector<DFGMuxKey> exact_;
+    std::unordered_set<std::string> exactValues_;
+    std::vector<DFGMuxKey> masked_;
+    BitVectorValue covered_;
+};
+
 struct DFGUnaryInputs {
     DFGOutput operand;
 };

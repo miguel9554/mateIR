@@ -77,6 +77,9 @@ struct CasezItemPattern {
     int64_t value;
     int64_t wildcard_mask;
     int     width;
+    // > 0: an unsized literal whose leftmost digit is ?/z; its bits from `fill_from` up to the
+    // width of the expression it is in are wildcards too (IEEE 1800-2023 5.7.1).
+    int     fill_from = 0;
 };
 
 CasezItemPattern parseCasezItemPattern(

@@ -22,6 +22,7 @@ BANNED_IN_SRC = [
     r"\bmuxArmValue\s*\(",
     r"\bmuxArmIndexForValue\s*\(",
     r"\bswapMuxArmData\s*\(",
+    r"\bdenseMux\s*\(",
 ]
 
 BANNED_DFG_API_DECLS = [

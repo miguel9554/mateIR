@@ -259,6 +259,8 @@ void validateMuxPayload(const DFGMuxPayload& payload, const DFGNode* where,
 inline constexpr size_t kMuxKeyBudget = size_t{1} << 16;
 
 // Masked-key algebra over keys of one width.
+// Canonical key order: by value, then by mask.
+bool muxKeyLess(const DFGMuxKey& a, const DFGMuxKey& b);
 // Some value matches both keys: (v1 ^ v2) & m1 & m2 == 0.
 bool muxKeysOverlap(const DFGMuxKey& a, const DFGMuxKey& b);
 // The values matching both keys; requires muxKeysOverlap(a, b).
@@ -1108,47 +1110,12 @@ public:
         return nodes.back().get();
     }
 
-    // Transitional dense table: one single-key exact arm per code, arms in
-    // the given order, no default. The codes must be exactly 0 .. 2^w-1 in
-    // any order (w = log2(codes.size()) is the key width).
-    DFGNode* denseMux(DFGNode* sel,
-                      const std::vector<int64_t>& codes,
-                      const std::vector<DFGNode*>& data,
-                      const std::string& name = "") {
-        if (codes.size() != data.size()) {
-            throw CompilerError("denseMux: codes and data must have same size");
-        }
-        if (codes.size() < 2 || (codes.size() & (codes.size() - 1)) != 0) {
-            throw CompilerError(std::format(
-                "denseMux: {} codes is not a power of two of at least 2", codes.size()));
-        }
-        int width = 0;
-        while ((size_t{1} << width) < codes.size()) ++width;
-        std::vector<bool> seen(codes.size(), false);
-        std::vector<DFGMuxArm> arms;
-        arms.reserve(data.size());
-        for (size_t i = 0; i < data.size(); ++i) {
-            if (codes[i] < 0 || static_cast<uint64_t>(codes[i]) >= codes.size() ||
-                seen[static_cast<size_t>(codes[i])]) {
-                throw CompilerError(std::format(
-                    "denseMux: code {} is out of range or repeated for {} codes", codes[i], codes.size()));
-            }
-            seen[static_cast<size_t>(codes[i])] = true;
-            arms.push_back({{DFGMuxKey::exact(BitVectorValue::fromU64(
-                               static_cast<uint64_t>(codes[i]), width, false))},
-                            DFGOutput(data[i])});
-        }
-        DFGMuxPayload payload{DFGOutput(sel), std::move(arms), std::nullopt};
-        auto n = name.empty()
-            ? makeNode(std::move(payload))
-            : makeNode(std::move(payload), name);
-        nodes.push_back(std::move(n));
-        return nodes.back().get();
-    }
-
     // Binary mux: arms {1 -> t}, {0 -> f}, no default; inputs [sel, t, f].
     DFGNode* mux(DFGNode* sel, DFGNode* t, DFGNode* f, const std::string& name = "") {
-        return denseMux(sel, {1, 0}, {t, f}, name);
+        return mux(sel,
+                   {{{DFGMuxKey::exact(BitVectorValue::fromU64(1, 1, false))}, DFGOutput(t)},
+                    {{DFGMuxKey::exact(BitVectorValue::fromU64(0, 1, false))}, DFGOutput(f)}},
+                   std::nullopt, name);
     }
 
     // Helper for unary operations (single input)

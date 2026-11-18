@@ -4,7 +4,9 @@
 #include "mateir/dfg_eval.h"
 #include "util/source_loc.h"
 
+#include <algorithm>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -190,6 +192,51 @@ static bool hasSimplificationRules(DFGOp op) {
     }
 }
 
+// MUX canonicalization, comparing data by node identity only (X is an
+// ordinary data node, never a wildcard): arms with the same data merge into
+// one arm holding the union of their keys (sorted), and an arm whose data is
+// the default is dropped (its keys fall to the default). Arms keep their
+// first-appearance order. Rebuilds the MUX and redirects its consumers only
+// when something changes. Not done here: promoting the largest group to the
+// default when no default exists; codegen's muxEmissionPlan already does that
+// with the same tie-break, and doing it in the IR would only change the shape
+// the other passes see.
+static bool canonicalizeMux(DFG& graph, DFGNode* node) {
+    DFGNode* dflt = node->muxDefault();
+    std::vector<DFGMuxArm> arms;
+    std::unordered_map<DFGNode*, size_t> arm_for_data;
+    bool changed = false;
+    for (size_t i = 0; i < node->muxArmCount(); ++i) {
+        DFGNode* data = node->muxArmData(i).node;
+        if (data == dflt) {
+            changed = true;
+            continue;
+        }
+        auto [it, inserted] = arm_for_data.try_emplace(data, arms.size());
+        if (inserted) {
+            arms.push_back({node->muxArmKeys(i), node->muxArmData(i)});
+            continue;
+        }
+        changed = true;
+        auto& keys = arms[it->second].keys;
+        const auto& more = node->muxArmKeys(i);
+        keys.insert(keys.end(), more.begin(), more.end());
+    }
+    if (!changed) return false;
+    // All data equal: the redirect above did not apply (type mismatch); a MUX
+    // needs at least two data inputs, so leave it.
+    if (arms.empty() || (arms.size() == 1 && !dflt)) return false;
+    for (auto& arm : arms) std::sort(arm.keys.begin(), arm.keys.end(), muxKeyLess);
+    std::optional<DFGOutput> default_data;
+    if (dflt) default_data = DFGOutput(dflt);
+    DFGNode* fresh = graph.mux(node->muxSelector().node, std::move(arms), default_data, "", node->loc);
+    fresh->type = node->type;
+    fresh->loc = node->loc;
+    fresh->instance_path = node->instance_path;
+    graph.redirectConsumers(node, fresh);
+    return true;
+}
+
 static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
     if (!hasSimplificationRules(node->kind())) return false;
     if (!node->hasType()) inferNodeType(node);
@@ -310,6 +357,7 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
                 if (node->muxArmData(i).node != first) allSame = false;
             }
             if (allSame && redirectTo(first)) return true;
+            if (canonicalizeMux(graph, node)) return true;
             break;
         }
         case DFGOp::UNARY_NEGATE:

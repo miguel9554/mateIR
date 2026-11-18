@@ -23,12 +23,13 @@ bool muxBitsLess(const BitVectorValue& a, const BitVectorValue& b) {
     return a.toBinaryString() < b.toBinaryString();
 }
 
+} // namespace
+
 bool muxKeyLess(const DFGMuxKey& a, const DFGMuxKey& b) {
     if (!a.value.eq(b.value)) return muxBitsLess(a.value, b.value);
     return muxBitsLess(a.mask, b.mask);
 }
 
-} // namespace
 
 void validateMuxPayload(const DFGMuxPayload& payload, const DFGNode* where,
                         const std::optional<SourceLoc>& loc) {

@@ -183,13 +183,25 @@ void shiftByAtLeast64() {
     }
 }
 
+// One single-key exact arm per code 0 .. data.size()-1 (a power of two), no default.
+DFGNode* denseTable(DFG& g, DFGNode* sel, const std::vector<DFGNode*>& data) {
+    int width = 0;
+    while ((size_t{1} << width) < data.size()) ++width;
+    std::vector<DFGMuxArm> arms;
+    for (size_t code = 0; code < data.size(); ++code) {
+        arms.push_back({{DFGMuxKey::exact(BitVectorValue::fromU64(code, width, false))},
+                        DFGOutput(data[code])});
+    }
+    return g.mux(sel, std::move(arms));
+}
+
 void muxSignedConstSelector() {
     // A 2-bit signed selector holding 2'b11 picks the arm keyed 3, which is
     // what the generated switch on the selector's bits does.
     DFG g;
     std::vector<DFGNode*> arms;
     for (int i = 0; i < 4; ++i) arms.push_back(constant(g, 10 + i, 8, false));
-    auto* m = typed(g.denseMux(constant(g, -1, 2, true), {0, 1, 2, 3}, arms), 8, false);
+    auto* m = typed(denseTable(g, constant(g, -1, 2, true), arms), 8, false);
     requireFoldsTo(g, output(g, "y", m), u(13, 8));
 }
 
@@ -352,6 +364,170 @@ void muxRejectsMalformedKeys() {
     auto* m = g.mux(sel, {{{exactKey(0, 2)}, DFGOutput(a)}}, DFGOutput(b));
     output(g, "y", typed(m, 8, false));
     requireCompilerError([&] { g.validate(); }, "2-bit keys for selector width 3");
+}
+
+
+// ---- MUX canonicalization (constant_fold) --------------------------------
+
+// The driver MUX of `out` after folding.
+const DFGNode* foldedMux(DFG& g, DFGNode* out) {
+    constantFold(g);
+    g.validate();
+    const DFGNode* m = out->driver()->node;
+    require(m->kind() == DFGOp::MUX, std::string("expected a MUX driver, got ") + to_string(m->kind()));
+    return m;
+}
+
+std::string keyList(const DFGNode* m, size_t arm) {
+    std::string r;
+    for (const auto& k : m->muxArmKeys(arm)) r += k.str() + " ";
+    return r;
+}
+
+void muxBinaryEncoding() {
+    // mux(s, t, f) is arms {1 -> t}, {0 -> f}, no default, inputs [s, t, f].
+    DFG g;
+    auto* s = input(g, "s", 1, false);
+    auto* t = input(g, "t", 8, false);
+    auto* f = input(g, "f", 8, false);
+    auto* m = typed(g.mux(s, t, f), 8, false);
+    require(m->muxArmCount() == 2 && !m->muxDefault(), "binary mux shape");
+    require(m->muxArmData(0).node == t && m->muxArmData(1).node == f, "binary mux data order");
+    require(keyList(m, 0) == "'h1 " && keyList(m, 1) == "'h0 ", "binary mux keys");
+    require(m->isBinaryMux(), "binary mux is binary");
+    require(m->muxDataForValue(1) == t && m->muxDataForValue(0) == f, "binary mux lookup");
+}
+
+void muxCanonMergesEqualDataArms() {
+    // Arms 0 and 2 share data a; arms 1 and 3 share b: two arms with sorted unions.
+    DFG g;
+    auto* sel = input(g, "s", 2, false);
+    auto* a = input(g, "a", 8, false);
+    auto* b = input(g, "b", 8, false);
+    auto* m = typed(denseTable(g, sel, {a, b, a, b}), 8, false);
+    auto* out = output(g, "y", m);
+    const std::vector<InputValues> all = allValues(sel);
+    std::vector<InputValues> assignments;
+    for (auto v : all) { v[a] = u(0x11, 8); v[b] = u(0x22, 8); assignments.push_back(v); }
+    std::vector<BitVectorValue> before;
+    for (const auto& in : assignments) before.push_back(evaluate(out, in));
+    const DFGNode* f = foldedMux(g, out);
+    require(f->muxArmCount() == 2 && !f->muxDefault(), "equal-data arms merge to 2 arms");
+    require(f->muxArmData(0).node == a && keyList(f, 0) == "'h0 'h2 ", "arm a keys sorted: " + keyList(f, 0));
+    require(f->muxArmData(1).node == b && keyList(f, 1) == "'h1 'h3 ", "arm b keys sorted: " + keyList(f, 1));
+    for (size_t i = 0; i < assignments.size(); ++i) {
+        requireSameValue(evaluate(out, assignments[i]), before[i], "value after merge " + std::to_string(i));
+    }
+}
+
+void muxCanonMergesMaskedKeys() {
+    // Masked and exact keys of equal-data arms concatenate, sorted by (value, mask), and stay
+    // disjoint (validate) and covering (no default).
+    DFG g;
+    auto* sel = input(g, "s", 3, false);
+    auto* a = input(g, "a", 8, false);
+    auto* b = input(g, "b", 8, false);
+    auto* m = typed(g.mux(sel, {{{maskedKey(u(4, 3), u(4, 3))}, DFGOutput(a)},
+                                {{exactKey(2, 3)}, DFGOutput(b)},
+                                {{maskedKey(u(0, 3), u(6, 3))}, DFGOutput(a)},
+                                {{exactKey(3, 3)}, DFGOutput(b)}}), 8, false);
+    auto* out = output(g, "y", m);
+    std::vector<InputValues> assignments;
+    for (auto v : allValues(sel)) { v[a] = u(0x11, 8); v[b] = u(0x22, 8); assignments.push_back(v); }
+    std::vector<BitVectorValue> before;
+    for (const auto& in : assignments) before.push_back(evaluate(out, in));
+    const DFGNode* f = foldedMux(g, out);
+    require(f->muxArmCount() == 2 && !f->muxDefault(), "masked arms merge to 2 arms");
+    require(f->muxArmData(0).node == a && f->muxArmKeys(0).size() == 2, "arm a has both keys");
+    require(f->muxArmKeys(0)[0] == maskedKey(u(0, 3), u(6, 3)) &&
+            f->muxArmKeys(0)[1] == maskedKey(u(4, 3), u(4, 3)), "arm a keys sorted: " + keyList(f, 0));
+    require(f->muxArmData(1).node == b && keyList(f, 1) == "'h2 'h3 ", "arm b keys: " + keyList(f, 1));
+    for (size_t i = 0; i < assignments.size(); ++i) {
+        requireSameValue(evaluate(out, assignments[i]), before[i], "value after merge " + std::to_string(i));
+    }
+}
+
+void muxCanonDropsArmEqualToDefault() {
+    DFG g;
+    auto* sel = input(g, "s", 2, false);
+    auto* a = input(g, "a", 8, false);
+    auto* b = input(g, "b", 8, false);
+    auto* m = typed(g.mux(sel, {{{exactKey(0, 2)}, DFGOutput(a)},
+                                {{exactKey(1, 2)}, DFGOutput(b)},
+                                {{exactKey(2, 2)}, DFGOutput(a)}},
+                          DFGOutput(b)), 8, false);
+    auto* out = output(g, "y", m);
+    const DFGNode* f = foldedMux(g, out);
+    require(f->muxArmCount() == 1 && f->muxDefault() == b, "arm equal to the default is dropped");
+    require(f->muxArmData(0).node == a && keyList(f, 0) == "'h0 'h2 ", "merged a keys: " + keyList(f, 0));
+}
+
+void muxCanonKeepsDefaultKeysCoverageWithoutPromotion() {
+    // Exact coverage, no default: the largest group is NOT promoted in the IR (codegen does it).
+    DFG g;
+    auto* sel = input(g, "s", 2, false);
+    auto* a = input(g, "a", 8, false);
+    auto* b = input(g, "b", 8, false);
+    auto* m = typed(denseTable(g, sel, {a, a, a, b}), 8, false);
+    const DFGNode* f = foldedMux(g, output(g, "y", m));
+    require(!f->muxDefault() && f->muxArmCount() == 2, "no promotion in the IR");
+}
+
+void muxCanonDoesNotMergeXArms() {
+    // X is a value: distinct X nodes never merge with each other, a non-X arm, or the default.
+    DFG g;
+    auto* sel = input(g, "s", 2, false);
+    auto* a = input(g, "a", 8, false);
+    auto* x1 = typed(g.x(Type::makeInteger(8, false)), 8, false);
+    auto* x2 = typed(g.x(Type::makeInteger(8, false)), 8, false);
+    auto* m = typed(g.mux(sel, {{{exactKey(0, 2)}, DFGOutput(a)},
+                                {{exactKey(1, 2)}, DFGOutput(x1)},
+                                {{exactKey(2, 2)}, DFGOutput(x2)}},
+                          DFGOutput(a)), 8, false);
+    // The a arm equals the default and drops; the two X arms stay separate.
+    const DFGNode* f = foldedMux(g, output(g, "y", m));
+    require(f->muxArmCount() == 2 && f->muxDefault() == a, "X arms stay separate arms");
+    require(f->muxArmData(0).node == x1 && f->muxArmData(1).node == x2, "X arm data untouched");
+    require(keyList(f, 0) == "'h1 " && keyList(f, 1) == "'h2 ", "X arm keys untouched");
+}
+
+void muxCanonXArmNotDroppedAgainstDefault() {
+    // An X arm next to a non-X default stays; an X default does not absorb a non-X arm.
+    DFG g;
+    auto* sel = input(g, "s", 1, false);
+    auto* a = input(g, "a", 8, false);
+    auto* x1 = typed(g.x(Type::makeInteger(8, false)), 8, false);
+    auto* x2 = typed(g.x(Type::makeInteger(8, false)), 8, false);
+    auto* m1 = typed(g.mux(sel, {{{exactKey(0, 1)}, DFGOutput(x1)}}, DFGOutput(a)), 8, false);
+    auto* m2 = typed(g.mux(sel, {{{exactKey(0, 1)}, DFGOutput(a)}}, DFGOutput(x2)), 8, false);
+    auto* o1 = output(g, "y1", m1);
+    auto* o2 = output(g, "y2", m2);
+    constantFold(g);
+    g.validate();
+    require(o1->driver()->node == m1 && m1->muxArmCount() == 1 && m1->muxArmData(0).node == x1,
+            "X arm with non-X default is kept");
+    require(o2->driver()->node == m2 && m2->muxArmCount() == 1 && m2->muxArmData(0).node == a,
+            "non-X arm with X default is kept");
+}
+
+void muxCanonKeepsExistingRules() {
+    // A constant selector still picks its arm; all-equal data still redirects.
+    {
+        DFG g;
+        auto* a = input(g, "a", 8, false);
+        auto* b = input(g, "b", 8, false);
+        auto* out = output(g, "y", typed(denseTable(g, constant(g, 1, 1, false), {a, b}), 8, false));
+        constantFold(g);
+        require(out->driver()->node == b, "constant selector picks its arm");
+    }
+    {
+        DFG g;
+        auto* sel = input(g, "s", 2, false);
+        auto* a = input(g, "a", 8, false);
+        auto* out = output(g, "y", typed(denseTable(g, sel, {a, a, a, a}), 8, false));
+        constantFold(g);
+        require(out->driver()->node == a, "all-equal data redirects");
+    }
 }
 
 // A random key of `width` bits: random mask, value bits only under it.
@@ -677,14 +853,12 @@ struct RandomGraphBuilder {
                     bitsOfSel.push_back(static_cast<int64_t>(rng() % selSource->type->width));
                 }
                 DFGNode* sel = typed(g.slice(selSource, bitsOfSel), selWidth, coin(30));
-                std::vector<int64_t> codes;
                 std::vector<DFGNode*> arms;
                 DFGNode* shared = pickOperand();
                 for (int64_t code = 0; code < (int64_t{1} << selWidth); ++code) {
-                    codes.push_back(code);
                     arms.push_back(coin(40) ? shared : pickOperand());
                 }
-                return g.denseMux(sel, codes, arms);
+                return denseTable(g, sel, arms);
             }
         }
     }
@@ -807,6 +981,14 @@ int main() {
         {"mux_key_match_rejects_width_mismatch", muxKeyMatchRejectsWidthMismatch},
         {"mux_rejects_incomplete_coverage", muxRejectsIncompleteCoverage},
         {"mux_rejects_malformed_keys", muxRejectsMalformedKeys},
+        {"mux_binary_encoding", muxBinaryEncoding},
+        {"mux_canon_merges_equal_data_arms", muxCanonMergesEqualDataArms},
+        {"mux_canon_merges_masked_keys", muxCanonMergesMaskedKeys},
+        {"mux_canon_drops_arm_equal_to_default", muxCanonDropsArmEqualToDefault},
+        {"mux_canon_no_promotion_without_default", muxCanonKeepsDefaultKeysCoverageWithoutPromotion},
+        {"mux_canon_does_not_merge_x_arms", muxCanonDoesNotMergeXArms},
+        {"mux_canon_x_arm_not_dropped_against_default", muxCanonXArmNotDroppedAgainstDefault},
+        {"mux_canon_keeps_existing_rules", muxCanonKeepsExistingRules},
         {"mux_key_subtract_is_exact", muxKeySubtractIsExact},
         {"mux_key_intersect_is_exact", muxKeyIntersectIsExact},
         {"mux_key_claims_first_match", muxKeyClaimsFirstMatch},

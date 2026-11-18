@@ -1,0 +1,17 @@
+module_name: case_partial_target_comb
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - sel
+    - sub
+    - en
+    - d
+    - w
+    - y_q
+    - z_q
+    - v_q
+    - u_q

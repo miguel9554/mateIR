@@ -127,7 +127,7 @@ struct RuntimeFlopMetadata {
     Type type;
     ClockId clock_domain = InvalidClockId;
     ResetDomains reset_domains;
-    std::optional<int64_t> reset_value;
+    std::optional<BitVectorValue> reset_value;
     std::vector<RuntimeFlopLeafMetadata> leaves;
 };
 

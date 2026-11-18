@@ -36,6 +36,33 @@ bool typeContainsStruct(const Type& type) {
     return false;
 }
 
+// A flop reset value as a decimal integer. Up to 64 bits this is toInt64 (a
+// signed value is sign-extended); wider values print their unsigned value.
+std::string resetValueToString(const BitVectorValue& value) {
+    if (value.width() <= 64) {
+        return std::to_string(value.toInt64("flop reset value"));
+    }
+    std::vector<uint32_t> limbs;  // little-endian base-2^32 digits
+    for (int low = 0; low < value.width(); low += 32) {
+        const int high = std::min(low + 31, value.width() - 1);
+        limbs.push_back(static_cast<uint32_t>(value.slice(high, low).lowU64()));
+    }
+    std::string digits;
+    while (!limbs.empty()) {
+        uint64_t rem = 0;
+        for (size_t i = limbs.size(); i-- > 0;) {
+            const uint64_t cur = (rem << 32) | limbs[i];
+            limbs[i] = static_cast<uint32_t>(cur / 10);
+            rem = cur % 10;
+        }
+        digits.push_back(static_cast<char>('0' + rem));
+        while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+    }
+    if (digits.empty()) digits = "0";
+    std::reverse(digits.begin(), digits.end());
+    return digits;
+}
+
 } // namespace
 
 void collectAggregateLeafPlan(const Type& type,
@@ -567,7 +594,7 @@ void FlopInfo::print(std::ostream& os, int indent) const {
         os << std::endl;
     }
     if (reset_value) {
-        os << indent_str(indent + 1) << "reset_value: " << *reset_value << std::endl;
+        os << indent_str(indent + 1) << "reset_value: " << resetValueToString(*reset_value) << std::endl;
     }
     if (!initial_values.empty()) {
         os << indent_str(indent + 1) << "initial_values:";
@@ -893,7 +920,7 @@ static std::string flopToJson(const FlopInfo& f) {
     ss << "\"clock_domain\": " << f.clock_domain.value << ", ";
     ss << "\"reset_domains\": " << resetDomainsToJson(f.reset_domains);
     if (f.reset_value) {
-        ss << ", \"reset_value\": " << *f.reset_value;
+        ss << ", \"reset_value\": " << resetValueToString(*f.reset_value);
     }
     if (!f.initial_values.empty()) {
         ss << ", \"initial_values\": [";

@@ -332,3 +332,7 @@ compare_case_context PASS
 port_connection_context PASS
 port_implicit_width_mismatch_fail FAIL Implicit port connection of input port 'x'
 port_output_to_input_fail FAIL is connected to 'x', which is not a drivable net or variable in the parent
+case_partial_target_flop PASS
+case_partial_target_comb PASS
+case_wide_target_bytes PASS
+case_partial_gap_fail FAIL case leaves bits [5:2] of 'x' undriven in some branch

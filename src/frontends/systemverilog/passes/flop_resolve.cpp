@@ -55,40 +55,33 @@ bool isFlopQValue(const DFGNode* node, const std::string& flop_name) {
     return source->kind() == DFGOp::INPUT && source->name == flop_name + ".q";
 }
 
-int64_t maskForWidth(int width) {
-    if (width <= 0) return 0;
-    if (width >= 64) return ~0LL;
-    return (1LL << width) - 1;
-}
-
-std::optional<int64_t> constantValueOfNode(const DFGNode* node) {
+// The constant value of a reset branch (CONST, or SLICE/CONCAT of constants),
+// at any width; nullopt when the branch is not constant.
+std::optional<BitVectorValue> constantValueOfNode(const DFGNode* node) {
     if (node->kind() == DFGOp::CONST) {
-        // FlopInfo::reset_value is an int64; a wider reset constant is
-        // rejected here rather than reported as a non-constant reset.
-        return node->constValue().toInt64("flop reset value " + node->str());
+        return node->constValue();
     }
     if (node->kind() == DFGOp::SLICE) {
         auto src = constantValueOfNode(node->sliceSource().node);
         if (!src) return std::nullopt;
         const auto& indices = node->sliceIndices();
-        if (indices.size() > 63) return std::nullopt;
-        int64_t value = 0;
+        auto value = BitVectorValue::zero(static_cast<int>(indices.size()));
         for (size_t j = 0; j < indices.size(); ++j) {
-            if (indices[j] > 62) return std::nullopt;
-            value |= ((*src >> indices[j]) & 1) << j;
+            if (indices[j] < 0 || indices[j] >= src->width()) return std::nullopt;
+            value.setBit(static_cast<int>(j), src->getBit(static_cast<int>(indices[j])));
         }
         return value;
     }
     if (node->kind() == DFGOp::CONCAT) {
-        int64_t value = 0;
+        std::vector<BitVectorValue> parts;
         for (const auto& input : node->concatParts()) {
             auto part = constantValueOfNode(input.node);
             if (!part || !input.node->type) return std::nullopt;
             int width = input.node->type->width;
-            if (width <= 0 || width > 63) return std::nullopt;
-            value = (value << width) | (*part & maskForWidth(width));
+            if (width <= 0) return std::nullopt;
+            parts.push_back(part->resized(width, false));
         }
-        return value;
+        return BitVectorValue::concat(parts);
     }
     return std::nullopt;
 }
@@ -101,7 +94,7 @@ bool extract_reset_from_concat(
     const Module& resolved,
     EventTriggerFact& reset,
     EventTriggerFact& clock,
-    int64_t& reset_value,
+    std::optional<BitVectorValue>& reset_value,
     DFGNode*& functionalLogic)
 {
     if (dNodeDriver->concatParts().empty()) {
@@ -168,7 +161,7 @@ bool extract_reset_from_concat(
 
     bool resetIsConst = true;
     bool resetIsQ = true;
-    int64_t assembledReset = 0;
+    std::vector<BitVectorValue> resetParts;
 
     for (const auto& input : dNodeDriver->concatParts()) {
         auto* mux = input.node;
@@ -194,15 +187,14 @@ bool extract_reset_from_concat(
         functionalParts.push_back(functionalBranch);
 
         int partWidth = mux->type ? mux->type->width : (resetBranch->type ? resetBranch->type->width : 0);
-        if (partWidth <= 0 || partWidth > 63) {
+        if (partWidth <= 0) {
             throw CompilerError(
                 std::format("flop '{}' reset CONCAT contains unsupported slice width {}", flop_name, partWidth),
                 mux->loc);
         }
 
         if (auto constValue = constantValueOfNode(resetBranch)) {
-            assembledReset = (assembledReset << partWidth) |
-                (*constValue & maskForWidth(partWidth));
+            resetParts.push_back(constValue->resized(partWidth, false));
             resetIsQ = false;
         } else if (isFlopQValue(resetBranch, flop_name)) {
             resetIsConst = false;
@@ -220,7 +212,7 @@ bool extract_reset_from_concat(
     }
 
     if (resetIsConst) {
-        reset_value = assembledReset;
+        reset_value = BitVectorValue::concat(resetParts);
     } else if (!resetIsQ) {
         throw CompilerError(
             std::format("flop '{}' reset CONCAT is not a pure reset constant nor retained .q", flop_name),
@@ -241,7 +233,7 @@ bool extract_reset(
     const Module& resolved,
     EventTriggerFact& reset,
     EventTriggerFact& clock,
-    int64_t& reset_value,
+    std::optional<BitVectorValue>& reset_value,
     DFGNode*& functionalLogic)
 {
     if (dNodeDriver->kind() == DFGOp::CONCAT) {
@@ -341,7 +333,7 @@ FlopInfo extractFlopClockAndReset(
     EventTriggerFact clock;
     EventTriggerFact reset;
     bool has_reset;
-    int64_t reset_value;
+    std::optional<BitVectorValue> reset_value;
 
     if (triggers.size() == 1) {
         clock = triggers[0];

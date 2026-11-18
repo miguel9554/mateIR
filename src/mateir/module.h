@@ -185,7 +185,7 @@ struct FlopInfo {
     std::string name;
     Type type;
     flopType_t flop_type;
-    std::optional<int64_t> reset_value;
+    std::optional<BitVectorValue> reset_value;
     // FPGA-style declaration initializer (e.g. `logic q = 1'b0;`). Distinct
     // from reset_value: applied once at time 0 when the runtime enables
     // initial values, never on reset. One value per aggregate leaf in

@@ -117,7 +117,7 @@ struct FlopDomainFact {
     std::string flop_name;
     EventTriggerFact clock;
     std::optional<EventTriggerFact> reset;
-    std::optional<int64_t> reset_value;
+    std::optional<BitVectorValue> reset_value;
 };
 
 enum class ConnectionExprKind { SimpleIdentifier, UnsupportedExpression };

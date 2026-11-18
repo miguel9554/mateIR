@@ -67,7 +67,11 @@ void validateModuleFacts(const Module& module,
                 "frontend_domain_facts: private flop domain '{}' missing public FlopInfo in module '{}'",
                 flopName, module.name));
         }
-        if (domainFact.reset_value != it->reset_value) {
+        const auto& factReset = domainFact.reset_value;
+        const auto& flopReset = it->reset_value;
+        if (factReset.has_value() != flopReset.has_value() ||
+            (factReset && (factReset->width() != flopReset->width() ||
+                           !factReset->eq(*flopReset)))) {
             throw CompilerError(std::format(
                 "frontend_domain_facts: reset value mismatch for flop '{}' in module '{}'",
                 flopName, module.name));

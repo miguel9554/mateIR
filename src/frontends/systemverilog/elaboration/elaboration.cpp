@@ -1159,6 +1159,54 @@ static void mergeIfBranches(ResolutionContext& ctx,
         });
 }
 
+static std::string formatBitRange(int64_t high, int64_t low) {
+    return "[" + std::to_string(high) + ":" + std::to_string(low) + "]";
+}
+
+// The value of one case arm source state over the target bits [low, high]: the state's own
+// slices, MSB first. The state must drive every bit of the range (an unseeded comb target
+// whose branch leaves a gap is unsupported). Reuses the slice nodes; several slices become one
+// CONCAT typed as the target over [low, high].
+static DFGNode* caseArmDataOverRange(ResolutionContext& ctx,
+                                     const std::string& targetName,
+                                     const std::optional<PartialTargetState>& state,
+                                     const Type& targetType,
+                                     int64_t low,
+                                     int64_t high,
+                                     const std::optional<SourceLoc>& loc) {
+    auto undriven = [&](int64_t h, int64_t l) {
+        return CompilerError("case leaves bits " + formatBitRange(h, l) + " of '" + targetName +
+                             "' undriven in some branch", loc);
+    };
+    if (!state) throw undriven(high, low);
+    std::vector<const PartialSliceDriver*> slices;
+    slices.reserve(state->slices.size());
+    for (const auto& slice : state->slices) slices.push_back(&slice);
+    std::sort(slices.begin(), slices.end(),
+              [](const auto* a, const auto* b) { return a->high > b->high; });
+    std::vector<DFGNode*> parts;
+    parts.reserve(slices.size());
+    int64_t next = high;
+    for (const auto* slice : slices) {
+        if (slice->low < low || slice->high > next) {
+            throw CompilerError("Case merge: partial slice " + formatBitRange(slice->high, slice->low) +
+                                " of '" + targetName + "' is outside or overlaps the merged range " +
+                                formatBitRange(high, low), loc);
+        }
+        if (slice->high < next) throw undriven(next, slice->high + 1);
+        parts.push_back(slice->expr);
+        next = slice->low - 1;
+    }
+    if (next >= low) throw undriven(next, low);
+    if (parts.size() == 1) return parts.front();
+    auto* concat = ctx.graph.concat(parts);
+    concat->type = (low == 0 && high == targetType.width - 1)
+        ? targetType
+        : Type::makeInteger(static_cast<int>(high - low + 1), targetType.isSigned());
+    if (loc) concat->loc = *loc;
+    return concat;
+}
+
 static void mergeCaseBranches(ResolutionContext& ctx,
                               DFGNode* selectorNode,
                               int selectorWidth,
@@ -1174,8 +1222,52 @@ static void mergeCaseBranches(ResolutionContext& ctx,
     for (const auto& branch : branches) deltas.push_back(&branch.delta);
     int64_t numValues = selectorCodeCountOrThrow(selectorWidth, loc);
 
+    // Source state of every selector code: the default slot, the X state, or branch i. The X
+    // codes claim first, then the branches in source order (first claim wins). Built once per
+    // case, on first use, and shared by every target.
+    constexpr int32_t kDefaultState = 0;
+    constexpr int32_t kXState = 1;
+    constexpr int32_t kFirstBranchState = 2;
+    const size_t stateCount = static_cast<size_t>(kFirstBranchState) + branches.size();
+    std::vector<int32_t> codeStates;
+    std::vector<bool> stateUsed;
+    auto ensureCodeStates = [&]() {
+        if (!codeStates.empty()) return;
+        constexpr int32_t kUnclaimed = -1;
+        codeStates.assign(static_cast<size_t>(numValues), kUnclaimed);
+        auto claim = [&](int64_t selectorValue, int32_t state) {
+            if (selectorValue < 0 || selectorValue >= numValues) {
+                throw CompilerError("Case selector code " + std::to_string(selectorValue) +
+                                    " is outside the " + std::to_string(numValues) + "-code table", loc);
+            }
+            auto& slot = codeStates[static_cast<size_t>(selectorValue)];
+            if (slot == kUnclaimed) slot = state;
+        };
+        for (int64_t selectorValue : xSelectorValues) claim(selectorValue, kXState);
+        for (size_t i = 0; i < branches.size(); ++i) {
+            for (int64_t selectorValue : branches[i].selectorValues) {
+                claim(selectorValue, kFirstBranchState + static_cast<int32_t>(i));
+            }
+        }
+        stateUsed.assign(stateCount, false);
+        for (auto& slot : codeStates) {
+            if (slot == kUnclaimed) slot = kDefaultState;
+            stateUsed[static_cast<size_t>(slot)] = true;
+        }
+    };
+    auto codeTable = [&]() {
+        std::vector<int64_t> selectorValues(static_cast<size_t>(numValues));
+        for (int64_t selectorValue = 0; selectorValue < numValues; ++selectorValue) {
+            selectorValues[static_cast<size_t>(selectorValue)] = selectorValue;
+        }
+        return selectorValues;
+    };
+
+    // One MUX per target over the union [lo, hi] of the bits the participating states drive;
+    // each state's arm data (its whole value over [lo, hi]) is built once.
     auto mergePartial = [&](const std::string& signalName)
             -> std::optional<PartialTargetState> {
+        ensureCodeStates();
         const Type& targetType =
             partialMergeTargetType(signalName, deltas, fallbackPartialBranch, baseline, loc);
         auto retained = getRetainedPartialState(ctx, signalName, targetType, baseline, loc);
@@ -1184,57 +1276,60 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         if (!defaultValue && uncoveredToX) {
             defaultValue = buildXPartialState(ctx, targetType, loc);
         }
-        auto xState = xSelectorValues.empty()
-            ? std::optional<PartialTargetState>{}
-            : buildXPartialState(ctx, targetType, loc);
-        std::vector<std::optional<PartialTargetState>> states(static_cast<size_t>(numValues), defaultValue);
-        std::vector<bool> assigned(static_cast<size_t>(numValues), false);
-        for (int64_t selectorValue : xSelectorValues) {
-            size_t index = static_cast<size_t>(selectorValue);
-            states[index] = xState;
-            assigned[index] = true;
+        std::vector<std::optional<PartialTargetState>> states(stateCount);
+        states[kDefaultState] = defaultValue;
+        if (stateUsed[kXState]) states[kXState] = buildXPartialState(ctx, targetType, loc);
+        for (size_t i = 0; i < branches.size(); ++i) {
+            if (!stateUsed[kFirstBranchState + i]) continue;
+            states[kFirstBranchState + i] = branchPartialStateValue(
+                ctx, signalName, targetType, branches[i].delta, retained, loc);
         }
-        for (const auto& branch : branches) {
-            auto branchState = branchPartialStateValue(
-                ctx, signalName, targetType, branch.delta, retained, loc);
-            for (int64_t selectorValue : branch.selectorValues) {
-                size_t index = static_cast<size_t>(selectorValue);
-                if (assigned[index]) continue;
-                states[index] = branchState;
-                assigned[index] = true;
-            }
-        }
-        auto intervals = computeSlicePartition(states);
+
         PartialTargetState merged;
         if (defaultValue) merged.type = defaultValue->type;
         else if (retained) merged.type = retained->type;
         else merged.type = targetType;
 
-        for (const auto& [low, high] : intervals) {
-            std::vector<int64_t> selectorValues;
-            std::vector<DFGNode*> dataValues;
-            selectorValues.reserve(static_cast<size_t>(numValues));
-            dataValues.reserve(static_cast<size_t>(numValues));
-            for (int64_t selectorValue = 0; selectorValue < numValues; ++selectorValue) {
-                const auto& state = states[static_cast<size_t>(selectorValue)];
-                DFGNode* value = state ? exprForSliceInterval(ctx, *state, low, high, loc) : nullptr;
-                if (!value) {
-                    throw CompilerError(
-                        "Target '" + signalName + "' not assigned in all case selector codes and has no default/fallback",
-                        loc);
-                }
-                selectorValues.push_back(selectorValue);
-                dataValues.push_back(value);
+        int64_t low = std::numeric_limits<int64_t>::max();
+        int64_t high = std::numeric_limits<int64_t>::min();
+        for (size_t s = 0; s < stateCount; ++s) {
+            if (!stateUsed[s] || !states[s]) continue;
+            for (const auto& slice : states[s]->slices) {
+                low = std::min(low, slice.low);
+                high = std::max(high, slice.high);
             }
-            DFGNode* result = ctx.graph.denseMux(selectorNode, selectorValues, dataValues);
-            result->loc = loc;
-            merged.slices.push_back({low, high, result, std::nullopt, std::nullopt});
         }
-        sortSlices(merged);
+        if (low > high) return merged;
+
+        std::vector<DFGNode*> stateData(stateCount, nullptr);
+        // States with equal slice lists (e.g. branches that retain the target) share one node.
+        std::map<std::vector<std::tuple<int64_t, int64_t, DFGNode*>>, DFGNode*> dataBySlices;
+        for (size_t s = 0; s < stateCount; ++s) {
+            if (!stateUsed[s]) continue;
+            std::vector<std::tuple<int64_t, int64_t, DFGNode*>> key;
+            if (states[s]) {
+                for (const auto& slice : states[s]->slices) key.emplace_back(slice.low, slice.high, slice.expr);
+            }
+            auto it = dataBySlices.find(key);
+            if (it == dataBySlices.end() || key.empty()) {
+                DFGNode* data = caseArmDataOverRange(ctx, signalName, states[s], merged.type, low, high, loc);
+                it = dataBySlices.emplace(std::move(key), data).first;
+            }
+            stateData[s] = it->second;
+        }
+
+        std::vector<DFGNode*> dataValues(static_cast<size_t>(numValues));
+        for (size_t code = 0; code < dataValues.size(); ++code) {
+            dataValues[code] = stateData[static_cast<size_t>(codeStates[code])];
+        }
+        DFGNode* result = ctx.graph.denseMux(selectorNode, codeTable(), dataValues);
+        result->loc = loc;
+        merged.slices.push_back({low, high, result, std::nullopt, std::nullopt});
         return merged;
     };
 
     auto mergeWhole = [&](const std::string& signalName) -> DFGNode* {
+        ensureCodeStates();
         DFGNode* retained = getRetainedDriver(ctx, signalName, baseline, loc);
         auto branchValue = [&](const DriverMap& modified) -> DFGNode* {
             if (auto it = modified.find(signalName); it != modified.end()) {
@@ -1242,43 +1337,31 @@ static void mergeCaseBranches(ResolutionContext& ctx,
             }
             return retained;
         };
-        DFGNode* defaultValue = nullptr;
+        std::vector<DFGNode*> stateData(stateCount, nullptr);
         if (fallbackBranch) {
-            defaultValue = branchValue(*fallbackBranch);
+            stateData[kDefaultState] = branchValue(*fallbackBranch);
         } else if (uncoveredToX) {
-            defaultValue = buildXValueForTarget(ctx, signalName, loc);
+            stateData[kDefaultState] = buildXValueForTarget(ctx, signalName, loc);
         } else {
-            defaultValue = retained;
+            stateData[kDefaultState] = retained;
         }
-        DFGNode* xValue = xSelectorValues.empty() ? nullptr : buildXValueForTarget(ctx, signalName, loc);
-
-        std::vector<int64_t> selectorValues;
-        std::vector<DFGNode*> dataValues;
-        selectorValues.reserve(static_cast<size_t>(numValues));
-        dataValues.reserve(static_cast<size_t>(numValues));
-        for (int64_t selectorValue = 0; selectorValue < numValues; ++selectorValue) {
-            DFGNode* value = defaultValue;
-            if (std::find(xSelectorValues.begin(), xSelectorValues.end(), selectorValue) != xSelectorValues.end()) {
-                value = xValue;
-            } else {
-                for (const auto& branch : branches) {
-                    if (std::find(branch.selectorValues.begin(), branch.selectorValues.end(), selectorValue) !=
-                            branch.selectorValues.end()) {
-                        value = branchValue(branch.delta.drivers);
-                        break;
-                    }
-                }
-            }
-            if (!value) {
+        if (stateUsed[kXState]) stateData[kXState] = buildXValueForTarget(ctx, signalName, loc);
+        for (size_t i = 0; i < branches.size(); ++i) {
+            stateData[kFirstBranchState + i] = branchValue(branches[i].delta.drivers);
+        }
+        for (size_t s = 0; s < stateCount; ++s) {
+            if (stateUsed[s] && !stateData[s]) {
                 throw CompilerError(
                     "Target '" + signalName + "' not assigned in all case selector codes and has no default/fallback",
                     loc);
             }
-            selectorValues.push_back(selectorValue);
-            dataValues.push_back(value);
         }
 
-        DFGNode* result = ctx.graph.denseMux(selectorNode, selectorValues, dataValues);
+        std::vector<DFGNode*> dataValues(static_cast<size_t>(numValues));
+        for (size_t code = 0; code < dataValues.size(); ++code) {
+            dataValues[code] = stateData[static_cast<size_t>(codeStates[code])];
+        }
+        DFGNode* result = ctx.graph.denseMux(selectorNode, codeTable(), dataValues);
         result->loc = loc;
         const Type* targetType = lookupTargetType(ctx, signalName);
         if (targetType) {

@@ -76,9 +76,11 @@ ConstantValue parseIntegerLiteral(const slang::syntax::ExpressionSyntax& expr,
 int parseLiteralSize(std::string_view text, const std::optional<SourceLoc>& loc);
 int literalBaseRadix(std::string_view baseText, const std::optional<SourceLoc>& loc);
 
+// A casez pattern with wildcard bits, an unsigned literal of `width` bits: `value` holds its
+// 0/1 bits (0 at wildcards) and `wildcard_mask` its `?`/`z` bits, both `width` bits wide.
 struct CasezItemPattern {
-    int64_t value;
-    int64_t wildcard_mask;
+    BitVectorValue value;
+    BitVectorValue wildcard_mask;
     int     width;
     // > 0: an unsized literal whose leftmost digit is ?/z; its bits from `fill_from` up to the
     // width of the expression it is in are wildcards too (IEEE 1800-2023 5.7.1).
@@ -170,6 +172,15 @@ int64_t evaluateConstantExpr(const slang::syntax::ExpressionSyntax* expr,
                              const PackageRegistry* pkgRegistry,
                              const ConstScope& scope);
 
+// A constant condition (an if-generate condition, a loop's stop expression): true iff its value,
+// of any width, is nonzero. Errors without a location are located at the expression.
+bool evaluateConstantCondition(const slang::syntax::ExpressionSyntax* expr,
+                               const ParameterContext& ctx,
+                               const slang::SourceManager& sm,
+                               const slang::syntax::SyntaxNode& contextNode,
+                               const PackageRegistry* pkgRegistry,
+                               const ConstScope& scope);
+
 // The value of the constant `name`, resolved through the symbol table from `scope` (a
 // parameter, localparam, genvar or enum member, own or imported). Throws, located at `at`:
 // CompilerError when no scope declares the name, NotConstant when the name is declared but is
@@ -189,11 +200,12 @@ ConstantValue evaluateConstantValue(const slang::syntax::ExpressionSyntax* expr,
                                     const slang::SourceManager& sm);
 
 // Flatten a constant of the given (possibly aggregate) declared type into one
-// int64 per scalar leaf, in collectAggregateLeafPlan order (unpacked dims
-// outermost-first in declared direction, struct fields in declaration order).
-std::vector<int64_t> flattenConstantToLeaves(const ConstantValue& value,
-                                             const Type& type,
-                                             const std::optional<SourceLoc>& loc);
+// value per scalar leaf (at the leaf's width and sign), in collectAggregateLeafPlan
+// order (unpacked dims outermost-first in declared direction, struct fields in
+// declaration order).
+std::vector<BitVectorValue> flattenConstantToLeaves(const ConstantValue& value,
+                                                    const Type& type,
+                                                    const std::optional<SourceLoc>& loc);
 
 
 // The next value of an unrolled loop's variable (a genvar or a procedural loop variable) of

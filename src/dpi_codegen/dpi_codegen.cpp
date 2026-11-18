@@ -3056,7 +3056,12 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         for (const auto& flop : rt.flops) {
             for (const auto& leaf : flop.leaves) {
                 if (!leaf.initial_value.has_value()) continue;
-                out << "        " << fixedValueFromTypeExpr(leaf.initial_value.value(), leaf.type)
+                // Extend (by the value's own signedness) or truncate to the leaf, as the
+                // reset value is.
+                const auto& initial = leaf.initial_value.value();
+                const auto leaf_initial = initial.resized(leaf.type.width, initial.isSigned())
+                                              .resized(leaf.type.width, leaf.type.isSigned());
+                out << "        " << fixedValueFromTypeExpr(leaf_initial, leaf.type)
                     << ".copyToWords(storage[" << flopQStorageIndex(leaf.q_node)
                     << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords);\n";
             }

@@ -63,6 +63,13 @@ std::string resetValueToString(const BitVectorValue& value) {
     return digits;
 }
 
+// A flop declaration initializer value as a decimal integer: up to 64 bits its raw bit pattern
+// as an int64 (as the former int64 leaf values printed); wider values print their unsigned value.
+std::string initialValueToString(const BitVectorValue& value) {
+    if (value.width() <= 64) return std::to_string(static_cast<int64_t>(value.lowU64()));
+    return resetValueToString(value.resized(value.width(), false));
+}
+
 } // namespace
 
 void collectAggregateLeafPlan(const Type& type,
@@ -598,7 +605,7 @@ void FlopInfo::print(std::ostream& os, int indent) const {
     }
     if (!initial_values.empty()) {
         os << indent_str(indent + 1) << "initial_values:";
-        for (int64_t v : initial_values) os << " " << v;
+        for (const BitVectorValue& v : initial_values) os << " " << initialValueToString(v);
         os << std::endl;
     }
 }
@@ -926,7 +933,7 @@ static std::string flopToJson(const FlopInfo& f) {
         ss << ", \"initial_values\": [";
         for (size_t i = 0; i < f.initial_values.size(); ++i) {
             if (i) ss << ", ";
-            ss << f.initial_values[i];
+            ss << initialValueToString(f.initial_values[i]);
         }
         ss << "]";
     }

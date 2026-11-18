@@ -408,78 +408,64 @@ CasezItemPattern parseCasezItemPattern(
     const std::optional<int>& explicitWidth,
     const std::optional<SourceLoc>& loc)
 {
-    int64_t value = 0;
-    int64_t wildcard_mask = 0;
-    int bit = 0;  // digits parsed so far, in bits
-
-    if (base == 2) {
-        for (int i = static_cast<int>(valueText.size()) - 1; i >= 0; --i) {
-            char c = valueText[i];
-            if (bit >= 64)
-                throwUnsupported("casez binary pattern exceeds 63 bits", loc);
-            if (c == '1') {
-                value |= (1LL << bit);
-            } else if (c == '0') {
-                // nothing
-            } else if (c == '?' || c == 'z' || c == 'Z') {
-                wildcard_mask |= (1LL << bit);
-            } else if (c == 'x' || c == 'X') {
-                throwConstantError(
-                    "'x' bits are not supported in casez items; use '?' for don't-care", loc);
-            } else {
-                throwConstantError(
-                    std::format("Invalid character '{}' in casez binary literal", c), loc);
-            }
-            ++bit;
-        }
-    } else if (base == 16) {
-        for (int i = static_cast<int>(valueText.size()) - 1; i >= 0; --i) {
-            char c = valueText[i];
-            if (bit >= 64)
-                throwUnsupported("casez hex pattern exceeds 63 bits", loc);
-            if (c == '?' || c == 'z' || c == 'Z') {
-                wildcard_mask |= (0xFLL << bit);
-            } else if (c == 'x' || c == 'X') {
-                throwConstantError(
-                    "'x' bits are not supported in casez items; use '?' for don't-care", loc);
-            } else {
-                int digit = 0;
-                if (c >= '0' && c <= '9') digit = c - '0';
-                else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-                else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
-                else throwConstantError(
-                    std::format("Invalid character '{}' in casez hex literal", c), loc);
-                value |= (static_cast<int64_t>(digit) << bit);
-            }
-            bit += 4;
-        }
-    } else {
+    if (base != 2 && base != 16) {
         throwConstantError(
             "casez wildcard patterns are only supported in binary or hex literals", loc);
     }
+    const int bitsPerDigit = base == 2 ? 1 : 4;
+    // The digits' bits, LSB first: value bits and `?`/`z` bits.
+    std::vector<bool> valueBits;
+    std::vector<bool> wildBits;
+    for (int i = static_cast<int>(valueText.size()) - 1; i >= 0; --i) {
+        const char c = valueText[i];
+        if (c == '?' || c == 'z' || c == 'Z') {
+            for (int b = 0; b < bitsPerDigit; ++b) {
+                valueBits.push_back(false);
+                wildBits.push_back(true);
+            }
+            continue;
+        }
+        if (c == 'x' || c == 'X') {
+            throwConstantError(
+                "'x' bits are not supported in casez items; use '?' for don't-care", loc);
+        }
+        int digit = -1;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+        if (digit < 0 || digit >= base) {
+            throwConstantError(std::format("Invalid character '{}' in casez {} literal", c,
+                                           base == 2 ? "binary" : "hex"),
+                               loc);
+        }
+        for (int b = 0; b < bitsPerDigit; ++b) {
+            valueBits.push_back(((digit >> b) & 1) != 0);
+            wildBits.push_back(false);
+        }
+    }
+    const int digitBits = static_cast<int>(valueBits.size());
 
-    int width = explicitWidth.value_or(0);
+    // An unsized literal is max(32, its digits' bits) wide (T3a.4 decision 2).
+    const int width = explicitWidth ? *explicitWidth : std::max(32, digitBits);
+    BitVectorValue value = BitVectorValue::zero(width, false);
+    BitVectorValue wildcard = BitVectorValue::zero(width, false);
+    for (int bit = 0; bit < std::min(width, digitBits); ++bit) {
+        if (valueBits[static_cast<size_t>(bit)]) value.setBit(bit, true);
+        if (wildBits[static_cast<size_t>(bit)]) wildcard.setBit(bit, true);
+    }
     // A leftmost `?`/`z` pads the bits above the digits with `?` up to the literal's width
     // (IEEE 1800-2023 5.7.1). An unsized literal's width is that of the expression it is in:
     // the caller pads from `fill_from` at the case's context width.
     int fill_from = 0;
     const char leftmost = valueText.empty() ? '0' : valueText.front();
     if (leftmost == '?' || leftmost == 'z' || leftmost == 'Z') {
-        if (width == 0) {
-            fill_from = bit;
+        if (!explicitWidth) {
+            fill_from = digitBits;
         } else {
-            if (width > 64) {
-                throwUnsupported("casez pattern with a leftmost '?' wider than 64 bits", loc);
-            }
-            for (; bit < width; ++bit) wildcard_mask |= int64_t(uint64_t{1} << bit);
+            for (int bit = digitBits; bit < width; ++bit) wildcard.setBit(bit, true);
         }
     }
-    if (width > 0 && width < 64) {
-        int64_t mask = (1LL << width) - 1;
-        value &= mask;
-        wildcard_mask &= mask;
-    }
-    return {value, wildcard_mask, width, fill_from};
+    return {std::move(value), std::move(wildcard), width, fill_from};
 }
 
 // One constant selector over a constant of type `type`: offsets and the result type come from
@@ -1482,6 +1468,26 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
     }
 }
 
+bool evaluateConstantCondition(const ExpressionSyntax* expr, const ParameterContext& ctx,
+                               const slang::SourceManager& sm,
+                               const slang::syntax::SyntaxNode& contextNode,
+                               const PackageRegistry* pkgRegistry, const ConstScope& scope) {
+    if (!expr) {
+        throwConstantError("Cannot evaluate null expression", resolveSourceLoc(contextNode, sm));
+    }
+    try {
+        return !evaluateConstant(expr, std::nullopt, ctx, pkgRegistry, scope, &sm)
+                    .toBitVectorValue()
+                    .isZero();
+    } catch (const NotConstant& error) {
+        if (error.loc) throw;
+        throw NotConstant(error.what(), resolveSourceLoc(*expr, sm));
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(*expr, sm));
+    }
+}
+
 ConstantValue lookupConstantValue(const std::string& name, const ParameterContext& ctx,
                                   const PackageRegistry& pkgRegistry, const ConstScope& scope,
                                   const slang::SourceManager& sm, const SyntaxNode& at) {
@@ -1844,7 +1850,7 @@ namespace {
 void flattenConstantLeavesImpl(const ConstantValue& value,
                                const Type& type,
                                const std::optional<SourceLoc>& loc,
-                               std::vector<int64_t>& out) {
+                               std::vector<BitVectorValue>& out) {
     if (type.hasElementLeaves()) {
         const Type elem = type.elementType();
         const auto dim = type.outerDim();
@@ -1884,34 +1890,41 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
         }
         // Packed struct value stored as flat bits: slice per field, first
         // field at the MSB (packed struct layout).
-        const int64_t all = value.requireBitPatternInt64("packed struct constant", loc);
+        const BitVectorValue all = value.toBitVectorValue().resized(type.width, false);
         int offset = type.width;
         for (const auto& field : fields) {
             const int fieldWidth = field.type->width;
             offset -= fieldWidth;
-            if (offset < 0 || fieldWidth <= 0 || fieldWidth > 64) {
+            if (offset < 0 || fieldWidth <= 0) {
                 throwConstantError(
                     "Unsupported packed struct constant layout", loc);
             }
-            const uint64_t mask = fieldWidth >= 64
-                ? ~uint64_t{0}
-                : ((uint64_t{1} << fieldWidth) - 1);
-            const int64_t fieldValue = static_cast<int64_t>(
-                (static_cast<uint64_t>(all) >> offset) & mask);
+            const auto words = all.slice(offset + fieldWidth - 1, offset).words();
             flattenConstantLeavesImpl(
-                ConstantValue::bits(*field.type, fieldValue), *field.type, loc, out);
+                ConstantValue::bitWords(*field.type,
+                                        std::vector<uint64_t>(words.begin(), words.end())),
+                *field.type, loc, out);
         }
         return;
     }
-    out.push_back(value.requireBitPatternInt64("constant leaf value", loc));
+    const ConstantValue flat =
+        (value.isAggregate() && value.type().isPackedStruct()) ? value.flattenToBits() : value;
+    if (!flat.isBits() || type.width <= 0) {
+        throwConstantError("constant leaf value is not a bit-vector constant", loc);
+    }
+    // The value's bits zero-extended or truncated to the leaf, typed as the leaf.
+    const BitVectorValue bits = flat.toBitVectorValue();
+    out.push_back(bits.resized(bits.width(), false)
+                      .resized(type.width, false)
+                      .resized(type.width, type.isSigned()));
 }
 
 } // namespace
 
-std::vector<int64_t> flattenConstantToLeaves(const ConstantValue& value,
-                                             const Type& type,
-                                             const std::optional<SourceLoc>& loc) {
-    std::vector<int64_t> out;
+std::vector<BitVectorValue> flattenConstantToLeaves(const ConstantValue& value,
+                                                    const Type& type,
+                                                    const std::optional<SourceLoc>& loc) {
+    std::vector<BitVectorValue> out;
     flattenConstantLeavesImpl(value, type, loc, out);
     return out;
 }

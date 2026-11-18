@@ -89,6 +89,7 @@ phase8_same_clock_merge PASS
 pkg_scope_test PASS
 packed_array_pattern_pkg_const PASS
 wide_constants PASS
+wide_constants_case_fill PASS
 external_struct_ports PASS
 ref_arg_fail FAIL ref ports not supported
 same_origin_partial_overwrite PASS

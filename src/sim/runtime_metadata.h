@@ -117,7 +117,7 @@ struct RuntimeFlopLeafMetadata {
     const DFGNode* q_node = nullptr;
     // Declaration initializer value, applied at time 0 when the runtime
     // enables initial values (instead of the FlopsInitial policy).
-    std::optional<int64_t> initial_value;
+    std::optional<BitVectorValue> initial_value;
 };
 
 struct RuntimeFlopMetadata {

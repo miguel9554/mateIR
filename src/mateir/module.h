@@ -190,7 +190,7 @@ struct FlopInfo {
     // from reset_value: applied once at time 0 when the runtime enables
     // initial values, never on reset. One value per aggregate leaf in
     // declaration order (empty = no initializer).
-    std::vector<int64_t> initial_values;
+    std::vector<BitVectorValue> initial_values;
     ClockId clock_domain = InvalidClockId;
     ResetDomains reset_domains;
     // Leaf bindings in declaration order.

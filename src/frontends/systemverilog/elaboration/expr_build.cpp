@@ -38,6 +38,13 @@ static ExprValue sharedScalarValue(const Type& type, DFGNode* node) {
     return ExprValue{.type = type, .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
 
+// A CONST holding a bit-vector constant (packed structs flattened) of any width; values that fit
+// an int64 keep the int64 form (T3a.4 decision 3).
+static DFGNode* constantNodeOfValue(ResolutionContext& ctx, const ConstantValue& value) {
+    if (const auto small = value.asInt64()) return ctx.graph.constant(*small);
+    return ctx.graph.constant(value.toBitVectorValue());
+}
+
 // A scalar ExprValue carrying its IEEE self-determined type. A node freshly built by the
 // expression and still untyped takes that type here; a typed node (or a CONST, which carries
 // its own sign handling) is never retyped.
@@ -1139,7 +1146,8 @@ ExprValue convertOperandToContext(ExprValue value,
         // chain sign.
         const BitVectorValue own = value.scalar->constValue();
         const BitVectorValue wanted = value.fill_literal
-            ? BitVectorValue::fromI64(own.isZero() ? 0 : -1, width, chainSigned)
+            ? (own.isZero() ? BitVectorValue::zero(width, chainSigned)
+                            : BitVectorValue::ones(width, chainSigned))
             : own.resized(width, chainSigned);
         auto* fresh = ctx.graph.constant(wanted);
         fresh->type = Type::makeInteger(width, chainSigned);
@@ -1407,7 +1415,8 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
             if (it->second.literal) {
                 const BitVectorValue& own = *it->second.literal;
                 const BitVectorValue wanted = it->second.value.fill_literal
-                    ? BitVectorValue::fromI64(own.isZero() ? 0 : -1, chain.width, chain.chainSigned)
+                    ? (own.isZero() ? BitVectorValue::zero(chain.width, chain.chainSigned)
+                                    : BitVectorValue::ones(chain.width, chain.chainSigned))
                     : own.resized(chain.width, chain.chainSigned);
                 auto* node = ctx.graph.constant(wanted);
                 node->type = opType;
@@ -1809,13 +1818,14 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         expr->type = newType;
         const BitVectorValue inPlace = expr->constValue();
         expr->type = savedType;
-        // A fill literal ('0/'1) keeps its 32-bit unsigned type but stores all ones; its width
-        // is context-determined (T3a), so it keeps filling the target as before. Identified by
-        // the syntax-set flag, never by the stored bits (a cast can leave stale high bits).
-        const bool storedBeyondWidth = value.fill_literal;
-        const BitVectorValue wanted =
-            own.resized(targetWidth, ownSigned).resized(targetWidth, newType.isSigned());
-        if (storedBeyondWidth || wanted.toHexString() == inPlace.toHexString()) {
+        // A fill literal ('0/'1) fills the target at its full width (its width is
+        // context-determined). Identified by the syntax-set flag, never by the stored bits (a
+        // cast can leave stale high bits).
+        const BitVectorValue wanted = value.fill_literal
+            ? (own.isZero() ? BitVectorValue::zero(targetWidth, newType.isSigned())
+                            : BitVectorValue::ones(targetWidth, newType.isSigned()))
+            : own.resized(targetWidth, ownSigned).resized(targetWidth, newType.isSigned());
+        if (wanted.toHexString() == inPlace.toHexString()) {
             expr->type = newType;
             value.type = newType;
             return value;
@@ -1934,13 +1944,12 @@ static ExprValue constantValueToExprValue(const ConstantValue& value,
                                           ResolutionContext& ctx,
                                           const SourceLoc& loc,
                                           std::string_view name) {
-    auto scalar = value.asInt64();
-    if (!scalar) {
+    if (!value.isBits() && !(value.isAggregate() && value.type().isPackedStruct())) {
         throw CompilerError(
             "Aggregate constant field is not scalar: " + std::string(name),
             loc);
     }
-    auto* node = ctx.graph.constant(*scalar);
+    auto* node = constantNodeOfValue(ctx, value);
     node->type = value.type();
     node->loc = loc;
     return ExprValue{.type = value.type(), .scalar = node, .leaves = {}, .leaf_paths = {}};
@@ -1975,6 +1984,18 @@ ExprValue buildExprValue(
                       castType.isStruct() ? Type::makeInteger(castType.width, false) : castType,
                       ctx)
                 : buildScalarExprValue(castExpr.right->expression, ctx);
+        if (inner.fill_literal && inner.scalar && castType.width > 0 &&
+            castType.unpacked_dims.empty()) {
+            // A fill literal fills the cast width (§6.24.1: a cast converts as an assignment
+            // would).
+            const int fillWidth = castType.width;
+            auto* fill = ctx.graph.constant(inner.scalar->constValue().isZero()
+                                                ? BitVectorValue::zero(fillWidth, false)
+                                                : BitVectorValue::ones(fillWidth, false));
+            fill->type = Type::makeInteger(fillWidth, false);
+            fill->loc = loc;
+            inner = scalarValue(*fill->type, fill);
+        }
         inner.fill_literal = false;
         if (castTarget.kind == CastTargetResolution::Kind::NamedType) {
             // No width-equality rule: the conversion truncates or extends (§6.24.1), for enum
@@ -2873,8 +2894,13 @@ ExprValue buildExprScalarImpl(
             if (mit == pkgIt->second.enumMembers.end() && cit == pkgIt->second.constants.end())
                 throw CompilerError("Unknown package member: " + pkgName + "::" + itemName, resolveSourceLoc(*expr, ctx.sm));
             if (mit == pkgIt->second.enumMembers.end()) {
-                auto* n = ctx.graph.constant(cit->second.requireInt64(
-                    "DFG package constant " + pkgName + "::" + itemName));
+                if (!cit->second.isBits() &&
+                    !(cit->second.isAggregate() && cit->second.type().isPackedStruct())) {
+                    throw CompilerError("Package constant " + pkgName + "::" + itemName +
+                                            " is not a bit-vector constant",
+                                        resolveSourceLoc(*expr, ctx.sm));
+                }
+                auto* n = constantNodeOfValue(ctx, cit->second);
                 n->type = cit->second.type();
                 n->loc  = resolveSourceLoc(*expr, ctx.sm);
                 return scalarValue(*n->type, n);

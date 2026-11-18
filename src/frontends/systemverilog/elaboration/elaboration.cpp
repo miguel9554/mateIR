@@ -255,42 +255,33 @@ static const Type& lookupTargetTypeOrThrow(const std::string& targetName,
                                            ResolutionContext& ctx,
                                            const std::optional<SourceLoc>& loc);
 
-static CasezItemPattern evaluateCasezPattern(
+// A casez item literal with `?`/`z`/`x` digits as a wildcard pattern; nullopt for any other
+// item (a constant case item).
+static std::optional<CasezItemPattern> evaluateCasezPattern(
     const ExpressionSyntax* expr,
-    ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc)
 {
-    if (expr->kind == SyntaxKind::IntegerVectorExpression) {
-        const auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
-        std::string sizeText(vecExpr.size.rawText());
-        std::string baseText(vecExpr.base.rawText());
-        std::string valueText(vecExpr.value.rawText());
-        valueText.erase(std::remove(valueText.begin(), valueText.end(), '_'), valueText.end());
+    if (expr->kind != SyntaxKind::IntegerVectorExpression) return std::nullopt;
+    const auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
+    std::string sizeText(vecExpr.size.rawText());
+    std::string baseText(vecExpr.base.rawText());
+    std::string valueText(vecExpr.value.rawText());
+    valueText.erase(std::remove(valueText.begin(), valueText.end(), '_'), valueText.end());
 
-        const int base = literalBaseRadix(baseText, loc);
+    const int base = literalBaseRadix(baseText, loc);
 
-        bool hasNonNumeric = false;
-        for (char c : valueText) {
-            if (c == '?' || c == 'z' || c == 'Z' || c == 'x' || c == 'X') {
-                hasNonNumeric = true;
-                break;
-            }
+    bool hasNonNumeric = false;
+    for (char c : valueText) {
+        if (c == '?' || c == 'z' || c == 'Z' || c == 'x' || c == 'X') {
+            hasNonNumeric = true;
+            break;
         }
-
-        std::optional<int> explicitWidth;
-        if (!sizeText.empty()) explicitWidth = parseLiteralSize(sizeText, loc);
-
-        if (hasNonNumeric)
-            return parseCasezItemPattern(valueText, base, explicitWidth, loc);
-
-        int64_t v = evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr,
-                                         &ctx.pkgRegistry, ctx.constScope());
-        return {v, 0, explicitWidth.value_or(0)};
     }
+    if (!hasNonNumeric) return std::nullopt;
 
-    int64_t v = evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr,
-                                     &ctx.pkgRegistry, ctx.constScope());
-    return {v, 0, 0};
+    std::optional<int> explicitWidth;
+    if (!sizeText.empty()) explicitWidth = parseLiteralSize(sizeText, loc);
+    return parseCasezItemPattern(valueText, base, explicitWidth, loc);
 }
 
 using DriverMap = std::unordered_map<std::string, DFGNode*>;
@@ -308,13 +299,13 @@ struct ConditionalBranch {
 };
 
 // One constant case-item value: its root in the case's shared context and the value the constant
-// evaluator gave it (wrapped to the item's own self-determined type before conversion).
+// evaluator gave it, at the item's own self-determined type (converted to the context later).
 // A casez pattern with wildcard bits is an unsigned literal of its own width: `wildcard` holds
-// its `?`/`z` bits (value is 0 there); 0 for every other item.
+// its `?`/`z` bits (value is 0 there); nullopt for every other item.
 struct CaseItemValue {
     size_t root;
-    int64_t value;
-    int64_t wildcard = 0;
+    BitVectorValue value;
+    std::optional<BitVectorValue> wildcard;
     int fillFrom = 0;  // > 0: bits [fillFrom, context width) are wildcards too (unsized `'b?...`)
 };
 
@@ -1485,10 +1476,26 @@ static void mergeCaseBranches(ResolutionContext& ctx,
                         baseline, loc, mergePartial, mergeWhole);
 }
 
-static std::optional<int64_t> tryEvaluateCaseConstantExpr(const ExpressionSyntax* expr,
-                                                          ResolutionContext& ctx) {
+// A constant expression's value at its self-determined type, of any width (no int64 step).
+// Errors are located at the expression.
+static BitVectorValue evaluateConstantBits(const ExpressionSyntax* expr, ResolutionContext& ctx) {
     try {
-        return evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, ctx.constScope());
+        return evaluateConstant(expr, std::nullopt, ctx.params, &ctx.pkgRegistry,
+                                ctx.constScope(), &ctx.sm)
+            .toBitVectorValue();
+    } catch (const NotConstant& error) {
+        if (error.loc) throw;
+        throw NotConstant(error.what(), resolveSourceLoc(*expr, ctx.sm));
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(*expr, ctx.sm));
+    }
+}
+
+static std::optional<BitVectorValue> tryEvaluateCaseConstantExpr(const ExpressionSyntax* expr,
+                                                                 ResolutionContext& ctx) {
+    try {
+        return evaluateConstantBits(expr, ctx);
     } catch (const NotConstant&) {
         return std::nullopt;
     }
@@ -1502,14 +1509,14 @@ static CaseExpressionKind classifyCaseExpr(const ExpressionSyntax* expr, Resolut
 
 static DFGNode* normalizeCaseMatchExpr(ResolutionContext& ctx,
                                        const ExpressionSyntax* expr,
-                                       int64_t selectorValue,
+                                       const BitVectorValue& selectorValue,
                                        const std::optional<SourceLoc>& loc) {
     ExprValue raw = buildScalarExprValue(expr, ctx);
     if (raw.type.width != 1 || !raw.type.unpacked_dims.empty()) {
         throw CompilerError("Constant-expression case items must be scalar 1-bit expressions", loc);
     }
     DFGNode* value = lowerTruth(raw, ctx, loc);
-    if (selectorValue == 0) {
+    if (selectorValue.isZero()) {
         value = lowerLogicalNot(
             ExprValue{.type = ieee::selfOneBit(), .scalar = value, .leaves = {}, .leaf_paths = {}},
             ctx, loc);
@@ -3272,16 +3279,14 @@ void resolveConditionalStatementInPlace(
 
     // If the predicate is statically known in the current elaboration context,
     // only elaborate the reachable branch.
-    std::optional<int64_t> staticPredicate;
+    std::optional<BitVectorValue> staticPredicate;
     try {
-        staticPredicate =
-            evaluateConstantExpr(predicateExpr, ctx.params, ctx.sm, *conditionalStatement,
-                                 &ctx.pkgRegistry, ctx.constScope());
+        staticPredicate = evaluateConstantBits(predicateExpr, ctx);
     } catch (const NotConstant&) {
         // Non-constant predicate; fall through to structural branch merging.
     }
     if (staticPredicate) {
-        if (*staticPredicate) {
+        if (!staticPredicate->isZero()) {
             executeConditionalBranch(*conditionalStatement->statement, ctx);
         } else if (conditionalStatement->elseClause) {
             const auto& elseClause = conditionalStatement->elseClause->clause;
@@ -3347,7 +3352,7 @@ void resolveCaseStatementInPlace(
     const CaseExpressionKind selectorKind = classifyCaseExpr(caseStatement->expr, ctx);
     const auto selectorConstValue = selectorKind == CaseExpressionKind::Constant
         ? tryEvaluateCaseConstantExpr(caseStatement->expr, ctx)
-        : std::optional<int64_t>{};
+        : std::optional<BitVectorValue>{};
 
     if (isCasez && selectorKind == CaseExpressionKind::Constant) {
         throw CompilerError(
@@ -3413,31 +3418,23 @@ void resolveCaseStatementInPlace(
             }
 
             std::vector<CaseItemValue> itemValues;
-            if (isCasez) {
-                for (const auto* caseExpr : caseItem.expressions) {
-                    auto pat = evaluateCasezPattern(
-                        caseExpr, ctx, resolveSourceLoc(*caseExpr, ctx.sm));
-                    if (pat.wildcard_mask == 0) {
-                        itemValues.push_back({sharedCtx->addConstant(caseExpr), pat.value});
-                    } else {
+            itemValues.reserve(caseItem.expressions.size());
+            for (const auto* caseExpr : caseItem.expressions) {
+                if (isCasez) {
+                    if (auto pat = evaluateCasezPattern(caseExpr, resolveSourceLoc(*caseExpr, ctx.sm))) {
                         // A pattern with wildcard bits is an unsigned literal of its own width.
-                        const size_t root = sharedCtx->addTyped(pat.width ? pat.width : 32, false);
-                        itemValues.push_back(
-                            {root, pat.value & ~pat.wildcard_mask, pat.wildcard_mask, pat.fill_from});
+                        const size_t root = sharedCtx->addTyped(pat->width, false);
+                        itemValues.push_back({root, std::move(pat->value),
+                                              std::move(pat->wildcard_mask), pat->fill_from});
+                        continue;
                     }
+                } else if (classifyCaseExpr(caseExpr, ctx) != CaseExpressionKind::Constant) {
+                    throw CompilerError(
+                        "Variable-expression case requires constant case items",
+                        resolveSourceLoc(*caseExpr, ctx.sm));
                 }
-            } else {
-                itemValues.reserve(caseItem.expressions.size());
-                for (const auto* caseExpr : caseItem.expressions) {
-                    if (classifyCaseExpr(caseExpr, ctx) != CaseExpressionKind::Constant) {
-                        throw CompilerError(
-                            "Variable-expression case requires constant case items",
-                            resolveSourceLoc(*caseExpr, ctx.sm));
-                    }
-                    itemValues.push_back({sharedCtx->addConstant(caseExpr), evaluateConstantExpr(
-                        caseExpr, ctx.params, ctx.sm, *caseExpr,
-                        &ctx.pkgRegistry, ctx.constScope())});
-                }
+                itemValues.push_back({sharedCtx->addConstant(caseExpr),
+                                      evaluateConstantBits(caseExpr, ctx), std::nullopt, 0});
             }
 
             restoreDrivers(ctx, baselineDrivers);
@@ -3533,8 +3530,10 @@ void resolveCaseStatementInPlace(
         const bool contextSigned = contextType.isSigned();
         const auto itemAtContext = [&](const CaseItemValue& item) {
             if (shared.isFill(item.root)) return *shared.constantValue(item.root);
-            return BitVectorValue::fromI64(item.value, shared.selfWidth(item.root),
-                                           shared.selfSigned(item.root))
+            // The value at the root's self type, then extended to the context by its sign.
+            const bool selfSigned = shared.selfSigned(item.root);
+            return item.value.resized(shared.selfWidth(item.root), item.value.isSigned())
+                .resized(shared.selfWidth(item.root), selfSigned)
                 .resized(contextType.width, contextSigned);
         };
         const auto caseItemText = [](const BitVectorValue& v) {
@@ -3569,20 +3568,16 @@ void resolveCaseStatementInPlace(
         }
         // An item's key at the selector width, or none when no selector value equals it.
         const auto itemKey = [&](const CaseItemValue& item) -> std::optional<DFGMuxKey> {
-            if (item.wildcard != 0) {
+            if (item.wildcard) {
                 // An unsigned literal of its own width, zero-extended to W: the bits above it are
                 // cared with value 0. A cared 1 above the leaf width never matches.
-                const int patternWidth = shared.selfWidth(item.root);
-                BitVectorValue wild = BitVectorValue::fromU64(
-                    static_cast<uint64_t>(item.wildcard), patternWidth, false).resized(W, false);
+                BitVectorValue wild = item.wildcard->resized(W, false);
                 // An unsized literal with a leftmost `?` is wildcard up to the context width.
                 if (item.fillFrom > 0) {
                     for (int bit = item.fillFrom; bit < W; ++bit) wild.setBit(bit, true);
                 }
                 BitVectorValue mask = wild.bitwiseNot();
-                BitVectorValue value = BitVectorValue::fromU64(
-                    static_cast<uint64_t>(item.value), patternWidth, false).resized(W, false)
-                    .bitwiseAnd(mask);
+                BitVectorValue value = item.value.resized(W, false).bitwiseAnd(mask);
                 if (w < W) {
                     if (value.shr(static_cast<uint64_t>(w), false).reductionOr()) return std::nullopt;
                     value = value.slice(w - 1, 0);
@@ -3747,7 +3742,7 @@ void resolveForLoopStatementInPlace(
     iterCtx.values[loopVar] = std::move(initVal);
     LoopUnrollGuard guard(loopVar, resolveSourceLoc(*forLoop, ctx.sm));
 
-    while (evaluateConstantExpr(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop, &ctx.pkgRegistry, loopConst)) {
+    while (evaluateConstantCondition(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop, &ctx.pkgRegistry, loopConst)) {
         guard.enter(iterCtx.values.at(loopVar));
         ResolutionContext iterBodyCtx = ctx.child(iterCtx);
         iterBodyCtx.enterScope(ScopeKind::Block, ctx.instance_path);
@@ -4404,7 +4399,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Resolve flops
     auto addResolvedFlop = [&](const UnresolvedSignal& flop) {
         const auto& resolvedModuleNode = (resolveModuleNode(flop, *mergedCtx, modScope, &pkgRegistry, &sourceManager));
-        std::vector<int64_t> initialValues;
+        std::vector<BitVectorValue> initialValues;
         if (flop.initializer) {
             const auto initLoc = resolveSourceLoc(*flop.initializer, sourceManager);
             if (!allowFlopInitialValues) {

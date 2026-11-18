@@ -362,7 +362,7 @@ void collectModuleMetadata(const MateIR& ir,
                 .q_node = q.node,
                 .initial_value = flop.initial_values.empty()
                     ? std::nullopt
-                    : std::optional<int64_t>(flop.initial_values.at(i)),
+                    : std::optional<BitVectorValue>(flop.initial_values.at(i)),
             });
         }
 

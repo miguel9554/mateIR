@@ -230,7 +230,7 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
         }
         case SyntaxKind::IfGenerate: {
             const auto& ifGen = member->as<IfGenerateSyntax>();
-            int64_t cond = evaluateConstantExpr(ifGen.condition, ctx, sm, ifGen, &pkgRegistry, ConstScope{&symbols, scope});
+            const bool cond = evaluateConstantCondition(ifGen.condition, ctx, sm, ifGen, &pkgRegistry, ConstScope{&symbols, scope});
             const MemberSyntax* selectedBlock = cond ? ifGen.block
                 : (ifGen.elseClause
                    ? static_cast<const MemberSyntax*>(ifGen.elseClause->clause.get()) : nullptr);
@@ -250,7 +250,7 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                 loopGen, ctx, pkgRegistry, ConstScope{&symbols, scope}, sm);
             LoopUnrollGuard guard(genvarName, resolveSourceLoc(loopGen, sm));
 
-            while (evaluateConstantExpr(loopGen.stopExpr, iterCtx, sm, loopGen, &pkgRegistry, loopConst)) {
+            while (evaluateConstantCondition(loopGen.stopExpr, iterCtx, sm, loopGen, &pkgRegistry, loopConst)) {
                 guard.enter(iterCtx.values.at(genvarName));
                 const ScopeId iterScope = symbols.addScope(loopScope, ScopeKind::Block, "");
                 // Inject the typedefs and localparams declared in the loop body before scanning
@@ -325,7 +325,7 @@ static void resolveGenerateScopeDecls(
                 throw CompilerError(
                     "Generate-scope flop arrays not yet supported: " + name);
 
-            std::vector<int64_t> initialValues;
+            std::vector<BitVectorValue> initialValues;
             if (decl.initializer) {
                 if (!ctx.allow_flop_initial_values) {
                     throw CompilerError(
@@ -668,7 +668,7 @@ void resolveGenerateMemberInPlace(
 
         case SyntaxKind::IfGenerate: {
             auto& ifGen = member->as<IfGenerateSyntax>();
-            int64_t cond = evaluateConstantExpr(ifGen.condition, ctx.params, ctx.sm, ifGen, &ctx.pkgRegistry, ctx.constScope());
+            const bool cond = evaluateConstantCondition(ifGen.condition, ctx.params, ctx.sm, ifGen, &ctx.pkgRegistry, ctx.constScope());
             const MemberSyntax* selectedBlock = cond ? ifGen.block
                 : (ifGen.elseClause
                    ? static_cast<const MemberSyntax*>(ifGen.elseClause->clause.get()) : nullptr);
@@ -734,7 +734,7 @@ void resolveGenerateMemberInPlace(
                 loopGen, ctx.params, ctx.pkgRegistry, ctx.constScope(), ctx.sm);
             LoopUnrollGuard guard(genvarName, resolveSourceLoc(loopGen, ctx.sm));
 
-            while (evaluateConstantExpr(loopGen.stopExpr, iterCtx, ctx.sm, loopGen, &ctx.pkgRegistry, loopConst)) {
+            while (evaluateConstantCondition(loopGen.stopExpr, iterCtx, ctx.sm, loopGen, &ctx.pkgRegistry, loopConst)) {
                 guard.enter(iterCtx.values.at(genvarName));
                 int64_t genval =
                     iterCtx.values.at(genvarName).requireInt64("Generate loop variable '" + genvarName + "'");

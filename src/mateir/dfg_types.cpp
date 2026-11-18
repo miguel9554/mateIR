@@ -247,7 +247,7 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
             if (const std::string why = dfgNodeTypeShapeViolation(*n.type); !why.empty()) {
                 report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "shape",
                                                 "unsigned integer of its width (" + why + ")",
-                                                describeDfgType(*n.type)});
+                                                describeDfgType(*n.type), &n});
             }
         }
         DfgTypeRuleResult rule = dfgTypeRule(n);
@@ -274,14 +274,14 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
         if (rule.status == Status::Rejected) {
             report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "rejected",
                                             rule.message,
-                                            n.hasType() ? describeDfgType(*n.type) : "<untyped>"});
+                                            n.hasType() ? describeDfgType(*n.type) : "<untyped>", &n});
             continue;
         }
         const std::string expected = describeDfgType(*rule.type);
         const std::string actual = describeDfgType(*n.type);
         if (expected == actual) continue;
         report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "mismatch",
-                                        expected, actual});
+                                        expected, actual, &n});
     }
     return report;
 }
@@ -303,7 +303,7 @@ void checkDfgOperandContracts(const DFG& graph, const std::string& passName,
                               const std::string& moduleName, DfgTypeCheckReport& report) {
     auto flag = [&](const DFGNode& n, const char* rule, std::string widths) {
         report.offenders.push_back({passName, moduleName, n.kind(), n.debug_id, rule,
-                                    std::move(widths), n.loc});
+                                    std::move(widths), n.loc, &n});
     };
     for (const auto& nodePtr : graph.nodes) {
         const DFGNode& n = *nodePtr;
@@ -369,8 +369,8 @@ DfgTypeSnapshot snapshotDfgTypes(const DFG& graph) {
     DfgTypeSnapshot snap;
     snap.reserve(graph.nodes.size());
     for (const auto& n : graph.nodes) {
-        snap.emplace(n.get(), n->hasType() ? std::optional<std::string>(describeDfgType(*n->type))
-                                           : std::nullopt);
+        snap.push_back(n->hasType() ? std::optional<std::string>(describeDfgType(*n->type))
+                                    : std::nullopt);
     }
     return snap;
 }
@@ -378,19 +378,44 @@ DfgTypeSnapshot snapshotDfgTypes(const DFG& graph) {
 void checkTypePropagationChanges(const DFG& graph, const DfgTypeSnapshot& before,
                                  const std::string& passName, const std::string& moduleName,
                                  DfgTypeCheckReport& report) {
-    for (const auto& nodePtr : graph.nodes) {
-        const DFGNode& n = *nodePtr;
-        auto it = before.find(&n);
-        if (it == before.end()) continue;
+    // Identity is the position in graph.nodes (creation order); nodes created by the pass are
+    // appended and have no "before".
+    if (graph.nodes.size() < before.size()) {
+        throw CompilerError(std::format("[dfg-check] after {}: pass removed nodes ({} -> {})",
+                                        passName, before.size(), graph.nodes.size()));
+    }
+    for (size_t i = 0; i < before.size(); ++i) {
+        const DFGNode& n = *graph.nodes[i];
+        const auto& was = before[i];
         const std::string after = n.hasType() ? describeDfgType(*n.type) : "<untyped>";
-        if (!it->second) {
+        if (!was) {
             report.offenders.push_back({passName, moduleName, n.kind(), n.debug_id,
-                                        "untyped_at_type_propagation", "-> " + after, n.loc});
-        } else if (*it->second != after) {
+                                        "untyped_at_type_propagation", "-> " + after, n.loc, &n});
+        } else if (*was != after) {
             report.offenders.push_back({passName, moduleName, n.kind(), n.debug_id,
                                         "retyped_by_type_propagation",
-                                        *it->second + " -> " + after, n.loc});
+                                        *was + " -> " + after, n.loc, &n});
         }
+    }
+}
+
+void assertDfgContracts(const DFG& graph, const std::string& passName,
+                        const std::string& moduleName, const DfgTypeSnapshot* typesBefore) {
+    DfgTypeCheckReport report = checkDfgTypes(graph, passName);
+    for (const auto& d : report.disagreements) {
+        throw CompilerError(std::format(
+            "[dfg-check] after {}: node {} violates the {} rule ({}): expected {}, actual {}",
+            passName, d.node ? d.node->str() : std::string(to_string(d.op)), d.kind,
+            d.kind == "rejected" ? "operands illegal" : "result type", d.expected, d.actual),
+            d.node);
+    }
+    checkDfgOperandContracts(graph, passName, moduleName, report);
+    if (typesBefore) checkTypePropagationChanges(graph, *typesBefore, passName, moduleName, report);
+    for (const auto& o : report.offenders) {
+        throw CompilerError(std::format(
+            "[dfg-check] after {} (module {}): node {} breaks contract {} (widths {})", passName,
+            moduleName, o.node ? o.node->str() : std::string(to_string(o.op)), o.rule,
+            o.widths), o.node);
     }
 }
 

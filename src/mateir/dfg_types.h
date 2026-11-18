@@ -52,9 +52,10 @@ struct DfgTypeDisagreement {
     std::string kind;      // "mismatch", "shape" (not width-only) or "rejected"
     std::string expected;  // rule result, or the rejection message
     std::string actual;
+    const DFGNode* node = nullptr;
 };
 
-// Operand-contract finding (T3c.1, log-only): one per offending node and rule.
+// Operand-contract finding (logged in log mode, thrown in check mode): one per offending node and rule.
 struct DfgOperandOffender {
     std::string pass;
     std::string module;
@@ -65,6 +66,7 @@ struct DfgOperandOffender {
                            // retyped_by_type_propagation
     std::string widths;    // e.g. "8,16->8"
     std::optional<SourceLoc> loc;
+    const DFGNode* node = nullptr;
 };
 
 struct DfgTypeCheckReport {
@@ -83,18 +85,24 @@ std::string describeDfgType(const Type& type);
 // or struct); empty when it is.
 std::string dfgNodeTypeShapeViolation(const Type& type);
 
-// Log-only operand contracts (never throws): binary operand widths, MUX arms,
+// Operand contracts (reports; assertDfgContracts throws): binary operand widths, MUX arms,
 // shift lhs, SIGNAL/OUTPUT vs driver.
 void checkDfgOperandContracts(const DFG& graph, const std::string& passName,
                               const std::string& moduleName, DfgTypeCheckReport& report);
 
 // Type snapshot taken before type_propagation; the diff flags nodes that were
 // untyped on arrival and nodes whose type the pass changed.
-using DfgTypeSnapshot = std::unordered_map<const DFGNode*, std::optional<std::string>>;
+using DfgTypeSnapshot = std::vector<std::optional<std::string>>;  // indexed by position in graph.nodes
 DfgTypeSnapshot snapshotDfgTypes(const DFG& graph);
 void checkTypePropagationChanges(const DFG& graph, const DfgTypeSnapshot& before,
                                  const std::string& passName, const std::string& moduleName,
                                  DfgTypeCheckReport& report);
+
+// Check mode: throws a located CompilerError (pass, node op/id/widths, node loc) for the first
+// violated neutral op contract: rule result type (dfgResultType), operand contracts, and, when
+// typesBefore is given (type_propagation), untyped/retyped nodes.
+void assertDfgContracts(const DFG& graph, const std::string& passName,
+                        const std::string& moduleName, const DfgTypeSnapshot* typesBefore);
 
 // Check mode: throws a located CompilerError for the first node whose type is not width-only.
 void assertDfgNodeTypeShape(const DFG& graph, const std::string& passName);

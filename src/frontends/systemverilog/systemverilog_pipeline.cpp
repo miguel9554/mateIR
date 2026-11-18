@@ -268,7 +268,7 @@ void runMateIRPipeline(MateIR& ir,
             module.dfg->validate();
 
             DfgTypeSnapshot typesBefore;
-            if (checkDfgTypesMode == DfgTypeCheckMode::Log && passName == "type_propagation") {
+            if (checkDfgTypesMode != DfgTypeCheckMode::Off && passName == "type_propagation") {
                 typesBefore = snapshotDfgTypes(*module.dfg);
             }
             try {
@@ -286,6 +286,9 @@ void runMateIRPipeline(MateIR& ir,
 
             if (checkDfgTypesMode == DfgTypeCheckMode::Check) {
                 assertDfgNodeTypeShape(*module.dfg, std::format("{:02}_{}", number, passName));
+                assertDfgContracts(*module.dfg, std::format("{:02}_{}", number, passName),
+                                   module.name,
+                                   passName == "type_propagation" ? &typesBefore : nullptr);
             }
             if (checkDfgTypesMode == DfgTypeCheckMode::Log && passName == "type_propagation") {
                 ieee::compareRecorded(*module.dfg, passName);

@@ -111,6 +111,8 @@ public:
     const BitVectorValue& element(size_t index) const;
     bool isZero() const;
     uint64_t lowU64() const;
+    // The little-endian 64-bit words of a non-aggregate value (bits above width() are zero).
+    std::span<const uint64_t> words() const { return {words_.data(), words_.size()}; }
     // The value as an int64 for callers that need a plain integer (indices,
     // selector codes, reset values). Bits above 63 must be zero; a signed
     // value narrower than 64 bits is sign-extended, otherwise the low 64 bits
@@ -136,6 +138,21 @@ public:
     BitVectorValue add(const BitVectorValue& rhs) const;
     BitVectorValue sub(const BitVectorValue& rhs) const;
     BitVectorValue mul(const BitVectorValue& rhs) const;
+    // Division and remainder at the wider operand's width, each operand extended by its own
+    // sign (as add/sub do). udiv/umod read both as unsigned, sdiv/smod as two's complement:
+    // the quotient truncates toward zero, the remainder takes the dividend's sign, and the
+    // most negative value divided by -1 wraps to itself. The result is unsigned (udiv/umod) or
+    // signed (sdiv/smod). A zero divisor throws std::domain_error; callers report it.
+    BitVectorValue udiv(const BitVectorValue& rhs) const;
+    BitVectorValue sdiv(const BitVectorValue& rhs) const;
+    BitVectorValue umod(const BitVectorValue& rhs) const;
+    BitVectorValue smod(const BitVectorValue& rhs) const;
+    // `this ** exponent` (IEEE 1800-2023 §11.4.3, Table 11-4) at this value's width and sign.
+    // The base is negative only when this value is signed; the exponent is negative only when
+    // it is signed. A negative exponent gives 1 for a base of 1, +-1 for a base of -1 (by the
+    // exponent's parity) and 0 for any other nonzero base; a zero base with a negative exponent
+    // is x and throws std::domain_error. Anything ** 0 is 1.
+    BitVectorValue pow(const BitVectorValue& exponent) const;
 
     bool eq(const BitVectorValue& rhs) const;
     bool unsignedLt(const BitVectorValue& rhs) const;

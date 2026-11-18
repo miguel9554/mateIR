@@ -287,6 +287,11 @@ target_include_directories(mate-fixed-value-diff-test PRIVATE ${CMAKE_CURRENT_SO
 target_link_libraries(mate-fixed-value-diff-test PRIVATE mate-bit-vector-value)
 mate_configure_project_target(mate-fixed-value-diff-test)
 
+add_executable(mate-bit-vector-value-test tests/unit/bit_vector_value_test.cpp)
+target_include_directories(mate-bit-vector-value-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(mate-bit-vector-value-test PRIVATE mate-bit-vector-value)
+mate_configure_project_target(mate-bit-vector-value-test)
+
 add_executable(mate-pass-unit-test tests/unit/constant_fold_test.cpp)
 target_include_directories(mate-pass-unit-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate-pass-unit-test PRIVATE mate-systemverilog-frontend)

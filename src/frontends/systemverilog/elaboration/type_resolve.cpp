@@ -8,6 +8,7 @@
 #include "slang/syntax/SyntaxKind.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -36,16 +37,27 @@ static Dimension resolveSelectorDimension(
         const PackageRegistry* pkgRegistry,
         const slang::SourceManager* sm,
         const ConstScope& scope) {
+    // A dimension bound is an int: a value out of int range is an error, never truncated.
+    auto bound = [&](int64_t value, const ExpressionSyntax& at) {
+        if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
+            throw CompilerError(
+                "Dimension bound " + std::to_string(value) + " is out of the supported int range",
+                sm ? std::optional<SourceLoc>(resolveSourceLoc(at, *sm)) : std::nullopt);
+        }
+        return static_cast<int>(value);
+    };
     if (selector.kind == SyntaxKind::BitSelect) {
         auto& bitSelect = selector.as<BitSelectSyntax>();
         int64_t size = evaluateConstantExpr(bitSelect.expr, ctx, pkgRegistry, scope, sm);
-        return Dimension{.left = 0, .right = static_cast<int>(size - 1)};
+        const int checkedSize = bound(size, *bitSelect.expr);
+        return Dimension{.left = 0, .right = bound(int64_t{checkedSize} - 1, *bitSelect.expr)};
     }
     if (selector.kind == SyntaxKind::SimpleRangeSelect) {
         auto& rangeSelect = selector.as<RangeSelectSyntax>();
         int64_t left = evaluateConstantExpr(rangeSelect.left, ctx, pkgRegistry, scope, sm);
         int64_t right = evaluateConstantExpr(rangeSelect.right, ctx, pkgRegistry, scope, sm);
-        return Dimension{.left = static_cast<int>(left), .right = static_cast<int>(right)};
+        return Dimension{.left = bound(left, *rangeSelect.left),
+                         .right = bound(right, *rangeSelect.right)};
     }
     throw CompilerError(
         "Only simple range select supported, got: " +

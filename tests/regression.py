@@ -22,6 +22,7 @@ LANG_METADATA_CHECK = TESTS_DIR / "check_lang_metadata.py"
 UNIT_TEST_BINARIES = [
     ("fixed_value_diff_test", "mate-fixed-value-diff-test", "FixedValue differential test"),
     ("pass_unit_test", "mate-pass-unit-test", "Pass unit tests"),
+    ("bit_vector_value_test", "mate-bit-vector-value-test", "BitVectorValue unit tests"),
 ]
 
 GREEN = "\033[32m"

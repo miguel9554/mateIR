@@ -222,6 +222,7 @@ wide_param_const_if PASS
 const_eval_unsupported_dynamic PASS
 const_eval_zero_repl_probe PASS
 const_index_div_zero_fail FAIL const_index_div_zero_fail.sv:5:18: Division by zero in constant expression
+const_index_too_wide_fail FAIL does not fit in 64 bits
 const_literal_4state_fail FAIL 4-state constant '4'b10x1'
 const_eval_string_wide_fail FAIL const_eval_string_wide_fail.sv:10:13: Unsupported expression kind in DFG building: StringLiteralExpression
 output_port_package_index PASS
@@ -324,6 +325,7 @@ struct_array_range_localparam_fail FAIL Range-select on a packed array of struct
 struct_array_range_port_fail FAIL Range-select on a packed array of structs is not supported
 literal_types PASS
 param_literal_types PASS
+const_eval_ieee PASS
 compound_assign_func_ff PASS
 compound_assign_in_ff_fail FAIL Compound assignments are blocking and are not supported in sequential blocks
 context_chain_self_and_shift PASS

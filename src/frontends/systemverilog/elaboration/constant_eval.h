@@ -5,6 +5,7 @@
 
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
 #include "mateir/module.h"
+#include "util/bit_vector_value.h"
 #include "util/source_loc.h"
 
 #include "slang/syntax/SyntaxNode.h"
@@ -37,9 +38,10 @@ public:
 
 // Every throw in the constant evaluator is classified by construction:
 //  - throwConstantError: the RTL is wrong (divide by zero, unknown package or
-//    member, malformed literal). A hard error; probe sites must not swallow it.
+//    member, malformed literal), or a constant too wide for an int64_t caller.
+//    A hard error; probe sites must not swallow it.
 //  - throwUnsupported: the evaluator cannot compute this (unsupported system
-//    function or expression kind, value wider than int64_t, ...). Rule: if a
+//    function or expression kind, ...). Rule: if a
 //    full SV implementation would accept the expression, it is unsupported,
 //    not an error. Throws NotConstant so probe sites take the dynamic path;
 //    constant-required contexts report it as an error with its message.
@@ -113,8 +115,45 @@ CastTargetResolution resolveCastTarget(
     const ConstScope& scope,
     const slang::SourceManager* sm);
 
-// Evaluate a constant expression given a parameter context
-// Throws if a referenced parameter is not in the context
+// IEEE 1800-2023 constant evaluation (§11.6 sizing, §11.8 sign; operand roles from
+// ieee::operatorForm, types from ieee::self*, op semantics from BitVectorValue). Two phases, as
+// the DFG builder's context chains: the expression's self-determined type, then its value at
+// the context. Without a context the result has the self type. With one (a flat integral type:
+// an assignment-like context such as a typed parameter's declared type), the expression is
+// evaluated at max(context width, self width) with its own sign, then truncated to the context
+// width and typed as the context. Throws NotConstant / CompilerError as the evaluator's rules
+// above say.
+ConstantValue evaluateConstant(const slang::syntax::ExpressionSyntax* expr,
+                               const std::optional<Type>& context,
+                               const ParameterContext& ctx,
+                               const PackageRegistry* pkgRegistry,
+                               const ConstScope& scope,
+                               const slang::SourceManager* sm);
+
+// A constant expression evaluated in a propagated context (width, sign), as one operand of a
+// DFG context chain is: the context-determined operands take the sign `isSigned` and are
+// evaluated at max(width, self width), each primary converted to it (§11.6.1, §11.8.2), then
+// truncated to `width`. Self-determined operands restart at their own type. The result is
+// `width` bits typed `isSigned`.
+BitVectorValue evaluateConstantAt(const slang::syntax::ExpressionSyntax* expr,
+                                  int width,
+                                  bool isSigned,
+                                  const ParameterContext& ctx,
+                                  const PackageRegistry* pkgRegistry,
+                                  const ConstScope& scope,
+                                  const slang::SourceManager* sm);
+
+// The IEEE self-determined type of a constant expression, as a flat integer (width and sign).
+Type constantSelfType(const slang::syntax::ExpressionSyntax* expr,
+                      const ParameterContext& ctx,
+                      const PackageRegistry* pkgRegistry,
+                      const ConstScope& scope,
+                      const slang::SourceManager* sm);
+
+// evaluateConstant with no context, as an int64_t: a signed value must fit int64_t; an unsigned
+// one must have no bits above 63 and is returned as its 64-bit two's-complement pattern. A value
+// that does not fit throws a located CompilerError (not NotConstant: the value is constant, only
+// too wide for the caller). A bare '0 / '1 returns 0 / -1 (legacy fill).
 int64_t evaluateConstantExpr(const slang::syntax::ExpressionSyntax* expr,
                              const ParameterContext& ctx,
                              const PackageRegistry* pkgRegistry,

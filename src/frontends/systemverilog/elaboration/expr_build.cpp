@@ -766,11 +766,8 @@ static Type mergeFrontendDataTypes(const ExprValue& lhs,
             }
             return lhs.type;
         }
-        return Type::makeInteger(std::max(lhs.type.width, rhs.type.width),
-                                 lhs.type.isSigned() && rhs.type.isSigned());
     }
-    return Type::makeInteger(std::max(lhs.type.width, rhs.type.width),
-                             lhs.type.isSigned() && rhs.type.isSigned());
+    return ieee::selfArithmetic("?:", lhs.type, rhs.type, loc);
 }
 
 bool typeContainsStructValue(const Type& type) {
@@ -1013,39 +1010,6 @@ ExprValue convertScalarWidth(ExprValue value,
     return value;
 }
 
-// True when the operand's width is context-determined (IEEE 1800-2023 §11.6.1): an arithmetic,
-// bitwise operator, or a conditional with such an arm. A cast evaluates its operand as
-// an assignment to a variable of the casting type would (§6.24.1), so the operands of such an
-// expression are widened to the cast width BEFORE the operation; extending the narrower result
-// afterwards differs when the operation carries, overflows or inverts.
-bool operandWidthIsContextDetermined(const ExpressionSyntax* expr) {
-    while (expr->kind == SyntaxKind::ParenthesizedExpression) {
-        expr = expr->as<ParenthesizedExpressionSyntax>().expression;
-    }
-    switch (expr->kind) {
-        case SyntaxKind::AddExpression:
-        case SyntaxKind::SubtractExpression:
-        case SyntaxKind::MultiplyExpression:
-        case SyntaxKind::DivideExpression:
-        case SyntaxKind::ModExpression:
-        case SyntaxKind::PowerExpression:
-        case SyntaxKind::BinaryAndExpression:
-        case SyntaxKind::BinaryOrExpression:
-        case SyntaxKind::BinaryXorExpression:
-        case SyntaxKind::BinaryXnorExpression:
-        case SyntaxKind::UnaryMinusExpression:
-        case SyntaxKind::UnaryBitwiseNotExpression:
-            return true;
-        case SyntaxKind::ConditionalExpression: {
-            const auto& cond = expr->as<ConditionalExpressionSyntax>();
-            return operandWidthIsContextDetermined(cond.left) ||
-                   operandWidthIsContextDetermined(cond.right);
-        }
-        default:
-            return false;
-    }
-}
-
 // Identity SLICE of `operand` typed `type` (same width): carries a sign/width override.
 static DFGNode* retagFullWidth(ResolutionContext& ctx, DFGNode* operand, const Type& type) {
     auto* retagged = ctx.graph.slice(operand, type.width - 1, 0);
@@ -1096,31 +1060,36 @@ static const ExpressionSyntax* stripParens(const ExpressionSyntax* expr) {
     return expr;
 }
 
+// A context-determined chain is an operator whose context-determined operands the DFG can build
+// at one context width (operand roles: ieee::operatorForm). The DFG has no DIV/MOD/POW nodes, so
+// `/ % **` are not chain operators: a constant one is a folded chain leaf (isFoldedLeafKind),
+// evaluated by the constant evaluator at the chain's context.
 static bool isContextChainKind(SyntaxKind kind) {
-    switch (kind) {
-        case SyntaxKind::AddExpression:
-        case SyntaxKind::SubtractExpression:
-        case SyntaxKind::MultiplyExpression:
-        case SyntaxKind::UnaryMinusExpression:
-        case SyntaxKind::UnaryBitwiseNotExpression:
-        case SyntaxKind::UnaryPlusExpression:
-        case SyntaxKind::BinaryAndExpression:
-        case SyntaxKind::BinaryOrExpression:
-        case SyntaxKind::BinaryXorExpression:
-        case SyntaxKind::BinaryXnorExpression:
-        case SyntaxKind::LogicalShiftLeftExpression:
-        case SyntaxKind::ArithmeticShiftLeftExpression:
-        case SyntaxKind::LogicalShiftRightExpression:
-        case SyntaxKind::ArithmeticShiftRightExpression:
-        case SyntaxKind::ConditionalExpression:
+    const auto form = ieee::operatorForm(kind);
+    if (!form) return false;
+    switch (*form) {
+        case ieee::OperatorForm::Arithmetic:
+            return kind != SyntaxKind::DivideExpression && kind != SyntaxKind::ModExpression;
+        case ieee::OperatorForm::Unary:
+        case ieee::OperatorForm::Shift:
+        case ieee::OperatorForm::Conditional:
             return true;
-        default:
+        case ieee::OperatorForm::Power:
+        case ieee::OperatorForm::Compare:
+        case ieee::OperatorForm::Logical:
+        case ieee::OperatorForm::Concat:
             return false;
     }
+    return false;
+}
+
+static bool isFoldedLeafKind(SyntaxKind kind) {
+    return kind == SyntaxKind::DivideExpression || kind == SyntaxKind::ModExpression ||
+           kind == SyntaxKind::PowerExpression;
 }
 
 // A conditional whose arms (through parentheses and nested conditionals) include an arithmetic,
-// bitwise or shift operator: its arms share one context width (§11.6.1). A conditional of plain
+// bitwise or shift operator, or a constant `/ % **`: its arms share one context width (§11.6.1). A conditional of plain
 // leaves keeps the leaf path (also used for enum and whole-struct arms).
 bool conditionalHasChainArm(const ConditionalExpressionSyntax& cond) {
     auto armHasChain = [](const ExpressionSyntax* arm) {
@@ -1128,13 +1097,15 @@ bool conditionalHasChainArm(const ConditionalExpressionSyntax& cond) {
         if (arm->kind == SyntaxKind::ConditionalExpression) {
             return conditionalHasChainArm(arm->as<ConditionalExpressionSyntax>());
         }
-        return arm->kind != SyntaxKind::UnaryPlusExpression && isContextChainKind(arm->kind);
+        return arm->kind != SyntaxKind::UnaryPlusExpression &&
+               (isContextChainKind(arm->kind) || isFoldedLeafKind(arm->kind));
     };
     return armHasChain(cond.left) || armHasChain(cond.right);
 }
 
 bool isContextChainRoot(const ExpressionSyntax* expr) {
-    return isContextChainKind(stripParens(expr)->kind);
+    const SyntaxKind kind = stripParens(expr)->kind;
+    return isContextChainKind(kind) || isFoldedLeafKind(kind);
 }
 
 ExprValue convertOperandToContext(ExprValue value,
@@ -1178,20 +1149,30 @@ struct ContextChain {
     ResolutionContext& ctx;
     int width;
     struct Leaf {
-        ExprValue value;                       // literal leaves: type only, no node
+        ExprValue value;                       // literal and folded leaves: type only, no node
         std::optional<BitVectorValue> literal; // literal leaves: the parsed value
+        // A constant `/ % **` (the DFG has no such ops): value.type is its self type; its value
+        // is evaluated at the chain's (width, sign) when emitted (evaluateConstantAt).
+        bool folded = false;
     };
     std::unordered_map<const ExpressionSyntax*, Leaf> leaves;
     std::unordered_map<const ExpressionSyntax*, DFGNode*> conditions;
     std::unordered_map<const ExpressionSyntax*, DFGNode*> shiftCounts;  // self-determined
-    bool allSigned = true;
     bool chainSigned = false;
     bool hasRightShift = false;
-    int maxWidth = 0;  // widest leaf: the chain's self-determined width (§11.6.1)
+    // The leaves' combined self type (ieee::selfArithmetic over every leaf): its width is the
+    // chain's self-determined width (§11.6.1, the widest leaf), its sign signed iff every leaf is
+    // (§11.8.1). Null before the first leaf.
+    std::optional<Type> self;
 
-    void addLeaf(const ExpressionSyntax* expr, Leaf leaf) {
-        // A fill literal is 1 bit self-determined and fills the chain width (§5.7.1).
-        maxWidth = std::max(maxWidth, leaf.value.fill_literal ? 1 : leaf.value.type.width);
+    int maxWidth() const { return self ? self->width : 0; }
+    bool allSigned() const { return !self || self->isSigned(); }
+
+    // `leafSelf`: the leaf's flat self type (a fill literal: 1 unsigned bit, §5.7.1).
+    void addLeaf(const ExpressionSyntax* expr, Leaf leaf, const Type& leafSelf) {
+        self = self ? ieee::selfArithmetic("context-determined operand", *self, leafSelf,
+                                           resolveSourceLoc(*expr, ctx.sm))
+                    : leafSelf;
         leaves.emplace(expr, std::move(leaf));
     }
 };
@@ -1220,59 +1201,55 @@ const char* chainOpName(SyntaxKind kind) {
 void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, const char* parentOp) {
     expr = stripParens(expr);
     auto& ctx = chain.ctx;
-    switch (expr->kind) {
-        case SyntaxKind::AddExpression:
-        case SyntaxKind::SubtractExpression:
-        case SyntaxKind::MultiplyExpression:
-        case SyntaxKind::BinaryAndExpression:
-        case SyntaxKind::BinaryOrExpression:
-        case SyntaxKind::BinaryXorExpression:
-        case SyntaxKind::BinaryXnorExpression: {
-            const auto& binary = expr->as<BinaryExpressionSyntax>();
-            const char* op = chainOpName(expr->kind);
-            collectContextChain(binary.left, chain, op);
-            collectContextChain(binary.right, chain, op);
-            return;
-        }
-        case SyntaxKind::LogicalShiftLeftExpression:
-        case SyntaxKind::ArithmeticShiftLeftExpression:
-        case SyntaxKind::LogicalShiftRightExpression:
-        case SyntaxKind::ArithmeticShiftRightExpression: {
-            // The left operand is part of the chain; the count is self-determined, never
-            // converted and does not take part in the chain sign (§11.4.10).
-            const auto& binary = expr->as<BinaryExpressionSyntax>();
-            if (expr->kind == SyntaxKind::LogicalShiftRightExpression ||
-                expr->kind == SyntaxKind::ArithmeticShiftRightExpression) {
-                chain.hasRightShift = true;
+    if (isContextChainKind(expr->kind)) {
+        switch (*ieee::operatorForm(expr->kind)) {
+            case ieee::OperatorForm::Arithmetic: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                const char* op = chainOpName(expr->kind);
+                collectContextChain(binary.left, chain, op);
+                collectContextChain(binary.right, chain, op);
+                return;
             }
-            collectContextChain(binary.left, chain, chainOpName(expr->kind));
-            chain.shiftCounts[expr] = buildExprDFG(binary.right, ctx);
-            return;
+            case ieee::OperatorForm::Shift: {
+                // The left operand is part of the chain; the count is self-determined, never
+                // converted and does not take part in the chain sign (§11.4.10).
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                if (expr->kind == SyntaxKind::LogicalShiftRightExpression ||
+                    expr->kind == SyntaxKind::ArithmeticShiftRightExpression) {
+                    chain.hasRightShift = true;
+                }
+                collectContextChain(binary.left, chain, chainOpName(expr->kind));
+                chain.shiftCounts[expr] = buildExprDFG(binary.right, ctx);
+                return;
+            }
+            case ieee::OperatorForm::Unary:
+                // Unary plus has no op name: it is transparent (null parentOp).
+                collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain,
+                                    chainOpName(expr->kind));
+                return;
+            case ieee::OperatorForm::Conditional: {
+                const auto& cond = expr->as<ConditionalExpressionSyntax>();
+                const auto loc = resolveSourceLoc(cond, ctx.sm);
+                chain.conditions[expr] = buildConditionalPredicate(cond, ctx, loc);
+                collectContextChain(cond.left, chain, parentOp);
+                collectContextChain(cond.right, chain, parentOp);
+                return;
+            }
+            default:
+                throw CompilerError("[BUG] context chain kind without a chain operand form",
+                                    resolveSourceLoc(*expr, ctx.sm));
         }
-        case SyntaxKind::UnaryMinusExpression:
-        case SyntaxKind::UnaryBitwiseNotExpression:
-            collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain,
-                                chainOpName(expr->kind));
-            return;
-        case SyntaxKind::UnaryPlusExpression:
-            collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain, nullptr);
-            return;
-        case SyntaxKind::ConditionalExpression: {
-            const auto& cond = expr->as<ConditionalExpressionSyntax>();
-            const auto loc = resolveSourceLoc(cond, ctx.sm);
-            chain.conditions[expr] = buildConditionalPredicate(cond, ctx, loc);
-            collectContextChain(cond.left, chain, parentOp);
-            collectContextChain(cond.right, chain, parentOp);
-            return;
-        }
+    }
+    switch (expr->kind) {
         case SyntaxKind::IntegerLiteralExpression:
         case SyntaxKind::IntegerVectorExpression: {
             // Literals are parsed, not built: the one CONST is created at W in emit.
             const ConstantValue lit = parseIntegerLiteral(*expr, &ctx.sm);
             ExprValue value;
             value.type = lit.type();
-            chain.allSigned = chain.allSigned && value.type.isSigned();
-            chain.addLeaf(expr, ContextChain::Leaf{std::move(value), lit.toBitVectorValue()});
+            const Type leafSelf = Type::makeInteger(value.type.width, value.type.isSigned());
+            chain.addLeaf(expr, ContextChain::Leaf{std::move(value), lit.toBitVectorValue()},
+                          leafSelf);
             return;
         }
         case SyntaxKind::UnbasedUnsizedLiteralExpression: {
@@ -1282,20 +1259,51 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
             ExprValue value;
             value.type = Type::makeInteger(32, false);
             value.fill_literal = true;
-            chain.allSigned = false;
             chain.addLeaf(
-                expr, ContextChain::Leaf{std::move(value),
-                                         BitVectorValue::fromI64(ch == '1' ? -1 : 0, 32, false)});
+                expr,
+                ContextChain::Leaf{std::move(value),
+                                   BitVectorValue::fromI64(ch == '1' ? -1 : 0, 32, false)},
+                Type::makeInteger(1, false));
+            return;
+        }
+        case SyntaxKind::DivideExpression:
+        case SyntaxKind::ModExpression:
+        case SyntaxKind::PowerExpression: {
+            // Constant only: a leaf typed by its self type, valued at the chain's context.
+            Type self;
+            try {
+                self = constantSelfType(expr, ctx.params, &ctx.pkgRegistry, ctx.constScope(),
+                                        &ctx.sm);
+            } catch (const NotConstant&) {
+                const char* op = expr->kind == SyntaxKind::DivideExpression ? "DIV"
+                                 : expr->kind == SyntaxKind::ModExpression  ? "MOD"
+                                                                            : "POWER";
+                throw CompilerError(std::format("{} operation requires constant operands", op),
+                                    resolveSourceLoc(*expr, ctx.sm));
+            }
+            ExprValue value;
+            value.type = self;
+            chain.addLeaf(expr, ContextChain::Leaf{std::move(value), std::nullopt, true}, self);
             return;
         }
         default: {
             ExprValue leaf = buildScalarExprValue(expr, ctx);
             if (parentOp) rejectFrontendEnum(leaf, parentOp, resolveSourceLoc(*expr, ctx.sm));
-            chain.allSigned = chain.allSigned && leaf.type.integralSigned();
-            chain.addLeaf(expr, ContextChain::Leaf{std::move(leaf), std::nullopt});
+            const Type leafSelf = Type::makeInteger(leaf.type.width, leaf.type.integralSigned());
+            chain.addLeaf(expr, ContextChain::Leaf{std::move(leaf), std::nullopt}, leafSelf);
             return;
         }
     }
+}
+
+// A folded leaf's value at the chain's (width, sign). Its operands are context-determined, so they
+// are evaluated at the full context width (max of the chain width and its widest leaf: a quotient
+// depends on the high operand bits), then truncated to the chain width.
+BitVectorValue foldedLeafValue(const ExpressionSyntax* expr, const ContextChain& chain) {
+    auto& ctx = chain.ctx;
+    return evaluateConstantAt(expr, std::max(chain.width, chain.maxWidth()), chain.chainSigned,
+                              ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm)
+        .resized(chain.width, chain.chainSigned);
 }
 
 DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
@@ -1308,70 +1316,80 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
         node->loc = loc;
         return node;
     };
+    if (isContextChainKind(expr->kind)) {
+        switch (*ieee::operatorForm(expr->kind)) {
+            case ieee::OperatorForm::Arithmetic: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                DFGNode* lhs = emitContextChain(binary.left, chain);
+                DFGNode* rhs = emitContextChain(binary.right, chain);
+                switch (expr->kind) {
+                    case SyntaxKind::AddExpression: return finish(ctx.graph.add(lhs, rhs));
+                    case SyntaxKind::SubtractExpression: return finish(ctx.graph.sub(lhs, rhs));
+                    case SyntaxKind::MultiplyExpression: return finish(ctx.graph.mul(lhs, rhs));
+                    case SyntaxKind::BinaryAndExpression: return finish(ctx.graph.bitwiseAnd(lhs, rhs));
+                    case SyntaxKind::BinaryOrExpression: return finish(ctx.graph.bitwiseOr(lhs, rhs));
+                    case SyntaxKind::BinaryXorExpression: return finish(ctx.graph.bitwiseXor(lhs, rhs));
+                    case SyntaxKind::BinaryXnorExpression: return finish(ctx.graph.bitwiseXnor(lhs, rhs));
+                    default: break;
+                }
+                break;
+            }
+            case ieee::OperatorForm::Shift: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                DFGNode* lhs = emitContextChain(binary.left, chain);
+                DFGNode* count = chain.shiftCounts.at(expr);
+                switch (expr->kind) {
+                    case SyntaxKind::LogicalShiftLeftExpression:
+                    case SyntaxKind::ArithmeticShiftLeftExpression:
+                        return finish(ctx.graph.shl(lhs, count));
+                    case SyntaxKind::LogicalShiftRightExpression:
+                        return finish(ctx.graph.shr(lhs, count));
+                    default:
+                        // `>>>` is arithmetic only in a signed chain (§11.4.10).
+                        return finish(chain.chainSigned ? ctx.graph.asr(lhs, count)
+                                                        : ctx.graph.shr(lhs, count));
+                }
+            }
+            case ieee::OperatorForm::Unary: {
+                DFGNode* operand =
+                    emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain);
+                switch (expr->kind) {
+                    case SyntaxKind::UnaryMinusExpression:
+                        return finish(ctx.graph.unaryNegate(operand));
+                    case SyntaxKind::UnaryBitwiseNotExpression:
+                        return finish(ctx.graph.bitwiseNot(operand));
+                    default:
+                        return operand;  // unary plus
+                }
+            }
+            case ieee::OperatorForm::Conditional: {
+                const auto& cond = expr->as<ConditionalExpressionSyntax>();
+                auto lit = chain.leaves.find(stripParens(cond.left));
+                auto rit = chain.leaves.find(stripParens(cond.right));
+                if (lit != chain.leaves.end() && rit != chain.leaves.end()) {
+                    // Arms of mismatched enum types are an error, as in the self-determined build.
+                    (void)mergeFrontendDataTypes(lit->second.value, rit->second.value, loc);
+                }
+                DFGNode* t = emitContextChain(cond.left, chain);
+                DFGNode* f = emitContextChain(cond.right, chain);
+                return finish(ctx.graph.mux(chain.conditions.at(expr), t, f));
+            }
+            default:
+                break;
+        }
+        throw CompilerError("[BUG] context chain kind without a chain operand form", loc);
+    }
     switch (expr->kind) {
-        case SyntaxKind::AddExpression:
-        case SyntaxKind::SubtractExpression:
-        case SyntaxKind::MultiplyExpression:
-        case SyntaxKind::BinaryAndExpression:
-        case SyntaxKind::BinaryOrExpression:
-        case SyntaxKind::BinaryXorExpression:
-        case SyntaxKind::BinaryXnorExpression: {
-            const auto& binary = expr->as<BinaryExpressionSyntax>();
-            DFGNode* lhs = emitContextChain(binary.left, chain);
-            DFGNode* rhs = emitContextChain(binary.right, chain);
-            switch (expr->kind) {
-                case SyntaxKind::AddExpression: return finish(ctx.graph.add(lhs, rhs));
-                case SyntaxKind::SubtractExpression: return finish(ctx.graph.sub(lhs, rhs));
-                case SyntaxKind::MultiplyExpression: return finish(ctx.graph.mul(lhs, rhs));
-                case SyntaxKind::BinaryAndExpression: return finish(ctx.graph.bitwiseAnd(lhs, rhs));
-                case SyntaxKind::BinaryOrExpression: return finish(ctx.graph.bitwiseOr(lhs, rhs));
-                case SyntaxKind::BinaryXorExpression: return finish(ctx.graph.bitwiseXor(lhs, rhs));
-                default: return finish(ctx.graph.bitwiseXnor(lhs, rhs));
-            }
-        }
-        case SyntaxKind::LogicalShiftLeftExpression:
-        case SyntaxKind::ArithmeticShiftLeftExpression:
-        case SyntaxKind::LogicalShiftRightExpression:
-        case SyntaxKind::ArithmeticShiftRightExpression: {
-            const auto& binary = expr->as<BinaryExpressionSyntax>();
-            DFGNode* lhs = emitContextChain(binary.left, chain);
-            DFGNode* count = chain.shiftCounts.at(expr);
-            switch (expr->kind) {
-                case SyntaxKind::LogicalShiftLeftExpression:
-                case SyntaxKind::ArithmeticShiftLeftExpression:
-                    return finish(ctx.graph.shl(lhs, count));
-                case SyntaxKind::LogicalShiftRightExpression:
-                    return finish(ctx.graph.shr(lhs, count));
-                default:
-                    // `>>>` is arithmetic only in a signed chain (§11.4.10).
-                    return finish(chain.chainSigned ? ctx.graph.asr(lhs, count)
-                                                    : ctx.graph.shr(lhs, count));
-            }
-        }
-        case SyntaxKind::UnaryMinusExpression:
-            return finish(ctx.graph.unaryNegate(
-                emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain)));
-        case SyntaxKind::UnaryBitwiseNotExpression:
-            return finish(ctx.graph.bitwiseNot(
-                emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain)));
-        case SyntaxKind::UnaryPlusExpression:
-            return emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain);
-        case SyntaxKind::ConditionalExpression: {
-            const auto& cond = expr->as<ConditionalExpressionSyntax>();
-            auto lit = chain.leaves.find(stripParens(cond.left));
-            auto rit = chain.leaves.find(stripParens(cond.right));
-            if (lit != chain.leaves.end() && rit != chain.leaves.end()) {
-                // Arms of mismatched enum types are an error, as in the self-determined build.
-                (void)mergeFrontendDataTypes(lit->second.value, rit->second.value, loc);
-            }
-            DFGNode* t = emitContextChain(cond.left, chain);
-            DFGNode* f = emitContextChain(cond.right, chain);
-            return finish(ctx.graph.mux(chain.conditions.at(expr), t, f));
-        }
         default: {
             auto it = chain.leaves.find(expr);
             if (it == chain.leaves.end()) {
                 throw CompilerError("[BUG] context chain leaf was not built", loc);
+            }
+            if (it->second.folded) {
+                auto* node = ctx.graph.constant(foldedLeafValue(expr, chain));
+                node->type = opType;
+                node->loc = loc;
+                return node;
             }
             if (it->second.literal) {
                 const BitVectorValue& own = *it->second.literal;
@@ -1396,17 +1414,16 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
                             ResolutionContext& ctx, bool operandsSigned) {
     const auto loc = resolveSourceLoc(*expr, ctx.sm);
     ContextChain chain{.ctx = ctx, .width = 0};
-    chain.allSigned = operandsSigned;
     collectContextChain(expr, chain, nullptr);
-    chain.chainSigned = chain.allSigned;
-    const int resultWidth = contextWidth ? *contextWidth : chain.maxWidth;
+    chain.chainSigned = operandsSigned && chain.allSigned();
+    const int resultWidth = contextWidth ? *contextWidth : chain.maxWidth();
     if (resultWidth <= 0) {
         throw CompilerError("context-determined expression has no width", loc);
     }
     // +-*&|^~ and left shifts are exact at the context width (their low bits depend only on low
     // operand bits). A right shift needs the operand bits above it, so a chain with one is
     // evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
-    chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth) : resultWidth;
+    chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
     DFGNode* root = emitContextChain(expr, chain);
     const Type result = Type::makeInteger(resultWidth, chain.chainSigned);
     if (!root->hasType() || root->type->kind != result.kind || root->type->width != result.width ||
@@ -1542,31 +1559,37 @@ size_t SharedContext::addConstant(const ExpressionSyntax* root) {
 
 int SharedContext::selfWidth(size_t i) const {
     const auto& r = state_->roots.at(i);
-    return r.chain ? r.chain->maxWidth : r.typedWidth;
+    return r.chain ? r.chain->maxWidth() : r.typedWidth;
 }
 
 bool SharedContext::selfSigned(size_t i) const {
     const auto& r = state_->roots.at(i);
-    return r.chain ? r.chain->allSigned : r.typedSigned;
+    return r.chain ? r.chain->allSigned() : r.typedSigned;
 }
 
 const Type& SharedContext::type() {
     auto& st = *state_;
     if (st.type) return *st.type;
     if (st.roots.empty()) throw CompilerError("[BUG] SharedContext has no roots", std::nullopt);
-    int width = 0;
-    bool isSigned = true;
-    for (size_t i = 0; i < st.roots.size(); ++i) {
-        width = std::max(width, selfWidth(i));
-        isSigned = isSigned && selfSigned(i);
+    const auto rootLoc = [&](size_t i) -> std::optional<SourceLoc> {
+        const auto* e = st.roots[i].expr;
+        return e ? std::optional<SourceLoc>(resolveSourceLoc(*e, st.ctx.sm)) : std::nullopt;
+    };
+    const auto rootSelf = [&](size_t i) { return Type::makeInteger(selfWidth(i), selfSigned(i)); };
+    Type shared = rootSelf(0);
+    for (size_t i = 1; i < st.roots.size(); ++i) {
+        shared = ieee::compareContext("shared context", shared, rootSelf(i), rootLoc(i));
     }
-    if (width <= 0) throw CompilerError("context-determined expression has no width", std::nullopt);
+    if (shared.width <= 0) {
+        throw CompilerError("context-determined expression has no width", rootLoc(0));
+    }
     for (auto& r : st.roots) {
         if (!r.chain) continue;
-        r.chain->chainSigned = isSigned;
-        r.chain->width = r.chain->hasRightShift ? std::max(width, r.chain->maxWidth) : width;
+        r.chain->chainSigned = shared.isSigned();
+        r.chain->width = r.chain->hasRightShift ? std::max(shared.width, r.chain->maxWidth())
+                                                : shared.width;
     }
-    st.type = Type::makeInteger(width, isSigned);
+    st.type = shared;
     return *st.type;
 }
 
@@ -1597,6 +1620,7 @@ std::optional<BitVectorValue> SharedContext::constantValue(size_t i) {
                     : BitVectorValue::ones(W.width, W.isSigned());
     }
     if (leaf->literal) return leaf->literal->resized(W.width, W.isSigned());
+    if (leaf->folded) return foldedLeafValue(stripParens(state_->roots.at(i).expr), *state_->roots.at(i).chain);
     if (leaf->value.scalar && leaf->value.scalar->kind() == DFGOp::CONST) {
         return leaf->value.scalar->constValue().resized(W.width, W.isSigned());
     }
@@ -1893,17 +1917,6 @@ DFGNode* coerceAssignmentExprToWidth(ResolutionContext& ctx,
     return coerced.scalar;
 }
 
-DFGNode* tryBuildConstantExprNode(const ExpressionSyntax* expr, ResolutionContext& ctx) {
-    try {
-        auto value = evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, ctx.constScope());
-        auto* node = ctx.graph.constant(value);
-        node->loc = resolveSourceLoc(*expr, ctx.sm);
-        return node;
-    } catch (const NotConstant&) {
-        return nullptr;
-    }
-}
-
 static ExprValue constantValueToExprValue(const ConstantValue& value,
                                           ResolutionContext& ctx,
                                           const SourceLoc& loc,
@@ -1956,13 +1969,6 @@ ExprValue buildExprValue(
             if (castType.isStruct() && castType.unpacked_dims.empty()) {
                 if (!inner.scalar) {
                     throw CompilerError("Named-type cast requires a scalar expression", loc);
-                }
-                if (inner.type.width < castType.width &&
-                    operandWidthIsContextDetermined(castExpr.right->expression)) {
-                    throw CompilerError(
-                        "Cast of a narrower arithmetic expression into a packed struct is not "
-                        "supported (its operands must be widened to the struct width first)",
-                        loc);
                 }
                 // An unsigned constant narrower than the struct is widened by
                 // buildAggregateLeavesFromScalar (a wider CONST), so no extension node is built.
@@ -3004,25 +3010,15 @@ ExprValue buildExprScalarImpl(
         case SyntaxKind::ArithmeticShiftRightExpression:
             return buildSelfDeterminedChain(expr, ctx);
 
-        case SyntaxKind::DivideExpression: {
-            if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                // The constant evaluator returns an int64 with no operand types, so the
-                // type is the 32-bit unsigned one DFG::constant() stamps (Step T3a).
-                return scalarValue(*node->type, node);
-            }
-            throw CompilerError("DIV operation requires constant operands",
-                                resolveSourceLoc(*expr, ctx.sm));
-        }
+        case SyntaxKind::DivideExpression:
+            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
+            // located error).
+            return buildSelfDeterminedChain(expr, ctx);
 
-        case SyntaxKind::ModExpression: {
-            if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                // The constant evaluator returns an int64 with no operand types, so the
-                // type is the 32-bit unsigned one DFG::constant() stamps (Step T3a).
-                return scalarValue(*node->type, node);
-            }
-            throw CompilerError("MOD operation requires constant operands",
-                                resolveSourceLoc(*expr, ctx.sm));
-        }
+        case SyntaxKind::ModExpression:
+            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
+            // located error).
+            return buildSelfDeterminedChain(expr, ctx);
 
         case SyntaxKind::EqualityExpression:
         case SyntaxKind::InequalityExpression:
@@ -3048,15 +3044,10 @@ ExprValue buildExprScalarImpl(
             return scalarValue(ieee::selfOneBit(), emitComparison(sc, kind, li, ri, ctx, loc));
         }
 
-        case SyntaxKind::PowerExpression: {
-            if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                // The constant evaluator returns an int64 with no operand types, so the
-                // type is the 32-bit unsigned one DFG::constant() stamps (Step T3a).
-                return scalarValue(*node->type, node);
-            }
-            throw CompilerError("POWER operation requires constant operands",
-                                resolveSourceLoc(*expr, ctx.sm));
-        }
+        case SyntaxKind::PowerExpression:
+            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
+            // located error).
+            return buildSelfDeterminedChain(expr, ctx);
 
         case SyntaxKind::LogicalAndExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();

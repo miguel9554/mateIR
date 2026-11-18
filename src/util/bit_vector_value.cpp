@@ -324,6 +324,120 @@ BitVectorValue BitVectorValue::mul(const BitVectorValue& rhs) const {
     return result;
 }
 
+namespace {
+
+// Unsigned quotient and remainder of two values of the same width.
+void unsignedDivMod(const BitVectorValue& n, const BitVectorValue& d,
+                    BitVectorValue& q, BitVectorValue& r) {
+    const int width = n.width();
+    if (d.isZero()) throw std::domain_error("division by zero");
+    if (width <= 64) {
+        const uint64_t a = n.lowU64();
+        const uint64_t b = d.lowU64();
+        q = BitVectorValue::fromU64(a / b, width, false);
+        r = BitVectorValue::fromU64(a % b, width, false);
+        return;
+    }
+    // Restoring long division; the running remainder is one bit wider so that 2r + 1 fits.
+    BitVectorValue rem = BitVectorValue::zero(width + 1, false);
+    const BitVectorValue div = d.resized(width + 1, false);
+    BitVectorValue quo = BitVectorValue::zero(width, false);
+    for (int bit = width - 1; bit >= 0; --bit) {
+        rem = rem.shl(1);
+        rem.setBit(0, n.getBit(bit));
+        if (!rem.unsignedLt(div)) {
+            rem = rem.sub(div);
+            quo.setBit(bit, true);
+        }
+    }
+    q = quo;
+    r = rem.resized(width, false);
+}
+
+// The two operands of a division at the wider width, each extended by its own sign.
+std::pair<BitVectorValue, BitVectorValue> divisionOperands(const BitVectorValue& a,
+                                                           const BitVectorValue& b) {
+    const int width = std::max(a.width(), b.width());
+    return {a.resized(width, a.isSigned()), b.resized(width, b.isSigned())};
+}
+
+bool isNegative(const BitVectorValue& value) {
+    return value.width() > 0 && value.getBit(value.width() - 1);
+}
+
+// Signed quotient and remainder of two values of the same width (two's complement).
+void signedDivMod(const BitVectorValue& n, const BitVectorValue& d,
+                  BitVectorValue& q, BitVectorValue& r) {
+    const bool nNeg = isNegative(n);
+    const bool dNeg = isNegative(d);
+    // The magnitude of the most negative value is its own bit pattern read unsigned.
+    const BitVectorValue nMag = (nNeg ? n.negated() : n).resized(n.width(), false);
+    const BitVectorValue dMag = (dNeg ? d.negated() : d).resized(d.width(), false);
+    BitVectorValue uq;
+    BitVectorValue ur;
+    unsignedDivMod(nMag, dMag, uq, ur);
+    q = (nNeg != dNeg ? uq.negated() : uq).resized(n.width(), true);
+    r = (nNeg ? ur.negated() : ur).resized(n.width(), true);
+}
+
+}  // namespace
+
+BitVectorValue BitVectorValue::udiv(const BitVectorValue& rhs) const {
+    auto [a, b] = divisionOperands(*this, rhs);
+    BitVectorValue q;
+    BitVectorValue r;
+    unsignedDivMod(a.resized(a.width(), false), b.resized(b.width(), false), q, r);
+    return q;
+}
+
+BitVectorValue BitVectorValue::sdiv(const BitVectorValue& rhs) const {
+    auto [a, b] = divisionOperands(*this, rhs);
+    BitVectorValue q;
+    BitVectorValue r;
+    signedDivMod(a, b, q, r);
+    return q;
+}
+
+BitVectorValue BitVectorValue::umod(const BitVectorValue& rhs) const {
+    auto [a, b] = divisionOperands(*this, rhs);
+    BitVectorValue q;
+    BitVectorValue r;
+    unsignedDivMod(a.resized(a.width(), false), b.resized(b.width(), false), q, r);
+    return r;
+}
+
+BitVectorValue BitVectorValue::smod(const BitVectorValue& rhs) const {
+    auto [a, b] = divisionOperands(*this, rhs);
+    BitVectorValue q;
+    BitVectorValue r;
+    signedDivMod(a, b, q, r);
+    return r;
+}
+
+BitVectorValue BitVectorValue::pow(const BitVectorValue& exponent) const {
+    const BitVectorValue one = fromU64(1, width_, signed_);
+    if (exponent.isZero()) return one;
+    if (exponent.isSigned() && isNegative(exponent)) {
+        if (isZero()) throw std::domain_error("zero raised to a negative power");
+        if (eq(one)) return one;
+        if (signed_ && bitwiseNot().isZero()) {  // -1
+            return exponent.getBit(0) ? ones(width_, signed_) : one;
+        }
+        return zero(width_, signed_);
+    }
+    // Square and multiply over the exponent's bits, modulo 2^width.
+    BitVectorValue result = one;
+    BitVectorValue base = resized(width_, false);
+    const int expWidth = exponent.width();
+    int top = expWidth - 1;
+    while (top > 0 && !exponent.getBit(top)) --top;
+    for (int bit = 0; bit <= top; ++bit) {
+        if (exponent.getBit(bit)) result = result.mul(base);
+        if (bit < top) base = base.mul(base);
+    }
+    return result.resized(width_, signed_);
+}
+
 bool BitVectorValue::eq(const BitVectorValue& rhs) const {
     if (width_ == rhs.width_) {
         return wordops::eq(words_.data(), rhs.words_.data(), words_.size(), width_);

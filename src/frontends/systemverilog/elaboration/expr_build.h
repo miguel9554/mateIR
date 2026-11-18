@@ -66,8 +66,6 @@ DFGNode* coerceAssignmentExprToWidth(ResolutionContext& ctx,
                                             const std::optional<Type>& targetType,
                                             const std::optional<SourceLoc>& loc);
 
-DFGNode* tryBuildConstantExprNode(const slang::syntax::ExpressionSyntax* expr, ResolutionContext& ctx);
-
 ExprValue buildExprValue(
         const slang::syntax::ExpressionSyntax* expr,
         ResolutionContext& ctx
@@ -94,7 +92,8 @@ ExprValue convertScalarWidth(ExprValue value,
                              std::optional<bool> extendSigned = std::nullopt);
 
 // True when the expression (parens stripped) is a context-determined chain root that
-// buildScalarInContext handles: + - * unary - ~ +, & | ^ ~^, << >> <<< >>>, or ?:.
+// buildScalarInContext handles: + - * unary - ~ +, & | ^ ~^, << >> <<< >>>, ?:, or a constant
+// / % ** (a folded leaf, evaluated at the context).
 bool isContextChainRoot(const slang::syntax::ExpressionSyntax* expr);
 
 // An operand of a context-determined chain of sign `chainSigned`, converted to `width` bits
@@ -165,12 +164,6 @@ public:
 private:
     std::unique_ptr<SharedContextState> state_;
 };
-
-// True when the expression's width is context-determined (§11.6.1: arithmetic, bitwise, or a
-// conditional with such an arm). Chains are built at the context width by buildScalarInContext;
-// the remaining kinds (constant-only / % **, Step T3a.4) are not,, so the packed-struct cast of a narrower
-// one is rejected.
-bool operandWidthIsContextDetermined(const slang::syntax::ExpressionSyntax* expr);
 
 ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
                                                 const Type& targetType,

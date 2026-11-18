@@ -4,6 +4,7 @@
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
+#include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/passes/type_propagation.h"
 #include "frontends/systemverilog/elaboration/type_resolve.h"
 #include "frontends/systemverilog/syntax_helpers.h"
@@ -24,6 +25,46 @@
 using namespace slang::syntax;
 
 namespace mate {
+
+// The block a generate case selects: the first item equal to the selector, else the default
+// (null when neither). IEEE 1800-2023 §12.5 / §11.8.1: the selector and every item are one shared
+// context (max self width; signed only if all are signed, ieee::compareContext), and each is
+// evaluated in it before the bit-vector comparison.
+static const MemberSyntax* selectCaseGenerateBlock(const CaseGenerateSyntax& caseGen,
+                                                   const ParameterContext& params,
+                                                   const slang::SourceManager& sm,
+                                                   const PackageRegistry* pkgRegistry,
+                                                   const ConstScope& scope) {
+    Type context = constantSelfType(caseGen.condition, params, pkgRegistry, scope, &sm);
+    for (const auto* item : caseGen.items) {
+        if (item->kind != SyntaxKind::StandardCaseItem) continue;
+        for (const auto* e : item->as<StandardCaseItemSyntax>().expressions) {
+            context = ieee::compareContext(
+                "case", context, constantSelfType(e, params, pkgRegistry, scope, &sm),
+                resolveSourceLoc(*e, sm));
+        }
+    }
+    const auto valueOf = [&](const ExpressionSyntax* e) {
+        return evaluateConstantAt(e, context.width, context.isSigned(), params, pkgRegistry,
+                                  scope, &sm);
+    };
+    const BitVectorValue selector = valueOf(caseGen.condition);
+    const MemberSyntax* defaultBlock = nullptr;
+    for (const auto* item : caseGen.items) {
+        if (item->kind == SyntaxKind::DefaultCaseItem) {
+            defaultBlock =
+                static_cast<const MemberSyntax*>(item->as<DefaultCaseItemSyntax>().clause.get());
+        } else if (item->kind == SyntaxKind::StandardCaseItem) {
+            const auto& stdItem = item->as<StandardCaseItemSyntax>();
+            for (const auto* e : stdItem.expressions) {
+                if (valueOf(e).eq(selector)) {
+                    return static_cast<const MemberSyntax*>(stdItem.clause.get());
+                }
+            }
+        }
+    }
+    return defaultBlock;
+}
 
 // ============================================================================
 // Generate-scope helpers: NBA scan + declaration pre-population
@@ -212,29 +253,10 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
         }
         case SyntaxKind::CaseGenerate: {
             const auto& caseGen = member->as<CaseGenerateSyntax>();
-            int64_t selector = evaluateConstantExpr(caseGen.condition, ctx, sm, caseGen, &pkgRegistry, ConstScope{&symbols, scope});
-
-            const MemberSyntax* selectedBlock = nullptr;
-            const MemberSyntax* defaultBlock = nullptr;
-            for (const auto* item : caseGen.items) {
-                if (item->kind == SyntaxKind::DefaultCaseItem) {
-                    const auto& defItem = item->as<DefaultCaseItemSyntax>();
-                    defaultBlock = static_cast<const MemberSyntax*>(defItem.clause.get());
-                } else if (item->kind == SyntaxKind::StandardCaseItem) {
-                    if (selectedBlock) continue;
-                    const auto& stdItem = item->as<StandardCaseItemSyntax>();
-                    for (size_t ei = 0; ei < stdItem.expressions.size(); ++ei) {
-                        int64_t val = evaluateConstantExpr(
-                            stdItem.expressions[ei], ctx, sm, stdItem, &pkgRegistry, ConstScope{&symbols, scope});
-                        if (val == selector) {
-                            selectedBlock = static_cast<const MemberSyntax*>(stdItem.clause.get());
-                            break;
-                        }
-                    }
-                }
-            }
+            const MemberSyntax* selectedBlock = selectCaseGenerateBlock(
+                caseGen, ctx, sm, &pkgRegistry, ConstScope{&symbols, scope});
             collectGenerateNBATargetsFromSelectedBlock(
-                selectedBlock ? selectedBlock : defaultBlock, ctx, sm, pkgRegistry, symbols, scope, out);
+                selectedBlock, ctx, sm, pkgRegistry, symbols, scope, out);
             break;
         }
         default:
@@ -717,30 +739,8 @@ void resolveGenerateMemberInPlace(
 
         case SyntaxKind::CaseGenerate: {
             auto& caseGen = member->as<CaseGenerateSyntax>();
-            int64_t selector = evaluateConstantExpr(caseGen.condition, ctx.params, ctx.sm, caseGen, &ctx.pkgRegistry, ctx.constScope());
-
-            const MemberSyntax* selectedBlock = nullptr;
-            const MemberSyntax* defaultBlock  = nullptr;
-
-            for (const auto* item : caseGen.items) {
-                if (item->kind == SyntaxKind::DefaultCaseItem) {
-                    const auto& defItem = item->as<DefaultCaseItemSyntax>();
-                    defaultBlock = static_cast<const MemberSyntax*>(defItem.clause.get());
-                } else if (item->kind == SyntaxKind::StandardCaseItem) {
-                    if (selectedBlock) continue;  // already matched an earlier arm
-                    const auto& stdItem = item->as<StandardCaseItemSyntax>();
-                    for (size_t ei = 0; ei < stdItem.expressions.size(); ++ei) {
-                        int64_t val = evaluateConstantExpr(
-                            stdItem.expressions[ei], ctx.params, ctx.sm, stdItem, &ctx.pkgRegistry, ctx.constScope());
-                        if (val == selector) {
-                            selectedBlock = static_cast<const MemberSyntax*>(stdItem.clause.get());
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (!selectedBlock) selectedBlock = defaultBlock;
+            const MemberSyntax* selectedBlock = selectCaseGenerateBlock(
+                caseGen, ctx.params, ctx.sm, &ctx.pkgRegistry, ctx.constScope());
             if (!selectedBlock) break;  // no match, no default: zero blocks instantiated
 
             std::string blockName;

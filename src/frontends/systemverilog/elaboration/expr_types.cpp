@@ -11,6 +11,64 @@
 
 namespace mate::ieee {
 
+using slang::syntax::SyntaxKind;
+
+std::optional<OperatorForm> operatorForm(SyntaxKind kind) {
+    switch (kind) {
+        case SyntaxKind::AddExpression:
+        case SyntaxKind::SubtractExpression:
+        case SyntaxKind::MultiplyExpression:
+        case SyntaxKind::DivideExpression:
+        case SyntaxKind::ModExpression:
+        case SyntaxKind::BinaryAndExpression:
+        case SyntaxKind::BinaryOrExpression:
+        case SyntaxKind::BinaryXorExpression:
+        case SyntaxKind::BinaryXnorExpression:
+            return OperatorForm::Arithmetic;
+        case SyntaxKind::UnaryPlusExpression:
+        case SyntaxKind::UnaryMinusExpression:
+        case SyntaxKind::UnaryBitwiseNotExpression:
+            return OperatorForm::Unary;
+        case SyntaxKind::LogicalShiftLeftExpression:
+        case SyntaxKind::ArithmeticShiftLeftExpression:
+        case SyntaxKind::LogicalShiftRightExpression:
+        case SyntaxKind::ArithmeticShiftRightExpression:
+            return OperatorForm::Shift;
+        case SyntaxKind::PowerExpression:
+            return OperatorForm::Power;
+        case SyntaxKind::ConditionalExpression:
+            return OperatorForm::Conditional;
+        case SyntaxKind::EqualityExpression:
+        case SyntaxKind::InequalityExpression:
+        case SyntaxKind::CaseEqualityExpression:
+        case SyntaxKind::CaseInequalityExpression:
+        case SyntaxKind::WildcardEqualityExpression:
+        case SyntaxKind::WildcardInequalityExpression:
+        case SyntaxKind::LessThanExpression:
+        case SyntaxKind::LessThanEqualExpression:
+        case SyntaxKind::GreaterThanExpression:
+        case SyntaxKind::GreaterThanEqualExpression:
+            return OperatorForm::Compare;
+        case SyntaxKind::LogicalAndExpression:
+        case SyntaxKind::LogicalOrExpression:
+        case SyntaxKind::LogicalImplicationExpression:
+        case SyntaxKind::LogicalEquivalenceExpression:
+        case SyntaxKind::UnaryLogicalNotExpression:
+        case SyntaxKind::UnaryBitwiseAndExpression:
+        case SyntaxKind::UnaryBitwiseNandExpression:
+        case SyntaxKind::UnaryBitwiseOrExpression:
+        case SyntaxKind::UnaryBitwiseNorExpression:
+        case SyntaxKind::UnaryBitwiseXorExpression:
+        case SyntaxKind::UnaryBitwiseXnorExpression:
+            return OperatorForm::Logical;
+        case SyntaxKind::ConcatenationExpression:
+        case SyntaxKind::MultipleConcatenationExpression:
+            return OperatorForm::Concat;
+        default:
+            return std::nullopt;
+    }
+}
+
 static void requireWidth(std::string_view op, const Type& operand,
                          const std::optional<SourceLoc>& loc) {
     if (operand.width <= 0) {
@@ -34,6 +92,23 @@ Type selfUnary(std::string_view op, const Type& operand, const std::optional<Sou
 Type selfShift(std::string_view op, const Type& lhs, const std::optional<SourceLoc>& loc) {
     requireWidth(op, lhs, loc);
     return Type::makeInteger(lhs.width, lhs.isSigned());
+}
+
+Type selfPower(std::string_view op, const Type& lhs, const std::optional<SourceLoc>& loc) {
+    requireWidth(op, lhs, loc);
+    return Type::makeInteger(lhs.width, lhs.isSigned());
+}
+
+Type compareContext(std::string_view op, const Type& lhs, const Type& rhs,
+                    const std::optional<SourceLoc>& loc) {
+    requireWidth(op, lhs, loc);
+    requireWidth(op, rhs, loc);
+    return Type::makeInteger(std::max(lhs.width, rhs.width), lhs.isSigned() && rhs.isSigned());
+}
+
+Type selfSignCast(bool makeSigned, const Type& operand, const std::optional<SourceLoc>& loc) {
+    requireWidth(makeSigned ? "signed'" : "unsigned'", operand, loc);
+    return Type::makeInteger(operand.width, makeSigned);
 }
 
 Type selfOneBit() { return Type::makeInteger(1, false); }

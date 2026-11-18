@@ -99,47 +99,6 @@ bool propagateTypes(DFG& graph) {
         anyChanged |= changed;
     } while (changed);
 
-    // Backward pass: implement Verilog context-determined width rule.
-    // When a SIGNAL or OUTPUT of width W consumes an arithmetic op of width W' < W,
-    // widen the arithmetic op to W so the simulator masks at the correct width.
-    {
-        static const auto isArithOp = [](DFGOp op) {
-            return op == DFGOp::ADD || op == DFGOp::SUB ||
-                   op == DFGOp::MUL;
-        };
-        bool backwardChanged;
-        do {
-            backwardChanged = false;
-            for (const auto& node : graph.nodes) {
-                if (node->kind() != DFGOp::SIGNAL && node->kind() != DFGOp::OUTPUT) continue;
-                if (!node->hasType()) continue;
-                int contextWidth = node->type->width;
-                DFGTraversal::forEachInput(node.get(), [&](size_t, const DFGOutput& edge) {
-                    DFGNode* src = edge.node;
-                    if (src->hasType() && isArithOp(src->kind()) && src->type->width < contextWidth) {
-                        src->type = Type::makeInteger(contextWidth, src->type->isSigned());
-                        backwardChanged = true;
-                        anyChanged = true;
-                    }
-                });
-            }
-            // Propagate context width down through arithmetic chains.
-            // A widened arith op must also widen its arith-op inputs.
-            for (const auto& node : graph.nodes) {
-                if (!isArithOp(node->kind()) || !node->hasType()) continue;
-                int contextWidth = node->type->width;
-                DFGTraversal::forEachInput(node.get(), [&](size_t, const DFGOutput& edge) {
-                    DFGNode* src = edge.node;
-                    if (src->hasType() && isArithOp(src->kind()) && src->type->width < contextWidth) {
-                        src->type = Type::makeInteger(contextWidth, src->type->isSigned());
-                        backwardChanged = true;
-                        anyChanged = true;
-                    }
-                });
-            }
-        } while (backwardChanged);
-    }
-
     // Verify all nodes have types
     for (const auto& node : graph.nodes) {
         if (!node->hasType()) {

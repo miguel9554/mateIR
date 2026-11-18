@@ -169,19 +169,9 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
         case DFGOp::X:
             return noRule("leaf: type set at construction (unspecified value)");
 
-        // SUB: result is always signed (subtraction can produce negative values)
-        case DFGOp::SUB: {
-            auto inputs = node->binaryInputs();
-            const DFGNode* lhs = inputs.lhs.node;
-            const DFGNode* rhs = inputs.rhs.node;
-            if (!lhs->hasType() || !rhs->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({lhs, rhs}, "SUB", true)) return *r;
-            int width = std::max(lhs->type->width, rhs->type->width);
-            return derived(Type::makeInteger(width, true));
-        }
-
         // Arithmetic binary ops: max(operand widths), signed if both signed
         case DFGOp::ADD:
+        case DFGOp::SUB:
         case DFGOp::MUL: {
             auto inputs = node->binaryInputs();
             const DFGNode* lhs = inputs.lhs.node;

@@ -9,7 +9,9 @@
 #include "frontends/systemverilog/passes/dce.h"
 #include "frontends/systemverilog/passes/dfg_inline.h"
 #include "frontends/systemverilog/passes/domains_propagate_and_check.h"
+#include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/elaboration.h"
+#include "frontends/systemverilog/elaboration/symbol_table.h"
 #include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/passes/flop_resolve.h"
 #include "frontends/systemverilog/passes/global_domain_resolve.h"
@@ -23,6 +25,9 @@
 #include "util/debug.h"
 
 #include "yaml-cpp/yaml.h"
+#include "slang/diagnostics/DiagnosticEngine.h"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxTree.h"
 
 #include <filesystem>
 #include <format>
@@ -472,6 +477,53 @@ void runMateIRPipeline(MateIR& ir,
     }
 }
 
+// A `--params NAME=TEXT` value: TEXT parsed as an SV constant expression (literals and operators;
+// no names) and evaluated at its self-determined type, as a #() override value is
+// (evaluateParamOverride); resolveParameter converts it to the declared type.
+ConstantValue evaluateCliParam(const std::string& name, const std::string& text) {
+    using namespace slang::syntax;
+    const std::string source = "module __mate_cli_params #(parameter __v = " + text + "); endmodule\n";
+    const std::string bufferName = "--params " + name;
+    auto tree = SyntaxTree::fromFileInMemory(source, SyntaxTree::getDefaultSourceManager(),
+                                             bufferName);
+    auto fail = [&](const std::string& why) -> CompilerError {
+        return CompilerError("--params " + name + "=" + text + ": " + why);
+    };
+    // Warnings are fine (e.g. a literal too large for its default width); only errors fail.
+    for (const auto& diag : tree->diagnostics()) {
+        if (diag.isError()) {
+            slang::DiagnosticEngine engine(tree->sourceManager());
+            throw fail("not an SV constant expression (" + std::string(engine.getMessage(diag.code)) +
+                       ")");
+        }
+    }
+    if (tree->root().kind != SyntaxKind::CompilationUnit) {
+        throw fail("not an SV constant expression");
+    }
+    const auto& unit = tree->root().as<CompilationUnitSyntax>();
+    if (unit.members.size() != 1 || unit.members[0]->kind != SyntaxKind::ModuleDeclaration) {
+        throw fail("not an SV constant expression");
+    }
+    const auto& header = *unit.members[0]->as<ModuleDeclarationSyntax>().header;
+    if (!header.parameters || header.parameters->declarations.size() != 1 ||
+        header.parameters->declarations[0]->kind != SyntaxKind::ParameterDeclaration) {
+        throw fail("not an SV constant expression");
+    }
+    const auto& decl = header.parameters->declarations[0]->as<ParameterDeclarationSyntax>();
+    if (decl.declarators.size() != 1 || !decl.declarators[0]->initializer) {
+        throw fail("not an SV constant expression");
+    }
+    SymbolTable table;
+    const ScopeId cliScope = table.addScope(InvalidScope, ScopeKind::Module, "");
+    try {
+        return evaluateConstant(decl.declarators[0]->initializer->expr, std::nullopt,
+                                ParameterContext{}, nullptr, ConstScope{&table, cliScope},
+                                &tree->sourceManager());
+    } catch (const CompilerError& error) {
+        throw fail(error.what());
+    }
+}
+
 } // namespace
 
 std::set<std::string> loadExternalModuleNames(
@@ -509,8 +561,7 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
         if (options.top_module) {
             ParameterContext topParams;
             for (const auto& [name, value] : options.parameters) {
-                topParams.values[name] =
-                    ConstantValue::bits(Type::makeInteger(64, true), value);
+                topParams.values[name] = evaluateCliParam(name, value);
             }
             return resolveModules(extracted.modules, extracted.packages, extracted.interfaces,
                                   extracted.globalImports,

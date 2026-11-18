@@ -325,6 +325,7 @@ struct_array_range_localparam_fail FAIL Range-select on a packed array of struct
 struct_array_range_port_fail FAIL Range-select on a packed array of structs is not supported
 literal_types PASS
 param_literal_types PASS
+param_override_types PASS
 const_eval_ieee PASS
 compound_assign_func_ff PASS
 compound_assign_in_ff_fail FAIL Compound assignments are blocking and are not supported in sequential blocks

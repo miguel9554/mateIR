@@ -68,24 +68,33 @@ void printUsage(const char* progName) {
               << "  --params <K=V,K=V,...>    Comma-separated top parameter overrides\n";
 }
 
+// Splits at commas outside braces and parentheses, so `P={a,b}` stays one entry.
 std::vector<std::string> splitComma(const std::string& s) {
     std::vector<std::string> result;
-    std::istringstream iss(s);
     std::string token;
-    while (std::getline(iss, token, ',')) {
-        if (!token.empty()) result.push_back(token);
+    int depth = 0;
+    for (char ch : s) {
+        if (ch == '{' || ch == '(') ++depth;
+        else if ((ch == '}' || ch == ')') && depth > 0) --depth;
+        if (ch == ',' && depth == 0) {
+            if (!token.empty()) result.push_back(token);
+            token.clear();
+        } else {
+            token += ch;
+        }
     }
+    if (!token.empty()) result.push_back(token);
     return result;
 }
 
-void parseParams(const std::string& paramsStr, std::map<std::string, int64_t>& out) {
+void parseParams(const std::string& paramsStr, std::map<std::string, std::string>& out) {
     if (paramsStr.empty()) return;
     for (const auto& kv : splitComma(paramsStr)) {
         auto eq = kv.find('=');
         if (eq == std::string::npos) {
             throw CompilerError("--params entry '" + kv + "' must be KEY=VALUE");
         }
-        out[kv.substr(0, eq)] = std::stoll(kv.substr(eq + 1));
+        out[kv.substr(0, eq)] = kv.substr(eq + 1);
     }
 }
 

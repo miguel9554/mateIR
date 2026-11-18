@@ -165,6 +165,56 @@ void prePopulateFlopNodes(DFG& graph, FlopInfo& flop) {
     }
 }
 
+// A #(...) override value (IEEE 1800-2023 23.10): evaluated in the parent's scope at its own
+// self-determined type; resolveParameter converts it to the child's declared type. A name keeps
+// the constant's full value (aggregate, enum...). A bare '0 / '1 keeps its legacy 64-bit fill
+// (0 / -1) until it takes the declared type as context (T3a.4d).
+static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
+                                           const ParameterContext& evalCtx,
+                                           const PackageRegistry& pkgRegistry,
+                                           const slang::SourceManager& sm,
+                                           const ConstScope& scope) {
+    const ExpressionSyntax* stripped = expr;
+    while (stripped->kind == SyntaxKind::ParenthesizedExpression) {
+        stripped = stripped->as<ParenthesizedExpressionSyntax>().expression;
+    }
+    if (stripped->kind == SyntaxKind::IdentifierName) {
+        std::string name(stripped->as<IdentifierNameSyntax>().identifier.valueText());
+        return lookupConstantValue(name, evalCtx, pkgRegistry, scope, sm, *stripped);
+    }
+    if (stripped->kind == SyntaxKind::ScopedName) {
+        const auto& scoped = stripped->as<ScopedNameSyntax>();
+        if (scoped.left->kind == SyntaxKind::IdentifierName &&
+            scoped.right->kind == SyntaxKind::IdentifierName) {
+            std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
+            std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+            auto pkgIt = pkgRegistry.find(pkgName);
+            if (pkgIt == pkgRegistry.end()) {
+                throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*stripped, sm));
+            }
+            auto constantIt = pkgIt->second.constants.find(itemName);
+            if (constantIt == pkgIt->second.constants.end()) {
+                throw CompilerError(
+                    "Unknown package constant: " + pkgName + "::" + itemName,
+                    resolveSourceLoc(*stripped, sm));
+            }
+            return constantIt->second;
+        }
+    }
+    if (stripped->kind == SyntaxKind::UnbasedUnsizedLiteralExpression) {
+        return integerConstant(evaluateConstantExpr(expr, evalCtx, &pkgRegistry, scope, &sm));
+    }
+    try {
+        return evaluateConstant(expr, std::nullopt, evalCtx, &pkgRegistry, scope, &sm);
+    } catch (const NotConstant& error) {
+        if (error.loc) throw;
+        throw NotConstant(error.what(), resolveSourceLoc(*expr, sm));
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(*expr, sm));
+    }
+}
+
 ParameterContext parseParameterValueAssignment(
         const ParameterValueAssignmentSyntax& paramAssign,
         const ParameterContext& evalCtx,
@@ -183,29 +233,8 @@ ParameterContext parseParameterValueAssignment(
                 throw CompilerError(
                     "Named parameter '" + paramName + "' has no value");
             }
-            if (named.expr->kind == SyntaxKind::IdentifierName) {
-                std::string name(named.expr->as<IdentifierNameSyntax>().identifier.valueText());
-                result.values[paramName] =
-                    lookupConstantValue(name, evalCtx, pkgRegistry, scope, sm, *named.expr);
-            } else if (named.expr->kind == SyntaxKind::ScopedName) {
-                const auto& scoped = named.expr->as<ScopedNameSyntax>();
-                std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-                std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                auto pkgIt = pkgRegistry.find(pkgName);
-                if (pkgIt == pkgRegistry.end()) {
-                    throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*named.expr, sm));
-                }
-                auto constantIt = pkgIt->second.constants.find(itemName);
-                if (constantIt == pkgIt->second.constants.end()) {
-                    throw CompilerError(
-                        "Unknown package constant: " + pkgName + "::" + itemName,
-                        resolveSourceLoc(*named.expr, sm));
-                }
-                result.values[paramName] = constantIt->second;
-            } else {
-                result.values[paramName] =
-                    integerConstant(evaluateConstantExpr(named.expr, evalCtx, &pkgRegistry, scope, &sm));
-            }
+            result.values[paramName] =
+                evaluateParamOverride(named.expr, evalCtx, pkgRegistry, sm, scope);
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +
@@ -380,19 +409,19 @@ ParameterContext resolveInterfaceParams(
     SymbolTable table;
     const ScopeId ifaceScope = table.addScope(InvalidScope, ScopeKind::Module, "");
     const ConstScope scope{&table, ifaceScope};
+    // Typed as a module's parameters are: overrides converted to the declared type, untyped ones
+    // typed by their value (resolveParameter).
+    ParameterContext overrideCtx;
+    for (const auto& [name, value] : overrides) overrideCtx.values[name] = value;
     for (const auto& p : iface.parameters) {
-        if (auto it = overrides.find(p.name); it != overrides.end()) {
-            ifaceCtx.values[p.name] = it->second;
-        } else if (p.defaultValue) {
-            ifaceCtx.values[p.name] = integerConstant(
-                evaluateConstantExpr(p.defaultValue, ifaceCtx, &pkgRegistry, scope, &sm));
-        } else {
+        if (!overrides.contains(p.name) && !p.defaultValue) {
             throw CompilerError(
                 "Interface '" + iface.name + "': parameter '" + p.name +
                 "' has no value at '" + useSiteName + "' and no default");
         }
-        table.declare(ifaceScope, p.name, SymKind::Param, ifaceCtx.values.at(p.name).type(),
-                      ParamRef{p.name});
+        const Param resolved =
+            resolveParameter(p, overrideCtx, ifaceCtx, false, scope, &pkgRegistry, &sm);
+        table.declare(ifaceScope, p.name, SymKind::Param, resolved.type, ParamRef{p.name});
     }
     return ifaceCtx;
 }
@@ -425,9 +454,8 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
                     resolveSourceLoc(*param, sm));
             }
             const auto& ordered = param->as<OrderedParamAssignmentSyntax>();
-            overrides[iface.parameters[position].name] = integerConstant(
-                evaluateConstantExpr(ordered.expr, evalCtx, &pkgRegistry,
-                                     scope, &sm));
+            overrides[iface.parameters[position].name] =
+                evaluateParamOverride(ordered.expr, evalCtx, pkgRegistry, sm, scope);
             ++position;
         } else if (param->kind == SyntaxKind::NamedParamAssignment) {
             sawNamed = true;
@@ -445,9 +473,7 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
                     "Named parameter '" + pname + "' has no value",
                     resolveSourceLoc(*param, sm));
             }
-            overrides[pname] = integerConstant(
-                evaluateConstantExpr(named.expr, evalCtx, &pkgRegistry,
-                                     scope, &sm));
+            overrides[pname] = evaluateParamOverride(named.expr, evalCtx, pkgRegistry, sm, scope);
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +

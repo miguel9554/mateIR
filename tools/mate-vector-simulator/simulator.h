@@ -20,7 +20,7 @@ struct SimConfig {
     std::string top_module;
     std::string inputs_dir;
     std::string output_dir;
-    std::map<std::string, int64_t> parameters;
+    std::map<std::string, std::string> parameters;
     FlopsInitial flops_initial = FlopsInitial::Random;
     std::optional<uint64_t> flops_initial_seed;
     // Honor flop declaration initializers (e.g. `logic q = 1'b0;`); flops

@@ -53,14 +53,14 @@ std::vector<std::string> splitComma(const std::string& s) {
     return result;
 }
 
-void parseParams(const std::string& paramsStr, std::map<std::string, int64_t>& out) {
+void parseParams(const std::string& paramsStr, std::map<std::string, std::string>& out) {
     if (paramsStr.empty()) return;
     for (const auto& kv : splitComma(paramsStr)) {
         auto eq = kv.find('=');
         if (eq == std::string::npos) {
             throw CompilerError("--params entry '" + kv + "' must be KEY=VALUE");
         }
-        out[kv.substr(0, eq)] = std::stoll(kv.substr(eq + 1));
+        out[kv.substr(0, eq)] = kv.substr(eq + 1);
     }
 }
 

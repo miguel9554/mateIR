@@ -24,7 +24,8 @@ enum class DfgTypeCheckMode {
 struct FrontendOptions {
     std::vector<std::string> source_files;
     std::optional<std::string> top_module;
-    std::map<std::string, int64_t> parameters;
+    // Top parameter overrides: name -> SV constant expression text (`-2`, `8'hFF`, `4'hF+4'h1`).
+    std::map<std::string, std::string> parameters;
     std::vector<std::string> domain_files;
     TopDomainMode top_domain_mode = TopDomainMode::Yaml;
     bool infer_synchronizers = false;

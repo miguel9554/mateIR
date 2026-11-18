@@ -310,11 +310,14 @@ Type resolveType(
 //   packed dims: the declared type (signing from the keyword).
 //   `signed` alone: signed, the value's width.
 //   neither: the type of the final value.
-// The default value's type is known without evaluation only for an integer literal (5.7.1) or a
-// name of another constant. Any other untyped default, and any overridden untyped parameter
-// (overrides arrive from the int64 evaluator with no type), keep 32-bit unsigned until
-// constant_eval tracks types (T3a / Step 6).
-static Type resolveImplicitParamType(const UnresolvedParam& param, bool overridden,
+// The final value is the override when there is one (its self type, as the parent evaluated it),
+// else the default: a name of another constant has that constant's type; any other expression
+// its IEEE self-determined type (`3+4` is int, `4'hF+4'h1` is 4-bit unsigned). A bit-vector value
+// of an enum or struct type is taken as a flat integer of its width and sign. A string literal
+// default keeps 32-bit unsigned (strings have no self type in the evaluator yet). An aggregate
+// override value gives its own type.
+static Type resolveImplicitParamType(const UnresolvedParam& param,
+                                     const ConstantValue* overrideValue,
                                      const ParameterContext& ctx, const ConstScope& scope,
                                      const PackageRegistry* pkgRegistry,
                                      const slang::SourceManager* sm) {
@@ -325,16 +328,15 @@ static Type resolveImplicitParamType(const UnresolvedParam& param, bool overridd
         return resolveType(*param.type.syntax, ctx, scope, pkgRegistry, sm);
     }
     std::optional<Type> valueType;
-    if (!overridden && param.defaultValue) {
+    if (overrideValue) {
+        if (overrideValue->isAggregate() && !hasSigning) return overrideValue->type();
+        if (overrideValue->isBits()) valueType = overrideValue->type();
+    } else if (param.defaultValue) {
         const ExpressionSyntax* expr = param.defaultValue;
         while (expr->kind == SyntaxKind::ParenthesizedExpression) {
             expr = expr->as<ParenthesizedExpressionSyntax>().expression;
         }
-        if (expr->kind == SyntaxKind::IntegerLiteralExpression ||
-            expr->kind == SyntaxKind::IntegerVectorExpression) {
-            valueType = parseIntegerLiteral(*expr, sm).type();
-        } else if (expr->kind == SyntaxKind::IdentifierName ||
-                   expr->kind == SyntaxKind::ScopedName) {
+        if (expr->kind == SyntaxKind::IdentifierName || expr->kind == SyntaxKind::ScopedName) {
             if (!pkgRegistry || !sm) {
                 throw CompilerError(
                     "Untyped parameter '" + param.name + "' needs a package registry and source manager");
@@ -342,10 +344,53 @@ static Type resolveImplicitParamType(const UnresolvedParam& param, bool overridd
             const ConstantValue named = evaluateConstantValue(
                 expr, Type::makeInteger(32, false), ctx, *pkgRegistry, scope, *sm);
             if (named.isBits()) valueType = named.type();
+        } else if (expr->kind != SyntaxKind::StringLiteralExpression &&
+                   expr->kind != SyntaxKind::AssignmentPatternExpression) {
+            try {
+                valueType = constantSelfType(expr, ctx, pkgRegistry, scope, sm);
+            } catch (const CompilerError& error) {
+                if (error.loc || !sm) throw;
+                throw CompilerError(error.what(), resolveSourceLoc(*expr, *sm));
+            }
         }
     }
     if (!valueType) return Type::makeInteger(32, declaredSigned);
-    return Type::makeInteger(valueType->width, hasSigning ? declaredSigned : valueType->isSigned());
+    return Type::makeInteger(valueType->width,
+                             hasSigning ? declaredSigned : valueType->integralSigned());
+}
+
+// An override value converted to the parameter's declared type, as an assignment (IEEE 1800-2023
+// 23.10, 10.8): a bit-vector value is truncated, or extended by its own sign, to a packed type
+// (integral, enum or packed struct; a packed aggregate value is flattened first, except into a
+// packed struct, which keeps it). An unpacked aggregate type keeps an aggregate value as given.
+// A real value is kept. Anything else is a located error.
+static ConstantValue convertParamOverride(const ConstantValue& value, const Type& declared,
+                                          const UnresolvedParam& param,
+                                          const slang::SourceManager* sm) {
+    auto loc = [&]() -> std::optional<SourceLoc> {
+        if (!sm) return std::nullopt;
+        if (param.defaultValue) return resolveSourceLoc(*param.defaultValue, *sm);
+        return resolveSourceLoc(*param.type.syntax, *sm);
+    };
+    if (value.isReal()) return value;
+    const bool packed = declared.unpacked_dims.empty() &&
+                        !(declared.isStruct() && !declared.isPackedStruct());
+    try {
+        if (packed) {
+            if (value.isAggregate() && declared.isStruct()) return value;
+            return ConstantValue::resizedBits(value.flattenToBits(), declared);
+        }
+        if (value.isAggregate()) return value;
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError("Parameter '" + param.name + "': override value " +
+                                value.debugString() + " cannot convert to its declared type: " +
+                                error.what(),
+                            loc());
+    }
+    throw CompilerError("Parameter '" + param.name + "': override value " + value.debugString() +
+                            " cannot convert to its unpacked declared type",
+                        loc());
 }
 
 // Resolve an UnresolvedParam to Param
@@ -358,12 +403,19 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
     Param resolved;
     resolved.name = param.name;
 
-    const bool overridden = !isLocal && (topCtx.values.contains(param.name) ||
-                                         localCtx.values.contains(param.name));
+    // An override: the value the parent evaluated (self-determined, in its own scope).
+    const ConstantValue* overrideValue = nullptr;
+    if (!isLocal) {
+        if (auto it = topCtx.values.find(param.name); it != topCtx.values.end()) {
+            overrideValue = &it->second;
+        } else if (auto itL = localCtx.values.find(param.name); itL != localCtx.values.end()) {
+            overrideValue = &itL->second;
+        }
+    }
     ParameterContext mergedForType = topCtx;
     for (const auto& [k, v] : localCtx.values) mergedForType.values[k] = v;
     resolved.type = param.type.syntax->kind == SyntaxKind::ImplicitType
-        ? resolveImplicitParamType(param, overridden, mergedForType, scope, pkgRegistry, sm)
+        ? resolveImplicitParamType(param, overrideValue, mergedForType, scope, pkgRegistry, sm)
         : resolveType(
             *param.type.syntax, localCtx,
             scope,
@@ -400,13 +452,11 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
         return resolved;
     }
 
-    // First check if param value is provided in context (override)
-    auto itTop = topCtx.values.find(param.name);
-    auto itLocal = localCtx.values.find(param.name);
-    if (itTop != topCtx.values.end()) {
-        resolved.value = itTop->second;
-    } else if (itLocal != localCtx.values.end()) {
-        resolved.value = itLocal->second;
+    // An override, converted to the declared type. The local context, which later lookups prefer
+    // over the parent's, holds the converted value.
+    if (overrideValue) {
+        resolved.value = convertParamOverride(*overrideValue, resolved.type, param, sm);
+        localCtx.values[param.name] = resolved.value;
     } else if (param.defaultValue) {
         // Evaluate the default value expression
         // First merge contexts
@@ -519,7 +569,7 @@ PackageRegistry resolvePackages(
                             "' must have a default value");
                     }
                     Type type = param.type.syntax->kind == SyntaxKind::ImplicitType
-                        ? resolveImplicitParamType(param, false, packageCtx, scope, &registry, &sourceManager)
+                        ? resolveImplicitParamType(param, nullptr, packageCtx, scope, &registry, &sourceManager)
                         : resolveType(*param.type.syntax, packageCtx, scope, &registry);
                     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
                         type = composeType(

@@ -913,7 +913,7 @@ BitVectorValue ConstEvaluator::at(const ExpressionSyntax* expr, int width, bool 
                 case SyntaxKind::LogicalShiftLeftExpression:
                 case SyntaxKind::ArithmeticShiftLeftExpression: return a.shl(amount);
                 case SyntaxKind::LogicalShiftRightExpression: return a.shr(amount, false);
-                default: return a.shr(amount, true);  // `>>>`: arithmetic only when signed
+                default: return a.shr(amount, a.isSigned());  // `>>>`: arithmetic only when signed
             }
         }
         case ieee::OperatorForm::Power: {

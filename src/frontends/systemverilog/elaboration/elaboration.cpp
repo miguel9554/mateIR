@@ -3268,7 +3268,14 @@ void resolveExpressionStatementInPlace(
             case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
                 return [&](DFGNode* a, DFGNode* b){ return ctx.graph.shl(a, b); };
             case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
-                return [&](DFGNode* a, DFGNode* b){ return ctx.graph.asr(a, b); };
+                return [&](DFGNode* a, DFGNode* b){
+                    // `>>>=` is arithmetic only for a signed left operand (§11.4.10).
+                    if (!a->hasType()) {
+                        throw CompilerError("[BUG] `>>>=` left operand has no type",
+                                            resolveSourceLoc(*exprStatement, ctx.sm));
+                    }
+                    return a->type->isSigned() ? ctx.graph.asr(a, b) : ctx.graph.shr(a, b);
+                };
             default:
                 return std::nullopt;
         }

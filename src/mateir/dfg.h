@@ -42,14 +42,18 @@ enum class DFGOp {
                 // each arm holds disjoint (value, mask) keys (DFGMuxPayload)
     // Comparison ops
     EQ,         // Equal (==)
-    LT,         // Less than (<)
-    LE,         // Less or equal (<=)
-    GT,         // Greater than (>)
-    GE,         // Greater or equal (>=)
+    LT,         // Less than (<), operands read as unsigned
+    LE,         // Less or equal (<=), operands read as unsigned
+    GT,         // Greater than (>), operands read as unsigned
+    GE,         // Greater or equal (>=), operands read as unsigned
+    SLT,        // Signed less than (<), operands read as two's complement
+    SLE,        // Signed less or equal (<=)
+    SGT,        // Signed greater than (>)
+    SGE,        // Signed greater or equal (>=)
     // Shift ops
     SHL,        // Shift left (<< and <<<)
     SHR,        // Logical shift right (>>)
-    ASR,        // Arithmetic shift right (>>>)
+    ASR,        // Arithmetic shift right (>>>): always fills with the sign bit
     // Binary bitwise/logical ops
     BITWISE_NOT,
     BITWISE_AND,
@@ -81,6 +85,10 @@ inline const char* to_string(DFGOp op) {
         case DFGOp::LE: return "LE";
         case DFGOp::GT: return "GT";
         case DFGOp::GE: return "GE";
+        case DFGOp::SLT: return "SLT";
+        case DFGOp::SLE: return "SLE";
+        case DFGOp::SGT: return "SGT";
+        case DFGOp::SGE: return "SGE";
         case DFGOp::SHL: return "SHL";
         case DFGOp::SHR: return "SHR";
         case DFGOp::ASR: return "ASR";
@@ -125,6 +133,10 @@ inline int expectedInputs(DFGOp op) {
         case DFGOp::LE:     return 2;
         case DFGOp::GT:     return 2;
         case DFGOp::GE:     return 2;
+        case DFGOp::SLT:    return 2;
+        case DFGOp::SLE:    return 2;
+        case DFGOp::SGT:    return 2;
+        case DFGOp::SGE:    return 2;
         case DFGOp::SHL:    return 2;
         case DFGOp::SHR:    return 2;
         case DFGOp::ASR:    return 2;
@@ -344,6 +356,18 @@ inline bool isUnaryDFGOp(DFGOp op) {
     }
 }
 
+// Equality and the six ordering compares (unsigned LT..GE, signed SLT..SGE).
+inline bool isCompareDFGOp(DFGOp op) {
+    switch (op) {
+        case DFGOp::EQ:
+        case DFGOp::LT: case DFGOp::LE: case DFGOp::GT: case DFGOp::GE:
+        case DFGOp::SLT: case DFGOp::SLE: case DFGOp::SGT: case DFGOp::SGE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 inline bool isBinaryDFGOp(DFGOp op) {
     switch (op) {
         case DFGOp::ADD:
@@ -354,6 +378,10 @@ inline bool isBinaryDFGOp(DFGOp op) {
         case DFGOp::LE:
         case DFGOp::GT:
         case DFGOp::GE:
+        case DFGOp::SLT:
+        case DFGOp::SLE:
+        case DFGOp::SGT:
+        case DFGOp::SGE:
         case DFGOp::SHL:
         case DFGOp::SHR:
         case DFGOp::ASR:
@@ -1088,6 +1116,22 @@ public:
 
     DFGNode* ge(DFGNode* a, DFGNode* b, const std::string& name = "") {
         return binaryOp(DFGOp::GE, a, b, name);
+    }
+
+    DFGNode* slt(DFGNode* a, DFGNode* b, const std::string& name = "") {
+        return binaryOp(DFGOp::SLT, a, b, name);
+    }
+
+    DFGNode* sle(DFGNode* a, DFGNode* b, const std::string& name = "") {
+        return binaryOp(DFGOp::SLE, a, b, name);
+    }
+
+    DFGNode* sgt(DFGNode* a, DFGNode* b, const std::string& name = "") {
+        return binaryOp(DFGOp::SGT, a, b, name);
+    }
+
+    DFGNode* sge(DFGNode* a, DFGNode* b, const std::string& name = "") {
+        return binaryOp(DFGOp::SGE, a, b, name);
     }
 
     DFGNode* shl(DFGNode* a, DFGNode* b, const std::string& name = "") {

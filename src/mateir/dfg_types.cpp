@@ -188,7 +188,11 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
         case DFGOp::LT:
         case DFGOp::LE:
         case DFGOp::GT:
-        case DFGOp::GE: {
+        case DFGOp::GE:
+        case DFGOp::SLT:
+        case DFGOp::SLE:
+        case DFGOp::SGT:
+        case DFGOp::SGE: {
             auto inputs = node->binaryInputs();
             const DFGNode* lhs = inputs.lhs.node;
             const DFGNode* rhs = inputs.rhs.node;
@@ -434,14 +438,13 @@ void checkDfgOperandContracts(const DFG& graph, const std::string& passName,
             case DFGOp::ADD: case DFGOp::SUB: case DFGOp::MUL:
             case DFGOp::BITWISE_AND: case DFGOp::BITWISE_OR:
             case DFGOp::BITWISE_XOR: case DFGOp::BITWISE_XNOR:
-            case DFGOp::EQ: case DFGOp::LT: case DFGOp::LE: case DFGOp::GT: case DFGOp::GE: {
+            case DFGOp::EQ: case DFGOp::LT: case DFGOp::LE: case DFGOp::GT: case DFGOp::GE:
+            case DFGOp::SLT: case DFGOp::SLE: case DFGOp::SGT: case DFGOp::SGE: {
                 if (in.size() != 2) break;
                 const auto a = nodeWidth(in[0].node);
                 const auto b = nodeWidth(in[1].node);
                 if (!a || !b) break;
-                const bool isCompare = n.kind() == DFGOp::EQ || n.kind() == DFGOp::LT ||
-                                       n.kind() == DFGOp::LE || n.kind() == DFGOp::GT ||
-                                       n.kind() == DFGOp::GE;
+                const bool isCompare = isCompareDFGOp(n.kind());
                 const std::string w = std::format("{},{}->{}", *a, *b,
                                                   res ? std::to_string(*res) : "?");
                 if (*a != *b) {

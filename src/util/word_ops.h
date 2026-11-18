@@ -295,12 +295,12 @@ inline void shiftLeft(uint64_t* dst, const uint64_t* src, size_t nwords, int wid
 }
 
 inline void shiftRight(uint64_t* dst, const uint64_t* src, size_t nwords, int width,
-                       uint64_t amount, bool arithmetic, bool is_signed) {
+                       uint64_t amount, bool arithmetic) {
     requireBuffer(dst, nwords);
     requireBuffer(src, nwords);
     clear(dst, nwords);
 
-    const bool sign = arithmetic && is_signed && width > 0 &&
+    const bool sign = arithmetic && width > 0 &&
         getBit(src, nwords, width, width - 1);
     if (width <= 0) return;
     if (amount >= static_cast<uint64_t>(width)) {

@@ -84,17 +84,23 @@ BitVectorValue evaluateOp(const DFGNode& node, const DFGOperandValueFn& operandV
         case DFGOp::LT:
         case DFGOp::LE:
         case DFGOp::GT:
-        case DFGOp::GE: {
+        case DFGOp::GE:
+        case DFGOp::SLT:
+        case DFGOp::SLE:
+        case DFGOp::SGT:
+        case DFGOp::SGE: {
+            // The op alone picks the reading; operand node signs are not consulted.
             const auto inputs = node.binaryInputs();
             const BitVectorValue lhs = value(inputs.lhs.node);
             const BitVectorValue rhs = value(inputs.rhs.node);
-            const bool is_signed = bothSigned(inputs.lhs.node, inputs.rhs.node);
+            const bool is_signed = kind == DFGOp::SLT || kind == DFGOp::SLE ||
+                                   kind == DFGOp::SGT || kind == DFGOp::SGE;
             auto less = [&](const BitVectorValue& a, const BitVectorValue& b) {
                 return is_signed ? a.signedLt(b) : a.unsignedLt(b);
             };
-            if (kind == DFGOp::LT) return bit(less(lhs, rhs));
-            if (kind == DFGOp::LE) return bit(less(lhs, rhs) || lhs.eq(rhs));
-            if (kind == DFGOp::GT) return bit(less(rhs, lhs));
+            if (kind == DFGOp::LT || kind == DFGOp::SLT) return bit(less(lhs, rhs));
+            if (kind == DFGOp::LE || kind == DFGOp::SLE) return bit(less(lhs, rhs) || lhs.eq(rhs));
+            if (kind == DFGOp::GT || kind == DFGOp::SGT) return bit(less(rhs, lhs));
             return bit(!less(lhs, rhs));
         }
 

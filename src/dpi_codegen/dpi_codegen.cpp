@@ -2522,9 +2522,15 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                 case DFGOp::LT:
                 case DFGOp::LE:
                 case DFGOp::GT:
-                case DFGOp::GE: {
+                case DFGOp::GE:
+                case DFGOp::SLT:
+                case DFGOp::SLE:
+                case DFGOp::SGT:
+                case DFGOp::SGE: {
                     auto inputs = node->binaryInputs();
-                    const bool is_signed = compareIsSigned(inputs.lhs.node, inputs.rhs.node);
+                    // The op alone picks the reading; operand node signs are not consulted.
+                    const bool is_signed = kind == DFGOp::SLT || kind == DFGOp::SLE ||
+                                           kind == DFGOp::SGT || kind == DFGOp::SGE;
                     const std::string less = is_signed
                         ? std::format("{}.signedLt({})",
                                       nodeValue(inputs.lhs.node),
@@ -2539,14 +2545,14 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                         : std::format("{}.unsignedLt({})",
                                       nodeValue(inputs.rhs.node),
                                       nodeValue(inputs.lhs.node));
-                    if (kind == DFGOp::LT) {
+                    if (kind == DFGOp::LT || kind == DFGOp::SLT) {
                         expr = std::format("mate::FixedValue<1, false>::fromU64(({}) ? 1 : 0)", less);
-                    } else if (kind == DFGOp::LE) {
+                    } else if (kind == DFGOp::LE || kind == DFGOp::SLE) {
                         expr = std::format("mate::FixedValue<1, false>::fromU64((({}) || {}.eq({})) ? 1 : 0)",
                                            less,
                                            nodeValue(inputs.lhs.node),
                                            nodeValue(inputs.rhs.node));
-                    } else if (kind == DFGOp::GT) {
+                    } else if (kind == DFGOp::GT || kind == DFGOp::SGT) {
                         expr = std::format("mate::FixedValue<1, false>::fromU64(({}) ? 1 : 0)", reverse_less);
                     } else {
                         expr = std::format("mate::FixedValue<1, false>::fromU64(!({}) ? 1 : 0)", less);

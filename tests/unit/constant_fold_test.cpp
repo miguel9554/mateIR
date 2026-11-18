@@ -134,17 +134,17 @@ void reductionAndNotAllOnes() {
 }
 
 void mixedSignCompareIsUnsigned() {
-    // 4'sb1111 < 4'd2: one unsigned operand makes the compare unsigned,
-    // so 15 < 2 == 0.
+    // LT reads its operands as unsigned whatever their node types:
+    // 4'sb1111 < 4'd2 is 15 < 2 == 0.
     DFG g;
     auto* lt = typed(g.lt(constant(g, -1, 4, true), constant(g, 2, 4, false)), 1, false);
     requireFoldsTo(g, output(g, "y", lt), u(0, 1));
 }
 
 void signedCompare() {
-    // 4'sb1111 < 4'sd2: -1 < 2 == 1
+    // SLT: 4'sb1111 < 4'sd2 is -1 < 2 == 1
     DFG g;
-    auto* lt = typed(g.lt(constant(g, -1, 4, true), constant(g, 2, 4, true)), 1, false);
+    auto* lt = typed(g.slt(constant(g, -1, 4, true), constant(g, 2, 4, true)), 1, false);
     requireFoldsTo(g, output(g, "y", lt), u(1, 1));
 }
 
@@ -790,7 +790,8 @@ struct RandomGraphBuilder {
     DFGNode* makeOp() {
         static constexpr DFGOp kBinary[] = {
             DFGOp::ADD, DFGOp::SUB, DFGOp::MUL, DFGOp::EQ, DFGOp::LT, DFGOp::LE,
-            DFGOp::GT, DFGOp::GE, DFGOp::SHL, DFGOp::SHR, DFGOp::ASR,
+            DFGOp::GT, DFGOp::GE, DFGOp::SLT, DFGOp::SLE, DFGOp::SGT, DFGOp::SGE,
+            DFGOp::SHL, DFGOp::SHR, DFGOp::ASR,
             DFGOp::BITWISE_AND, DFGOp::BITWISE_OR, DFGOp::BITWISE_XOR, DFGOp::BITWISE_XNOR,
         };
         static constexpr DFGOp kUnary[] = {

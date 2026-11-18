@@ -405,6 +405,10 @@ std::string DFG::renderDot(const std::string& graphName,
             case DFGOp::LE:  ss << "<="; break;
             case DFGOp::GT:  ss << ">"; break;
             case DFGOp::GE:  ss << ">="; break;
+            case DFGOp::SLT: ss << "s<"; break;
+            case DFGOp::SLE: ss << "s<="; break;
+            case DFGOp::SGT: ss << "s>"; break;
+            case DFGOp::SGE: ss << "s>="; break;
             case DFGOp::SHL: ss << "<<"; break;
             case DFGOp::SHR: ss << ">>"; break;
             case DFGOp::ASR: ss << ">>>"; break;

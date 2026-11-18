@@ -180,6 +180,10 @@ static bool hasSimplificationRules(DFGOp op) {
         case DFGOp::LE:
         case DFGOp::GT:
         case DFGOp::GE:
+        case DFGOp::SLT:
+        case DFGOp::SLE:
+        case DFGOp::SGT:
+        case DFGOp::SGE:
         case DFGOp::SHL:
         case DFGOp::SHR:
         case DFGOp::ASR:
@@ -320,13 +324,17 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
         }
         case DFGOp::EQ:
         case DFGOp::LE:
-        case DFGOp::GE: {
+        case DFGOp::GE:
+        case DFGOp::SLE:
+        case DFGOp::SGE: {
             auto [lhs, rhs] = binaryNodes(node);
             if (lhs == rhs && makeCompareResult(node, true)) return true;
             break;
         }
         case DFGOp::LT:
-        case DFGOp::GT: {
+        case DFGOp::GT:
+        case DFGOp::SLT:
+        case DFGOp::SGT: {
             auto [lhs, rhs] = binaryNodes(node);
             if (lhs == rhs && makeCompareResult(node, false)) return true;
             break;

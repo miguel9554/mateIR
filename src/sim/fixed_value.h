@@ -225,7 +225,7 @@ struct FixedValue {
     FixedValue shr(uint64_t amount, bool arithmetic) const {
         FixedValue result;
         if constexpr (kWords == 1) {
-            if (arithmetic && Signed) {
+            if (arithmetic) {
                 // Sign-extend to 64 bits, arithmetic-shift, re-mask. Clamp the
                 // amount to 63: the sign already fills every bit by then, and
                 // shifting an int64 by >= 64 is undefined.
@@ -238,7 +238,7 @@ struct FixedValue {
                 result.w[0] = amount >= 64 ? 0 : w[0] >> amount;
             }
         } else {
-            wordops::shiftRight(result.w, w, kWords, Width, amount, arithmetic, Signed);
+            wordops::shiftRight(result.w, w, kWords, Width, amount, arithmetic);
         }
         return result;
     }

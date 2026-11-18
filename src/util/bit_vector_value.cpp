@@ -214,7 +214,7 @@ BitVectorValue BitVectorValue::shl(uint64_t amount) const {
 BitVectorValue BitVectorValue::shr(uint64_t amount, bool arithmetic) const {
     BitVectorValue result(width_, signed_);
     wordops::shiftRight(result.words_.data(), words_.data(), words_.size(), width_,
-                        amount, arithmetic, signed_);
+                        amount, arithmetic);
     return result;
 }
 

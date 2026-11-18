@@ -1713,10 +1713,12 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
         switch (kind) {
             case CompareKind::Eq:
             case CompareKind::Ne: return finish(ctx.graph.eq(a, b));
-            case CompareKind::Lt: return finish(ctx.graph.lt(a, b));
-            case CompareKind::Le: return finish(ctx.graph.le(a, b));
-            case CompareKind::Gt: return finish(ctx.graph.gt(a, b));
-            default: return finish(ctx.graph.ge(a, b));
+            // The relational op itself carries the chain sign S (§11.8.1); operand node types
+            // are not consulted by the compare.
+            case CompareKind::Lt: return finish(W.isSigned() ? ctx.graph.slt(a, b) : ctx.graph.lt(a, b));
+            case CompareKind::Le: return finish(W.isSigned() ? ctx.graph.sle(a, b) : ctx.graph.le(a, b));
+            case CompareKind::Gt: return finish(W.isSigned() ? ctx.graph.sgt(a, b) : ctx.graph.gt(a, b));
+            default: return finish(W.isSigned() ? ctx.graph.sge(a, b) : ctx.graph.ge(a, b));
         }
     };
 
@@ -1748,17 +1750,6 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
 
     DFGNode* a = sc.emit(li);
     DFGNode* b = sc.emit(ri);
-    if (!equality) {
-        // The compare is signed only if both operand nodes are; make that agree with S by
-        // retyping (a fresh identity SLICE, never the shared node) only where it does not.
-        auto nodeSigned = [](const DFGNode* n) { return n->hasType() && n->type->isSigned(); };  // an enum node is not (retagged below)
-        if (W.isSigned()) {
-            if (!nodeSigned(a)) a = retagFullWidth(ctx, a, W);
-            if (!nodeSigned(b)) b = retagFullWidth(ctx, b, W);
-        } else if (nodeSigned(a) && nodeSigned(b)) {
-            a = retagFullWidth(ctx, a, Type::makeInteger(a->type->width, false));
-        }
-    }
     return build(a, b);
 }
 

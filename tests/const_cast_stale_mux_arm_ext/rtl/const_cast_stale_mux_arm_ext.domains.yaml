@@ -1,0 +1,17 @@
+module_name: const_cast_stale_mux_arm_ext
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - idx
+    - d
+    - z_r
+    - i_r
+    - q_r
+    - q_n
+    - m_n

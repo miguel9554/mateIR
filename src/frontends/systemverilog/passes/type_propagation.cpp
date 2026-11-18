@@ -44,11 +44,6 @@ static std::vector<DFGNode*> buildPostOrder(DFG& graph) {
 // The forward rule for every operator lives in mateir/dfg_types.cpp
 // (dfgResultType); this only applies it to untyped nodes.
 bool inferNodeType(DFGNode* node) {
-    if (node->hasType() && node->type->isStruct()) {
-        throw CompilerError(std::format(
-            "Invariant violation: struct type '{}' cannot reach type propagation (node: {})",
-            node->type->structInfo().type_name, node->str()), node->loc);
-    }
     if (node->hasType()) return false;
 
     // Leaf nodes: type must already be set during construction

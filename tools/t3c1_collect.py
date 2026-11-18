@@ -24,6 +24,12 @@ def run_one(test):
     if rc != 0 or not logs:
         return test, None, f"rc={rc} {out.strip().splitlines()[-1] if out.strip() else ''}"
     text = logs[0].read_text()
+    # Node-type shape findings (T3c.7b: node types must be unsigned width-only) join the offenders.
+    for tl in d.glob("debug_output/*/dfg_type_check.log"):
+        for ln in tl.read_text().splitlines():
+            f = ln.split("\t")
+            if len(f) >= 7 and f[4] == "shape":
+                text += "\t".join([f[0], "-", f[1], "node_type_shape", f[6], f[2], f[3]]) + "\n"
     shutil.rmtree(d, ignore_errors=True)
     return test, text, ""
 

@@ -63,8 +63,10 @@ void printUsage(const char* progName) {
               << "  --debug-node-deps <...>   Comma-separated node names to dump direct DFG inputs\n"
               << "  --debug-node-paths <...>  Comma-separated SOURCE=TARGET queries to dump one dependency chain\n"
               << "  --dump-passes             Dump per-pass DFG .dot/.json and final DFG dump\n"
-              << "  --check-dfg-types=<mode>  Compare DFG node types with the forward type rule after\n"
-              << "                            every pass: off (default) or log (dfg_type_check.log)\n"
+              << "  --check-dfg-types=<mode>  DFG node-type checks after every pass: off, log (compare with\n"
+              << "                            the forward type rule, dfg_type_check.log) or check (throw on\n"
+              << "                            a non-width-only node type). Default: check in dev builds\n"
+              << "                            (not release)\n"
               << "  --params <K=V,K=V,...>    Comma-separated top parameter overrides\n";
 }
 
@@ -161,7 +163,7 @@ int main(int argc, char** argv) {
     std::string debugNodeDepsStr;
     std::string debugNodePathsStr;
     std::string paramsStr;
-    std::string checkDfgTypesStr = "off";
+    std::string checkDfgTypesStr;
     std::string emitInferredDomainsPath;
     std::string emitInferredSynchronizersDir;
     std::string moduleName;
@@ -330,8 +332,12 @@ int main(int argc, char** argv) {
         frontendOptions.dump_passes = dumpPasses;
         if (checkDfgTypesStr == "log") {
             frontendOptions.check_dfg_types = DfgTypeCheckMode::Log;
-        } else if (checkDfgTypesStr != "off") {
-            throw CompilerError("--check-dfg-types must be 'off' or 'log', got '" +
+        } else if (checkDfgTypesStr == "check") {
+            frontendOptions.check_dfg_types = DfgTypeCheckMode::Check;
+        } else if (checkDfgTypesStr == "off") {
+            frontendOptions.check_dfg_types = DfgTypeCheckMode::Off;
+        } else if (!checkDfgTypesStr.empty()) {
+            throw CompilerError("--check-dfg-types must be 'off', 'log' or 'check', got '" +
                                 checkDfgTypesStr + "'");
         }
         frontendOptions.allow_flop_initial_values = !strictFlopInit;

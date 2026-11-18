@@ -224,14 +224,13 @@ struct ResolutionState {
     // Set after construction in resolveModule; inherited by child().
     bool allow_flop_initial_values = true;
 
-    // One X node per (width, signed) in this module's graph, shared by every dynamic read
+    // One X node per width in this module's graph, shared by every dynamic read
     // (CSE never merges X nodes). Shared by child scopes: they all build into the same graph.
-    std::shared_ptr<std::map<std::pair<int, bool>, DFGNode*>> shared_x =
-        std::make_shared<std::map<std::pair<int, bool>, DFGNode*>>();
+    std::shared_ptr<std::map<int, DFGNode*>> shared_x = std::make_shared<std::map<int, DFGNode*>>();
 
-    DFGNode* sharedX(DFG& graph, int width, bool isSigned) {
-        auto [it, inserted] = shared_x->try_emplace({width, isSigned}, nullptr);
-        if (inserted) it->second = graph.x(Type::makeInteger(width, isSigned));
+    DFGNode* sharedX(DFG& graph, int width) {
+        auto [it, inserted] = shared_x->try_emplace(width, nullptr);
+        if (inserted) it->second = graph.x(dfgWidthType(width));
         return it->second;
     }
 };
@@ -347,10 +346,17 @@ struct ExprValue {
     DFGNode* scalar = nullptr;      // valid when type.unpacked_dims is empty
     std::vector<DFGNode*> leaves;   // valid when type.unpacked_dims is non-empty
     std::vector<AggregatePath> leaf_paths;
+    // The IEEE type of each leaf, parallel to `leaves` (declared struct/array leaf types, merged
+    // types for `?:`). DFG node types are width-only, so a leaf's sign/enum/struct identity
+    // lives here. Empty exactly when `leaves` is empty.
+    std::vector<Type> leaf_types;
     // Set only by an unbased unsized literal ('0/'1/'x/'z): its width is context-determined,
     // so coercion fills the whole target. Any cast clears it.
     bool fill_literal = false;
 };
+
+// The leaf types of aggregate `type`, in collectAggregateLeafPlan order.
+std::vector<Type> aggregateLeafTypes(const Type& type);
 
 // Cross-TU functions defined in elaboration.cpp, used by expr_build.cpp.
 void resolveStatementInPlace(

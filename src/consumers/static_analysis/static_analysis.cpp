@@ -117,8 +117,7 @@ std::string formatNodeHeader(const DFGNode* node) {
     out << "node: " << node->str() << "\n";
     out << "op: " << to_string(node->kind()) << "\n";
     if (node->hasType()) {
-        out << "type: width=" << node->type->width
-            << ", signed=" << (node->type->isSigned() ? "true" : "false") << "\n";
+        out << "type: width=" << node->type->width << "\n";
     }
     if (node->loc) {
         out << "loc: " << node->loc->str() << "\n";
@@ -134,8 +133,7 @@ std::string formatInputEdge(const DFGNode* user,
         << " -> " << input.node->str();
     if (input.port != 0) out << " (port " << input.port << ")";
     if (input.node->hasType()) {
-        out << " [w=" << input.node->type->width
-            << ", s=" << (input.node->type->isSigned() ? "1" : "0") << "]";
+        out << " [w=" << input.node->type->width << "]";
     }
     return out.str();
 }
@@ -542,8 +540,7 @@ void printRequestedNodeDeps(const MateIR& ir,
                 out << "        " << dependencyKindLabel(dep, flopQ)
                     << " " << dependencyDisplayName(dep);
                 if (dep->hasType()) {
-                    out << " [w=" << dep->type->width
-                        << ", s=" << (dep->type->isSigned() ? "1" : "0") << "]";
+                    out << " [w=" << dep->type->width << "]";
                 }
                 out << "\n";
             }
@@ -557,8 +554,7 @@ void printRequestedNodeDeps(const MateIR& ir,
             for (const auto& dep : local.deps) {
                 out << "        " << dep.kind << " " << dep.name;
                 if (dep.node && dep.node->hasType()) {
-                    out << " [w=" << dep.node->type->width
-                        << ", s=" << (dep.node->type->isSigned() ? "1" : "0") << "]";
+                    out << " [w=" << dep.node->type->width << "]";
                 }
                 out << "\n";
             }

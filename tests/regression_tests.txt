@@ -29,6 +29,7 @@ enum_local_test PASS
 enum_top_test PASS
 enum_cast_truncate PASS
 named_cast_conversion PASS
+const_cast_stale_mux_arm_ext PASS
 function_formal_types PASS
 function_actual_conversion PASS
 enum_return_integer_fail FAIL cannot assign integer to enum type 'e_t' without cast

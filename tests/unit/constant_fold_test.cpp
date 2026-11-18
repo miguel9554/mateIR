@@ -33,8 +33,10 @@ void require(bool condition, const std::string& message) {
     if (!condition) throw TestFailure(message);
 }
 
-DFGNode* typed(DFGNode* node, int width, bool is_signed) {
-    node->type = Type::makeInteger(width, is_signed);
+// DFG node types are width-only; `is_signed` documents the SystemVerilog intent of the test
+// (the signedness lives in the ops, e.g. slt / asr) and is not stored on the node.
+DFGNode* typed(DFGNode* node, int width, bool /*is_signed*/) {
+    node->type = dfgWidthType(width);
     return node;
 }
 
@@ -54,7 +56,7 @@ DFGNode* output(DFG& graph, const std::string& name, DFGNode* driver,
 }
 
 DFGNode* output(DFG& graph, const std::string& name, DFGNode* driver) {
-    return output(graph, name, driver, driver->type->width, driver->type->isSigned());
+    return output(graph, name, driver, driver->type->width, false);
 }
 
 using InputValues = std::map<const DFGNode*, BitVectorValue>;

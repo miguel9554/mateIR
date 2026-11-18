@@ -77,7 +77,7 @@ static bool rewriteToConstValue(DFGNode* n, const BitVectorValue& value) {
 static bool makeZero(DFGNode* n) {
     if (!n->hasType()) inferNodeType(n);
     if (!hasEvaluableType(n)) return false;
-    return rewriteToConstValue(n, BitVectorValue::zero(n->type->width, n->type->isSigned()));
+    return rewriteToConstValue(n, BitVectorValue::zero(n->type->width, false));
 }
 
 // Comparisons are 1 bit wide; any other width is a producer bug.

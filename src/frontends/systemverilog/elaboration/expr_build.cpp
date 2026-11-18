@@ -32,6 +32,15 @@ namespace mate {
 
 // Forward declarations for file-local helpers (definitions below, original order).
 
+std::vector<Type> aggregateLeafTypes(const Type& type) {
+    std::vector<AggregateLeafBinding> plan;
+    collectAggregateLeafPlan(type, "", {}, plan);
+    std::vector<Type> types;
+    types.reserve(plan.size());
+    for (const auto& leaf : plan) types.push_back(leaf.leaf_type);
+    return types;
+}
+
 // A scalar ExprValue for a node reused from elsewhere (an operand, a call result): the node
 // keeps whatever type it already has.
 static ExprValue sharedScalarValue(const Type& type, DFGNode* node) {
@@ -51,7 +60,7 @@ static DFGNode* constantNodeOfValue(ResolutionContext& ctx, const ConstantValue&
 static ExprValue scalarValue(const Type& type, DFGNode* node) {
     if (node && !node->hasType() && node->kind() != DFGOp::CONST && type.width > 0 &&
         type.unpacked_dims.empty() && !type.isStruct()) {
-        node->type = type;
+        node->type = dfgWidthType(type);
     }
     return sharedScalarValue(type, node);
 }
@@ -95,9 +104,6 @@ static ExprValue retagConstOrReturnValue(ExprValue value,
                                          const Type& targetType,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc);
-static void rejectFrontendEnum(const ExprValue& value,
-                               const char* opName,
-                               const std::optional<SourceLoc>& loc);
 static ExprValue constantValueToExprValue(const ConstantValue& value,
                                           ResolutionContext& ctx,
                                           const SourceLoc& loc,
@@ -316,7 +322,7 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
         leafPaths.reserve(plan.size());
         for (size_t i = 0; i < plan.size(); ++i) {
             auto* n = graph.constant(fieldLeafValues[i]->toBitVectorValue());
-            n->type = plan[i].leaf_type;
+            n->type = dfgWidthType(plan[i].leaf_type);
             if (loc) n->loc = *loc;
             leaves.push_back(n);
             leafPaths.push_back(plan[i].path);
@@ -326,12 +332,13 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
             .scalar = nullptr,
             .leaves = leaves,
             .leaf_paths = leafPaths,
+            .leaf_types = aggregateLeafTypes(type),
         };
     }
     auto* n = graph.constant(cv.toBitVectorValue());
-    n->type = type;
+    n->type = dfgWidthType(type);
     if (loc) n->loc = *loc;
-    return ExprValue{.type = *n->type, .scalar = n, .leaves = {}, .leaf_paths = {}};
+    return ExprValue{.type = type, .scalar = n, .leaves = {}, .leaf_paths = {}};
 }
 
 // The one identifier resolver: name -> Symbol through the scope chain (innermost declaration
@@ -397,6 +404,7 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
             .scalar = nullptr,
             .leaves = readAggregateLeaves(ctx, *sym, baseName, *declaredType, plan, loc),
             .leaf_paths = std::move(paths),
+            .leaf_types = aggregateLeafTypes(*declaredType),
         };
     }
 
@@ -422,8 +430,10 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
         }
     }
     DFGNode* node = scalarStorageNode(ctx, *sym, baseName, loc);
-    return ExprValue{.type = declaredType ? *declaredType : *node->type, .scalar = node,
-                     .leaves = {}, .leaf_paths = {}};
+    if (!declaredType) {
+        throw CompilerError("Symbol '" + baseName + "' has no declared type", loc);
+    }
+    return ExprValue{.type = *declaredType, .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
 
 static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
@@ -454,6 +464,8 @@ static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
         .leaves = std::vector<DFGNode*>(value.leaves.begin() + start,
                                         value.leaves.begin() + start + groupSize),
         .leaf_paths = std::move(childPaths),
+        .leaf_types = std::vector<Type>(value.leaf_types.begin() + start,
+                                        value.leaf_types.begin() + start + groupSize),
     };
 }
 
@@ -495,7 +507,7 @@ static DFGNode* buildDynamicReadMux(ResolutionContext& ctx, const DynamicReadSel
                                     const Type& resultType,
                                     const std::optional<SourceLoc>& loc) {
     DFG& graph = ctx.graph;
-    auto makeX = [&] { return ctx.sharedX(graph, resultType.width, resultType.isSigned()); };
+    auto makeX = [&] { return ctx.sharedX(graph, resultType.width); };
     if (reads.empty()) return makeX();
     std::vector<DFGMuxArm> arms;
     std::unordered_map<DFGNode*, size_t> armForData;
@@ -509,7 +521,7 @@ static DFGNode* buildDynamicReadMux(ResolutionContext& ctx, const DynamicReadSel
     std::optional<DFGOutput> fallback;
     if (!covered) fallback = DFGOutput(makeX());
     auto* mux = graph.mux(sel.node, std::move(arms), fallback, "", loc);
-    mux->type = resultType;
+    mux->type = dfgWidthType(resultType);
     if (loc) mux->loc = *loc;
     return mux;
 }
@@ -555,7 +567,11 @@ static ExprValue selectDynamicElement(const ExprValue& value,
         if (!path.empty()) path.erase(path.begin());
         childPaths.push_back(std::move(path));
     }
-    return ExprValue{.type = childType, .scalar = nullptr, .leaves = std::move(resultLeaves), .leaf_paths = std::move(childPaths)};
+    std::vector<Type> childLeafTypes;
+    childLeafTypes.reserve(groupSize);
+    for (const auto& leaf : childPlan) childLeafTypes.push_back(leaf.leaf_type);
+    return ExprValue{.type = childType, .scalar = nullptr, .leaves = std::move(resultLeaves),
+                     .leaf_paths = std::move(childPaths), .leaf_types = std::move(childLeafTypes)};
 }
 
 // Dynamic packed element/bit select: one exact key per valid index indexLo..indexHi that the
@@ -589,7 +605,7 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
         if (!sel.representable(idx)) continue;
         const int64_t low = dynamicElementOffset(step, idx) * step.stride;
         auto* bit = ctx.graph.slice(value.scalar, ctx.graph.constant(low + step.stride - 1), ctx.graph.constant(low));
-        bit->type = narrowed;
+        bit->type = dfgWidthType(narrowed);
         if (loc) bit->loc = *loc;
         reads.emplace_back(idx, bit);
     }
@@ -624,11 +640,13 @@ static ExprValue selectStructField(const ExprValue& value,
     };
     std::vector<DFGNode*> leaves;
     std::vector<AggregatePath> paths;
+    std::vector<Type> leafTypes;
     for (size_t i = 0; i < value.leaves.size(); ++i) {
         if (i >= value.leaf_paths.size() || value.leaf_paths[i].empty()) continue;
         const auto& head = value.leaf_paths[i].front();
         if (head.kind == elem.kind && head.field_name == elem.field_name) {
             leaves.push_back(value.leaves[i]);
+            leafTypes.push_back(value.leaf_types.at(i));
             AggregatePath tail = value.leaf_paths[i];
             tail.erase(tail.begin());
             paths.push_back(std::move(tail));
@@ -641,7 +659,8 @@ static ExprValue selectStructField(const ExprValue& value,
     }
     Type outType = *fieldType;
     if (!outType.unpacked_dims.empty() || outType.isStruct()) {
-        return ExprValue{.type = outType, .scalar = nullptr, .leaves = std::move(leaves), .leaf_paths = std::move(paths)};
+        return ExprValue{.type = outType, .scalar = nullptr, .leaves = std::move(leaves),
+                         .leaf_paths = std::move(paths), .leaf_types = std::move(leafTypes)};
     }
     return ExprValue{.type = outType, .scalar = leaves.front(), .leaves = {}, .leaf_paths = {}};
 }
@@ -658,7 +677,7 @@ static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep
     const Type flat = step.after;
 
     auto xBits = [&](int64_t bits) {
-        return ctx.sharedX(ctx.graph, static_cast<int>(bits), false);
+        return ctx.sharedX(ctx.graph, static_cast<int>(bits));
     };
     std::vector<std::pair<int64_t, DFGNode*>> reads;
     // lowElem: element offset (from the LSB end) of the window's low element.
@@ -676,7 +695,7 @@ static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep
         slice->loc = loc;
         DFGNode* data = slice;
         if (inLo == lowElem && inHi == highElem) {
-            slice->type = flat;
+            slice->type = dfgWidthType(flat);
         } else {
             slice->type = Type::makeInteger(static_cast<int>((inHi - inLo + 1) * step.stride), false);
             std::vector<DFGNode*> parts;
@@ -684,7 +703,7 @@ static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep
             parts.push_back(slice);
             if (inLo > lowElem) parts.push_back(xBits((inLo - lowElem) * step.stride));
             data = ctx.graph.concat(parts);
-            data->type = flat;
+            data->type = dfgWidthType(flat);
             data->loc = loc;
         }
         reads.emplace_back(idx, data);
@@ -739,7 +758,7 @@ static ExprValue applySelector(const ExprValue& input,
                                           ctx.graph.constant(step.lowOffset + step.width - 1),
                                           ctx.graph.constant(step.lowOffset));
         sliceNode->loc = loc;
-        sliceNode->type = step.after;
+        sliceNode->type = dfgWidthType(step.after);
         return ExprValue{.type = step.after, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
     }
     if (step.op == SelectOp::Element) {
@@ -747,7 +766,7 @@ static ExprValue applySelector(const ExprValue& input,
         return selectDynamicPackedElement(value, step, selector, ctx, loc);
     }
     DFGNode* node = lowerDynamicIndexedPart(value, step, ctx, loc);
-    node->type = step.after;
+    node->type = dfgWidthType(step.after);
     return ExprValue{.type = step.after, .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
 
@@ -843,6 +862,17 @@ static DFGNode* buildConditionalPredicate(const ConditionalExpressionSyntax& con
     return buildBooleanConditionNode(cond.predicate->conditions[0]->expr, ctx, loc);
 }
 
+// A ?: arm at the merged result width: IEEE 1800-2023 11.4.11 gives the arms the result type,
+// so a narrower arm is extended by the RESULT sign (an unsigned result zero-extends). The DFG MUX
+// requires arms of the result width.
+static DFGNode* muxArmAtMergedWidth(ExprValue arm, const Type& merged,
+                                    ResolutionContext& ctx,
+                                    const std::optional<SourceLoc>& loc) {
+    if (arm.type.width == merged.width) return arm.scalar;
+    return convertScalarWidth(std::move(arm), merged.width, merged.isSigned(), ctx, loc,
+                              merged.isSigned()).scalar;
+}
+
 static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
                                            ResolutionContext& ctx) {
     auto loc = resolveSourceLoc(cond, ctx.sm);
@@ -861,9 +891,11 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
             throw CompilerError("Array-valued expression used where scalar expression is required", loc);
         }
         Type mergedType = mergeFrontendDataTypes(trueValue, falseValue, loc);
-        auto* node = ctx.graph.mux(condNode, trueValue.scalar, falseValue.scalar);
+        auto* node = ctx.graph.mux(condNode,
+                                   muxArmAtMergedWidth(trueValue, mergedType, ctx, loc),
+                                   muxArmAtMergedWidth(falseValue, mergedType, ctx, loc));
         node->loc = loc;
-        node->type = mergedType;
+        node->type = dfgWidthType(mergedType);
         return ExprValue{.type = mergedType, .scalar = node, .leaves = {}, .leaf_paths = {}};
     }
 
@@ -876,30 +908,23 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
     }
 
     std::vector<DFGNode*> leaves;
+    std::vector<Type> leafTypes;
     leaves.reserve(trueValue.leaves.size());
     for (size_t i = 0; i < trueValue.leaves.size(); ++i) {
         if (!aggregatePathEqual(trueValue.leaf_paths[i], falseValue.leaf_paths[i])) {
             throw CompilerError("whole-struct conditional leaf path mismatch", loc);
         }
-        auto* mux = ctx.graph.mux(condNode, trueValue.leaves[i], falseValue.leaves[i]);
+        ExprValue lhsLeaf{.type = trueValue.leaf_types.at(i), .scalar = trueValue.leaves[i],
+                          .leaves = {}, .leaf_paths = {}};
+        ExprValue rhsLeaf{.type = falseValue.leaf_types.at(i), .scalar = falseValue.leaves[i],
+                          .leaves = {}, .leaf_paths = {}};
+        const Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
+        auto* mux = ctx.graph.mux(condNode,
+                                  muxArmAtMergedWidth(lhsLeaf, mergedType, ctx, loc),
+                                  muxArmAtMergedWidth(rhsLeaf, mergedType, ctx, loc));
         mux->loc = loc;
-        if (trueValue.leaves[i] && falseValue.leaves[i] &&
-            trueValue.leaves[i]->hasType() && falseValue.leaves[i]->hasType()) {
-            ExprValue lhsLeaf{
-                .type = *trueValue.leaves[i]->type,
-                .scalar = trueValue.leaves[i],
-                .leaves = {},
-                .leaf_paths = {},
-            };
-            ExprValue rhsLeaf{
-                .type = *falseValue.leaves[i]->type,
-                .scalar = falseValue.leaves[i],
-                .leaves = {},
-                .leaf_paths = {},
-            };
-            Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
-            mux->type = mergedType;
-        }
+        mux->type = dfgWidthType(mergedType);
+        leafTypes.push_back(mergedType);
         leaves.push_back(mux);
     }
     return ExprValue{
@@ -907,6 +932,7 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
         .scalar = nullptr,
         .leaves = std::move(leaves),
         .leaf_paths = trueValue.leaf_paths,
+        .leaf_types = std::move(leafTypes),
     };
 }
 
@@ -941,30 +967,23 @@ ExprValue buildConditionalExprValueForTarget(
     }
 
     std::vector<DFGNode*> leaves;
+    std::vector<Type> leafTypes;
     leaves.reserve(trueValue.leaves.size());
     for (size_t i = 0; i < trueValue.leaves.size(); ++i) {
         if (!aggregatePathEqual(trueValue.leaf_paths[i], falseValue.leaf_paths[i])) {
             throw CompilerError("whole-struct conditional leaf path mismatch", loc);
         }
-        auto* mux = ctx.graph.mux(condNode, trueValue.leaves[i], falseValue.leaves[i]);
+        ExprValue lhsLeaf{.type = trueValue.leaf_types.at(i), .scalar = trueValue.leaves[i],
+                          .leaves = {}, .leaf_paths = {}};
+        ExprValue rhsLeaf{.type = falseValue.leaf_types.at(i), .scalar = falseValue.leaves[i],
+                          .leaves = {}, .leaf_paths = {}};
+        const Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
+        auto* mux = ctx.graph.mux(condNode,
+                                  muxArmAtMergedWidth(lhsLeaf, mergedType, ctx, loc),
+                                  muxArmAtMergedWidth(rhsLeaf, mergedType, ctx, loc));
         mux->loc = loc;
-        if (trueValue.leaves[i] && falseValue.leaves[i] &&
-            trueValue.leaves[i]->hasType() && falseValue.leaves[i]->hasType()) {
-            ExprValue lhsLeaf{
-                .type = *trueValue.leaves[i]->type,
-                .scalar = trueValue.leaves[i],
-                .leaves = {},
-                .leaf_paths = {},
-            };
-            ExprValue rhsLeaf{
-                .type = *falseValue.leaves[i]->type,
-                .scalar = falseValue.leaves[i],
-                .leaves = {},
-                .leaf_paths = {},
-            };
-            Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
-            mux->type = mergedType;
-        }
+        mux->type = dfgWidthType(mergedType);
+        leafTypes.push_back(mergedType);
         leaves.push_back(mux);
     }
 
@@ -973,6 +992,7 @@ ExprValue buildConditionalExprValueForTarget(
         .scalar = nullptr,
         .leaves = std::move(leaves),
         .leaf_paths = trueValue.leaf_paths,
+        .leaf_types = std::move(leafTypes),
     };
 }
 
@@ -1008,34 +1028,25 @@ ExprValue convertScalarWidth(ExprValue value,
         if (loc) pad->loc = *loc;
         node = ctx.graph.concat(std::vector<DFGNode*>{pad, value.scalar});
     }
-    node->type = Type::makeInteger(width, resultSigned);
+    node->type = dfgWidthType(width);
     if (loc) node->loc = *loc;
     value.scalar = node;
-    value.type = *node->type;
+    value.type = Type::makeInteger(width, resultSigned);
     return value;
-}
-
-// Identity SLICE of `operand` typed `type` (same width): carries a sign/width override.
-static DFGNode* retagFullWidth(ResolutionContext& ctx, DFGNode* operand, const Type& type) {
-    auto* retagged = ctx.graph.slice(operand, type.width - 1, 0);
-    retagged->type = type;
-    if (operand->loc) retagged->loc = operand->loc;
-    return retagged;
 }
 
 // Retypes CONST `node`, typed `from`, to `to` as a conversion: its value, read at `from` with
 // its integral sign (an enum's base sign, IEEE 1800-2023 6.19.3), is truncated or extended to
-// `to`'s width and stored at `to`'s sign. The node keeps its name.
+// `to`'s width (the node type is width-only). The node keeps its name.
 static void retypeConst(DFGNode* node, const Type& from, const Type& to) {
     const bool fromSigned = from.integralSigned();
     const BitVectorValue value = node->constValue()
                                      .resized(from.width, fromSigned)
-                                     .resized(to.width, fromSigned)
-                                     .resized(to.width, to.isSigned());
+                                     .resized(to.width, fromSigned);
     const std::string name = node->name;
     node->rewriteToConst(value);
     node->name = name;
-    node->type = to;
+    node->type = dfgWidthType(to);
 }
 
 static ExprValue retagConstOrReturnValue(ExprValue value,
@@ -1046,24 +1057,18 @@ static ExprValue retagConstOrReturnValue(ExprValue value,
         throw CompilerError("Named-type cast requires a scalar expression", loc);
     }
     if (value.scalar->kind() == DFGOp::CONST && value.type.width >= targetType.width) {
-        // A constant at least as wide as the target is retyped in place (its value is
-        // truncated by the target width).
-        value.scalar->type = targetType;
+        // A constant at least as wide as the target is retyped in place; the payload is
+        // truncated to the target width so no stale high bits remain.
+        retypeConst(value.scalar, value.type, targetType);
     } else {
         value = convertScalarWidth(std::move(value), targetType.width, targetType.isSigned(),
                                    ctx, loc);
-        if (value.type.kind != targetType.kind) {
-            auto* retagged = ctx.graph.slice(value.scalar, targetType.width - 1, 0);
-            retagged->type = targetType;
-            if (loc) retagged->loc = *loc;
-            value.scalar = retagged;
-        }
     }
     value.type = targetType;
     return value;
 }
 
-static void rejectFrontendEnum(const ExprValue& value,
+void rejectFrontendEnum(const ExprValue& value,
                                const char* opName,
                                const std::optional<SourceLoc>& loc) {
     if (value.type.isEnum()) {
@@ -1150,10 +1155,10 @@ ExprValue convertOperandToContext(ExprValue value,
                             : BitVectorValue::ones(width, chainSigned))
             : own.resized(width, chainSigned);
         auto* fresh = ctx.graph.constant(wanted);
-        fresh->type = Type::makeInteger(width, chainSigned);
+        fresh->type = dfgWidthType(width);
         if (loc) fresh->loc = *loc;
         value.scalar = fresh;
-        value.type = *fresh->type;
+        value.type = Type::makeInteger(width, chainSigned);
         value.fill_literal = false;
         return value;
     }
@@ -1333,7 +1338,7 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
     const auto loc = resolveSourceLoc(*expr, ctx.sm);
     const Type opType = Type::makeInteger(chain.width, chain.chainSigned);
     auto finish = [&](DFGNode* node) {
-        node->type = opType;
+        node->type = dfgWidthType(opType);
         node->loc = loc;
         return node;
     };
@@ -1408,7 +1413,7 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
             }
             if (it->second.folded) {
                 auto* node = ctx.graph.constant(foldedLeafValue(expr, chain));
-                node->type = opType;
+                node->type = dfgWidthType(opType);
                 node->loc = loc;
                 return node;
             }
@@ -1419,7 +1424,7 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
                                     : BitVectorValue::ones(chain.width, chain.chainSigned))
                     : own.resized(chain.width, chain.chainSigned);
                 auto* node = ctx.graph.constant(wanted);
-                node->type = opType;
+                node->type = dfgWidthType(opType);
                 node->loc = loc;
                 return node;
             }
@@ -1448,11 +1453,13 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
     chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
     DFGNode* root = emitContextChain(expr, chain);
     const Type result = Type::makeInteger(resultWidth, chain.chainSigned);
-    if (!root->hasType() || root->type->kind != result.kind || root->type->width != result.width ||
-        root->type->isSigned() != result.isSigned()) {
-        // A passthrough leaf (unary plus of a leaf already W wide) keeps its own node type; a
-        // right-shift chain is truncated to the context width.
-        root = retagFullWidth(ctx, root, result);
+    if (!root->hasType() || root->type->width != result.width) {
+        // A right-shift chain is truncated to the context width (a passthrough leaf is already
+        // W wide; node types are width-only, so a sign difference needs no node).
+        auto* truncated = ctx.graph.slice(root, result.width - 1, 0);
+        truncated->type = dfgWidthType(result);
+        if (root->loc) truncated->loc = root->loc;
+        root = truncated;
     }
     return ExprValue{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
 }
@@ -1695,12 +1702,12 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
 
     auto freshConst = [&](const BitVectorValue& value, int width, bool isSigned) {
         auto* node = ctx.graph.constant(value.resized(width, isSigned));
-        node->type = Type::makeInteger(width, isSigned);
+        node->type = dfgWidthType(width);
         if (loc) node->loc = *loc;
         return node;
     };
     auto finish = [&](DFGNode* eqOrRel) -> DFGNode* {
-        if (!eqOrRel->hasType() || enumInvolved) eqOrRel->type = one;
+        if (!eqOrRel->hasType() || enumInvolved) eqOrRel->type = dfgWidthType(one);
         if (loc) eqOrRel->loc = *loc;
         if (kind == CompareKind::Ne) {
             return lowerLogicalNot(
@@ -1735,7 +1742,7 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
         if (!fits) {
             if (!equality) return nullptr;
             auto* folded = ctx.graph.constant(kind == CompareKind::Ne ? 1 : 0);
-            folded->type = one;
+            folded->type = dfgWidthType(one);
             if (loc) folded->loc = *loc;
             return folded;
         }
@@ -1798,31 +1805,31 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
                     targetType->enumInfo().type_name), loc);
             }
         }
-        // The value is resized by the constant's OWN sign (§10.7); retyping in place lets the
-        // target's sign decide the extension. When the two agree the node is retyped as
-        // before; otherwise a fresh CONST carries the correct value (the original may be
+        // The value is resized by the constant's OWN sign (§10.7); retyping in place reads the
+        // raw bits at the new width (zero-extended). When the two agree the node is retyped
+        // as before; otherwise a fresh CONST carries the correct value (the original may be
         // shared with other readers, so it is left untouched).
         const Type newType = targetType ? *targetType : Type::makeInteger(targetWidth, targetSigned);
         const bool ownSigned = value.type.integralSigned();
-        const BitVectorValue own = expr->constValue();
-        const std::optional<Type> savedType = expr->type;
-        expr->type = newType;
-        const BitVectorValue inPlace = expr->constValue();
-        expr->type = savedType;
+        // Read at the value's visible width: the stored payload may carry stale high bits.
+        const BitVectorValue own = value.type.width > 0
+            ? expr->constValue().resized(value.type.width, false)
+            : expr->constValue();
+        const BitVectorValue inPlace = own.resized(targetWidth, false);
         // A fill literal ('0/'1) fills the target at its full width (its width is
         // context-determined). Identified by the syntax-set flag, never by the stored bits (a
         // cast can leave stale high bits).
         const BitVectorValue wanted = value.fill_literal
-            ? (own.isZero() ? BitVectorValue::zero(targetWidth, newType.isSigned())
-                            : BitVectorValue::ones(targetWidth, newType.isSigned()))
-            : own.resized(targetWidth, ownSigned).resized(targetWidth, newType.isSigned());
+            ? (own.isZero() ? BitVectorValue::zero(targetWidth, false)
+                            : BitVectorValue::ones(targetWidth, false))
+            : own.resized(targetWidth, ownSigned);
         if (wanted.toHexString() == inPlace.toHexString()) {
-            expr->type = newType;
+            expr->type = dfgWidthType(newType);
             value.type = newType;
             return value;
         }
         auto* fresh = ctx.graph.constant(wanted);
-        fresh->type = newType;
+        fresh->type = dfgWidthType(newType);
         fresh->loc = expr->loc;
         value.scalar = fresh;
         value.type = newType;
@@ -1847,7 +1854,7 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
             lowNode->loc = *loc;
         }
         auto* truncated = ctx.graph.slice(expr, highNode, lowNode);
-        truncated->type = Type::makeInteger(targetWidth, targetSigned);
+        truncated->type = dfgWidthType(targetWidth);
         if (loc) truncated->loc = *loc;
         expr = truncated;
         value.scalar = expr;
@@ -1879,35 +1886,12 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         }
         value = convertScalarWidth(std::move(value), targetWidth, value.type.isSigned(), ctx, loc,
                                    value.type.integralSigned());
-        if (value.type.kind != targetType->kind || value.type.isSigned() != targetSigned) {
-            value.scalar = retagFullWidth(ctx, value.scalar, *targetType);
-            if (loc) value.scalar->loc = *loc;
-        }
         value.type = *targetType;
         return value;
     }
 
-    if (targetType && value.type.kind != targetType->kind &&
-        value.type.width == targetWidth && value.type.isSigned() == targetSigned) {
-        auto* highNode = ctx.graph.constant(targetWidth - 1);
-        auto* lowNode = ctx.graph.constant(0);
-        if (loc) {
-            highNode->loc = *loc;
-            lowNode->loc = *loc;
-        }
-        auto* retagged = ctx.graph.slice(expr, highNode, lowNode);
-        retagged->type = *targetType;
-        if (loc) retagged->loc = *loc;
-        value.scalar = retagged;
-        value.type = *targetType;
-        return value;
-    }
-
-    if (targetType && value.type.kind == targetType->kind &&
-        value.type.width == targetWidth && value.type.isSigned() != targetSigned) {
-        // Only the sign differs: the node is retagged so a reader of the target sees its sign.
-        value.scalar = retagFullWidth(ctx, expr, *targetType);
-        if (loc) value.scalar->loc = *loc;
+    if (targetType && value.type.width == targetWidth) {
+        // Only the IEEE kind/sign differs: node types are width-only, so the node is reused.
         value.type = *targetType;
         return value;
     }
@@ -1925,7 +1909,7 @@ static ExprValue constantValueToExprValue(const ConstantValue& value,
             loc);
     }
     auto* node = constantNodeOfValue(ctx, value);
-    node->type = value.type();
+    node->type = dfgWidthType(value.type());
     node->loc = loc;
     return ExprValue{.type = value.type(), .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
@@ -2003,15 +1987,13 @@ ExprValue buildExprValue(
             highNode->loc = loc;
             lowNode->loc = loc;
             auto* truncated = ctx.graph.slice(inner.scalar, highNode, lowNode);
-            truncated->type = castType;
+            truncated->type = dfgWidthType(castType);
             truncated->loc = loc;
             inner.scalar = truncated;
         } else {
-            // Equal width: identity retag SLICE. A narrower operand is extended by its own
-            // sign (§6.24.1).
-            if (sourceWidth == castType.width) {
-                inner.scalar = retagFullWidth(ctx, inner.scalar, castType);
-            } else {
+            // Equal width: the node is reused (node types are width-only). A narrower operand is
+            // extended by its own sign (§6.24.1).
+            if (sourceWidth != castType.width) {
                 inner = convertScalarWidth(std::move(inner), castType.width,
                                            inner.type.isSigned(), ctx, loc,
                                            inner.type.integralSigned());
@@ -2032,8 +2014,6 @@ ExprValue buildExprValue(
                                         inner.type.packed_dims, inner.type.unpacked_dims);
         if (inner.scalar->kind() == DFGOp::CONST) {
             retypeConst(inner.scalar, inner.type, newType);
-        } else {
-            inner.scalar = retagFullWidth(ctx, inner.scalar, newType);
         }
         inner.type = newType;
         return inner;
@@ -2052,8 +2032,6 @@ ExprValue buildExprValue(
                                                 inner.type.packed_dims, inner.type.unpacked_dims);
                 if (inner.scalar->kind() == DFGOp::CONST) {
                     retypeConst(inner.scalar, inner.type, newType);
-                } else {
-                    inner.scalar = retagFullWidth(ctx, inner.scalar, newType);
                 }
                 inner.type = newType;
                 return inner;
@@ -2324,9 +2302,10 @@ ExprValue buildScalarExprValue(
         auto* node = value.leaves.size() == 1
             ? value.leaves[0]
             : ctx.graph.concat(value.leaves);
-        node->type = Type::makeInteger(value.type.width, false);
+        node->type = dfgWidthType(value.type.width);
         node->loc = resolveSourceLoc(*expr, ctx.sm);
-        return ExprValue{.type = *node->type, .scalar = node, .leaves = {}, .leaf_paths = {}};
+        return ExprValue{.type = Type::makeInteger(value.type.width, false), .scalar = node,
+                         .leaves = {}, .leaf_paths = {}};
     }
     if (value.type.isStruct()) {
         throw CompilerError("Array-valued expression used where scalar expression is required",
@@ -2454,6 +2433,7 @@ static ExprValue buildStructLiteralExprValue(const AssignmentPatternExpressionSy
         .scalar = nullptr,
         .leaves = std::move(leaves),
         .leaf_paths = std::move(leafPaths),
+        .leaf_types = aggregateLeafTypes(structType),
     };
 }
 
@@ -2474,6 +2454,10 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
     DFGNode* sourceScalar = scalarValue.scalar;
     if (sourceScalar->kind() == DFGOp::CONST &&
         scalarValue.type.width > 0 && scalarValue.type.width < targetType.width) {
+        if (scalarValue.type.isSigned()) {
+            throw CompilerError(
+                "[BUG] sign extension of a narrower signed constant into a packed struct", loc);
+        }
         auto* wider = ctx.graph.constant(sourceScalar->constValue());
         wider->type = Type::makeInteger(targetType.width, false);
         wider->loc = loc;
@@ -2513,7 +2497,7 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         auto* loNode = ctx.graph.constant(lo);
         auto* hiNode = ctx.graph.constant(hi);
         auto* sliceNode = ctx.graph.slice(sourceScalar, hiNode, loNode);
-        sliceNode->type = plan[i].leaf_type;
+        sliceNode->type = dfgWidthType(plan[i].leaf_type);
         sliceNode->loc = loc;
         leaves.push_back(sliceNode);
     }
@@ -2529,6 +2513,7 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         .scalar = nullptr,
         .leaves = std::move(leaves),
         .leaf_paths = std::move(leafPaths),
+        .leaf_types = aggregateLeafTypes(targetType),
     };
 }
 
@@ -2692,7 +2677,7 @@ static ExprValue buildPackedArrayPatternExprValue(
     }
 
     DFGNode* result = (numElements == 1) ? elementNodes[0] : ctx.graph.concat(elementNodes);
-    result->type = targetType;
+    result->type = dfgWidthType(targetType);
 
     return ExprValue{.type = targetType, .scalar = result, .leaves = {}, .leaf_paths = {}};
 }
@@ -2773,11 +2758,15 @@ ExprValue buildAssignmentPatternExprValueForTarget(
         }
 
         std::vector<DFGNode*> leaves;
+        std::vector<Type> leafTypes;
         for (const auto& element : elements) {
             if (!element.leaves.empty()) {
                 leaves.insert(leaves.end(), element.leaves.begin(), element.leaves.end());
+                leafTypes.insert(leafTypes.end(), element.leaf_types.begin(),
+                                 element.leaf_types.end());
             } else if (element.scalar) {
                 leaves.push_back(element.scalar);
+                leafTypes.push_back(element.type);
             } else {
                 throw CompilerError("Assignment pattern element has no value", loc);
             }
@@ -2787,6 +2776,7 @@ ExprValue buildAssignmentPatternExprValueForTarget(
             .scalar = nullptr,
             .leaves = std::move(leaves),
             .leaf_paths = {},
+            .leaf_types = std::move(leafTypes),
         };
     }
 
@@ -2824,9 +2814,9 @@ ExprValue buildExprScalarImpl(
         case SyntaxKind::IntegerVectorExpression: {
             const ConstantValue lit = parseIntegerLiteral(*expr, &ctx.sm);
             auto* node = ctx.graph.constant(lit.toBitVectorValue());
-            node->type = lit.type();
+            node->type = dfgWidthType(lit.type());
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return scalarValue(*node->type, node);
+            return scalarValue(lit.type(), node);
         }
 
         case SyntaxKind::UnbasedUnsizedLiteralExpression: {
@@ -2838,9 +2828,8 @@ ExprValue buildExprScalarImpl(
             int64_t value = (ch == '1') ? -1 : 0;
             auto* node = ctx.graph.constant(value);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            // Context sizing is Step T3a; the fill literal keeps the 32-bit unsigned type
-            // DFG::constant() stamps.
-            ExprValue fill = scalarValue(*node->type, node);
+            // Context sizing is Step T3a; the fill literal is a 32-bit unsigned.
+            ExprValue fill = scalarValue(Type::makeInteger(32, false), node);
             fill.fill_literal = true;
             return fill;
         }
@@ -2876,14 +2865,14 @@ ExprValue buildExprScalarImpl(
                                         resolveSourceLoc(*expr, ctx.sm));
                 }
                 auto* n = constantNodeOfValue(ctx, cit->second);
-                n->type = cit->second.type();
+                n->type = dfgWidthType(cit->second.type());
                 n->loc  = resolveSourceLoc(*expr, ctx.sm);
-                return scalarValue(*n->type, n);
+                return scalarValue(cit->second.type(), n);
             }
             auto* n = ctx.graph.constant(mit->second.toBitVectorValue());
-            n->type = mit->second.type();
+            n->type = dfgWidthType(mit->second.type());
             n->loc  = resolveSourceLoc(*expr, ctx.sm);
-            return scalarValue(*n->type, n);
+            return scalarValue(mit->second.type(), n);
         }
 
         case SyntaxKind::ParenthesizedExpression: {
@@ -3157,9 +3146,9 @@ ExprValue buildExprScalarImpl(
                         width = bitstreamWidth(buildExprValue(argument, ctx).type);
                     }
                     auto* node = ctx.graph.constant(width);
-                    node->type = Type::makeInteger(32, true);
+                    node->type = dfgWidthType(32);
                     node->loc = resolveSourceLoc(*expr, ctx.sm);
-                    return scalarValue(*node->type, node);
+                    return scalarValue(Type::makeInteger(32, true), node);
                 }
                 if (sysName == "$signed" || sysName == "$unsigned") {
                     return buildExprValue(expr, ctx);
@@ -3240,6 +3229,7 @@ ExprValue buildBroadcastValueFromScalar(
             .scalar = nullptr,
             .leaves = std::move(leaves),
             .leaf_paths = std::move(leafPaths),
+            .leaf_types = aggregateLeafTypes(targetType),
         };
     }
 

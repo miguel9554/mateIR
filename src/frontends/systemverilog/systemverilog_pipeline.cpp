@@ -284,6 +284,9 @@ void runMateIRPipeline(MateIR& ir,
                 throw;
             }
 
+            if (checkDfgTypesMode == DfgTypeCheckMode::Check) {
+                assertDfgNodeTypeShape(*module.dfg, std::format("{:02}_{}", number, passName));
+            }
             if (checkDfgTypesMode == DfgTypeCheckMode::Log && passName == "type_propagation") {
                 ieee::compareRecorded(*module.dfg, passName);
             }

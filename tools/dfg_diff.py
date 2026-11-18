@@ -71,6 +71,18 @@ def _legacy_mux(obj):
             _legacy_mux(v)
 
 
+WIDTH_ONLY_TYPES = False
+
+
+def _width_only_types(obj):
+    """Reduce every node type to {"width": N}: dumps from before T3c.7b carry sign/dims/kind,
+    later ones only the width, so this makes the two compare on structure alone."""
+    if isinstance(obj, dict) and isinstance(obj.get("nodes"), list):
+        for n in obj["nodes"]:
+            if isinstance(n, dict) and isinstance(n.get("type"), dict) and "width" in n["type"]:
+                n["type"] = {"width": n["type"]["width"]}
+
+
 def normalize_json(text):
     """Pointer-normalized JSON with legacy MUX payloads converted, in one canonical layout so
     both binaries' dumps compare as text."""
@@ -80,6 +92,8 @@ def normalize_json(text):
     except json.JSONDecodeError:
         return text
     _legacy_mux(obj)
+    if WIDTH_ONLY_TYPES:
+        _width_only_types(obj)
     return json.dumps(obj, indent=1, sort_keys=True)
 
 
@@ -203,7 +217,11 @@ def main():
     g.add_argument("--all-pass", action="store_true")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--width-only-types", action="store_true",
+                    help="compare node types by width only (binary A predates width-only node types)")
     a = ap.parse_args()
+    global WIDTH_ONLY_TYPES
+    WIDTH_ONLY_TYPES = a.width_only_types
     for p in (a.a, a.b):
         if not Path(p).is_file():
             sys.exit(f"dfg_diff: binary not found: {p}")

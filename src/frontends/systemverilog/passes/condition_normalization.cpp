@@ -15,15 +15,14 @@ static bool isConst(const DFGNode* n) {
     return n->kind() == DFGOp::CONST;
 }
 
-// The CONST is the integer 0 / 1 at its own type (a signed 1-bit set bit is
-// -1, not 1). Works at any width.
+// The CONST's raw bits are 0 / 1 (DFG values carry no sign). Works at any width.
 static bool constIsZero(const DFGNode* n) {
     return n->constValue().isZero();
 }
 
 static bool constIsOne(const DFGNode* n) {
     const BitVectorValue v = n->constValue();
-    if (v.width() < 1 || (v.isSigned() && v.width() == 1) || !v.getBit(0)) return false;
+    if (v.width() < 1 || !v.getBit(0)) return false;
     return v.width() == 1 || v.slice(v.width() - 1, 1).isZero();
 }
 

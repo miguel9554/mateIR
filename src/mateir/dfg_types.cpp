@@ -41,124 +41,14 @@ DfgTypeRuleResult noRule(const char* reason) {
 }
 
 Type makeOneBitUnsigned() {
-    return Type::makeInteger(1, false);
-}
-
-// A rejection is reported against the offending operand's location.
-std::optional<DfgTypeRuleResult> rejectStructType(const DFGNode* node, const char* opName) {
-    if (node->hasType() && node->type->isStruct()) {
-        return rejected(std::format(
-            "Invariant violation: struct type '{}' cannot reach DFG operator {}",
-            node->type->structInfo().type_name, opName), node->loc);
-    }
-    return std::nullopt;
-}
-
-std::optional<DfgTypeRuleResult> rejectUnpacked(const DFGNode* node, const char* opName) {
-    if (node->hasType() && !node->type->unpacked_dims.empty()) {
-        return rejected(std::format(
-            "Type error: unpacked array value cannot be used with operator {}",
-            opName), node->loc);
-    }
-    return std::nullopt;
-}
-
-// Enums cannot be used with arithmetic/bitwise ops.
-std::optional<DfgTypeRuleResult> rejectEnum(const DFGNode* node, const char* opName) {
-    if (node->hasType() && node->type->isEnum()) {
-        return rejected(std::format(
-            "Type error: enum type '{}' cannot be used with operator {}",
-            node->type->enumInfo().type_name, opName), node->loc);
-    }
-    return std::nullopt;
-}
-
-// Struct check on all operands, then unpacked on all, then (optionally) enum on all.
-std::optional<DfgTypeRuleResult> rejectOperands(
-        std::initializer_list<const DFGNode*> operands, const char* opName, bool enums) {
-    for (const DFGNode* o : operands)
-        if (auto r = rejectStructType(o, opName)) return r;
-    for (const DFGNode* o : operands)
-        if (auto r = rejectUnpacked(o, opName)) return r;
-    if (enums) {
-        for (const DFGNode* o : operands)
-            if (auto r = rejectEnum(o, opName)) return r;
-    }
-    return std::nullopt;
-}
-
-// Return the "wider" type: max width, signed only if both signed.
-Type widenTypes(const Type& a, const Type& b) {
-    int width = std::max(a.width, b.width);
-    bool is_signed = a.isSigned() && b.isSigned();
-    return Type::makeInteger(width, is_signed);
-}
-
-// Two enum arms must be the same enum type; otherwise the widened integer type.
-// Returns nullopt and sets `error` on mismatch.
-std::optional<Type> mergeDataTypes(const Type& a, const Type& b, std::string& error) {
-    if (a.isEnum() && b.isEnum()) {
-        if (a.enumInfo().type_name != b.enumInfo().type_name) {
-            error = std::format("Type error: MUX branches have incompatible types '{}' and '{}'",
-                                a.enumInfo().type_name, b.enumInfo().type_name);
-            return std::nullopt;
-        }
-        return a;  // same enum type
-    }
-    return widenTypes(a, b);
-}
-
-DfgTypeRuleResult sliceRule(const DFGNode& node) {
-    auto* source = node.sliceSource().node;
-    if (!source->hasType()) return operandUntyped();
-
-    const auto& indices = node.sliceIndices();
-    if (!node.sliceIsContiguous()) {
-        // Non-contiguous slices are created only by IR passes, which author
-        // the result type themselves; the rule only checks it.
-        if (!node.hasType()) {
-            return rejected(std::format(
-                "[BUG] non-contiguous SLICE {} has no authored result type",
-                node.str()), node.loc);
-        }
-        if (node.type->width != static_cast<int>(indices.size())) {
-            return rejected(std::format(
-                "[BUG] non-contiguous SLICE {} typed width {} != {} indices",
-                node.str(), node.type->width, indices.size()), node.loc);
-        }
-        return derived(*node.type);
-    }
-
-    // Contiguous slices get the legacy SystemVerilog-shaped type (element-peel
-    // on packed dims for size-1 selects, inherited signedness on ranges).
-    const auto& atype = *source->type;
-    const int64_t low_val = indices.front();
-    const int64_t high_val = indices.back();
-
-    if (!atype.packed_dims.empty()) {
-        if (high_val == low_val) {
-            // Single-element bit-select: peel one packed dim
-            std::vector<Dimension> remaining(
-                atype.packed_dims.begin() + 1, atype.packed_dims.end());
-            int new_width = 1;
-            for (const auto& d : remaining) {
-                new_width *= d.size();
-            }
-            return derived(Type::makeInteger(new_width, atype.isSigned(), remaining));
-        }
-        // Range select: result width = |high - low| + 1, no packed dims
-        int new_width = static_cast<int>(high_val - low_val) + 1;
-        return derived(Type::makeInteger(new_width, atype.isSigned()));
-    }
-
-    // No packed dims: flat bit-vector.
-    return derived(Type::makeInteger(
-        static_cast<int>(high_val - low_val) + 1,
-        high_val == low_val ? false : atype.isSigned()));
+    return dfgWidthType(1);
 }
 
 } // namespace
 
+// Rules are width-only: a DFG node type is the unsigned integer of its width (dfg.h
+// dfgWidthType); signedness lives in the ops. Struct/enum/unpacked values never reach the DFG as
+// node types (the frontend lowers them to leaves and widths; the checker enforces the shape).
 DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
     const DFGNode* node = &nodeRef;
     switch (node->kind()) {
@@ -169,21 +59,22 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
         case DFGOp::X:
             return noRule("leaf: type set at construction (unspecified value)");
 
-        // Arithmetic binary ops: max(operand widths), signed if both signed
+        // Arithmetic and bitwise binary ops: the wider operand's width
         case DFGOp::ADD:
         case DFGOp::SUB:
-        case DFGOp::MUL: {
+        case DFGOp::MUL:
+        case DFGOp::BITWISE_AND:
+        case DFGOp::BITWISE_OR:
+        case DFGOp::BITWISE_XOR:
+        case DFGOp::BITWISE_XNOR: {
             auto inputs = node->binaryInputs();
             const DFGNode* lhs = inputs.lhs.node;
             const DFGNode* rhs = inputs.rhs.node;
             if (!lhs->hasType() || !rhs->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({lhs, rhs}, to_string(node->kind()), true)) return *r;
-            return derived(widenTypes(*lhs->type, *rhs->type));
+            return derived(dfgWidthType(std::max(lhs->type->width, rhs->type->width)));
         }
 
-        // Comparisons: an enum operand compares by value as its base integral type (IEEE
-        // 1800-2023 §6.19.3), so enum vs integer and enum vs the same enum are fine; two
-        // different enum types are rejected.
+        // Comparisons: one bit
         case DFGOp::EQ:
         case DFGOp::LT:
         case DFGOp::LE:
@@ -194,32 +85,20 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
         case DFGOp::SGT:
         case DFGOp::SGE: {
             auto inputs = node->binaryInputs();
-            const DFGNode* lhs = inputs.lhs.node;
-            const DFGNode* rhs = inputs.rhs.node;
-            if (!lhs->hasType() || !rhs->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({lhs, rhs}, to_string(node->kind()), false)) return *r;
-            if (lhs->type->isEnum() && rhs->type->isEnum() &&
-                lhs->type->enumInfo().type_name != rhs->type->enumInfo().type_name) {
-                return rejected(std::format(
-                    "Type error: cannot compare '{}' and '{}' with {}",
-                    lhs->type->enumInfo().type_name, rhs->type->enumInfo().type_name,
-                    node->kind() == DFGOp::EQ ? "==" : "relational operator"), node->loc);
-            }
+            if (!inputs.lhs.node->hasType() || !inputs.rhs.node->hasType()) return operandUntyped();
             return derived(makeOneBitUnsigned());
         }
 
-        // Shift ops: result = left operand type (enum not allowed)
+        // Shift ops: the left operand's width
         case DFGOp::SHL:
         case DFGOp::SHR:
         case DFGOp::ASR: {
             const DFGNode* lhs = node->binaryInputs().lhs.node;
             if (!lhs->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({lhs}, to_string(node->kind()), true)) return *r;
-            return derived(*lhs->type);
+            return derived(dfgWidthType(*lhs->type));
         }
 
-        // MUX: result = type of the data inputs, arms and default (same enum
-        // type, or widened integer)
+        // MUX: the widest data input (arms and default)
         case DFGOp::MUX: {
             if (node->muxDataCount() < 2) {
                 return rejected(std::format(
@@ -236,45 +115,23 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
             data.reserve(node->muxDataCount());
             for (size_t i = 0; i < node->muxArmCount(); ++i) data.push_back(node->muxArmData(i).node);
             if (const DFGNode* fallback = node->muxDefault()) data.push_back(fallback);
+            int width = 0;
             for (const DFGNode* input : data) {
                 if (!input->hasType()) return operandUntyped();
-                if (auto r = rejectStructType(input, "MUX")) return *r;
+                width = std::max(width, input->type->width);
             }
-            Type result = *data.front()->type;
-            for (size_t i = 1; i < data.size(); ++i) {
-                std::string error;
-                auto merged = mergeDataTypes(result, *data[i]->type, error);
-                if (!merged) return rejected(std::move(error), node->loc);
-                result = std::move(*merged);
-            }
-            return derived(std::move(result));
+            return derived(dfgWidthType(width));
         }
 
-        // Unary arithmetic: same as operand (enum not allowed)
+        // Unary arithmetic: the operand's width
         case DFGOp::UNARY_NEGATE:
         case DFGOp::BITWISE_NOT: {
             const DFGNode* operand = node->unaryInputs().operand.node;
             if (!operand->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({operand}, to_string(node->kind()), true)) return *r;
-            return derived(*operand->type);
+            return derived(dfgWidthType(*operand->type));
         }
 
-        // Bitwise binary ops: widest operand, signed if both signed (enum not allowed)
-        case DFGOp::BITWISE_AND:
-        case DFGOp::BITWISE_OR:
-        case DFGOp::BITWISE_XOR:
-        case DFGOp::BITWISE_XNOR: {
-            auto inputs = node->binaryInputs();
-            const DFGNode* a = inputs.lhs.node;
-            const DFGNode* b = inputs.rhs.node;
-            if (!a->hasType() || !b->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({a, b}, to_string(node->kind()), true)) return *r;
-            int w = std::max(a->type->width, b->type->width);
-            bool s = a->type->isSigned() && b->type->isSigned();
-            return derived(Type::makeInteger(w, s));
-        }
-
-        // Reduction ops: 1-bit unsigned
+        // Reduction ops: one bit
         case DFGOp::REDUCTION_AND:
         case DFGOp::REDUCTION_NAND:
         case DFGOp::REDUCTION_OR:
@@ -283,41 +140,39 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
         case DFGOp::REDUCTION_XNOR: {
             const DFGNode* operand = node->unaryInputs().operand.node;
             if (!operand->hasType()) return operandUntyped();
-            if (auto r = rejectOperands({operand}, to_string(node->kind()), false)) return *r;
             return derived(makeOneBitUnsigned());
         }
 
-        // OUTPUT/SIGNAL: inherit from driver if present. A declared signal may
-        // legitimately be wider than its driver; the checker reports that.
+        // OUTPUT/SIGNAL: the driver's width. A declared signal may legitimately be wider than
+        // its driver; the checker reports that.
         case DFGOp::OUTPUT:
         case DFGOp::SIGNAL: {
             auto driverOutput = node->driver();
             if (!driverOutput) return noRule("no driver: nothing to inherit from");
             const DFGNode* driver = driverOutput->node;
             if (!driver->hasType()) return operandUntyped();
-            if (auto r = rejectStructType(driver, to_string(node->kind()))) return *r;
-            return derived(*driver->type);
+            return derived(dfgWidthType(*driver->type));
         }
 
-        // CONCAT: result width = sum of input widths, always unsigned
+        // CONCAT: the sum of the input widths
         case DFGOp::CONCAT: {
             if (node->concatParts().empty()) {
                 return rejected(std::format(
                     "Type propagation: CONCAT {} has no inputs", node->str()), node->loc);
             }
-            for (const auto& input : node->concatParts()) {
-                if (!input.node->hasType()) return operandUntyped();
-                if (auto r = rejectStructType(input.node, "CONCAT")) return *r;
-            }
             int totalWidth = 0;
             for (const auto& input : node->concatParts()) {
+                if (!input.node->hasType()) return operandUntyped();
                 totalWidth += input.node->type->width;
             }
-            return derived(Type::makeInteger(totalWidth, false));
+            return derived(dfgWidthType(totalWidth));
         }
 
-        case DFGOp::SLICE:
-            return sliceRule(*node);
+        // SLICE: one bit per index
+        case DFGOp::SLICE: {
+            if (!node->sliceSource().node->hasType()) return operandUntyped();
+            return derived(dfgWidthType(static_cast<int>(node->sliceIndices().size())));
+        }
     }
     return rejected(std::format("Type propagation: unhandled op {}", node->str()), node->loc);
 }
@@ -351,11 +206,34 @@ std::string describeDfgType(const Type& type) {
     return os.str();
 }
 
+// A node type is the unsigned integer of its width: no sign, packed or unpacked dims, enum or
+// struct. Empty when the shape is right.
+std::string dfgNodeTypeShapeViolation(const Type& type) {
+    if (type.kind != TypeKind::Integer) return type.isEnum() ? "enum type" : "struct/enum type";
+    if (type.isSigned()) return "signed type";
+    if (!type.packed_dims.empty()) return "packed dims";
+    if (!type.unpacked_dims.empty()) return "unpacked dims";
+    if (type.width <= 0) return "non-positive width";
+    return "";
+}
+
 void DfgTypeCheckReport::merge(DfgTypeCheckReport&& other) {
     for (auto& d : other.disagreements) disagreements.push_back(std::move(d));
     for (auto& o : other.offenders) offenders.push_back(std::move(o));
     for (const auto& [k, v] : other.skipped) skipped[k] += v;
     for (const auto& [k, v] : other.checked_per_pass) checked_per_pass[k] += v;
+}
+
+void assertDfgNodeTypeShape(const DFG& graph, const std::string& passName) {
+    for (const auto& nodePtr : graph.nodes) {
+        const DFGNode& n = *nodePtr;
+        if (!n.hasType()) continue;
+        if (const std::string why = dfgNodeTypeShapeViolation(*n.type); !why.empty()) {
+            throw CompilerError(std::format(
+                "[dfg-type-check] after {}: node {} has a non-width-only type ({}): {}", passName,
+                n.str(), why, describeDfgType(*n.type)), &n);
+        }
+    }
 }
 
 DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) {
@@ -365,6 +243,13 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
     };
     for (const auto& nodePtr : graph.nodes) {
         const DFGNode& n = *nodePtr;
+        if (n.hasType()) {
+            if (const std::string why = dfgNodeTypeShapeViolation(*n.type); !why.empty()) {
+                report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "shape",
+                                                "unsigned integer of its width (" + why + ")",
+                                                describeDfgType(*n.type)});
+            }
+        }
         DfgTypeRuleResult rule = dfgTypeRule(n);
         switch (rule.status) {
             case Status::NoRule:
@@ -392,19 +277,10 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
                                             n.hasType() ? describeDfgType(*n.type) : "<untyped>"});
             continue;
         }
-        const Type& want = *rule.type;
-        const Type& have = *n.type;
-        const std::string expected = describeDfgType(want);
-        const std::string actual = describeDfgType(have);
+        const std::string expected = describeDfgType(*rule.type);
+        const std::string actual = describeDfgType(*n.type);
         if (expected == actual) continue;
-        // Same width/sign/kind/enum/unpacked shape, only the packed-dimension
-        // spelling differs ([31:0] vs [32]): reported apart from real mismatches.
-        const bool sameValueType =
-            want.width == have.width && want.isSigned() == have.isSigned() &&
-            want.kind == have.kind && want.unpacked_dims.size() == have.unpacked_dims.size() &&
-            (!want.isEnum() || want.enumInfo().type_name == have.enumInfo().type_name);
-        report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc,
-                                        sameValueType ? "dims_only" : "mismatch",
+        report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "mismatch",
                                         expected, actual});
     }
     return report;

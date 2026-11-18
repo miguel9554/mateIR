@@ -110,8 +110,7 @@ DFGNode* buildSliceMerge(DFG& graph, const std::vector<DFGNode*>& lanes, const D
     }
 
     // Identity gather of the full source is the source itself.
-    if (source->hasType() && static_cast<int>(merged.size()) == source->type->width &&
-        !source->type->isSigned()) {
+    if (source->hasType() && static_cast<int>(merged.size()) == source->type->width) {
         bool identity = true;
         for (size_t j = 0; j < merged.size(); ++j) identity &= merged[j] == static_cast<int64_t>(j);
         if (identity) return source;

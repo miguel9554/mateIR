@@ -25,17 +25,13 @@ void postOrderVisit(DFGNode* node,
     order.push_back(node);
 }
 
+// Node types are width-only (signedness lives in the ops), so the width is the whole type.
 void appendTypeSignature(std::string& key, const DFGNode* node) {
     if (!node->hasType()) {
         key += "|t?";
         return;
     }
-    const Type& type = *node->type;
-    key += std::format("|t{}:{}:{}", static_cast<int>(type.kind), type.width,
-                       type.isSigned() ? 1 : 0);
-    for (const auto& dim : type.packed_dims) {
-        key += std::format(",{}:{}", dim.left, dim.right);
-    }
+    key += std::format("|w{}", node->type->width);
 }
 
 // Operand identity inside keys. Every keyable node (named or not) is
@@ -68,9 +64,7 @@ std::string nodeKey(const DFGNode* node,
             // unknowns. Never merge.
             return {};
         case DFGOp::CONST: {
-            // Hash-cons integer constants by value + type. Non-integer types
-            // (enum/struct payloads) carry metadata the key doesn't cover.
-            if (node->hasType() && node->type->kind != TypeKind::Integer) return {};
+            // Hash-cons constants by raw bits + width.
             std::string key = std::format("C{}", node->constValue().toHexString());
             appendTypeSignature(key, node);
             return key;

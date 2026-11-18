@@ -53,6 +53,11 @@ else()
 endif()
 find_package(slang REQUIRED CONFIG)
 
+# Dev/debug/sanitized builds check DFG node types after every pass (--check-dfg-types default).
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+    add_compile_definitions(MATE_DFG_TYPE_CHECK_DEFAULT)
+endif()
+
 # Check if yaml-cpp submodule is initialized
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/yaml-cpp/CMakeLists.txt")
     message(FATAL_ERROR

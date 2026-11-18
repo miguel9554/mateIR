@@ -1,5 +1,6 @@
 #include "dpi_codegen/dpi_codegen.h"
 
+#include "mateir/dfg_types.h"
 #include "mateir/module.h"
 #include "sim/runtime_model.h"
 #include "util/word_ops.h"
@@ -2238,16 +2239,15 @@ struct MuxEmissionPlan {
 };
 
 MuxEmissionPlan muxEmissionPlan(const DFGNode* node) {
-    using ArmKey = std::tuple<const DFGNode*, std::string, int, bool>;
+    using ArmKey = std::tuple<const DFGNode*, std::string, int>;
     MuxEmissionPlan plan;
     std::map<ArmKey, size_t> group_for_key;
     for (size_t i = 0; i < node->muxArmCount(); ++i) {
         const DFGNode* data = node->muxArmData(i).node;
         ArmKey key = data->kind() == DFGOp::CONST
             ? ArmKey{nullptr, data->constValue().toHexString(),
-                     data->type ? data->type->width : -1,
-                     data->type && data->type->isSigned()}
-            : ArmKey{data, std::string(), 0, false};
+                     data->type ? data->type->width : -1}
+            : ArmKey{data, std::string(), 0};
         auto [it, inserted] = group_for_key.try_emplace(key, plan.groups.size());
         if (inserted) plan.groups.push_back({i, {}});
         const auto& keys = node->muxArmKeys(i);
@@ -2298,6 +2298,12 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             throw CompilerError(std::format(
                 "mate-dpi-codegen: DFG node '{}' has no resolved type",
                 node ? node->str() : "<null>"));
+        }
+        // Node types are width-only: every generated value is a FixedValue<W, false>.
+        if (const std::string why = dfgNodeTypeShapeViolation(*node->type); !why.empty()) {
+            throw CompilerError(std::format(
+                "[BUG] mate-dpi-codegen: DFG node '{}' has a non-width-only type ({})",
+                node->str(), why));
         }
         return *node->type;
     };
@@ -2390,16 +2396,8 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         return std::format("t{}", topo_index_for_node.at(node));
     };
 
-    auto resizeExpr = [&](const std::string& expr, const Type& type) {
-        return std::format("({}).resized<{}, {}>()",
-                           expr,
-                           type.width,
-                           boolLiteral(type.isSigned()));
-    };
-
     // `expr` is the value of `src`, used where a value of `type` is required. The widths
-    // must already be equal (the DFG equal-width contract); only a sign label can differ,
-    // because FixedValue carries signedness in its C++ type.
+    // must already be equal (the DFG equal-width contract); nothing is extended or relabelled.
     auto sameWidthExpr = [&](const std::string& expr, const DFGNode* src, const Type& type,
                              const DFGNode* user) {
         const Type& src_type = checkedType(src);
@@ -2408,7 +2406,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                 "[BUG] mate-dpi-codegen: {} reads {} ({} bits) where {} bits are required",
                 user->str(), src->str(), src_type.width, type.width));
         }
-        return src_type.isSigned() == type.isSigned() ? expr : resizeExpr(expr, type);
+        return expr;
     };
 
     auto loadExpr = [&](std::string_view slots_name, size_t index, const Type& type) {
@@ -2828,7 +2826,8 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             }
 
             const std::string var = localName(node);
-            out << "    const auto " << var << " = " << resizeExpr(expr, type) << ";\n";
+            // The explicit type is the width contract: a mismatched expression does not compile.
+            out << "    const " << fixedValueType(type) << " " << var << " = " << expr << ";\n";
             local_value_expr[node] = var;
 
             // Internal observables are write-only as far as compute goes:

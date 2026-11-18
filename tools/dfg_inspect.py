@@ -92,7 +92,7 @@ def fmt_dims(dims):
 def fmt_type(t):
     if not t:
         return "<?>"
-    sign = "s" if t.get("signed") else "u"
+    sign = ("s" if t.get("signed") else "u") if "signed" in t else ""  # node types are width-only
     suffix = ""
     if t.get("packed_dims"):
         suffix += f", packed_dims={fmt_dims(t['packed_dims'])}"
@@ -127,9 +127,10 @@ def print_node_details(graph, node):
         t = node["type"]
         print(
             "  type: "
-            f"kind={t.get('kind', 'integer')} width={t['width']} signed={'true' if t.get('signed') else 'false'} "
-            f"packed_dims={fmt_dims(t.get('packed_dims', []))} "
-            f"unpacked_dims={fmt_dims(t.get('unpacked_dims', []))}"
+            f"width={t['width']}"
+            + (f" signed={'true' if t.get('signed') else 'false'}" if "signed" in t else "")
+            + (f" packed_dims={fmt_dims(t['packed_dims'])}" if t.get("packed_dims") else "")
+            + (f" unpacked_dims={fmt_dims(t['unpacked_dims'])}" if t.get("unpacked_dims") else "")
         )
     inputs = node_inputs(node)
     if inputs:

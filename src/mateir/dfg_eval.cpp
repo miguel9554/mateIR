@@ -22,8 +22,8 @@ const Type& evaluableType(const DFGNode* node) {
 BitVectorValue operand(const DFGNode* node, const DFGOperandValueFn& operandValue) {
     const Type& type = evaluableType(node);
     BitVectorValue value = operandValue(node);
-    if (value.isAggregate() || value.width() != type.width ||
-        value.isSigned() != type.isSigned()) {
+    // DFG values are raw bits: the width must match; the sign label is not consulted.
+    if (value.isAggregate() || value.width() != type.width) {
         throw CompilerError(std::format(
             "evaluateDFGNode: operand value for {} does not match its type", node->str()), node);
     }
@@ -217,8 +217,8 @@ BitVectorValue evaluateDFGNode(const DFGNode& node, const DFGOperandValueFn& ope
             "[BUG] evaluateDFGNode: {} computes {} bits but its type is {} bits",
             node.str(), result.width(), type.width), &node);
     }
-    // Same width: only the sign label follows the node type; no bit changes.
-    return result.resized(type.width, type.isSigned());
+    // Same width: the result is raw (unsigned-labelled) bits; no bit changes.
+    return result.resized(type.width, false);
 }
 
 } // namespace mate

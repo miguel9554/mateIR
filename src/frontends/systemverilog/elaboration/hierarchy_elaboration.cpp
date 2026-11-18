@@ -87,7 +87,7 @@ static DFGNode* createAggregateLeafNode(DFG& graph,
             node = graph.signal("", name);
             break;
     }
-    node->type = type;
+    node->type = dfgWidthType(type);
     return node;
 }
 
@@ -138,7 +138,7 @@ void prePopulateModuleNode(DFG& graph, ModuleNode& sig) {
     if (typeContainsStruct(sig.type)) {
         for (auto& leaf : sig.binding.aggregate_leaves) {
             auto* zero = graph.constant(0);
-            zero->type = leaf.leaf_type;
+            zero->type = dfgWidthType(leaf.leaf_type);
             graph.connectDriver(leaf.leaf, zero);
         }
     }
@@ -156,11 +156,11 @@ void prePopulateFlopNodes(DFG& graph, FlopInfo& flop) {
     collectAggregateLeafPlan(type, name, {}, flop.binding.aggregate_leaves);
     for (auto& leaf : flop.binding.aggregate_leaves) {
         auto* dElem = graph.createGraphOutput("", leaf.name + ".d");
-        dElem->type = leaf.leaf_type;
+        dElem->type = dfgWidthType(leaf.leaf_type);
         flop.binding.d_leaves.push_back(dElem);
 
         auto* qElem = graph.createGraphInput("", leaf.name + ".q");
-        qElem->type = leaf.leaf_type;
+        qElem->type = dfgWidthType(leaf.leaf_type);
         flop.binding.q_leaves.push_back(qElem);
     }
 }
@@ -284,7 +284,7 @@ static DFGNode* getOrCreateOutputPlaceholder(DFG& graph,
         }
     }
     auto* placeholder = graph.placeholderSignal("");
-    placeholder->type = leafType;
+    placeholder->type = dfgWidthType(leafType);
     binding.output_bindings.push_back(ModuleInstanceOutputBinding{
         .port_name = portName,
         .leaf_name = leafName,

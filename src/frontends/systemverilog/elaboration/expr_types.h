@@ -71,8 +71,8 @@ Type selfFlattened(const Type& type, const std::optional<SourceLoc>& loc);
 
 // Dev check (--check-dfg-types=log). While enabled, buildExprValue records the IEEE type of
 // every expression it builds, keyed by (source location, DFG op); compareRecorded() then logs
-// to stderr, as "[ieee-type-check] ...", each node of a graph whose type (width, sign) matches
-// none of the recorded IEEE types. Nothing consumes the result.
+// to stderr, as "[ieee-type-check] ...", each node of a graph whose width matches
+// none of the recorded IEEE widths (node types are width-only). Nothing consumes the result.
 void setCheckEnabled(bool enabled);
 bool checkEnabled();
 void recordExpr(std::string_view syntaxKind, const DFGNode& node, const Type& ieeeType);

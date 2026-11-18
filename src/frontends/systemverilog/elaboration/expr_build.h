@@ -41,6 +41,11 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
 
 bool typeContainsStructValue(const Type& type);
 
+// Throws the located "enum type ... cannot be used with operator <opName>" error when `value` is
+// an enum (arithmetic/bitwise/shift operands are integral; DFG node types no longer carry enums).
+void rejectFrontendEnum(const ExprValue& value, const char* opName,
+                        const std::optional<SourceLoc>& loc);
+
 bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs);
 
 bool aggregatePathEqual(const AggregatePath& lhs, const AggregatePath& rhs);

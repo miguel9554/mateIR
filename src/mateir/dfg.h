@@ -169,6 +169,11 @@ struct std::formatter<mate::DFGOp> : std::formatter<const char*> {
 namespace mate {
 
 struct DFGNode; // forward declare
+
+// A DFG node's type is the width of its value, an unsigned integer: no sign, packed dims, enum or
+// struct. Signedness lives in ops (SLT.., ASR, SLICE repeating the MSB) and in Module types.
+inline Type dfgWidthType(int width) { return Type::makeInteger(width, false); }
+inline Type dfgWidthType(const Type& type) { return dfgWidthType(type.width); }
 struct DFG;     // forward declare
 struct DFGTraversal; // forward declare
 
@@ -223,10 +228,9 @@ struct DFGMuxArm {
 struct DFGInputPayload {};
 struct DFGOutputPayload { std::optional<DFGOutput> driver; };
 struct DFGSignalPayload { std::optional<DFGOutput> driver; };
-// CONST bits, at least 64 wide. constValue() reads them at the node's type:
-// truncated or zero-extended to its width. Values narrower than 64 bits are
-// stored sign-extended to 64 when signed, so retyping a CONST to a wider type
-// up to 64 bits behaves as the historical int64 payload did.
+// CONST raw bits, at least 64 wide, zero-extended (an int64 keeps its two's-complement pattern).
+// constValue() reads them at the node's width, truncated or zero-extended; the DFG has no sign,
+// so a signed extension is an explicit op (SLICE repeating the MSB).
 struct DFGConstPayload {
     BitVectorValue bits;
 
@@ -236,16 +240,14 @@ struct DFGConstPayload {
     static DFGConstPayload of(const BitVectorValue& value) {
         if (value.isAggregate()) throw CompilerError("CONST payload cannot be an aggregate");
         const int width = std::max(64, value.width());
-        return {value.resized(width, value.isSigned()).resized(width, false)};
+        return {value.resized(width, false)};
     }
 };
 struct DFGXPayload {};
 struct DFGUnaryPayload { DFGOp op; DFGOutput operand; };
 struct DFGBinaryPayload { DFGOp op; DFGOutput lhs; DFGOutput rhs; };
 // SLICE: result bit j = source bit bit_indices[j] (0-based from LSB,
-// repetition allowed). The frontend authors the node's result type; for
-// contiguous ranges type_propagation still computes the legacy type when the
-// creator left it unset.
+// repetition allowed). The result is unsigned, indices.size() bits wide.
 struct DFGSlicePayload { DFGOutput source; std::vector<int64_t> bit_indices; };
 struct DFGConcatPayload { std::vector<DFGOutput> parts; };
 // MUX: the data of the one arm with a matching key, else default_data.
@@ -403,7 +405,8 @@ struct DFGNode {
     // For inlined sub-module nodes: "inst" or "inst.subinst"
     std::string instance_path;
 
-    // Type info (width, signedness) — set on leaf nodes, propagated by type pass
+    // Width-only type (dfgWidthType): unsigned, no dims/enum/struct. Set at construction by the
+    // creator; operator nodes get it from the forward rule (dfg_types.cpp).
     std::optional<Type> type;
 
     // Source location in the original Verilog (set during elaboration)
@@ -510,14 +513,13 @@ public:
         return std::get<DFGConcatPayload>(payload_).parts;
     }
 
-    // The constant's value at this node's type (stored bits truncated or
-    // zero-extended to type->width, with its signedness); the stored bits
-    // when the node is untyped. Callers that need a plain integer use
-    // constValue().toInt64(context), which throws when it does not fit.
+    // The constant's raw bits at this node's width (stored bits truncated or zero-extended to
+    // type->width, unsigned); the stored bits when the node is untyped. Callers that need a
+    // plain integer use constValue().toInt64(context), which throws when it does not fit.
     BitVectorValue constValue() const {
         const auto& bits = std::get<DFGConstPayload>(payload_).bits;
         if (!type || type->width <= 0) return bits;
-        return bits.resized(type->width, false).resized(type->width, type->isSigned());
+        return bits.resized(type->width, false);
     }
 
     int num_outputs() const { return 1; }
@@ -999,7 +1001,7 @@ public:
         auto n = name.empty()
             ? makeNode(DFGXPayload{})
             : makeNode(DFGXPayload{}, name);
-        n->type = type;
+        n->type = dfgWidthType(type);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
@@ -1012,8 +1014,7 @@ public:
     }
 
     // Create a SLICE node reading the given source bits (LSB-first,
-    // repetition allowed). The caller owns the node's result type; contiguous
-    // ranges left untyped get the legacy type from type_propagation.
+    // repetition allowed). Typed at build: unsigned, indices.size() bits.
     DFGNode* slice(DFGNode* source, std::vector<int64_t> bit_indices,
                    const std::string& name = "") {
         if (!source) throw CompilerError("slice: null source");
@@ -1024,8 +1025,7 @@ public:
         auto n = name.empty()
             ? makeNode(DFGSlicePayload{DFGOutput(source), std::move(bit_indices)})
             : makeNode(DFGSlicePayload{DFGOutput(source), std::move(bit_indices)}, name);
-        // Contiguous slices are typed at build; others are typed by their creator.
-        if (n->sliceIsContiguous()) n->type = dfgBuildTimeType(*n);
+        n->type = dfgBuildTimeType(*n);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }

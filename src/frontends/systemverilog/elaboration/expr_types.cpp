@@ -159,7 +159,7 @@ void compareRecorded(const DFG& graph, std::string_view passName) {
         if (it == g_recorded.end()) continue;
         bool matched = false;
         for (const auto& r : it->second) {
-            if (r.type.width == n.type->width && r.type.isSigned() == n.type->isSigned()) {
+            if (r.type.width == n.type->width) {  // node types are width-only
                 matched = true;
                 break;
             }
@@ -168,7 +168,7 @@ void compareRecorded(const DFG& graph, std::string_view passName) {
         const Recorded& r = it->second.front();
         std::cerr << "[ieee-type-check] " << passName << " " << r.syntaxKind
                   << " node=" << to_string(n.kind()) << " ieee=" << describe(r.type)
-                  << " node_type=" << describe(*n.type) << " candidates=" << it->second.size()
+                  << " node_width=" << n.type->width << " candidates=" << it->second.size()
                   << " at " << n.loc->str() << "\n";
     }
 }

@@ -49,7 +49,7 @@ struct DfgTypeDisagreement {
     DFGOp op;
     uint64_t node_id;
     std::optional<SourceLoc> loc;
-    std::string kind;      // "mismatch", "dims_only" (packed-dim spelling only) or "rejected"
+    std::string kind;      // "mismatch", "shape" (not width-only) or "rejected"
     std::string expected;  // rule result, or the rejection message
     std::string actual;
 };
@@ -79,6 +79,10 @@ struct DfgTypeCheckReport {
 
 std::string describeDfgType(const Type& type);
 
+// Why `type` is not a legal DFG node type (an unsigned integer of its width: no sign, dims, enum
+// or struct); empty when it is.
+std::string dfgNodeTypeShapeViolation(const Type& type);
+
 // Log-only operand contracts (never throws): binary operand widths, MUX arms,
 // shift lhs, SIGNAL/OUTPUT vs driver.
 void checkDfgOperandContracts(const DFG& graph, const std::string& passName,
@@ -91,6 +95,9 @@ DfgTypeSnapshot snapshotDfgTypes(const DFG& graph);
 void checkTypePropagationChanges(const DFG& graph, const DfgTypeSnapshot& before,
                                  const std::string& passName, const std::string& moduleName,
                                  DfgTypeCheckReport& report);
+
+// Check mode: throws a located CompilerError for the first node whose type is not width-only.
+void assertDfgNodeTypeShape(const DFG& graph, const std::string& passName);
 
 DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName);
 

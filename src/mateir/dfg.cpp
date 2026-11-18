@@ -286,69 +286,6 @@ bool MuxKeyClaims::coversAll() const {
     return covered_.eq(BitVectorValue::fromU64(1, width_ + 1, false).shl(static_cast<uint64_t>(width_)));
 }
 
-namespace {
-
-std::string typeToJson(const Type& t) {
-    std::ostringstream ss;
-    ss << "{";
-    const char* kind = "integer";
-    if (t.kind == TypeKind::Enum) kind = "enum";
-    else if (t.kind == TypeKind::Struct) kind = "struct";
-    ss << "\"kind\": \"" << kind << "\", ";
-    ss << "\"width\": " << t.width << ", ";
-    ss << "\"signed\": " << (t.isSigned() ? "true" : "false");
-    if (!t.packed_dims.empty()) {
-        ss << ", \"packed_dims\": [";
-        for (size_t i = 0; i < t.packed_dims.size(); ++i) {
-            if (i) ss << ", ";
-            ss << "{\"left\": " << t.packed_dims[i].left
-               << ", \"right\": " << t.packed_dims[i].right << "}";
-        }
-        ss << "]";
-    }
-    if (!t.unpacked_dims.empty()) {
-        ss << ", \"unpacked_dims\": [";
-        for (size_t i = 0; i < t.unpacked_dims.size(); ++i) {
-            if (i) ss << ", ";
-            ss << "{\"left\": " << t.unpacked_dims[i].left
-               << ", \"right\": " << t.unpacked_dims[i].right << "}";
-        }
-        ss << "]";
-    }
-    if (t.kind == TypeKind::Enum) {
-        const auto& ei = t.enumInfo();
-        ss << ", \"enum_type\": \"" << ei.type_name << "\"";
-        ss << ", \"enum_members\": [";
-        for (size_t i = 0; i < ei.members.size(); ++i) {
-            if (i) ss << ", ";
-            ss << "{\"name\": \"" << ei.members[i].name
-               << "\", \"value\": " << ei.members[i].value.toDecimalString() << "}";
-        }
-        ss << "]";
-    } else if (t.kind == TypeKind::Struct) {
-        const auto& si = t.structInfo();
-        ss << ", \"struct_type\": \"" << si.type_name << "\"";
-        ss << ", \"struct_identity\": \"" << si.type_identity << "\"";
-        ss << ", \"struct_fields\": [";
-        for (size_t i = 0; i < si.fields.size(); ++i) {
-            if (i) ss << ", ";
-            ss << "{";
-            ss << "\"name\": \"" << si.fields[i].name << "\", ";
-            if (!si.fields[i].type) {
-                ss << "\"type\": null";
-            } else {
-                ss << "\"type\": " << typeToJson(*si.fields[i].type);
-            }
-            ss << "}";
-        }
-        ss << "]";
-    }
-    ss << "}";
-    return ss.str();
-}
-
-} // namespace
-
 std::string DFG::renderDot(const std::string& graphName,
                            const std::set<const DFGNode*>& errorNodes,
                            const std::set<const DFGNode*>* filter) const {
@@ -431,12 +368,7 @@ std::string DFG::renderDot(const std::string& graphName,
 
         // Append type info if available
         if (node->hasType()) {
-            ss << "\\n[";
-            for (const auto& dim : node->type->unpacked_dims) {
-                ss << dim.size() << "x";
-            }
-            ss << node->type->width;
-            ss << (node->type->isSigned() ? "s" : "u") << "]";
+            ss << "\\n[" << node->type->width << "]";
         }
         if (node->loc) {
             ss << "\\n" << node->loc->file << ":" << node->loc->line;
@@ -570,7 +502,8 @@ std::string DFG::renderJson(int indent, const std::set<const DFGNode*>* filter) 
         }
         // Add type info if available
         if (node->hasType()) {
-            ss << indentStr(indent + 3) << "\"type\": " << typeToJson(*node->type) << ",\n";
+            // Node types are width-only (no sign, dims, enum or struct).
+            ss << indentStr(indent + 3) << "\"type\": {\"width\": " << node->type->width << "},\n";
         }
 
         // Add source location if available

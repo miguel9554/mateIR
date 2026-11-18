@@ -353,6 +353,7 @@ std::string describeDfgType(const Type& type) {
 
 void DfgTypeCheckReport::merge(DfgTypeCheckReport&& other) {
     for (auto& d : other.disagreements) disagreements.push_back(std::move(d));
+    for (auto& o : other.offenders) offenders.push_back(std::move(o));
     for (const auto& [k, v] : other.skipped) skipped[k] += v;
     for (const auto& [k, v] : other.checked_per_pass) checked_per_pass[k] += v;
 }
@@ -407,6 +408,126 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
                                         expected, actual});
     }
     return report;
+}
+
+// ---------------------------------------------------------------------------
+// Operand contracts (T3c.1): log-only, never throws
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::optional<int> nodeWidth(const DFGNode* n) {
+    if (!n || !n->hasType()) return std::nullopt;
+    return n->type->width;
+}
+
+} // namespace
+
+void checkDfgOperandContracts(const DFG& graph, const std::string& passName,
+                              const std::string& moduleName, DfgTypeCheckReport& report) {
+    auto flag = [&](const DFGNode& n, const char* rule, std::string widths) {
+        report.offenders.push_back({passName, moduleName, n.kind(), n.debug_id, rule,
+                                    std::move(widths), n.loc});
+    };
+    for (const auto& nodePtr : graph.nodes) {
+        const DFGNode& n = *nodePtr;
+        std::vector<DFGOutput> in;
+        DFGTraversal::forEachInput(&n, [&](size_t, const DFGOutput& e) { in.push_back(e); });
+        const auto res = nodeWidth(&n);
+        switch (n.kind()) {
+            case DFGOp::ADD: case DFGOp::SUB: case DFGOp::MUL:
+            case DFGOp::BITWISE_AND: case DFGOp::BITWISE_OR:
+            case DFGOp::BITWISE_XOR: case DFGOp::BITWISE_XNOR:
+            case DFGOp::EQ: case DFGOp::LT: case DFGOp::LE: case DFGOp::GT: case DFGOp::GE: {
+                if (in.size() != 2) break;
+                const auto a = nodeWidth(in[0].node);
+                const auto b = nodeWidth(in[1].node);
+                if (!a || !b) break;
+                const bool isCompare = n.kind() == DFGOp::EQ || n.kind() == DFGOp::LT ||
+                                       n.kind() == DFGOp::LE || n.kind() == DFGOp::GT ||
+                                       n.kind() == DFGOp::GE;
+                const std::string w = std::format("{},{}->{}", *a, *b,
+                                                  res ? std::to_string(*res) : "?");
+                if (*a != *b) {
+                    flag(n, "operand_width_mismatch", w);
+                } else if (!isCompare && res && *res != *a) {
+                    flag(n, "operand_vs_result", w);
+                }
+                break;
+            }
+            case DFGOp::MUX: {
+                if (!res) break;
+                std::string ws;
+                bool bad = false;
+                for (size_t i = 1; i < in.size(); ++i) {
+                    const auto w = nodeWidth(in[i].node);
+                    if (!w) continue;
+                    ws += (ws.empty() ? "" : ",") + std::to_string(*w);
+                    if (*w != *res) bad = true;
+                }
+                if (bad) flag(n, "mux_arm_vs_result", ws + "->" + std::to_string(*res));
+                break;
+            }
+            case DFGOp::SHL: case DFGOp::SHR: case DFGOp::ASR: {
+                if (in.empty() || !res) break;
+                const auto a = nodeWidth(in[0].node);
+                if (a && *a != *res) {
+                    flag(n, "shift_lhs_vs_result", std::format("{}->{}", *a, *res));
+                }
+                break;
+            }
+            case DFGOp::SIGNAL: case DFGOp::OUTPUT: {
+                if (in.empty() || !res) break;
+                const auto a = nodeWidth(in[0].node);
+                if (a && *a != *res) {
+                    flag(n, "signal_vs_driver", std::format("{}->{}", *a, *res));
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+DfgTypeSnapshot snapshotDfgTypes(const DFG& graph) {
+    DfgTypeSnapshot snap;
+    snap.reserve(graph.nodes.size());
+    for (const auto& n : graph.nodes) {
+        snap.emplace(n.get(), n->hasType() ? std::optional<std::string>(describeDfgType(*n->type))
+                                           : std::nullopt);
+    }
+    return snap;
+}
+
+void checkTypePropagationChanges(const DFG& graph, const DfgTypeSnapshot& before,
+                                 const std::string& passName, const std::string& moduleName,
+                                 DfgTypeCheckReport& report) {
+    for (const auto& nodePtr : graph.nodes) {
+        const DFGNode& n = *nodePtr;
+        auto it = before.find(&n);
+        if (it == before.end()) continue;
+        const std::string after = n.hasType() ? describeDfgType(*n.type) : "<untyped>";
+        if (!it->second) {
+            report.offenders.push_back({passName, moduleName, n.kind(), n.debug_id,
+                                        "untyped_at_type_propagation", "-> " + after, n.loc});
+        } else if (*it->second != after) {
+            report.offenders.push_back({passName, moduleName, n.kind(), n.debug_id,
+                                        "retyped_by_type_propagation",
+                                        *it->second + " -> " + after, n.loc});
+        }
+    }
+}
+
+std::string formatDfgOperandLog(const DfgTypeCheckReport& report) {
+    std::ostringstream os;
+    os << "# dfg operand check: pass\tmodule\top\trule\twidths\tnode_id\tloc\n";
+    for (const auto& o : report.offenders) {
+        os << o.pass << '\t' << o.module << '\t' << to_string(o.op) << '\t' << o.rule << '\t'
+           << o.widths << '\t' << o.node_id << '\t'
+           << (o.loc ? o.loc->str() : std::string("<no loc>")) << '\n';
+    }
+    return os.str();
 }
 
 std::string formatDfgTypeCheckLog(const DfgTypeCheckReport& report) {

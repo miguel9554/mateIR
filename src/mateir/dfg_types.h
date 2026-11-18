@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -53,8 +54,22 @@ struct DfgTypeDisagreement {
     std::string actual;
 };
 
+// Operand-contract finding (T3c.1, log-only): one per offending node and rule.
+struct DfgOperandOffender {
+    std::string pass;
+    std::string module;
+    DFGOp op;
+    uint64_t node_id;      // debug_id (restarts per DFG, survives inlining)
+    std::string rule;      // operand_width_mismatch, operand_vs_result, mux_arm_vs_result,
+                           // shift_lhs_vs_result, signal_vs_driver, untyped_at_type_propagation,
+                           // retyped_by_type_propagation
+    std::string widths;    // e.g. "8,16->8"
+    std::optional<SourceLoc> loc;
+};
+
 struct DfgTypeCheckReport {
     std::vector<DfgTypeDisagreement> disagreements;
+    std::vector<DfgOperandOffender> offenders;
     // (pass, op, reason) -> node count for nodes that were not compared.
     std::map<std::tuple<std::string, DFGOp, std::string>, size_t> skipped;
     std::map<std::string, size_t> checked_per_pass;
@@ -64,11 +79,25 @@ struct DfgTypeCheckReport {
 
 std::string describeDfgType(const Type& type);
 
+// Log-only operand contracts (never throws): binary operand widths, MUX arms,
+// shift lhs, SIGNAL/OUTPUT vs driver.
+void checkDfgOperandContracts(const DFG& graph, const std::string& passName,
+                              const std::string& moduleName, DfgTypeCheckReport& report);
+
+// Type snapshot taken before type_propagation; the diff flags nodes that were
+// untyped on arrival and nodes whose type the pass changed.
+using DfgTypeSnapshot = std::unordered_map<const DFGNode*, std::optional<std::string>>;
+DfgTypeSnapshot snapshotDfgTypes(const DFG& graph);
+void checkTypePropagationChanges(const DFG& graph, const DfgTypeSnapshot& before,
+                                 const std::string& passName, const std::string& moduleName,
+                                 DfgTypeCheckReport& report);
+
 DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName);
 
 // Full log (one TSV line per disagreement plus skip counts) and the one-line
 // stderr summary (counts per pass and per op).
 std::string formatDfgTypeCheckLog(const DfgTypeCheckReport& report);
+std::string formatDfgOperandLog(const DfgTypeCheckReport& report);
 std::string formatDfgTypeCheckSummary(const DfgTypeCheckReport& report);
 
 } // namespace mate

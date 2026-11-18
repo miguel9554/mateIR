@@ -267,6 +267,10 @@ void runMateIRPipeline(MateIR& ir,
             std::cout << "========================================" << std::endl;
             module.dfg->validate();
 
+            DfgTypeSnapshot typesBefore;
+            if (checkDfgTypesMode == DfgTypeCheckMode::Log && passName == "type_propagation") {
+                typesBefore = snapshotDfgTypes(*module.dfg);
+            }
             try {
                 passFn();
                 module.dfg->validate();
@@ -286,6 +290,12 @@ void runMateIRPipeline(MateIR& ir,
             if (checkDfgTypesMode == DfgTypeCheckMode::Log) {
                 typeCheckReport.merge(
                     checkDfgTypes(*module.dfg, std::format("{:02}_{}", number, passName)));
+                const std::string numbered = std::format("{:02}_{}", number, passName);
+                checkDfgOperandContracts(*module.dfg, numbered, module.name, typeCheckReport);
+                if (passName == "type_propagation") {
+                    checkTypePropagationChanges(*module.dfg, typesBefore, numbered, module.name,
+                                                typeCheckReport);
+                }
             }
 
             std::string dir = DEBUG_OUTPUT_DIR + "/" + module.name;
@@ -455,6 +465,7 @@ void runMateIRPipeline(MateIR& ir,
         const std::string checkDir = DEBUG_OUTPUT_DIR + "/" + topModule.name;
         std::filesystem::create_directories(checkDir);
         std::ofstream(checkDir + "/dfg_type_check.log") << formatDfgTypeCheckLog(typeCheckReport);
+        std::ofstream(checkDir + "/dfg_operand_check.log") << formatDfgOperandLog(typeCheckReport);
         std::cerr << formatDfgTypeCheckSummary(typeCheckReport) << std::endl;
     }
 

@@ -101,10 +101,7 @@ bool debugPathMatches(const std::string& currentPath,
 std::string debugInputLabel(const DFGNode* node, size_t index) {
     switch (node->kind()) {
         case DFGOp::MUX:
-            if (index == 0) return "sel";
-            if (index > 0 && index - 1 < node->muxValues().size()) {
-                return std::format("d[{}]", node->muxValues()[index - 1]);
-            }
+            if (auto label = dfgMuxEdgeLabel(*node, index); !label.empty()) return label;
             break;
         case DFGOp::SLICE:
             if (index == 0) return "src";

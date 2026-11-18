@@ -299,20 +299,17 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
         case DFGOp::MUX: {
             auto* sel = node->muxSelector().node;
             if (isConst(sel)) {
-                // Same selector code the generated switch compares.
-                const int64_t code = static_cast<int64_t>(constNodeValue(*sel).lowU64());
-                if (auto* selected = node->muxDataForValue(code); selected && redirectTo(selected)) {
+                // The selector's raw bits pick the arm, as the generated switch does.
+                if (auto* selected = node->muxDataForValue(constNodeValue(*sel));
+                    selected && redirectTo(selected)) {
                     return true;
                 }
             }
 
             DFGNode* first = node->muxArmData(0).node;
-            bool allSame = true;
-            for (size_t i = 1; i < node->muxArmCount(); ++i) {
-                if (node->muxArmData(i).node != first) {
-                    allSame = false;
-                    break;
-                }
+            bool allSame = !node->muxDefault() || node->muxDefault() == first;
+            for (size_t i = 1; allSame && i < node->muxArmCount(); ++i) {
+                if (node->muxArmData(i).node != first) allSame = false;
             }
             if (allSame && redirectTo(first)) return true;
 
@@ -329,7 +326,16 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
             //   the replacement is a single EQ with no set-membership logic.
             // Arms group by value identity: CONSTs by (value, width, sign),
             // anything else by node.
-            if (node->muxArmCount() > 2 && sel->hasType()) {
+            // Only a dense table (no default, one exact key per arm) qualifies.
+            const auto denseTable = [&] {
+                if (node->muxDefault()) return false;
+                for (size_t i = 0; i < node->muxArmCount(); ++i) {
+                    const auto& keys = node->muxArmKeys(i);
+                    if (keys.size() != 1 || !keys.front().isExact()) return false;
+                }
+                return true;
+            };
+            if (node->muxArmCount() > 2 && sel->hasType() && denseTable()) {
                 const int selWidth = sel->type->width;
                 if (selWidth > 0 && selWidth < 63 &&
                     node->muxArmCount() == (uint64_t{1} << selWidth)) {
@@ -355,14 +361,15 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
                             const size_t minority_arm = first_arm_for_key.at(minority_key);
                             const size_t majority_arm = first_arm_for_key.at(majority_key);
                             DFGNode* code_const = graph.constant(
-                                BitVectorValue::fromI64(node->muxArmValue(minority_arm), selWidth,
-                                                        sel->type->isSigned()));
+                                BitVectorValue::fromI64(
+                                    static_cast<int64_t>(node->muxArmKeys(minority_arm).front().value.lowU64()),
+                                    selWidth, sel->type->isSigned()));
                             code_const->type = sel->type;
                             code_const->loc = node->loc;
                             DFGNode* is_code = graph.eq(sel, code_const);
                             is_code->type = Type::makeInteger(1, false);
                             is_code->loc = node->loc;
-                            DFGNode* narrow = graph.mux(
+                            DFGNode* narrow = graph.denseMux(
                                 is_code, {0, 1},
                                 {node->muxArmData(majority_arm).node,
                                  node->muxArmData(minority_arm).node});

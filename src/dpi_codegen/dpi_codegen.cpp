@@ -2201,14 +2201,15 @@ struct NativeCombinationalCode {
 // so bigger chunks only buy superlinear per-function compile cost.
 constexpr size_t kCombinationalChunkCostBudget = 4000;
 
-// MUX arms sharing a data value share one generated `case` body, and when the
-// arms cover the selector's full value range the largest group becomes the
-// switch `default:` (its labels are provably exhaustive, so dropping them
-// cannot silently mask a missing arm — the throwing default stays whenever
-// coverage is partial). Wide decode muxes (e.g. a 4096-arm CSR read mux with
-// ~130 distinct values) therefore emit — and cost — per distinct value, not
-// per arm. Arms group by value identity: CONSTs by (value, width, sign),
-// anything else by data node.
+// MUX arms sharing a data value share one generated `case` body. With no MUX
+// default the keys cover every selector value (DFG invariant), so the largest
+// group becomes the switch `default:` (first on ties, groups in
+// first-appearance order); with a MUX default every group's labels are
+// emitted and the default data is the `default:`. Wide decode muxes (e.g. a
+// 4096-arm CSR read mux with ~130 distinct values) therefore emit — and cost
+// — per distinct value, not per arm. Arms group by value identity: CONSTs by
+// (value, width, sign), anything else by data node. Only exact keys of at
+// most 62 bits are emitted (int64 labels); other keys throw.
 struct MuxEmissionGroup {
     size_t representative_arm = 0;
     std::vector<int64_t> selector_codes;
@@ -2216,9 +2217,10 @@ struct MuxEmissionGroup {
 
 struct MuxEmissionPlan {
     std::vector<MuxEmissionGroup> groups;
-    // Index into groups emitted as `default:`; nullopt keeps the throwing
-    // default and emits every group's labels explicitly.
+    // Index into groups emitted as `default:` when the MUX has no default.
     std::optional<size_t> default_group;
+    // The MUX's own default data, emitted as `default:`.
+    const DFGNode* default_data = nullptr;
 
     size_t generatedLineCount() const {
         size_t labels = 0;
@@ -2226,7 +2228,7 @@ struct MuxEmissionPlan {
             if (default_group && *default_group == i) continue;
             labels += groups[i].selector_codes.size();
         }
-        return labels + groups.size();
+        return labels + groups.size() + (default_data ? 1 : 0);
     }
 };
 
@@ -2243,14 +2245,20 @@ MuxEmissionPlan muxEmissionPlan(const DFGNode* node) {
             : ArmKey{data, std::string(), 0, false};
         auto [it, inserted] = group_for_key.try_emplace(key, plan.groups.size());
         if (inserted) plan.groups.push_back({i, {}});
-        plan.groups[it->second].selector_codes.push_back(node->muxArmValue(i));
+        for (const DFGMuxKey& mux_key : node->muxArmKeys(i)) {
+            if (!mux_key.isExact() || mux_key.width() > 62) {
+                throw CompilerError(std::format(
+                    "DPI codegen: MUX {} key {} ({} bits) is not supported: only exact keys of "
+                    "at most 62 bits are emitted", node->str(), mux_key.str(), mux_key.width()),
+                    node);
+            }
+            plan.groups[it->second].selector_codes.push_back(
+                static_cast<int64_t>(mux_key.value.lowU64()));
+        }
     }
 
-    const DFGNode* selector = node->muxSelector().node;
-    const bool full_coverage =
-        selector->type && selector->type->width > 0 && selector->type->width < 63 &&
-        node->muxArmCount() == (uint64_t{1} << selector->type->width);
-    if (full_coverage) {
+    plan.default_data = node->muxDefault();
+    if (!plan.default_data) {
         size_t largest = 0;
         for (size_t i = 1; i < plan.groups.size(); ++i) {
             if (plan.groups[i].selector_codes.size() >
@@ -2581,13 +2589,11 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                         expr += std::format(" return {};\n",
                                             resizeExpr(nodeValue(node->muxArmData(group.representative_arm).node), type));
                     }
-                    if (plan.default_group) {
-                        const auto& group = plan.groups[*plan.default_group];
-                        expr += std::format("            default: return {};\n",
-                                            resizeExpr(nodeValue(node->muxArmData(group.representative_arm).node), type));
-                    } else {
-                        expr += "            default: throw std::runtime_error(\"Mate native model: MUX selector has no matching arm\");\n";
-                    }
+                    const DFGNode* default_data = plan.default_data
+                        ? plan.default_data
+                        : node->muxArmData(plan.groups.at(*plan.default_group).representative_arm).node;
+                    expr += std::format("            default: return {};\n",
+                                        resizeExpr(nodeValue(default_data), type));
                     expr += "        }\n";
                     expr += "    }()";
                     break;

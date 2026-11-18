@@ -188,8 +188,169 @@ void muxSignedConstSelector() {
     DFG g;
     std::vector<DFGNode*> arms;
     for (int i = 0; i < 4; ++i) arms.push_back(constant(g, 10 + i, 8, false));
-    auto* m = typed(g.mux(constant(g, -1, 2, true), {0, 1, 2, 3}, arms), 8, false);
+    auto* m = typed(g.denseMux(constant(g, -1, 2, true), {0, 1, 2, 3}, arms), 8, false);
     requireFoldsTo(g, output(g, "y", m), u(13, 8));
+}
+
+DFGMuxKey exactKey(uint64_t value, int width) {
+    return DFGMuxKey::exact(u(value, width));
+}
+
+DFGMuxKey maskedKey(const BitVectorValue& value, const BitVectorValue& mask) {
+    return {value, mask};
+}
+
+// Requires `fn` to throw a CompilerError whose message contains `needle`.
+void requireCompilerError(const std::function<void()>& fn, const std::string& needle) {
+    try {
+        fn();
+    } catch (const CompilerError& e) {
+        require(std::string(e.what()).find(needle) != std::string::npos,
+                std::string("unexpected error: ") + e.what());
+        return;
+    }
+    throw TestFailure("expected a CompilerError containing '" + needle + "'");
+}
+
+void muxMaskedKeysFold() {
+    // Keys (sel & 4'b0100) == 4'b0100 -> 1, (sel & 4'b0100) == 0 -> 2; together
+    // they cover all 16 values, so no default.
+    for (const auto& [selector, expected] : std::vector<std::pair<int64_t, uint64_t>>{{6, 1}, {11, 2}}) {
+        DFG g;
+        std::vector<DFGMuxArm> arms;
+        arms.push_back({{maskedKey(u(4, 4), u(4, 4))}, DFGOutput(constant(g, 1, 8, false))});
+        arms.push_back({{maskedKey(u(0, 4), u(4, 4))}, DFGOutput(constant(g, 2, 8, false))});
+        auto* m = typed(g.mux(constant(g, selector, 4, false), std::move(arms)), 8, false);
+        requireFoldsTo(g, output(g, "y", m), u(expected, 8));
+    }
+}
+
+void muxWideSelectorWithDefault() {
+    // A 72-bit selector: an exact key at bit 70 and a default.
+    const BitVectorValue bit70 = u(1, 72).shl(70);
+    for (const auto& [selector, expected] :
+         std::vector<std::pair<BitVectorValue, uint64_t>>{{bit70, 7}, {u(5, 72), 9}}) {
+        DFG g;
+        std::vector<DFGMuxArm> arms;
+        arms.push_back({{DFGMuxKey::exact(bit70)}, DFGOutput(constant(g, 7, 8, false))});
+        auto* sel = typed(g.constant(selector), 72, false);
+        auto* m = typed(g.mux(sel, std::move(arms), DFGOutput(constant(g, 9, 8, false))), 8, false);
+        requireFoldsTo(g, output(g, "y", m), u(expected, 8));
+    }
+}
+
+void muxWideMaskedCoverage() {
+    // Two masked keys on bit 71 cover every 72-bit value without a default.
+    const BitVectorValue bit71 = u(1, 72).shl(71);
+    DFG g;
+    auto* in = input(g, "s", 72, false);
+    std::vector<DFGMuxArm> arms;
+    arms.push_back({{maskedKey(bit71, bit71)}, DFGOutput(constant(g, 3, 8, false))});
+    arms.push_back({{maskedKey(u(0, 72), bit71)}, DFGOutput(constant(g, 4, 8, false))});
+    auto* m = typed(g.mux(in, std::move(arms)), 8, false);
+    auto* out = output(g, "y", m);
+    g.validate();
+    requireSameValue(evaluate(out->driver()->node, {{in, bit71.bitwiseOr(u(9, 72))}}), u(3, 8), "bit 71 set");
+    requireSameValue(evaluate(out->driver()->node, {{in, u(9, 72)}}), u(4, 8), "bit 71 clear");
+}
+
+void muxRejectsOverlappingKeys() {
+    DFG g;
+    auto* sel = input(g, "s", 2, false);
+    auto* a = constant(g, 1, 8, false);
+    auto* b = constant(g, 2, 8, false);
+    // Exact 3 overlaps (sel & 2'b10) == 2'b10, across arms.
+    requireCompilerError([&] {
+        g.mux(sel, {{{exactKey(3, 2)}, DFGOutput(a)},
+                    {{maskedKey(u(2, 2), u(2, 2))}, DFGOutput(b)}},
+              DFGOutput(a));
+    }, "overlapping keys");
+    // The same value twice within one arm.
+    requireCompilerError([&] {
+        g.mux(sel, {{{exactKey(1, 2), exactKey(1, 2)}, DFGOutput(a)}}, DFGOutput(b));
+    }, "overlapping keys");
+}
+
+void muxNoDefaultCoverageAtWidths() {
+    // Two masked keys on the top bit cover every value without a default, at
+    // the last narrow width (63) and the first wide one (64).
+    for (const int w : {63, 64}) {
+        const BitVectorValue top = u(1, w).shl(static_cast<uint64_t>(w - 1));
+        DFG g;
+        auto* in = input(g, "s", w, false);
+        auto* a = constant(g, 1, 8, false);
+        auto* b = constant(g, 2, 8, false);
+        auto* m = typed(g.mux(in, {{{maskedKey(top, top)}, DFGOutput(a)},
+                                   {{maskedKey(u(0, w), top)}, DFGOutput(b)}}), 8, false);
+        g.validate();
+        requireSameValue(evaluate(m, {{in, top}}), u(1, 8), "top bit set");
+        requireSameValue(evaluate(m, {{in, u(5, w)}}), u(2, 8), "top bit clear");
+        // Keys disjoint but covering only 3/4 of the values.
+        requireCompilerError([&] {
+            g.mux(in, {{{maskedKey(top, top)}, DFGOutput(a)}, {{maskedKey(u(0, w), top.bitwiseOr(u(1, w)))}, DFGOutput(b)}});
+        }, "cover");
+    }
+}
+
+void muxRejectsOverlappingMaskedKeys() {
+    // Masked vs masked: 8'h01/8'h0F and 8'h10/8'hF0 both match 8'h11. Widths 8
+    // (<= 64 path) and 72 (wide path).
+    for (const int w : {8, 72}) {
+        DFG g;
+        auto* sel = input(g, "s", w, false);
+        auto* a = constant(g, 1, 8, false);
+        auto* b = constant(g, 2, 8, false);
+        const BitVectorValue low = u(0x0F, w);
+        const BitVectorValue high = u(0xF0, w);
+        requireCompilerError([&] {
+            g.mux(sel, {{{maskedKey(u(0x01, w), low)}, DFGOutput(a)},
+                        {{maskedKey(u(0x10, w), high)}, DFGOutput(b)}},
+                  DFGOutput(a));
+        }, "overlapping keys");
+        // Disjoint masked keys are accepted (differ on a shared mask bit).
+        g.mux(sel, {{{maskedKey(u(0x01, w), low)}, DFGOutput(a)},
+                    {{maskedKey(u(0x02, w), low)}, DFGOutput(b)}},
+              DFGOutput(a));
+    }
+}
+
+void muxKeyMatchRejectsWidthMismatch() {
+    const DFGMuxKey key = exactKey(5, 8);
+    // A wider selector with zero high bits matches as before.
+    require(key.matches(u(5, 72)), "wide selector with zero high bits should match");
+    require(!key.matches(u(6, 72)), "wide selector 6 should not match 5");
+    // Nonzero bits above the key width are a bug, not a truncation.
+    requireCompilerError([&] { key.matches(u(1, 72).shl(70).bitwiseOr(u(5, 72))); }, "[BUG]");
+    requireCompilerError([&] { key.matches(u(0x105, 16)); }, "[BUG]");
+}
+
+void muxRejectsIncompleteCoverage() {
+    DFG g;
+    auto* sel = input(g, "s", 2, false);
+    auto* a = constant(g, 1, 8, false);
+    auto* b = constant(g, 2, 8, false);
+    requireCompilerError([&] {
+        g.mux(sel, {{{exactKey(0, 2)}, DFGOutput(a)}, {{exactKey(1, 2)}, DFGOutput(b)}});
+    }, "cover 2 of 4");
+    // The same keys with a default are fine.
+    g.mux(sel, {{{exactKey(0, 2)}, DFGOutput(a)}, {{exactKey(1, 2)}, DFGOutput(b)}}, DFGOutput(a));
+}
+
+void muxRejectsMalformedKeys() {
+    DFG g;
+    auto* sel = input(g, "s", 3, false);
+    auto* a = constant(g, 1, 8, false);
+    auto* b = constant(g, 2, 8, false);
+    requireCompilerError([&] {
+        g.mux(sel, {{{maskedKey(u(3, 3), u(2, 3))}, DFGOutput(a)}}, DFGOutput(b));
+    }, "outside its mask");
+    requireCompilerError([&] {
+        g.mux(sel, {{{exactKey(0, 3)}, DFGOutput(a)}, {{exactKey(1, 2)}, DFGOutput(b)}}, DFGOutput(a));
+    }, "bits wide");
+    // 2-bit keys on a 3-bit selector: caught by validate.
+    auto* m = g.mux(sel, {{{exactKey(0, 2)}, DFGOutput(a)}}, DFGOutput(b));
+    output(g, "y", typed(m, 8, false));
+    requireCompilerError([&] { g.validate(); }, "2-bit keys for selector width 3");
 }
 
 void wideResultAboveBit64Folds() {
@@ -393,7 +554,7 @@ struct RandomGraphBuilder {
                     codes.push_back(code);
                     arms.push_back(coin(40) ? shared : pickOperand());
                 }
-                return g.mux(sel, codes, arms);
+                return g.denseMux(sel, codes, arms);
             }
         }
     }
@@ -507,6 +668,15 @@ int main() {
         {"concat_signed_part_keeps_high_bits_clear", concatSignedPartKeepsHighBitsClear},
         {"shift_by_at_least_64", shiftByAtLeast64},
         {"mux_signed_const_selector", muxSignedConstSelector},
+        {"mux_masked_keys_fold", muxMaskedKeysFold},
+        {"mux_wide_selector_with_default", muxWideSelectorWithDefault},
+        {"mux_wide_masked_coverage", muxWideMaskedCoverage},
+        {"mux_rejects_overlapping_keys", muxRejectsOverlappingKeys},
+        {"mux_no_default_coverage_at_widths", muxNoDefaultCoverageAtWidths},
+        {"mux_rejects_overlapping_masked_keys", muxRejectsOverlappingMaskedKeys},
+        {"mux_key_match_rejects_width_mismatch", muxKeyMatchRejectsWidthMismatch},
+        {"mux_rejects_incomplete_coverage", muxRejectsIncompleteCoverage},
+        {"mux_rejects_malformed_keys", muxRejectsMalformedKeys},
         {"wide_result_above_bit_64_folds", wideResultAboveBit64Folds},
         {"wide_result_that_fits_folds", wideResultThatFitsFolds},
         {"mul_by_minus_one_that_widens_is_not_negation", mulByMinusOneThatWidensIsNotNegation},

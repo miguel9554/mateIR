@@ -38,7 +38,8 @@ enum class DFGOp {
                 // codegen decomposes it (shift / strided loop / per-bit).
     CONCAT,     // Concatenation: in[0..N-1] = parts, MSB-first
     // MUX
-    MUX,        // Exhaustive value mux: in[0]=sel, in[1..]=data arms keyed by mux_values
+    MUX,        // Keyed select: in[0]=sel, in[1..n]=arm data, in[n+1]=default (optional);
+                // each arm holds disjoint (value, mask) keys (DFGMuxPayload)
     // Comparison ops
     EQ,         // Equal (==)
     LT,         // Less than (<)
@@ -168,8 +169,42 @@ struct DFGOutput {
     }
 };
 
+// One MUX match key: matches iff (sel & mask) == value. Raw bit patterns at
+// the selector's width (no sign). mask all-ones = exact value; value & ~mask
+// must be 0.
+struct DFGMuxKey {
+    BitVectorValue value;
+    BitVectorValue mask;
+
+    static DFGMuxKey exact(const BitVectorValue& value) {
+        const BitVectorValue bits = value.resized(value.width(), false);
+        return {bits, BitVectorValue::ones(bits.width(), false)};
+    }
+    int width() const { return value.width(); }
+    bool isExact() const { return mask.reductionAnd(); }
+    // A selector wider than the key must have zero bits above the key width;
+    // anything else is a width mismatch the caller should have caught.
+    bool matches(const BitVectorValue& selector) const {
+        if (selector.width() > width() && selector.shr(static_cast<uint64_t>(width()), false).reductionOr()) {
+            throw CompilerError(std::format(
+                "[BUG] MUX key match: selector 'h{} has bits above the {}-bit key width",
+                selector.toHexString(), width()));
+        }
+        return selector.resized(width(), false).bitwiseAnd(mask).eq(value);
+    }
+    bool operator==(const DFGMuxKey& other) const {
+        return width() == other.width() && value.eq(other.value) && mask.eq(other.mask);
+    }
+    // "'h<value>" for an exact key, "'h<value>/'h<mask>" otherwise.
+    std::string str() const {
+        if (isExact()) return "'h" + value.toHexString();
+        return "'h" + value.toHexString() + "/'h" + mask.toHexString();
+    }
+};
+
+// A MUX arm: the data selected when any of its keys matches. keys is non-empty.
 struct DFGMuxArm {
-    int64_t value;
+    std::vector<DFGMuxKey> keys;
     DFGOutput data;
 };
 
@@ -201,7 +236,23 @@ struct DFGBinaryPayload { DFGOp op; DFGOutput lhs; DFGOutput rhs; };
 // creator left it unset.
 struct DFGSlicePayload { DFGOutput source; std::vector<int64_t> bit_indices; };
 struct DFGConcatPayload { std::vector<DFGOutput> parts; };
-struct DFGMuxPayload { DFGOutput selector; std::vector<DFGMuxArm> arms; };
+// MUX: the data of the one arm with a matching key, else default_data.
+// Arms are order-free: all keys are pairwise disjoint (also within an arm).
+// default_data is absent iff the keys cover every selector value.
+// Inputs: [0]=selector, [1+i]=arm i, [1+n]=default (if present).
+struct DFGMuxPayload {
+    DFGOutput selector;
+    std::vector<DFGMuxArm> arms;
+    std::optional<DFGOutput> default_data;
+};
+
+// Throws a CompilerError (located at `where` when given) unless `payload`
+// satisfies the MUX invariants: at least 2 data inputs (arms + default), each
+// arm at least one key, every key of one width w > 0 with value & ~mask == 0,
+// keys pairwise disjoint (within an arm too), and with no default the keys
+// cover every selector value: sum of 2^(w - popcount(mask)) == 2^w.
+void validateMuxPayload(const DFGMuxPayload& payload, const DFGNode* where,
+                        const std::optional<SourceLoc>& loc = std::nullopt);
 
 struct DFGUnaryInputs {
     DFGOutput operand;
@@ -281,7 +332,6 @@ struct DFGNode {
 private:
     DFGPayload payload_;
     mutable std::vector<DFGOutput> input_cache_;
-    mutable std::vector<int64_t> mux_value_cache_;
 
 public:
     struct ConstructionKey {
@@ -333,6 +383,7 @@ private:
         } else if (auto* p = std::get_if<DFGMuxPayload>(&payload_)) {
             input_cache_.push_back(p->selector);
             for (const auto& arm : p->arms) input_cache_.push_back(arm.data);
+            if (p->default_data) input_cache_.push_back(*p->default_data);
         }
         return input_cache_;
     }
@@ -389,53 +440,86 @@ public:
         return bits.resized(type->width, false).resized(type->width, type->isSigned());
     }
 
-    const std::vector<int64_t>& muxValues() const {
-        mux_value_cache_.clear();
-        for (const auto& arm : std::get<DFGMuxPayload>(payload_).arms) {
-            mux_value_cache_.push_back(arm.value);
-        }
-        return mux_value_cache_;
-    }
-
     int num_outputs() const { return 1; }
 
     DFGOutput output(int port = 0) { return {this, port}; }
 
     bool isMux() const { return opValue() == DFGOp::MUX; }
-    DFGOutput muxSelector() const { return std::get<DFGMuxPayload>(payload_).selector; }
-    size_t muxArmCount() const { return std::get<DFGMuxPayload>(payload_).arms.size(); }
-    int64_t muxArmValue(size_t index) const { return std::get<DFGMuxPayload>(payload_).arms.at(index).value; }
-    DFGOutput muxArmData(size_t index) const { return std::get<DFGMuxPayload>(payload_).arms.at(index).data; }
+    const DFGMuxPayload& muxPayload() const { return std::get<DFGMuxPayload>(payload_); }
+    DFGOutput muxSelector() const { return muxPayload().selector; }
+    size_t muxArmCount() const { return muxPayload().arms.size(); }
+    DFGOutput muxArmData(size_t index) const { return muxPayload().arms.at(index).data; }
+    const std::vector<DFGMuxKey>& muxArmKeys(size_t index) const {
+        return muxPayload().arms.at(index).keys;
+    }
+    // The default ("others") data, nullptr when the keys cover every value.
+    DFGNode* muxDefault() const {
+        const auto& p = muxPayload();
+        return p.default_data ? p.default_data->node : nullptr;
+    }
+    // Data inputs: the arms, then the default when present.
+    size_t muxDataCount() const { return muxArmCount() + (muxDefault() ? 1 : 0); }
+    // Width of the keys (all keys share one width, see validateMuxPayload).
+    int muxKeyWidth() const { return muxArmKeys(0).at(0).width(); }
 
-    int muxArmIndexForValue(int64_t value) const {
-        const auto& arms = std::get<DFGMuxPayload>(payload_).arms;
+    // Index of the arm with a key matching `selector` (read as a raw pattern
+    // at the key width), or -1 when none matches (the default is selected).
+    int muxSelectIndex(const BitVectorValue& selector) const {
+        const auto& arms = muxPayload().arms;
         for (size_t i = 0; i < arms.size(); ++i) {
-            if (arms[i].value == value) return static_cast<int>(i);
+            for (const auto& key : arms[i].keys) {
+                if (key.matches(selector)) return static_cast<int>(i);
+            }
         }
         return -1;
     }
 
-    DFGNode* muxDataForValue(int64_t value) const {
-        int index = muxArmIndexForValue(value);
-        return index >= 0 ? muxArmData(static_cast<size_t>(index)).node : nullptr;
+    // The data selected for `selector`: the matching arm, else the default;
+    // nullptr when neither exists.
+    DFGNode* muxDataForValue(const BitVectorValue& selector) const {
+        const int index = muxSelectIndex(selector);
+        return index >= 0 ? muxArmData(static_cast<size_t>(index)).node : muxDefault();
     }
+    DFGNode* muxDataForValue(uint64_t selector) const {
+        const int width = muxKeyWidth();
+        if (width < 64 && selector >> width != 0) {
+            throw CompilerError(std::format(
+                "muxDataForValue: value {} does not fit the {}-bit keys of {}", selector, width, str()),
+                this);
+        }
+        return muxDataForValue(BitVectorValue::fromU64(selector, 64, false));
+    }
+
+    // Arms in a canonical order independent of construction order: keys
+    // sorted within each arm, arms sorted by their smallest key (disjoint
+    // keys make that a total order).
+    std::vector<DFGMuxArm> canonicalMuxArms() const;
 
     void setMuxSelector(DFGOutput sel) {
         std::get<DFGMuxPayload>(payload_).selector = sel;
     }
 
-    // Swap only data edges at arm positions i and j; mux_values stays fixed
-    // so selector codes remain attached to their positions.
-    // Use this when inverting the selector signal (e.g. MUX(!s,...) → MUX(s,...)).
-    void swapMuxArmData(size_t i, size_t j) {
-        auto& arms = std::get<DFGMuxPayload>(payload_).arms;
-        std::swap(arms.at(i).data, arms.at(j).data);
+    // Swap only the data of data slots a and b (slot i < muxArmCount() is
+    // arm i, slot muxArmCount() is the default); the keys stay in place.
+    // Use this when inverting the selector (e.g. MUX(!s,...) -> MUX(s,...)).
+    void swapMuxData(size_t a, size_t b) {
+        auto& p = std::get<DFGMuxPayload>(payload_);
+        auto slot = [&](size_t i) -> DFGOutput& {
+            if (i < p.arms.size()) return p.arms[i].data;
+            if (i == p.arms.size() && p.default_data) return *p.default_data;
+            throw CompilerError(std::format("swapMuxData: slot {} out of range", i), this);
+        };
+        std::swap(slot(a), slot(b));
     }
 
+    // A 1-bit selector with exactly 2 data inputs, in any shape: one arm plus
+    // a default, or two exact arms {0} and {1}. Read the data through
+    // muxDataForValue(0/1), never by position.
     bool isBinaryMux() const {
-        return opValue() == DFGOp::MUX && muxArmCount() == 2 &&
-               muxArmIndexForValue(0) >= 0 &&
-               muxArmIndexForValue(1) >= 0;
+        if (opValue() != DFGOp::MUX || muxDataCount() != 2) return false;
+        const DFGNode* sel = muxSelector().node;
+        if (sel->type && sel->type->width != 1) return false;
+        return muxKeyWidth() == 1;
     }
 
     DFGNode(ConstructionKey, DFGPayload payload) : payload_(std::move(payload)) {}
@@ -510,7 +594,9 @@ public:
         }
         if (auto* p = std::get_if<DFGMuxPayload>(&payload_)) {
             if (index == 0) p->selector = replacement;
-            else p->arms.at(index - 1).data = replacement;
+            else if (index - 1 < p->arms.size()) p->arms[index - 1].data = replacement;
+            else if (index - 1 == p->arms.size() && p->default_data) p->default_data = replacement;
+            else throw CompilerError("replaceInputAt: MUX index out of range", this);
             return;
         }
         throw CompilerError("replaceInputAt: node has no inputs", this);
@@ -545,9 +631,8 @@ inline std::string dfgInputRole(const DFGNode& node, size_t index) {
     switch (node.kind()) {
         case DFGOp::MUX:
             if (index == 0) return "selector";
-            if (index > 0 && index - 1 < node.muxValues().size()) {
-                return "data[" + std::to_string(node.muxValues()[index - 1]) + "]";
-            }
+            if (index - 1 < node.muxArmCount()) return "arm[" + std::to_string(index - 1) + "]";
+            if (index - 1 == node.muxArmCount() && node.muxDefault()) return "default";
             break;
         case DFGOp::SLICE:
             if (index == 0) return "source";
@@ -558,6 +643,19 @@ inline std::string dfgInputRole(const DFGNode& node, size_t index) {
             break;
     }
     return std::to_string(index);
+}
+
+// Short edge label for MUX input `index` (dot, debug dumps): "sel", "dflt",
+// "k=<key>" for a single-key arm, else "a[i]".
+inline std::string dfgMuxEdgeLabel(const DFGNode& node, size_t index) {
+    if (index == 0) return "sel";
+    if (index - 1 < node.muxArmCount()) {
+        const auto& keys = node.muxArmKeys(index - 1);
+        if (keys.size() == 1) return "k=" + keys.front().str();
+        return "a[" + std::to_string(index - 1) + "]";
+    }
+    if (index - 1 == node.muxArmCount() && node.muxDefault()) return "dflt";
+    return "";
 }
 
 // Affine view of a slice's index pattern: lane i, bit j reads source bit
@@ -945,30 +1043,62 @@ public:
         return binaryOp(DFGOp::ASR, a, b, name);
     }
 
-    DFGNode* mux(DFGNode* sel,
-                 const std::vector<int64_t>& selectorValues,
-                 const std::vector<DFGNode*>& data,
-                 const std::string& name = "") {
-        if (selectorValues.size() != data.size()) {
-            throw CompilerError("mux: selectorValues and data must have same size");
-        }
-        if (selectorValues.size() < 2) {
-            throw CompilerError("mux: must have at least two data arms");
-        }
-        std::vector<DFGMuxArm> arms;
-        arms.reserve(data.size());
-        for (size_t i = 0; i < data.size(); ++i) {
-            arms.push_back({selectorValues[i], DFGOutput(data[i])});
-        }
+    // MUX over `arms` (disjoint keys) with an optional default; throws
+    // unless the payload satisfies validateMuxPayload.
+    DFGNode* mux(DFGNode* sel, std::vector<DFGMuxArm> arms,
+                 std::optional<DFGOutput> defaultData = std::nullopt,
+                 const std::string& name = "",
+                 const std::optional<SourceLoc>& loc = std::nullopt) {
+        DFGMuxPayload payload{DFGOutput(sel), std::move(arms), defaultData};
+        validateMuxPayload(payload, nullptr, loc);
         auto n = name.empty()
-            ? makeNode(DFGMuxPayload{DFGOutput(sel), std::move(arms)})
-            : makeNode(DFGMuxPayload{DFGOutput(sel), std::move(arms)}, name);
+            ? makeNode(std::move(payload))
+            : makeNode(std::move(payload), name);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
 
+    // Transitional dense table: one single-key exact arm per code, arms in
+    // the given order, no default. The codes must be exactly 0 .. 2^w-1 in
+    // any order (w = log2(codes.size()) is the key width).
+    DFGNode* denseMux(DFGNode* sel,
+                      const std::vector<int64_t>& codes,
+                      const std::vector<DFGNode*>& data,
+                      const std::string& name = "") {
+        if (codes.size() != data.size()) {
+            throw CompilerError("denseMux: codes and data must have same size");
+        }
+        if (codes.size() < 2 || (codes.size() & (codes.size() - 1)) != 0) {
+            throw CompilerError(std::format(
+                "denseMux: {} codes is not a power of two of at least 2", codes.size()));
+        }
+        int width = 0;
+        while ((size_t{1} << width) < codes.size()) ++width;
+        std::vector<bool> seen(codes.size(), false);
+        std::vector<DFGMuxArm> arms;
+        arms.reserve(data.size());
+        for (size_t i = 0; i < data.size(); ++i) {
+            if (codes[i] < 0 || static_cast<uint64_t>(codes[i]) >= codes.size() ||
+                seen[static_cast<size_t>(codes[i])]) {
+                throw CompilerError(std::format(
+                    "denseMux: code {} is out of range or repeated for {} codes", codes[i], codes.size()));
+            }
+            seen[static_cast<size_t>(codes[i])] = true;
+            arms.push_back({{DFGMuxKey::exact(BitVectorValue::fromU64(
+                               static_cast<uint64_t>(codes[i]), width, false))},
+                            DFGOutput(data[i])});
+        }
+        DFGMuxPayload payload{DFGOutput(sel), std::move(arms), std::nullopt};
+        auto n = name.empty()
+            ? makeNode(std::move(payload))
+            : makeNode(std::move(payload), name);
+        nodes.push_back(std::move(n));
+        return nodes.back().get();
+    }
+
+    // Binary mux: arms {1 -> t}, {0 -> f}, no default; inputs [sel, t, f].
     DFGNode* mux(DFGNode* sel, DFGNode* t, DFGNode* f, const std::string& name = "") {
-        return mux(sel, {1, 0}, {t, f}, name);
+        return denseMux(sel, {1, 0}, {t, f}, name);
     }
 
     // Helper for unary operations (single input)
@@ -1090,42 +1220,19 @@ public:
             if (node->kind() == DFGOp::MUX) {
                 if (actual < 3) {
                     throw CompilerError(std::format(
-                        "DFG validate: MUX {} has {} inputs (expected selector + at least 2 arms)",
+                        "DFG validate: MUX {} has {} inputs (expected selector + at least 2 data inputs)",
                         node->str(), actual), node.get());
                 }
-                const auto& muxValues = node->muxValues();
-                if (muxValues.size() + 1 != node->rawInputs().size()) {
-                    throw CompilerError(std::format(
-                        "DFG validate: MUX {} has {} arms but {} mux_values",
-                        node->str(), actual - 1, muxValues.size()), node.get());
-                }
-                std::set<int64_t> seenValues(muxValues.begin(), muxValues.end());
-                if (seenValues.size() != muxValues.size()) {
-                    throw CompilerError(std::format(
-                        "DFG validate: MUX {} has duplicate selector values", node->str()), node.get());
-                }
+                validateMuxPayload(node->muxPayload(), node.get());
                 auto* selector = node->muxSelector().node;
-                if (!selector || !selector->hasType()) {
+                if (!selector->hasType()) {
                     continue;
                 }
-                int width = selector->type->width;
-                if (width <= 0 || width >= 63) {
+                const int width = selector->type->width;
+                if (width <= 0 || width != node->muxKeyWidth()) {
                     throw CompilerError(std::format(
-                        "DFG validate: MUX {} has unsupported selector width {}",
-                        node->str(), width), node.get());
-                }
-                int64_t expectedArms = int64_t(1) << width;
-                if (static_cast<int64_t>(muxValues.size()) != expectedArms) {
-                    throw CompilerError(std::format(
-                        "DFG validate: MUX {} has {} arms for selector width {} (expected {})",
-                        node->str(), muxValues.size(), width, expectedArms), node.get());
-                }
-                for (int64_t value = 0; value < expectedArms; ++value) {
-                    if (!seenValues.contains(value)) {
-                        throw CompilerError(std::format(
-                            "DFG validate: MUX {} is missing selector value {}",
-                            node->str(), value), node.get());
-                    }
+                        "DFG validate: MUX {} has {}-bit keys for selector width {}",
+                        node->str(), node->muxKeyWidth(), width), node.get());
                 }
             } else if (node->kind() == DFGOp::SLICE) {
                 const auto& indices = node->sliceIndices();

@@ -9,6 +9,8 @@ Makefile), drops the --dpi-* options, adds --dump-passes, and runs it with each 
 cwd under build/dfg_diff/<test>/{a,b}/ (debug_output/<top>/NN_<pass>.json is written there).
 Then compares the per-pass JSON (and *.txt snapshots) after normalizing pointer-like names
 (`$anon_enum_<hex>`, 0x<hex> addresses) so allocation order does not show up as a diff.
+Pre-Step-SM MUX dumps (`mux_selector_values`, roles `data[<code>]`) are rewritten to the sparse
+form (`mux_arms`, one exact key per arm, no default, roles `arm[i]`) so old and new binaries compare.
 
 Per test prints IDENTICAL, or DIFF <pass>: op-count deltas, node-count change, first differing
 node (A vs B). A mate failure on either side prints MATE_FAIL <side> <first error line>.
@@ -44,6 +46,41 @@ def normalize(text):
     for pat, rep in PTR:
         text = pat.sub(rep, text)
     return text
+
+
+DATA_ROLE = re.compile(r"data\[-?\d+\]")
+
+
+def _legacy_mux(obj):
+    """Rewrite a pre-Step-SM MUX node (`mux_selector_values`, roles `data[<code>]`) into the
+    sparse form (`mux_arms` with one exact "'h<code>" key per arm, no default, roles `arm[i]`)."""
+    if isinstance(obj, list):
+        for x in obj:
+            _legacy_mux(x)
+    elif isinstance(obj, dict):
+        if obj.get("op") == "MUX" and "mux_selector_values" in obj:
+            values = obj.pop("mux_selector_values")
+            obj["mux_arms"] = [[f"'h{v:x}"] for v in values]
+            obj["mux_has_default"] = False
+            arm = 0
+            for ref in obj.get("inputs", []):
+                if isinstance(ref, dict) and DATA_ROLE.fullmatch(str(ref.get("role", ""))):
+                    ref["role"] = f"arm[{arm}]"
+                    arm += 1
+        for v in obj.values():
+            _legacy_mux(v)
+
+
+def normalize_json(text):
+    """Pointer-normalized JSON with legacy MUX payloads converted, in one canonical layout so
+    both binaries' dumps compare as text."""
+    text = normalize(text)
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    _legacy_mux(obj)
+    return json.dumps(obj, indent=1, sort_keys=True)
 
 
 def mate_args(test):
@@ -128,7 +165,8 @@ def compare(da, db):
     if set(fa) != set(fb):
         return f"file set differs: only A {sorted(set(fa) - set(fb))}, only B {sorted(set(fb) - set(fa))}"
     for name in sorted(fa):  # NN_ prefixes sort in pass order; hierarchy/lang_metadata after
-        ta, tb = normalize(fa[name].read_text()), normalize(fb[name].read_text())
+        norm = normalize_json if name.endswith(".json") else normalize
+        ta, tb = norm(fa[name].read_text()), norm(fb[name].read_text())
         if ta != tb:
             return summarize(name, ta, tb) if name.endswith(".json") else f"{name}: text differs"
     return None

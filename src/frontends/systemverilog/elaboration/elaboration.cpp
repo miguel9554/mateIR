@@ -1226,7 +1226,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
                 selectorValues.push_back(selectorValue);
                 dataValues.push_back(value);
             }
-            DFGNode* result = ctx.graph.mux(selectorNode, selectorValues, dataValues);
+            DFGNode* result = ctx.graph.denseMux(selectorNode, selectorValues, dataValues);
             result->loc = loc;
             merged.slices.push_back({low, high, result, std::nullopt, std::nullopt});
         }
@@ -1278,7 +1278,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
             dataValues.push_back(value);
         }
 
-        DFGNode* result = ctx.graph.mux(selectorNode, selectorValues, dataValues);
+        DFGNode* result = ctx.graph.denseMux(selectorNode, selectorValues, dataValues);
         result->loc = loc;
         const Type* targetType = lookupTargetType(ctx, signalName);
         if (targetType) {

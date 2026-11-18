@@ -109,16 +109,16 @@ BitVectorValue evaluateOp(const DFGNode& node, const DFGOperandValueFn& operandV
         }
 
         case DFGOp::MUX: {
-            // The generated switch compares the selector's low word, read as
-            // int64, against the arm codes; an unmatched selector throws.
-            const int64_t code = static_cast<int64_t>(value(node.muxSelector().node).lowU64());
-            const int arm = node.muxArmIndexForValue(code);
-            if (arm < 0) {
+            // The arm whose key matches the selector's raw bits, else the default.
+            const BitVectorValue selector = value(node.muxSelector().node);
+            const DFGNode* selected = node.muxDataForValue(selector);
+            if (!selected) {
                 throw CompilerError(std::format(
-                    "evaluateDFGNode: MUX {} has no arm for selector value {}", node.str(), code),
+                    "evaluateDFGNode: MUX {} has no arm and no default for selector value 'h{}",
+                    node.str(), selector.toHexString()),
                     &node);
             }
-            return value(node.muxArmData(static_cast<size_t>(arm)).node);
+            return value(selected);
         }
 
         case DFGOp::UNARY_NEGATE:

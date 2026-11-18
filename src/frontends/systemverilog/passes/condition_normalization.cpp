@@ -114,13 +114,18 @@ static bool tryNormalize(DFG& graph, DFGNode* node) {
         }
         auto* sel = node->muxSelector().node;
         if (sel->kind() == DFGOp::BITWISE_NOT) {
-            // Swap binary 1/0 arms, use inner operand as selector.
-            // swapMuxArmData keeps mux_values fixed so selector codes stay
-            // in place — only the data edges move.
+            // Swap the data selected by 1 and by 0, use inner operand as
+            // selector. swapMuxData keeps the keys in place; only the data
+            // edges move. A slot is an arm index, or muxArmCount() for the
+            // default.
+            auto slotFor = [&](uint64_t value) {
+                const int arm = node->muxSelectIndex(BitVectorValue::fromU64(value, 1, false));
+                return arm >= 0 ? static_cast<size_t>(arm) : node->muxArmCount();
+            };
+            const size_t one = slotFor(1);
+            const size_t zero = slotFor(0);
             node->setMuxSelector(DFGOutput(sel->unaryInputs().operand.node));
-            node->swapMuxArmData(
-                static_cast<size_t>(node->muxArmIndexForValue(1)),
-                static_cast<size_t>(node->muxArmIndexForValue(0)));
+            node->swapMuxData(one, zero);
             return true;
         }
     }

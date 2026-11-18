@@ -75,17 +75,29 @@ std::string nodeKey(const DFGNode* node,
             appendTypeSignature(key, node);
             return key;
         }
+        case DFGOp::MUX: {
+            // Canonical: selector, then (sorted keys, data) per arm in
+            // canonical arm order, then the default or "none". Arm order in
+            // the payload does not matter (keys are disjoint).
+            auto operand = [&](const DFGOutput& input) {
+                return std::format("{}:{}", operandIdentity(input.node, class_of, position), input.port);
+            };
+            std::string key = std::format("O{}|{}", static_cast<int>(kind), operand(node->muxSelector()));
+            for (const auto& arm : node->canonicalMuxArms()) {
+                key += "|a";
+                for (const auto& muxKey : arm.keys) key += "," + muxKey.str();
+                key += "=" + operand(arm.data);
+            }
+            const auto& fallback = node->muxPayload().default_data;
+            key += fallback ? "|d" + operand(*fallback) : std::string("|dnone");
+            appendTypeSignature(key, node);
+            return key;
+        }
         default: {
             std::string key = std::format("O{}", static_cast<int>(kind));
             DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
                 key += std::format("|{}:{}", operandIdentity(input.node, class_of, position), input.port);
             });
-            if (kind == DFGOp::MUX) {
-                key += "|m";
-                for (int64_t value : node->muxValues()) {
-                    key += std::format(",{}", value);
-                }
-            }
             if (kind == DFGOp::SLICE) {
                 key += "|s";
                 for (int64_t bit : node->sliceIndices()) {

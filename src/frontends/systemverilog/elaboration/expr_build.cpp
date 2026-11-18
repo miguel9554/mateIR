@@ -509,7 +509,7 @@ static ExprValue selectDynamicElement(const ExprValue& value,
                 armData.push_back(zeroNode);
             }
         }
-        auto* mux = ctx.graph.mux(truncSel, armValues, armData);
+        auto* mux = ctx.graph.denseMux(truncSel, armValues, armData);
         mux->type = scalarType;
         if (loc) mux->loc = *loc;
         resultLeaves.push_back(mux);
@@ -599,7 +599,7 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
         codeSel->type = Type::makeInteger(codeBits, false);
         if (loc) codeSel->loc = *loc;
     }
-    auto* mux = ctx.graph.mux(codeSel, armValues, armData);
+    auto* mux = ctx.graph.denseMux(codeSel, armValues, armData);
     mux->type = narrowed;
     if (loc) mux->loc = *loc;
     if (!guarded) {
@@ -724,7 +724,7 @@ static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep
         slice->type = flat;
         armData.push_back(slice);
     }
-    auto* mux = ctx.graph.mux(truncSel, armValues, armData);
+    auto* mux = ctx.graph.denseMux(truncSel, armValues, armData);
     mux->loc = loc;
     return mux;
 }

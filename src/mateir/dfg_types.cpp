@@ -224,22 +224,32 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
             return derived(*lhs->type);
         }
 
-        // MUX: result = type of data arms (same enum type, or widened integer)
+        // MUX: result = type of the data inputs, arms and default (same enum
+        // type, or widened integer)
         case DFGOp::MUX: {
-            if (node->muxArmCount() < 2) {
+            if (node->muxDataCount() < 2) {
                 return rejected(std::format(
-                    "Type propagation: MUX {} has {} arms (expected at least 2)",
-                    node->str(), node->muxArmCount()), node->loc);
+                    "Type propagation: MUX {} has {} data inputs (expected at least 2)",
+                    node->str(), node->muxDataCount()), node->loc);
             }
-            for (size_t i = 0; i < node->muxArmCount(); ++i) {
-                const DFGNode* arm = node->muxArmData(i).node;
-                if (!arm->hasType()) return operandUntyped();
-                if (auto r = rejectStructType(arm, "MUX")) return *r;
+            const DFGNode* selector = node->muxSelector().node;
+            if (selector->hasType() && selector->type->width != node->muxKeyWidth()) {
+                return rejected(std::format(
+                    "Type propagation: MUX {} has {}-bit keys for a {}-bit selector",
+                    node->str(), node->muxKeyWidth(), selector->type->width), node->loc);
             }
-            Type result = *node->muxArmData(0).node->type;
-            for (size_t i = 1; i < node->muxArmCount(); ++i) {
+            std::vector<const DFGNode*> data;
+            data.reserve(node->muxDataCount());
+            for (size_t i = 0; i < node->muxArmCount(); ++i) data.push_back(node->muxArmData(i).node);
+            if (const DFGNode* fallback = node->muxDefault()) data.push_back(fallback);
+            for (const DFGNode* input : data) {
+                if (!input->hasType()) return operandUntyped();
+                if (auto r = rejectStructType(input, "MUX")) return *r;
+            }
+            Type result = *data.front()->type;
+            for (size_t i = 1; i < data.size(); ++i) {
                 std::string error;
-                auto merged = mergeDataTypes(result, *node->muxArmData(i).node->type, error);
+                auto merged = mergeDataTypes(result, *data[i]->type, error);
                 if (!merged) return rejected(std::move(error), node->loc);
                 result = std::move(*merged);
             }

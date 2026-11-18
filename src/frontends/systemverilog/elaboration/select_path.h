@@ -39,8 +39,6 @@ struct SelectStep {
     // Indexed part-select: the element offset of the low element grows with the index
     // (IndexedUp on a descending dim, IndexedDown on an ascending one).
     bool offsetGrows = true;
-    // Number of low bits of the adjusted index that select among the mux arms.
-    int selBits = 1;
     // Type of the value after this step.
     Type after;
 };

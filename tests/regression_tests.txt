@@ -337,6 +337,7 @@ case_partial_target_comb PASS
 case_wide_target_bytes PASS
 case_partial_gap_fail FAIL case leaves bits [5:2] of 'x' undriven in some branch
 case_sparse_16bit PASS
+dyn_read_sparse PASS
 case_wide_selector_72 PASS
 casez_first_match PASS
 casez_pad_wildcard PASS

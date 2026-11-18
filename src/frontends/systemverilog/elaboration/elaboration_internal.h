@@ -17,6 +17,7 @@
 
 #include <optional>
 #include <set>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -222,6 +223,17 @@ struct ResolutionState {
     // FPGA-style declaration initializers on flops. False = ASIC-strict mode.
     // Set after construction in resolveModule; inherited by child().
     bool allow_flop_initial_values = true;
+
+    // One X node per (width, signed) in this module's graph, shared by every dynamic read
+    // (CSE never merges X nodes). Shared by child scopes: they all build into the same graph.
+    std::shared_ptr<std::map<std::pair<int, bool>, DFGNode*>> shared_x =
+        std::make_shared<std::map<std::pair<int, bool>, DFGNode*>>();
+
+    DFGNode* sharedX(DFG& graph, int width, bool isSigned) {
+        auto [it, inserted] = shared_x->try_emplace({width, isSigned}, nullptr);
+        if (inserted) it->second = graph.x(Type::makeInteger(width, isSigned));
+        return it->second;
+    }
 };
 
 // Restores a state's current_scope on scope exit (including exceptions).

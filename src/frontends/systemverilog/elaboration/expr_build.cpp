@@ -61,9 +61,8 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const std::optional<SourceLoc>& loc,
                                             DFG& graph);
 static ExprValue selectStaticElement(const ExprValue& value, int64_t idx);
-static DFGNode* zeroScalarForType(DFG& graph, const Type& type);
 static ExprValue selectDynamicElement(const ExprValue& value,
-                                       DFGNode* selectorExprNode,
+                                       const ExprValue& selector,
                                        ResolutionContext& ctx,
                                        const std::optional<SourceLoc>& loc);
 static ExprValue selectDynamicPackedElement(const ExprValue& value,
@@ -453,14 +452,65 @@ static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
     };
 }
 
-static DFGNode* zeroScalarForType(DFG& graph, const Type& type) {
-    auto* zero = graph.constant(0);
-    zero->type = type;
-    return zero;
+// Keys of a dynamic read on a self-determined selector (IEEE 1800-2023 §11.5.1). The index of
+// each key is a source index (not an offset); only indices the selector type can represent get
+// a key, and the key is the index's raw bit pattern at the selector width.
+struct DynamicReadSelector {
+    DFGNode* node;
+    int width;
+    bool isSigned;
+
+    bool representable(int64_t idx) const {
+        if (isSigned) {
+            if (width >= 64) return true;
+            const int64_t half = int64_t{1} << (width - 1);
+            return idx >= -half && idx < half;
+        }
+        if (width >= 63) return idx >= 0;
+        return idx >= 0 && idx < (int64_t{1} << width);
+    }
+    DFGMuxKey key(int64_t idx) const {
+        return DFGMuxKey::exact(BitVectorValue::fromI64(idx, 64, true).resized(width, true));
+    }
+};
+
+static DynamicReadSelector dynamicReadSelector(const ExprValue& selector,
+                                               const std::optional<SourceLoc>& loc) {
+    if (!selector.scalar || selector.type.width <= 0 || !selector.type.unpacked_dims.empty()) {
+        throw CompilerError("Dynamic select index must be a scalar integral expression", loc);
+    }
+    return {selector.scalar, selector.type.width, selector.type.isSigned()};
+}
+
+// MUX(sel, X, {key(idx) -> data}) over `reads` (one entry per representable in-range index).
+// Arms with the same data node share one arm. No reads: the X node itself (M1). Keys covering
+// every selector value: no default (B1). Dynamic reads have no key budget.
+static DFGNode* buildDynamicReadMux(ResolutionContext& ctx, const DynamicReadSelector& sel,
+                                    const std::vector<std::pair<int64_t, DFGNode*>>& reads,
+                                    const Type& resultType,
+                                    const std::optional<SourceLoc>& loc) {
+    DFG& graph = ctx.graph;
+    auto makeX = [&] { return ctx.sharedX(graph, resultType.width, resultType.isSigned()); };
+    if (reads.empty()) return makeX();
+    std::vector<DFGMuxArm> arms;
+    std::unordered_map<DFGNode*, size_t> armForData;
+    for (const auto& [idx, data] : reads) {
+        auto [it, inserted] = armForData.try_emplace(data, arms.size());
+        if (inserted) arms.push_back({{}, DFGOutput(data)});
+        arms[it->second].keys.push_back(sel.key(idx));
+    }
+    const bool covered = sel.width < 63 && reads.size() == (uint64_t{1} << sel.width);
+    if (covered && arms.size() == 1) return arms.front().data.node;
+    std::optional<DFGOutput> fallback;
+    if (!covered) fallback = DFGOutput(makeX());
+    auto* mux = graph.mux(sel.node, std::move(arms), fallback, "", loc);
+    mux->type = resultType;
+    if (loc) mux->loc = *loc;
+    return mux;
 }
 
 static ExprValue selectDynamicElement(const ExprValue& value,
-                                       DFGNode* selectorExprNode,
+                                       const ExprValue& selector,
                                        ResolutionContext& ctx,
                                        const std::optional<SourceLoc>& loc) {
     if (!value.type.hasElementLeaves()) {
@@ -470,22 +520,9 @@ static ExprValue selectDynamicElement(const ExprValue& value,
     const Dimension dim = value.type.outerDim();
     int64_t lo = std::min<int64_t>(dim.left, dim.right);
     int64_t hi = std::max<int64_t>(dim.left, dim.right);
-    int64_t N = hi - lo + 1;
     Type childType = value.type.elementType();
     size_t groupSize = aggregateValueLeafCount(childType);
-
-    DFGNode* adjustedSel = selectorExprNode;
-    if (lo != 0) {
-        adjustedSel = ctx.graph.sub(selectorExprNode, ctx.graph.constant(lo));
-        if (loc) adjustedSel->loc = *loc;
-    }
-
-    int S = 0;
-    while ((1LL << S) < N) ++S;
-    int64_t totalCodes = 1LL << S;
-    DFGNode* truncSel = ctx.graph.slice(
-        adjustedSel, ctx.graph.constant(S - 1), ctx.graph.constant(0));
-    if (loc) truncSel->loc = *loc;
+    const DynamicReadSelector sel = dynamicReadSelector(selector, loc);
 
     std::vector<AggregateLeafBinding> childPlan;
     collectAggregateLeafPlan(childType, "", {}, childPlan);
@@ -493,26 +530,14 @@ static ExprValue selectDynamicElement(const ExprValue& value,
     std::vector<DFGNode*> resultLeaves;
     resultLeaves.reserve(groupSize);
     for (size_t leafOffset = 0; leafOffset < groupSize; ++leafOffset) {
-        std::vector<int64_t> armValues;
-        std::vector<DFGNode*> armData;
-        armValues.reserve(static_cast<size_t>(totalCodes));
-        armData.reserve(static_cast<size_t>(totalCodes));
-        Type scalarType = childPlan.at(leafOffset).leaf_type;
-        DFGNode* zeroNode = zeroScalarForType(ctx.graph, scalarType);
-        for (int64_t v = 0; v < totalCodes; ++v) {
-            armValues.push_back(v);
-            if (v < N) {
-                int64_t idx = lo + v;
-                size_t pos = linearUnpackedIndex({dim}, {idx});
-                armData.push_back(value.leaves[pos * groupSize + leafOffset]);
-            } else {
-                armData.push_back(zeroNode);
-            }
+        std::vector<std::pair<int64_t, DFGNode*>> reads;
+        for (int64_t idx = lo; idx <= hi; ++idx) {
+            if (!sel.representable(idx)) continue;
+            size_t pos = linearUnpackedIndex({dim}, {idx});
+            reads.emplace_back(idx, value.leaves[pos * groupSize + leafOffset]);
         }
-        auto* mux = ctx.graph.denseMux(truncSel, armValues, armData);
-        mux->type = scalarType;
-        if (loc) mux->loc = *loc;
-        resultLeaves.push_back(mux);
+        resultLeaves.push_back(
+            buildDynamicReadMux(ctx, sel, reads, childPlan.at(leafOffset).leaf_type, loc));
     }
 
     if (childType.unpacked_dims.empty() && !childType.isStruct()) {
@@ -528,11 +553,8 @@ static ExprValue selectDynamicElement(const ExprValue& value,
     return ExprValue{.type = childType, .scalar = nullptr, .leaves = std::move(resultLeaves), .leaf_paths = std::move(childPaths)};
 }
 
-// Dynamic packed element/bit select. Arms exist only for the valid indices
-// indexLo..indexHi (count depends on the element count, never on the selector width);
-// any other selector value yields X. A selector of selbits = min(ceil(log2 N), width)
-// low bits picks among 2^selbits arms; when the selector has more bits than that, an
-// explicit in-range compare (same type/signedness as the selector) guards the mux.
+// Dynamic packed element/bit select: one exact key per valid index indexLo..indexHi that the
+// selector can represent (key = the index's raw bits); any other selector value yields X.
 static ExprValue selectDynamicPackedElement(const ExprValue& value,
                                               const SelectStep& step,
                                               const ExprValue& selector,
@@ -544,7 +566,6 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
 
     // The selector is self-determined (IEEE 1800-2023 §11.6.1): its width and sign are the
     // IEEE type of the index expression.
-    DFGNode* selectorExprNode = selector.scalar;
     const Type selType = selector.type;
     const int selectorWidth = selType.width;
     if (selectorWidth <= 0 || selectorWidth > 64) {
@@ -555,79 +576,20 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
     if (selType.isEnum() || selType.isStruct() || !selType.unpacked_dims.empty()) {
         throw CompilerError("Dynamic packed bit-select selector must be an integer expression", loc);
     }
-    const bool selSigned = selType.isSigned();
-
+    const DynamicReadSelector sel = dynamicReadSelector(selector, loc);
     const Type& narrowed = step.after;
 
-    // Representable index range of the selector.
-    const __int128 reprMin = selSigned ? -(static_cast<__int128>(1) << (selectorWidth - 1)) : 0;
-    const __int128 reprMax = selSigned ? (static_cast<__int128>(1) << (selectorWidth - 1)) - 1
-                                       : (static_cast<__int128>(1) << selectorWidth) - 1;
-
-    int codeBits = 0;
-    while ((int64_t{1} << codeBits) < step.elems) ++codeBits;
-    if (codeBits < 1) codeBits = 1;
-    const bool guarded = codeBits < selectorWidth;
-    if (!guarded) codeBits = selectorWidth;
-
-    auto* xNode = ctx.graph.x(narrowed);
-    if (loc) xNode->loc = *loc;
-
-    const int64_t totalCodes = int64_t{1} << codeBits;
-    std::vector<DFGNode*> armData(static_cast<size_t>(totalCodes), xNode);
-    int64_t reachLo = step.indexHi + 1;
-    int64_t reachHi = step.indexLo - 1;
+    std::vector<std::pair<int64_t, DFGNode*>> reads;
     for (int64_t idx = step.indexLo; idx <= step.indexHi; ++idx) {
-        if (idx < reprMin || idx > reprMax) continue;
-        if (reachLo > idx) reachLo = idx;
-        if (reachHi < idx) reachHi = idx;
-        const int64_t code = idx & (totalCodes - 1);
+        if (!sel.representable(idx)) continue;
         const int64_t low = dynamicElementOffset(step, idx) * step.stride;
         auto* bit = ctx.graph.slice(value.scalar, ctx.graph.constant(low + step.stride - 1), ctx.graph.constant(low));
         bit->type = narrowed;
         if (loc) bit->loc = *loc;
-        armData[static_cast<size_t>(code)] = bit;
+        reads.emplace_back(idx, bit);
     }
-    std::vector<int64_t> armValues;
-    armValues.reserve(static_cast<size_t>(totalCodes));
-    for (int64_t c = 0; c < totalCodes; ++c) armValues.push_back(c);
-
-    DFGNode* codeSel = selectorExprNode;
-    // A signed selector is re-sliced as unsigned so the arm codes match its raw bit pattern.
-    if (guarded || selSigned) {
-        codeSel = ctx.graph.slice(selectorExprNode, ctx.graph.constant(codeBits - 1), ctx.graph.constant(0));
-        codeSel->type = Type::makeInteger(codeBits, false);
-        if (loc) codeSel->loc = *loc;
-    }
-    auto* mux = ctx.graph.denseMux(codeSel, armValues, armData);
-    mux->type = narrowed;
-    if (loc) mux->loc = *loc;
-    if (!guarded) {
-        return ExprValue{.type = narrowed, .scalar = mux, .leaves = {}, .leaf_paths = {}};
-    }
-
-    if (reachLo > reachHi) {
-        throw CompilerError(
-            "Dynamic packed select: no valid index is representable by the selector type", loc);
-    }
-    // inRange = (sel >= lo) & (sel <= hi), constants typed like the selector so the
-    // compare has the selector's width and signedness (negative values are out of range).
-    auto typedConst = [&](int64_t v) {
-        auto* c = ctx.graph.constant(v);
-        c->type = Type::makeInteger(selectorWidth, selSigned);
-        if (loc) c->loc = *loc;
-        return c;
-    };
-    auto* geLo = ctx.graph.ge(selectorExprNode, typedConst(reachLo));
-    auto* leHi = ctx.graph.le(selectorExprNode, typedConst(reachHi));
-    auto* inRange = ctx.graph.bitwiseAnd(geLo, leHi);
-    for (auto* n : {static_cast<DFGNode*>(geLo), static_cast<DFGNode*>(leHi), static_cast<DFGNode*>(inRange)}) {
-        if (loc) n->loc = *loc;
-    }
-    auto* guardedMux = ctx.graph.mux(inRange, mux, xNode);
-    guardedMux->type = narrowed;
-    if (loc) guardedMux->loc = *loc;
-    return ExprValue{.type = narrowed, .scalar = guardedMux, .leaves = {}, .leaf_paths = {}};
+    DFGNode* result = buildDynamicReadMux(ctx, sel, reads, narrowed, loc);
+    return ExprValue{.type = narrowed, .scalar = result, .leaves = {}, .leaf_paths = {}};
 }
 
 static ExprValue selectStructField(const ExprValue& value,
@@ -679,54 +641,50 @@ static ExprValue selectStructField(const ExprValue& value,
     return ExprValue{.type = outType, .scalar = leaves.front(), .leaves = {}, .leaf_paths = {}};
 }
 
-// Lowers one dynamic indexed part-select ([i +: w] / [i -: w]) over `value`: a mux over the
-// element offset (low bits of the adjusted base), out-of-range arms are zero.
+// Lowers one dynamic indexed part-select ([i +: w] / [i -: w]) over `value`: one exact key per
+// start index the selector can represent whose window intersects the dimension. A partly
+// out-of-range window keeps its in-range bits; the rest read X (IEEE 1800-2023 §11.5.1).
 static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep& step,
                                         ResolutionContext& ctx,
                                         const std::optional<SourceLoc>& loc) {
     const int64_t count = step.count;
     const int64_t elems = step.elems;
-    const bool offsetGrows = step.offsetGrows;
-    const int selBits = step.selBits;
-
-    auto* baseNode = buildExprDFG(step.index, ctx);
-
-    // The adjusted base is truncated to selBits below, so out-of-range indices alias onto
-    // in-range arms (known, not fixed here).
-    DFGNode* adjustedBase = baseNode;
-    if (step.indexBase != 0) {
-        adjustedBase = step.indexDescending
-                           ? ctx.graph.sub(baseNode, ctx.graph.constant(step.indexBase))
-                           : ctx.graph.sub(ctx.graph.constant(step.indexBase), baseNode);
-        adjustedBase->loc = loc;
-    }
-    auto* truncSel = ctx.graph.slice(adjustedBase, ctx.graph.constant(selBits - 1), ctx.graph.constant(0));
-    truncSel->loc = loc;
-
+    const DynamicReadSelector sel = dynamicReadSelector(buildScalarExprValue(step.index, ctx), loc);
     const Type flat = step.after;
-    DFGNode* zeroNode = ctx.graph.constant(0);
-    zeroNode->type = flat;
 
-    std::vector<int64_t> armValues;
-    std::vector<DFGNode*> armData;
-    for (int64_t o = 0; o < (1LL << selBits); ++o) {
-        armValues.push_back(o);
-        const bool inRange = offsetGrows ? (o + count <= elems) : (o >= count - 1 && o < elems);
-        if (!inRange) {
-            armData.push_back(zeroNode);
-            continue;
-        }
-        const int64_t lowElem = offsetGrows ? o : o - count + 1;
+    auto xBits = [&](int64_t bits) {
+        return ctx.sharedX(ctx.graph, static_cast<int>(bits), false);
+    };
+    std::vector<std::pair<int64_t, DFGNode*>> reads;
+    // lowElem: element offset (from the LSB end) of the window's low element.
+    for (int64_t lowElem = -(count - 1); lowElem <= elems - 1; ++lowElem) {
+        const int64_t startOffset = step.offsetGrows ? lowElem : lowElem + count - 1;
+        const int64_t idx = step.indexDescending ? step.indexBase + startOffset
+                                                 : step.indexBase - startOffset;
+        if (!sel.representable(idx)) continue;
+        const int64_t highElem = lowElem + count - 1;
+        const int64_t inLo = std::max<int64_t>(lowElem, 0);
+        const int64_t inHi = std::min<int64_t>(highElem, elems - 1);
         auto* slice = ctx.graph.slice(value.scalar,
-                                      ctx.graph.constant((lowElem + count) * step.stride - 1),
-                                      ctx.graph.constant(lowElem * step.stride));
+                                      ctx.graph.constant((inHi + 1) * step.stride - 1),
+                                      ctx.graph.constant(inLo * step.stride));
         slice->loc = loc;
-        slice->type = flat;
-        armData.push_back(slice);
+        DFGNode* data = slice;
+        if (inLo == lowElem && inHi == highElem) {
+            slice->type = flat;
+        } else {
+            slice->type = Type::makeInteger(static_cast<int>((inHi - inLo + 1) * step.stride), false);
+            std::vector<DFGNode*> parts;
+            if (inHi < highElem) parts.push_back(xBits((highElem - inHi) * step.stride));
+            parts.push_back(slice);
+            if (inLo > lowElem) parts.push_back(xBits((inLo - lowElem) * step.stride));
+            data = ctx.graph.concat(parts);
+            data->type = flat;
+            data->loc = loc;
+        }
+        reads.emplace_back(idx, data);
     }
-    auto* mux = ctx.graph.denseMux(truncSel, armValues, armData);
-    mux->loc = loc;
-    return mux;
+    return buildDynamicReadMux(ctx, sel, reads, flat, loc);
 }
 
 static ExprValue applySelector(const ExprValue& input,
@@ -746,8 +704,8 @@ static ExprValue applySelector(const ExprValue& input,
             // A constant index that is out of range throws here.
             return selectStaticElement(value, *constIdx);
         }
-        auto* selectorExprNode = buildScalarExprValue(bitSelect.expr, ctx).scalar;
-        return selectDynamicElement(value, selectorExprNode, ctx, loc);
+        const ExprValue selectorValue = buildScalarExprValue(bitSelect.expr, ctx);
+        return selectDynamicElement(value, selectorValue, ctx, loc);
     }
     if (selector.kind == SyntaxKind::BitSelect) {
         if (!value.scalar) {

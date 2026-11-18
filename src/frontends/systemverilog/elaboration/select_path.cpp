@@ -40,9 +40,6 @@ static void setDynamicDim(SelectStep& step, const Dimension& dim) {
     step.indexHi = std::max(dim.left, dim.right);
     step.indexBase = dim.right;
     step.indexDescending = dim.left >= dim.right;
-    int selBits = 0;
-    while ((1LL << selBits) < step.elems) ++selBits;
-    step.selBits = selBits == 0 ? 1 : selBits;
 }
 
 // Element offset (from the dimension's LSB end) of in-bounds index `idx`.

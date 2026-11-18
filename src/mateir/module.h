@@ -64,6 +64,9 @@ struct ModuleNodeLeafRef {
     DFGNode* node = nullptr;
     std::string leaf_name;
     size_t leaf_index = 0;
+    // Declared SV type of this leaf (from the Module binding, not the DFG node).
+    // ABI/runtime metadata signedness and width come from here.
+    Type leaf_type;
 };
 
 struct FlopLeafRef {
@@ -72,6 +75,8 @@ struct FlopLeafRef {
     std::string leaf_name;
     size_t leaf_index = 0;
     bool is_q_leaf = false;
+    // Declared SV type of this leaf (from the Module binding, not the DFG node).
+    Type leaf_type;
 };
 
 struct ModuleRootSelection {

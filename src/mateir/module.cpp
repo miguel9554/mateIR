@@ -421,6 +421,7 @@ std::vector<ModuleNodeLeafRef> moduleNodeLeafRefs(const ModuleNode& module_node)
             .node = module_node.binding.aggregate_leaves.front().leaf,
             .leaf_name = module_node.binding.aggregate_leaves.front().name,
             .leaf_index = 0,
+            .leaf_type = module_node.binding.aggregate_leaves.front().leaf_type,
         });
         return refs;
     }
@@ -431,6 +432,7 @@ std::vector<ModuleNodeLeafRef> moduleNodeLeafRefs(const ModuleNode& module_node)
             .node = leaf.leaf,
             .leaf_name = leaf.name,
             .leaf_index = i,
+            .leaf_type = leaf.leaf_type,
         });
     }
     return refs;
@@ -445,10 +447,13 @@ static std::vector<FlopLeafRef> flopLeafRefsImpl(const FlopInfo& flop,
     const std::string suffix = isQLeaf ? ".q" : ".d";
     for (size_t i = 0; i < leaves.size(); ++i) {
         std::string leafName;
+        Type leafType;
         if (!flop.binding.aggregate_leaves.empty()) {
             leafName = flop.binding.aggregate_leaves.at(i).name + suffix;
+            leafType = flop.binding.aggregate_leaves.at(i).leaf_type;
         } else if (leaves.size() == 1) {
             leafName = flop.name + suffix;
+            leafType = scalarLeafType(flop.type);
         } else {
             throw CompilerError(std::format(
                 "flop '{}' is missing aggregate leaf metadata for {} leaves",
@@ -460,6 +465,7 @@ static std::vector<FlopLeafRef> flopLeafRefsImpl(const FlopInfo& flop,
             .leaf_name = std::move(leafName),
             .leaf_index = i,
             .is_q_leaf = isQLeaf,
+            .leaf_type = std::move(leafType),
         });
     }
     return refs;

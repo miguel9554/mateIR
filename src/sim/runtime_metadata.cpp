@@ -19,13 +19,14 @@ bool isTopInputSource(const HierSignalRef& source) {
 }
 
 Type checkedLeafType(const std::string& context,
-                     const Type& fallback,
+                     const Type& leaf_type,
                      const DFGNode* node) {
     if (!node) {
         throw CompilerError(std::format(
             "Simulator metadata: '{}' has no bound DFG leaf", context));
     }
-    Type type = node->type.value_or(fallback);
+    // Type comes from the Module leaf binding, never the DFG node.
+    Type type = leaf_type;
     if (type.width <= 0) {
         throw CompilerError(std::format(
             "Simulator metadata: '{}' has no resolved type width", context));
@@ -248,7 +249,7 @@ void collectModuleMetadata(const MateIR& ir,
             if (!leaf.node) continue;
             Type type = checkedLeafType(
                 std::format("internal '{}'", scopedName(module_path, leaf.leaf_name)),
-                internal.type, leaf.node);
+                leaf.leaf_type, leaf.node);
             addObservable(metadata, RuntimeObservableKind::Internal, module_path,
                           leaf.leaf_name, type, leaf.node, std::nullopt, std::nullopt,
                           std::nullopt, leaf.leaf_index);
@@ -288,7 +289,7 @@ void collectModuleMetadata(const MateIR& ir,
             if (module_path.empty() && isTopLevelPortObservable(leaf.node)) continue;
             Type type = checkedLeafType(
                 std::format("port '{}'", scopedName(module_path, leaf.leaf_name)),
-                port.type, leaf.node);
+                leaf.leaf_type, leaf.node);
             addObservable(metadata, RuntimeObservableKind::Internal, module_path,
                           leaf.leaf_name, type, leaf.node, std::nullopt, std::nullopt,
                           std::nullopt, leaf.leaf_index);
@@ -341,10 +342,10 @@ void collectModuleMetadata(const MateIR& ir,
             const auto& q = q_refs[i];
             Type d_type = checkedLeafType(
                 std::format("flop '{}' D leaf '{}'", runtime_flop.name, d.leaf_name),
-                flop.type, d.node);
+                d.leaf_type, d.node);
             Type q_type = checkedLeafType(
                 std::format("flop '{}' Q leaf '{}'", runtime_flop.name, q.leaf_name),
-                flop.type, q.node);
+                q.leaf_type, q.node);
             if (d_type.width != q_type.width) {
                 throw CompilerError(std::format(
                     "Simulator metadata: flop '{}' D/Q leaf '{}' width mismatch ({} vs {})",
@@ -451,7 +452,7 @@ void collectExternalBoundaryMetadata(const MateIR& ir, MateIRRuntimeMetadata& me
                     for (const auto& leaf : moduleNodeLeafRefs(output)) {
                         std::string leaf_name = path + "." + leaf.leaf_name;
                         Type type = checkedLeafType(
-                            std::format("external output '{}'", leaf_name), output.type, leaf.node);
+                            std::format("external output '{}'", leaf_name), leaf.leaf_type, leaf.node);
                         RuntimeInputLeafMetadata runtime_input{
                             .id = RuntimeInputId{metadata.input_leaves.size()},
                             .port_name = path + "." + output.name,
@@ -485,7 +486,7 @@ void collectExternalBoundaryMetadata(const MateIR& ir, MateIRRuntimeMetadata& me
 
                         std::string leaf_name = path + "." + leaf.leaf_name;
                         Type type = checkedLeafType(
-                            std::format("external input '{}'", leaf_name), input.type, leaf.node);
+                            std::format("external input '{}'", leaf_name), leaf.leaf_type, leaf.node);
                         RuntimeOutputLeafMetadata runtime_output{
                             .id = RuntimeOutputId{metadata.output_leaves.size()},
                             .port_name = path + "." + input.name,
@@ -542,7 +543,7 @@ MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
 
         for (const auto& leaf : moduleNodeLeafRefs(input)) {
             Type type = checkedLeafType(
-                std::format("top input '{}'", leaf.leaf_name), input.type, leaf.node);
+                std::format("top input '{}'", leaf.leaf_name), leaf.leaf_type, leaf.node);
             RuntimeInputLeafMetadata runtime_input{
                 .id = RuntimeInputId{metadata.input_leaves.size()},
                 .port_name = input.name,
@@ -571,7 +572,7 @@ MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
     forEachOutputNode(ir.top, [&](const ModuleNode& output) {
         for (const auto& leaf : moduleNodeLeafRefs(output)) {
             Type type = checkedLeafType(
-                std::format("top output '{}'", leaf.leaf_name), output.type, leaf.node);
+                std::format("top output '{}'", leaf.leaf_name), leaf.leaf_type, leaf.node);
             RuntimeOutputLeafMetadata runtime_output{
                 .id = RuntimeOutputId{metadata.output_leaves.size()},
                 .port_name = output.name,

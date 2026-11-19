@@ -1,0 +1,12 @@
+module_name: struct_task_output_formal
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - in_a
+    - in_b
+    - out_t
+    - out_v

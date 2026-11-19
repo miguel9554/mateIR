@@ -128,6 +128,10 @@ struct_anonymous_decl_fail FAIL anonymous struct declarations are not supported
 struct_unpacked_field_fail FAIL struct fields cannot be unpacked arrays
 struct_member_default_fail FAIL struct member initializers/defaults are not supported
 struct_function_local PASS
+struct_formal_member_read PASS
+struct_return_call_member PASS
+struct_task_output_formal PASS
+struct_formal_nested PASS
 struct_instance_port_typedef_mismatch_fail FAIL whole-struct assignment requires matching typedef names
 struct_port_scalar_assign_fail FAIL struct/vector assignment is not supported
 struct_top_ports PASS

@@ -2778,7 +2778,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
 void resolveAssignToTarget(const ExpressionSyntax* left, const ExprValue& value,
         const SourceLoc& loc, ResolutionContext& ctx){
-    if (!left || !value.scalar) throw CompilerError("Null target or value in assignment to target", loc);
+    if (!left || (!value.scalar && value.leaves.empty())) throw CompilerError("Null target or value in assignment to target", loc);
     resolveAssignImpl(left, nullptr, loc, ctx, &value, nullptr);
 }
 
@@ -2892,7 +2892,28 @@ static SubroutineInfo lookupSubroutine(
 
 // Inline an automatic function call into the current DFG context.
 // Returns the result DFGNode* (nullptr for void functions).
-DFGNode* inlineSubroutineCall(
+// The value of aggregate local `name` (a struct formal or return variable) of `sub`: every leaf
+// must have been written, else the aggregate would carry the leaf's unwritten placeholder.
+static ExprValue readLocalAggregate(ResolutionContext& sub, const std::string& name,
+                                    const Type& type, const SourceLoc& loc,
+                                    const std::string& what) {
+    std::vector<AggregateLeafBinding> plan;
+    collectAggregateLeafPlan(type, name, {}, plan);
+    ExprValue value{.type = type, .scalar = nullptr, .leaves = {}, .leaf_paths = {}};
+    for (const auto& leaf : plan) {
+        DFGNode* node = readCurrent(sub, writeKey(sub, leaf.name, std::nullopt));
+        if (!node) {
+            throw CompilerError(what + " '" + leaf.name + "' not assigned in the function body",
+                                loc);
+        }
+        value.leaves.push_back(node);
+        value.leaf_paths.push_back(leaf.path);
+    }
+    value.leaf_types = aggregateLeafTypes(type);
+    return value;
+}
+
+SubroutineResult inlineSubroutineCall(
         const InvocationExpressionSyntax& invoc,
         ResolutionContext& ctx,
         std::optional<Type>* declaredReturn)
@@ -3063,6 +3084,38 @@ DFGNode* inlineSubroutineCall(
 
         // Formals are innermost-scope names of the body; their value is the bound actual
         // (a whole write of the formal's local state), typed by the formal's declared type.
+        if (formal.direction == slang::parsing::TokenKind::InputKeyword &&
+            formal.type.isSingleStruct()) {
+            // A struct formal is an aggregate local (leaf storage + leaf types). IEEE 1800-2023
+            // §13.5: the actual is assigned to the formal, so it must be the same struct type or a
+            // packed integral of the same width.
+            const auto actualLoc = resolveSourceLoc(*actual, ctx.sm);
+            const bool needsTarget =
+                expressionNeedsAssignmentPatternContext(actual) ||
+                (isContextChainRoot(actual) && formal.type.isPackedStruct() &&
+                 (actual->kind != SyntaxKind::ConditionalExpression ||
+                  conditionalHasChainArm(actual->as<ConditionalExpressionSyntax>())));
+            ExprValue actualValue = needsTarget
+                ? buildValueForTargetType(actual, formal.type, ctx, actualLoc, false)
+                : buildExprValue(actual, ctx);
+            if (!actualValue.leaves.empty()) {
+                if (!actualValue.type.isStruct()) {
+                    throw CompilerError("Cannot pass an array to struct formal '" + formal.name +
+                                        "' of function '" + funcName + "'", actualLoc);
+                }
+            } else if (!actualValue.scalar || !actualValue.type.unpacked_dims.empty() ||
+                       actualValue.type.isStruct() || !formal.type.isPackedStruct() ||
+                       actualValue.type.width != formal.type.width) {
+                throw CompilerError(
+                    "Argument for struct formal '" + formal.name + "' of function '" + funcName +
+                    "' must be the same struct type or a packed integral of the same width (" +
+                    std::to_string(formal.type.width) + " bits)", actualLoc);
+            }
+            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
+            declareLocalAggregateValue(sub, formal.name, formal.type);
+            resolveAssignImpl(nullptr, nullptr, actualLoc, sub, &actualValue, &formal.name);
+            continue;
+        }
         if (formal.direction == slang::parsing::TokenKind::InputKeyword) {
             // IEEE 1800-2023 §13.5: an input actual is assigned to the formal, so a scalar
             // integral actual is converted to the formal's type (truncated, or extended by the
@@ -3080,9 +3133,7 @@ DFGNode* inlineSubroutineCall(
                 formal.type.kind == TypeKind::Integer && formal.type.unpacked_dims.empty() &&
                 actualValue.type.kind == TypeKind::Integer && actualValue.type.unpacked_dims.empty();
             if (formal.type.isStruct()) {
-                // The actual is bound flattened (buildScalarExprValue) and struct formals have no
-                // leaf storage in the sub-context, so the formal takes the flattened actual's type
-                // (HEAD behaviour). Member access on struct formals is not supported yet.
+                // Struct arrays are bound flattened: the formal takes the flattened actual's type.
                 boundType = actualValue.type;
             } else if (integralScalar && actualValue.type.width != formal.type.width) {
                 actualValue = convertScalarWidth(std::move(actualValue), formal.type.width,
@@ -3095,6 +3146,10 @@ DFGNode* inlineSubroutineCall(
             continue;
         }
         sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
+        if (formal.direction == slang::parsing::TokenKind::OutputKeyword &&
+            formal.type.isSingleStruct()) {
+            declareLocalAggregateValue(sub, formal.name, formal.type);
+        }
         if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
             outputBindings.emplace_back(formal.name, actual);
         } else if (formal.direction == slang::parsing::TokenKind::InOutKeyword) {
@@ -3111,13 +3166,15 @@ DFGNode* inlineSubroutineCall(
     // 5. Elaborate body items
     std::string retName = getFuncName(*decl);
     if (returnVarType) {
-        // A struct return variable has no leaf storage in the sub-context: declare it as the
-        // flattened unsigned integer the call's value already carries (HEAD behaviour), so
-        // `f = s;` assigns the packed value instead of expanding to member leaves.
-        const Type retVarType = returnVarType->isStruct()
+        // A single-struct return variable is an aggregate local (leaf storage + leaf types);
+        // struct arrays stay the flattened unsigned integer.
+        const Type retVarType = (returnVarType->isStruct() && !returnVarType->isSingleStruct())
                                     ? Type::makeInteger(returnVarType->width, false)
                                     : *returnVarType;
         sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{});
+        if (returnVarType->isSingleStruct()) {
+            declareLocalAggregateValue(sub, retName, retVarType);
+        }
     }
     sub.current_return_var = retName;       // allows case/if arms to convert 'return' to assignment
     DFGNode* result = nullptr;
@@ -3144,9 +3201,17 @@ DFGNode* inlineSubroutineCall(
             }
         }
         // No explicit return: read the implicit function-name variable (declared for non-void)
-        if (returnVarType) result = readCurrent(sub, writeKey(sub, retName, std::nullopt));
+        if (returnVarType && !returnVarType->isSingleStruct()) {
+            result = readCurrent(sub, writeKey(sub, retName, std::nullopt));
+        }
     } catch (const ReturnValue& r) {
         result = r.value;
+    }
+    // A struct return was written into the return variable (by `return` or by assignment).
+    std::optional<ExprValue> aggregateResult;
+    if (returnVarType && returnVarType->isSingleStruct()) {
+        aggregateResult = readLocalAggregate(sub, retName, *returnVarType,
+                                             resolveSourceLoc(invoc, ctx.sm), "return value");
     }
 
     // The body's writes to module targets are already in the shared write environment. Copy the
@@ -3155,10 +3220,6 @@ DFGNode* inlineSubroutineCall(
     for (const auto& [formalOut, actualExpr] : outputBindings) {
         if (actualExpr->kind != SyntaxKind::IdentifierName)
             throw CompilerError("Output argument must be a simple identifier",
-                                resolveSourceLoc(invoc, ctx.sm));
-        DFGNode* outValue = readCurrent(sub, writeKey(sub, formalOut, std::nullopt));
-        if (!outValue)
-            throw CompilerError("Output argument '" + formalOut + "' not assigned in task body",
                                 resolveSourceLoc(invoc, ctx.sm));
         // Drive the actual through the normal assignment path (IEEE 1800-2023 §13.5: the formal's
         // value is assigned to the actual): a caller local, a net, or (in a sequential block) a
@@ -3169,7 +3230,19 @@ DFGNode* inlineSubroutineCall(
         }
         if (!formalArg) throw CompilerError("[BUG] output formal not found: " + formalOut,
                                             resolveSourceLoc(invoc, ctx.sm));
-        // A struct formal has no leaf storage: its value is the flattened unsigned integer.
+        if (formalArg->type.isSingleStruct()) {
+            resolveAssignToTarget(actualExpr,
+                                  readLocalAggregate(sub, formalOut, formalArg->type,
+                                                     resolveSourceLoc(invoc, ctx.sm),
+                                                     "output argument"),
+                                  resolveSourceLoc(invoc, ctx.sm), ctx);
+            continue;
+        }
+        DFGNode* outValue = readCurrent(sub, writeKey(sub, formalOut, std::nullopt));
+        if (!outValue)
+            throw CompilerError("Output argument '" + formalOut + "' not assigned in task body",
+                                resolveSourceLoc(invoc, ctx.sm));
+        // A struct array formal is the flattened unsigned integer.
         const Type outType = formalArg->type.isStruct()
                                  ? Type::makeInteger(formalArg->type.width, false)
                                  : formalArg->type;
@@ -3188,7 +3261,7 @@ DFGNode* inlineSubroutineCall(
         }
     }
 
-    return result;
+    return SubroutineResult{result, std::move(aggregateResult)};
 }
 
 void resolveExpressionStatementInPlace(
@@ -3838,6 +3911,13 @@ void resolveStatementInPlace(
             const Type* retType = (ret.returnValue && !ctx.current_return_var.empty())
                 ? lookupDeclaredType(ctx.current_return_var, ctx)
                 : nullptr;
+            if (ret.returnValue && retType && retType->isSingleStruct()) {
+                // `return x;` assigns the struct return variable (§13.4.1): the same coercion as
+                // `f = x;`; inlineSubroutineCall reads the variable back as the call's value.
+                resolveAssignImpl(nullptr, ret.returnValue, resolveSourceLoc(*ret.returnValue, ctx.sm),
+                                  ctx, nullptr, &ctx.current_return_var);
+                throw ReturnValue{nullptr};
+            }
             const bool retScalar = retType && !retType->isStruct() && retType->unpacked_dims.empty();
             // A chain return value is evaluated at the return variable's width (§11.6.1).
             std::optional<ExprValue> returnValue;

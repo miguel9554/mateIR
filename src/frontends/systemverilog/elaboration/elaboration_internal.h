@@ -373,8 +373,14 @@ void resolveStatementInPlace(
         const slang::syntax::StatementSyntax* statement,
         ResolutionContext& ctx
 );
+// The value of an inlined call: `scalar` for a scalar return, `aggregate` (leaves + leaf types)
+// for a struct return; both empty for a void function.
+struct SubroutineResult {
+    DFGNode* scalar = nullptr;
+    std::optional<ExprValue> aggregate;
+};
 // `declaredReturn`, when given, receives the declared return type (nullopt for void).
-DFGNode* inlineSubroutineCall(
+SubroutineResult inlineSubroutineCall(
         const slang::syntax::InvocationExpressionSyntax& invoc,
         ResolutionContext& ctx,
         std::optional<Type>* declaredReturn = nullptr

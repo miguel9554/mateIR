@@ -1,0 +1,13 @@
+module_name: struct_return_call_member
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - in_a
+    - in_b
+    - out_lo
+    - out_s2
+    - out_impl

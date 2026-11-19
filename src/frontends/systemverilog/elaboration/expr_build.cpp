@@ -3161,8 +3161,11 @@ ExprValue buildExprScalarImpl(
             }
             const auto callLoc = resolveSourceLoc(*expr, ctx.sm);
             std::optional<Type> declaredReturn;
-            DFGNode* result =
+            SubroutineResult call =
                 inlineSubroutineCall(expr->as<InvocationExpressionSyntax>(), ctx, &declaredReturn);
+            // A struct return is an aggregate value (leaves + leaf types), like a struct variable.
+            if (call.aggregate) return std::move(*call.aggregate);
+            DFGNode* result = call.scalar;
             if (!result) {
                 throw CompilerError("Expression did not produce a scalar DFG node", callLoc);
             }

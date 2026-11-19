@@ -377,3 +377,4 @@ gen_local_shadow_partial PASS
 ws_task_comb_readback PASS
 ws_func_local_partial_twice PASS
 flop_comb_write_fail FAIL flop 'q' is written outside its sequential block
+ws_task_out_width PASS

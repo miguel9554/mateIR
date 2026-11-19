@@ -3156,23 +3156,27 @@ DFGNode* inlineSubroutineCall(
         if (actualExpr->kind != SyntaxKind::IdentifierName)
             throw CompilerError("Output argument must be a simple identifier",
                                 resolveSourceLoc(invoc, ctx.sm));
-        std::string actualIdent(actualExpr->as<IdentifierNameSyntax>().identifier.valueText());
         DFGNode* outValue = readCurrent(sub, writeKey(sub, formalOut, std::nullopt));
         if (!outValue)
             throw CompilerError("Output argument '" + formalOut + "' not assigned in task body",
                                 resolveSourceLoc(invoc, ctx.sm));
-        // Drive the actual: a caller local's state, or the module target (through the block's
-        // write state inside a procedural block).
-        const auto actualKey = resolveTargetKey(ctx, actualIdent);
-        if (actualKey && isLocalKey(ctx, *actualKey)) {
-            writeWholeTarget(ctx, *actualKey, outValue, resolveSourceLoc(invoc, ctx.sm));
-        } else if (actualKey && targetNode(ctx, *actualKey)) {
-            if (ctx.in_procedural_block) {
-                writeWholeTarget(ctx, *actualKey, outValue, resolveSourceLoc(invoc, ctx.sm));
-            } else {
-                connectTarget(ctx, *actualKey, outValue);
-            }
+        // Drive the actual through the normal assignment path (IEEE 1800-2023 §13.5: the formal's
+        // value is assigned to the actual): a caller local, a net, or (in a sequential block) a
+        // flop's .d; the value is coerced to the actual's type; an undeclared actual throws.
+        const FormalArg* formalArg = nullptr;
+        for (const auto& f : formals) {
+            if (f.name == formalOut) formalArg = &f;
         }
+        if (!formalArg) throw CompilerError("[BUG] output formal not found: " + formalOut,
+                                            resolveSourceLoc(invoc, ctx.sm));
+        // A struct formal has no leaf storage: its value is the flattened unsigned integer.
+        const Type outType = formalArg->type.isStruct()
+                                 ? Type::makeInteger(formalArg->type.width, false)
+                                 : formalArg->type;
+        resolveAssignToTarget(actualExpr,
+                              ExprValue{.type = outType, .scalar = outValue, .leaves = {},
+                                        .leaf_paths = {}},
+                              resolveSourceLoc(invoc, ctx.sm), ctx);
     }
     {
         auto& env = *ctx.write_env;

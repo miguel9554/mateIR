@@ -119,6 +119,10 @@ static TargetKey writeKey(const ResolutionContext& ctx,
                           const std::optional<SourceLoc>& loc) {
     const auto key = resolveTargetKey(ctx, targetName);
     if (!key) throw CompilerError("Cannot assign to undeclared: " + targetName, loc);
+    // A flop's next state is written through its ".d" leaf, inside its sequential block.
+    if (key->role == TargetRole::Value && ctx.symbols->symbol(key->sym).kind == SymKind::Flop) {
+        throw CompilerError("flop '" + targetName + "' is written outside its sequential block", loc);
+    }
     return *key;
 }
 
@@ -305,6 +309,10 @@ static void declareLocalAggregateValue(ResolutionContext& ctx,
 static const Type& lookupTargetTypeOrThrow(const TargetKey& key,
                                            ResolutionContext& ctx,
                                            const std::optional<SourceLoc>& loc);
+static void writeWholeTarget(ResolutionContext& ctx,
+                             const TargetKey& key,
+                             DFGNode* expr,
+                             const std::optional<SourceLoc>& loc);
 
 // A casez item literal with `?`/`z`/`x` digits as a wildcard pattern; nullopt for any other
 // item (a constant case item).
@@ -335,13 +343,9 @@ static std::optional<CasezItemPattern> evaluateCasezPattern(
     return parseCasezItemPattern(valueText, base, explicitWidth, loc);
 }
 
-// Whole values of subroutine locals (no run state) by target.
-using DriverMap = std::map<TargetKey, DFGNode*>;
-
-// A branch arm's effect on targets, relative to the shared baseline:
-// whole-target writes and partial-slice state accumulated in that arm.
+// A branch arm's effect on targets, relative to the shared baseline: the run state of every
+// target the arm changed.
 struct BranchDelta {
-    DriverMap drivers;
     PartialDriverMap partials;
     WrittenRanges written;  // the bit ranges the arm assigned (nested arms included)
 };
@@ -390,13 +394,12 @@ enum class CaseExpressionKind {
     Variable,
 };
 
-// Branch baseline: value state only (run state + comb read-cache). The shared DFG is not
+// Branch baseline: value state only (the runs, with their current values). The shared DFG is not
 // touched while a block elaborates, so snapshot/restore are plain map copies. Ownership and
 // conflict tracking (full_origin, committed slices, block_written) is not part of it: it is
 // the union over all arms.
 struct DriverSnapshot {
     PartialDriverMap partialDrivers;
-    std::map<std::string, DFGNode*> combDrivers;
     WrittenRanges written;  // the arm written ranges when the snapshot was taken
 };
 
@@ -433,7 +436,7 @@ static PartialDriverMap snapshotRuns(const ResolutionContext& ctx) {
 }
 
 static DriverSnapshot snapshotDrivers(const ResolutionContext& ctx) {
-    return {snapshotRuns(ctx), ctx.combDrivers, ctx.write_env->arm_written};
+    return {snapshotRuns(ctx), ctx.write_env->arm_written};
 }
 
 // By name from the current scope: hierarchy connections name their targets as written.
@@ -444,11 +447,11 @@ DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name) {
     return lookupDrivenNodeInModule(ctx, name);
 }
 
-// Drives a write target's node. A subroutine local has none: its value is the comb read-cache.
+// Drives a write target's node. A subroutine local has none: it is never committed.
 static void connectTarget(ResolutionContext& ctx, const TargetKey& key, DFGNode* driver) {
     if (isLocalKey(ctx, key)) {
-        ctx.combDrivers[targetLabel(ctx, key)] = driver;
-        return;
+        throw CompilerError("[BUG] subroutine local '" + targetLabel(ctx, key) +
+                            "' has no node to drive");
     }
     DFGNode* node = targetNode(ctx, key);
     if (!node) {
@@ -754,12 +757,15 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
 }
 
 static void restoreDrivers(ResolutionContext& ctx, const DriverSnapshot& snapshot) {
-    ctx.combDrivers = snapshot.combDrivers;
     // The runs return to the baseline's; every target the arm created runs for loses them.
     for (auto& [key, state] : ctx.write_env->targets) {
         auto it = snapshot.partialDrivers.find(key);
-        if (it == snapshot.partialDrivers.end()) state.runs.slices.clear();
-        else state.runs = it->second;
+        if (it == snapshot.partialDrivers.end()) {
+            state.runs.slices.clear();
+            state.runs.current = nullptr;
+        } else {
+            state.runs = it->second;
+        }
     }
     // A restored state starts a fresh arm: arm_written holds only what that arm assigns.
     ctx.write_env->arm_written.clear();
@@ -776,18 +782,12 @@ static void addWritten(WrittenRanges& into, const WrittenRanges& from) {
     }
 }
 
-// The comb read-cache entries of subroutine locals this arm changed, by target. A local whose scope
-// has already closed (declared in a nested block) can no longer be named and is not merged.
-static DriverMap modifiedDriversSince(const ResolutionContext& ctx, const DriverSnapshot& baseline) {
-    DriverMap modified;
-    for (const auto& [name, node] : ctx.combDrivers) {
-        if (!ctx.subroutine_locals.count(name)) continue;
-        auto it = baseline.combDrivers.find(name);
-        if (it == baseline.combDrivers.end() || it->second != node) {
-            if (const auto key = resolveTargetKey(ctx, name)) modified[*key] = node;
-        }
+// True when `scope` is the current scope or one of its enclosing scopes.
+static bool scopeIsVisible(const ResolutionContext& ctx, ScopeId scope) {
+    for (ScopeId s = ctx.current_scope; s != InvalidScope; s = ctx.symbols->scope(s).parent) {
+        if (s == scope) return true;
     }
-    return modified;
+    return false;
 }
 
 static PartialDriverMap modifiedPartialDriversSince(const ResolutionContext& ctx,
@@ -795,6 +795,9 @@ static PartialDriverMap modifiedPartialDriversSince(const ResolutionContext& ctx
     PartialDriverMap modified;
     for (const auto& [key, ws] : ctx.write_env->targets) {
         if (ws.runs.slices.empty()) continue;
+        // A local whose scope has already closed (declared in a nested block) can no longer be
+        // named, so it is not merged.
+        if (isLocalKey(ctx, key) && !scopeIsVisible(ctx, ctx.symbols->symbol(key.sym).scope)) continue;
         auto it = baseline.partialDrivers.find(key);
         if (it == baseline.partialDrivers.end() || !partialStatesEqual(it->second, ws.runs)) {
             modified[key] = ws.runs;
@@ -808,7 +811,10 @@ static void executeConditionalBranch(const StatementSyntax& stmt, ResolutionCont
         resolveStatementInPlace(&stmt, ctx);
     } catch (const ReturnValue& r) {
         if (ctx.current_return_var.empty()) throw;
-        if (r.value) ctx.combDrivers[ctx.current_return_var] = r.value;
+        if (r.value) {
+            const TargetKey retKey = writeKey(ctx, ctx.current_return_var, std::nullopt);
+            writeWholeTarget(ctx, retKey, r.value, std::nullopt);
+        }
     }
 }
 
@@ -841,12 +847,7 @@ static DFGNode* getRetainedDriver(ResolutionContext& ctx,
                                   const TargetKey& key,
                                   const DriverSnapshot& baseline,
                                   const std::optional<SourceLoc>& loc) {
-    // Subroutine locals live in combDrivers (they have no bound DFG node).
-    if (isLocalKey(ctx, key)) {
-        if (auto it = baseline.combDrivers.find(targetLabel(ctx, key)); it != baseline.combDrivers.end()) {
-            return it->second;
-        }
-    }
+    // A local's baseline value is in the baseline's runs; only a sequential flop has a base value.
     if (!ctx.is_sequential) return nullptr;
 
     DFGNode* qNode = lookupSequentialQNode(ctx, key);
@@ -854,25 +855,6 @@ static DFGNode* getRetainedDriver(ResolutionContext& ctx,
         throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, key), loc);
     }
     return qNode;
-}
-
-static DFGNode* buildXValueForTarget(ResolutionContext& ctx,
-                                     const TargetKey& key,
-                                     const std::optional<SourceLoc>& loc) {
-    auto* node = ctx.graph.x(lookupTargetTypeOrThrow(key, ctx, loc));
-    if (loc) node->loc = *loc;
-    return node;
-}
-
-// Wrap a whole-target driver as canonical partial state: one full-range
-// slice. Sub-interval reads slice into it via buildRelativeSliceExpr.
-static PartialTargetState makeWholeDriverState(const Type& type, DFGNode* driver) {
-    PartialTargetState state{type, {}};
-    if (!driver || type.width <= 0) {
-        return state;
-    }
-    state.slices.push_back({0, type.width - 1, driver, std::nullopt, std::nullopt});
-    return state;
 }
 
 static const Type& lookupTargetTypeOrThrow(const TargetKey& key,
@@ -912,30 +894,19 @@ static const Type& partialMergeTargetType(
 // leaves the target as the baseline (the baseline runs, else the base value).
 static std::optional<PartialTargetState> branchPartialStateValue(
         const TargetKey& targetName,
-        const Type& targetType,
         const BranchDelta& delta) {
     if (auto it = delta.partials.find(targetName); it != delta.partials.end()) {
         return it->second;
-    }
-    if (auto it = delta.drivers.find(targetName); it != delta.drivers.end()) {
-        return makeWholeDriverState(targetType, it->second);
     }
     return std::nullopt;
 }
 
 static std::optional<PartialTargetState> fallbackPartialStateValue(
         const TargetKey& targetName,
-        const Type& targetType,
-        const std::optional<DriverMap>& fallbackBranch,
         const std::optional<PartialDriverMap>& fallbackPartialBranch) {
     if (fallbackPartialBranch) {
         if (auto it = fallbackPartialBranch->find(targetName); it != fallbackPartialBranch->end()) {
             return it->second;
-        }
-    }
-    if (fallbackBranch) {
-        if (auto it = fallbackBranch->find(targetName); it != fallbackBranch->end()) {
-            return makeWholeDriverState(targetType, it->second);
         }
     }
     return std::nullopt;
@@ -1117,7 +1088,6 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
         ResolutionContext& ctx,
         const TargetKey& targetName,
         const std::vector<ConditionalBranch>& branches,
-        const std::optional<DriverMap>& fallbackBranch,
         const std::optional<PartialDriverMap>& fallbackPartialBranch,
         const DriverSnapshot& baseline,
         const std::optional<SourceLoc>& loc) {
@@ -1132,11 +1102,11 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
     }
     DFGNode* base = getRetainedDriver(ctx, targetName, baseline, loc);
     const auto defaultState =
-        fallbackPartialStateValue(targetName, targetType, fallbackBranch, fallbackPartialBranch);
+        fallbackPartialStateValue(targetName, fallbackPartialBranch);
     std::vector<std::optional<PartialTargetState>> armStates;
     armStates.reserve(branches.size());
     for (const auto& branch : branches) {
-        armStates.push_back(branchPartialStateValue(targetName, targetType, branch.delta));
+        armStates.push_back(branchPartialStateValue(targetName, branch.delta));
     }
 
     // Per elementary interval some run covers: each arm's value (its run, else the baseline run,
@@ -1176,59 +1146,12 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
     return merged;
 }
 
-static DFGNode* buildMergedDriver(ResolutionContext& ctx,
-                                  const TargetKey& targetName,
-                                  const std::vector<ConditionalBranch>& branches,
-                                  const std::optional<DriverMap>& fallbackBranch,
-                                  const DriverSnapshot& baseline,
-                                  const std::optional<SourceLoc>& loc) {
-    const Type* targetType = lookupKeyType(ctx, targetName);
-    DFGNode* retained = getRetainedDriver(ctx, targetName, baseline, loc);
-    auto branchValue = [&](const DriverMap& modified) -> DFGNode* {
-        if (auto it = modified.find(targetName); it != modified.end()) {
-            return it->second;
-        }
-        return retained;
-    };
-
-    DFGNode* result = fallbackBranch ? branchValue(*fallbackBranch) : retained;
-    if (!result) {
-        throw CompilerError(
-            "Target '" + targetLabel(ctx, targetName) + "' not assigned in all branches and has no default/fallback",
-            loc);
-    }
-
-    for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
-        DFGNode* selected = branchValue(it->delta.drivers);
-        if (!selected) {
-            throw CompilerError(
-                "Target '" + targetLabel(ctx, targetName) + "' not assigned in all branches and has no default/fallback",
-                loc);
-        }
-        if (selected == result) continue;
-        auto* mux = ctx.graph.mux(it->condition, selected, result);
-        mux->loc = loc;
-        if (targetType) {
-            mux->type = dfgWidthType(*targetType);
-        } else if (selected->hasType()) {
-            mux->type = *selected->type;  // subroutine local: arms are already coerced to it
-        }
-        result = mux;
-    }
-    return result;
-}
-
 static std::vector<TargetKey> collectAssignedSignals(
         const std::vector<const BranchDelta*>& deltas,
-        const std::optional<DriverMap>& fallbackBranch,
         const std::optional<PartialDriverMap>& fallbackPartialBranch) {
     std::set<TargetKey> assignedSignals;
     for (const auto* delta : deltas) {
-        for (const auto& [name, _] : delta->drivers) assignedSignals.insert(name);
         for (const auto& [name, _] : delta->partials) assignedSignals.insert(name);
-    }
-    if (fallbackBranch) {
-        for (const auto& [name, _] : *fallbackBranch) assignedSignals.insert(name);
     }
     if (fallbackPartialBranch) {
         for (const auto& [name, _] : *fallbackPartialBranch) assignedSignals.insert(name);
@@ -1240,7 +1163,7 @@ static void requireRunWidth(const std::string& targetName, const PartialSliceDri
                             const std::optional<SourceLoc>& loc);
 
 // Shared write-back for a merged run state: stamp the merged runs with this block's origin,
-// record the state, and refresh the comb read-cache (and, outside a procedural block, the node).
+// record the state, and refresh its current value (and, outside a procedural block, the node).
 static void publishTarget(ResolutionContext& ctx, const TargetKey& key,
                           PartialTargetState& state, const std::optional<SourceLoc>& loc);
 static void applyMergedPartialTarget(ResolutionContext& ctx,
@@ -1261,53 +1184,27 @@ static void applyMergedPartialTarget(ResolutionContext& ctx,
     publishTarget(ctx, key, state, loc);
 }
 
-// Shared write-back for a merged whole value (a subroutine local, which has no runs).
-static void applyMergedWholeTarget(ResolutionContext& ctx,
-                                   const TargetKey& key,
-                                   DFGNode* merged) {
-    connectTarget(ctx, key, merged);
-    if (!ctx.is_sequential) {
-        ctx.combDrivers[targetLabel(ctx, key)] = merged;
-    }
-}
-
 // Shared branch-merge walk: for every target assigned in any arm or the
 // fallback, combine the arm values with the shape-specific combiner
 // (if-chain of muxes vs. case selector table) and write the result back.
-// Every target with run state merges through its runs; the whole-value merge is for
-// subroutine locals only.
-template <typename MergePartialFn, typename MergeWholeFn>
+// Every target, subroutine locals included, merges through its runs.
+template <typename MergePartialFn>
 static void forEachMergedTarget(ResolutionContext& ctx,
                                 const std::vector<const BranchDelta*>& deltas,
-                                const std::optional<DriverMap>& fallbackBranch,
                                 const std::optional<PartialDriverMap>& fallbackPartialBranch,
-                                const DriverSnapshot& baseline,
                                 const std::optional<SourceLoc>& loc,
-                                MergePartialFn&& mergePartial,
-                                MergeWholeFn&& mergeWhole) {
+                                MergePartialFn&& mergePartial) {
     // Targets merge in label order (deterministic node creation).
     for (const auto& [label, signalName] : sortedTargets(
-             ctx, collectAssignedSignals(deltas, fallbackBranch, fallbackPartialBranch))) {
-        bool runsInPlay = baseline.partialDrivers.contains(signalName) ||
-                          (fallbackPartialBranch && fallbackPartialBranch->contains(signalName));
-        for (const auto* delta : deltas) runsInPlay = runsInPlay || delta->partials.contains(signalName);
-        if (runsInPlay) {
-            if (auto merged = mergePartial(signalName)) {
-                applyMergedPartialTarget(ctx, signalName, std::move(*merged), loc);
-            }
-        } else {
-            if (!isLocalKey(ctx, signalName)) {
-                throw CompilerError("[BUG] target '" + label + "' was assigned in a branch without run state",
-                                    loc);
-            }
-            applyMergedWholeTarget(ctx, signalName, mergeWhole(signalName));
+             ctx, collectAssignedSignals(deltas, fallbackPartialBranch))) {
+        if (auto merged = mergePartial(signalName)) {
+            applyMergedPartialTarget(ctx, signalName, std::move(*merged), loc);
         }
     }
 }
 
 static void mergeIfBranches(ResolutionContext& ctx,
                             const std::vector<ConditionalBranch>& branches,
-                            const std::optional<DriverMap>& fallbackBranch,
                             const std::optional<PartialDriverMap>& fallbackPartialBranch,
                             const DriverSnapshot& baseline,
                             const std::optional<SourceLoc>& loc) {
@@ -1316,13 +1213,10 @@ static void mergeIfBranches(ResolutionContext& ctx,
     for (const auto& branch : branches) deltas.push_back(&branch.delta);
 
     forEachMergedTarget(
-        ctx, deltas, fallbackBranch, fallbackPartialBranch, baseline, loc,
+        ctx, deltas, fallbackPartialBranch, loc,
         [&](const TargetKey& signalName) {
             return buildMergedPartialDriver(
-                ctx, signalName, branches, fallbackBranch, fallbackPartialBranch, baseline, loc);
-        },
-        [&](const TargetKey& signalName) {
-            return buildMergedDriver(ctx, signalName, branches, fallbackBranch, baseline, loc);
+                ctx, signalName, branches, fallbackPartialBranch, baseline, loc);
         });
 }
 
@@ -1349,7 +1243,6 @@ static void mergeCaseBranches(ResolutionContext& ctx,
                               DFGNode* selectorNode,
                               const std::vector<CaseBranch>& branches,
                               const CaseMuxPlan& plan,
-                              const std::optional<DriverMap>& fallbackBranch,
                               const std::optional<PartialDriverMap>& fallbackPartialBranch,
                               const std::optional<WrittenRanges>& fallbackWritten,
                               const DriverSnapshot& baseline,
@@ -1370,7 +1263,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
     std::vector<ArmSource> armSources;
     if (!plan.xKeys.empty()) armSources.push_back({kXState, &plan.xKeys});
     if (!plan.defaultItemKeys.empty()) {
-        if (!fallbackBranch) throw CompilerError("[BUG] case default-item keys without a default item", loc);
+        if (!fallbackPartialBranch) throw CompilerError("[BUG] case default-item keys without a default item", loc);
         armSources.push_back({kDefaultItemState, &plan.defaultItemKeys});
     }
     if (!plan.retainedKeys.empty()) armSources.push_back({kRetainedState, &plan.retainedKeys});
@@ -1381,7 +1274,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
     switch (plan.noMatch) {
         case CaseNoMatch::None: break;
         case CaseNoMatch::DefaultItem:
-            if (!fallbackBranch) throw CompilerError("[BUG] case no-match on a missing default item", loc);
+            if (!fallbackPartialBranch) throw CompilerError("[BUG] case no-match on a missing default item", loc);
             defaultState = kDefaultItemState;
             break;
         case CaseNoMatch::X: defaultState = kXState; break;
@@ -1438,12 +1331,11 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         DFGNode* base = getRetainedDriver(ctx, signalName, baseline, loc);
         std::vector<std::optional<PartialTargetState>> states(stateCount);
         if (stateUsed[kDefaultItemState]) {
-            states[kDefaultItemState] = fallbackPartialStateValue(
-                signalName, targetType, fallbackBranch, fallbackPartialBranch);
+            states[kDefaultItemState] = fallbackPartialStateValue(signalName, fallbackPartialBranch);
         }
         for (size_t i = 0; i < branches.size(); ++i) {
             if (!stateUsed[kFirstBranchState + i]) continue;
-            states[kFirstBranchState + i] = branchPartialStateValue(signalName, targetType, branches[i].delta);
+            states[kFirstBranchState + i] = branchPartialStateValue(signalName, branches[i].delta);
         }
         if (stateUsed[kXState]) {
             // Every branch and the `default` item, reachable or not: the bits this case writes.
@@ -1515,43 +1407,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         return merged;
     };
 
-    auto mergeWhole = [&](const TargetKey& signalName) -> DFGNode* {
-        DFGNode* retained = getRetainedDriver(ctx, signalName, baseline, loc);
-        auto branchValue = [&](const DriverMap& modified) -> DFGNode* {
-            if (auto it = modified.find(signalName); it != modified.end()) {
-                return it->second;
-            }
-            return retained;
-        };
-        std::vector<DFGNode*> stateData(stateCount, nullptr);
-        if (stateUsed[kDefaultItemState]) stateData[kDefaultItemState] = branchValue(*fallbackBranch);
-        if (stateUsed[kXState]) stateData[kXState] = buildXValueForTarget(ctx, signalName, loc);
-        if (stateUsed[kRetainedState]) stateData[kRetainedState] = retained;
-        for (size_t i = 0; i < branches.size(); ++i) {
-            if (!stateUsed[kFirstBranchState + i]) continue;
-            stateData[kFirstBranchState + i] = branchValue(branches[i].delta.drivers);
-        }
-        for (size_t s = 0; s < stateCount; ++s) {
-            if (stateUsed[s] && !stateData[s]) {
-                throw CompilerError(
-                    "Target '" + targetLabel(ctx, signalName) + "' not assigned in all case selector codes and has no default/fallback",
-                    loc);
-            }
-        }
-        const Built built = build(stateData);
-        if (!built.isMux) return built.node;
-        DFGNode* result = built.node;
-        const Type* targetType = lookupKeyType(ctx, signalName);
-        if (targetType) {
-            result->type = dfgWidthType(*targetType);
-        } else if (result->muxArmData(0).node->hasType()) {
-            result->type = *result->muxArmData(0).node->type;  // subroutine local: arms are already coerced
-        }
-        return result;
-    };
-
-    forEachMergedTarget(ctx, deltas, fallbackBranch, fallbackPartialBranch,
-                        baseline, loc, mergePartial, mergeWhole);
+    forEachMergedTarget(ctx, deltas, fallbackPartialBranch, loc, mergePartial);
 }
 
 // A constant expression's value at its self-determined type, of any width (no int64 step).
@@ -1701,21 +1557,32 @@ static void setPartialSlice(ResolutionContext& ctx,
     sortSlices(state);
 }
 
-// After the runs of a target changed: refresh the comb read-cache, and outside a procedural
-// block (nothing commits there) drive the target's node now. A sequential block's next state is
-// combined and driven once, at block end.
+// After the runs of a target changed: refresh its current value (what readCurrent returns in
+// this block), and outside a procedural block (nothing commits there) drive the target's node
+// now. A sequential block's next state is combined and driven once, at block end.
 static void publishTarget(ResolutionContext& ctx, const TargetKey& key,
                           PartialTargetState& state, const std::optional<SourceLoc>& loc) {
     const std::string targetName = targetLabel(ctx, key);
-    if (isLocalKey(ctx, key)) {
-        if (auto* driver = materializeTarget(ctx, key, state, loc)) ctx.combDrivers[targetName] = driver;
-        return;
-    }
-    if (ctx.in_procedural_block && ctx.is_sequential) return;
+    const bool local = isLocalKey(ctx, key);
+    if (!local && ctx.in_procedural_block && ctx.is_sequential) return;
     DFGNode* driver = materializeTarget(ctx, key, state, loc);
-    if (!driver) throw CompilerError("[BUG] write state of '" + targetName + "' has no runs", loc);
-    if (!ctx.in_procedural_block) connectTarget(ctx, key, driver);
-    if (!ctx.is_sequential) ctx.combDrivers[targetName] = driver;
+    if (!driver) {
+        if (local) return;
+        throw CompilerError("[BUG] write state of '" + targetName + "' has no runs", loc);
+    }
+    if (!local && !ctx.in_procedural_block) connectTarget(ctx, key, driver);
+    if (local || !ctx.is_sequential) {
+        state.current = driver;
+        state.current_origin = ctx.current_write_origin;
+    }
+}
+
+DFGNode* readCurrent(const ResolutionContext& ctx, const TargetKey& key) {
+    auto it = ctx.write_env->targets.find(key);
+    if (it == ctx.write_env->targets.end()) return nullptr;
+    const PartialTargetState& runs = it->second.runs;
+    if (!runs.current || runs.current_origin != ctx.current_write_origin) return nullptr;
+    return runs.current;
 }
 
 void writePartialTargetSlice(ResolutionContext& ctx,
@@ -1751,7 +1618,7 @@ static void writeWholeTarget(ResolutionContext& ctx,
     PartialTargetState& state = writeState.runs;
     if (state.slices.empty()) state.type = type;
     if (isLocalKey(ctx, key)) {
-        // A subroutine local has no write state to check.
+        // A subroutine local has no ownership to check: the write replaces every run.
         state.slices.clear();
         state.slices.push_back({0, type.width - 1, expr, ctx.current_write_origin, loc});
         recordWritten(ctx, key, 0, type.width - 1);
@@ -1870,25 +1737,17 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
     // Single write path for a whole-target assignment: multi-driver check, then one full-width
     // run in the target's write state (replacing every earlier run), or, outside a procedural
-    // block with no run state, a direct connect. A subroutine local is combDrivers only.
+    // block with no run state, a direct connect. A subroutine local is always a run.
     auto writeTarget = [&](const std::string& outputName, DFGNode* driver) {
         const TargetKey key = writeKey(ctx, outputName, assignLoc);
         const bool local = isLocalKey(ctx, key);
         if (!local) recordFullWriteKey(ctx, key, assignLoc, ctx.current_write_origin);
-        const bool runsLive = hasRuns(ctx, key);
-        if (local && !runsLive) {
-            if (!ctx.is_sequential) ctx.combDrivers[outputName] = driver;
-            return;
-        }
         if (!local) requireTargetNode(key);
-        if (local || ctx.in_procedural_block || runsLive) {
+        if (local || ctx.in_procedural_block || hasRuns(ctx, key)) {
             writeWholeTarget(ctx, key, driver, assignLoc);
             return;
         }
         connectNode(key, driver);
-        if (!ctx.is_sequential) {
-            ctx.combDrivers[outputName] = driver;
-        }
     };
 
     auto enumerateIndices = [](const Dimension& dim) {
@@ -3057,12 +2916,10 @@ DFGNode* inlineSubroutineCall(
     sub.current_scope = info.decl_scope.scope;
     sub.instance_path = sub.symbols->scope(info.decl_scope.scope).path;
     sub.local_aggregate_bindings.clear();
-    sub.combDrivers.clear();
     sub.local_nodes.clear();
     // The body's writes go to the module's shared write environment, checked against the
     // caller's state exactly like the same statements written inline, under the caller's write
-    // origin.
-    sub.subroutine_locals.clear();
+    // origin. Its locals are write states of their own symbols, with no Module target.
     sub.triggers = {};
     sub.is_sequential = false;
     sub.is_subroutine_scope = true;
@@ -3205,7 +3062,7 @@ DFGNode* inlineSubroutineCall(
         }
 
         // Formals are innermost-scope names of the body; their value is the bound actual
-        // (combDrivers), typed by the formal's declared type.
+        // (a whole write of the formal's local state), typed by the formal's declared type.
         if (formal.direction == slang::parsing::TokenKind::InputKeyword) {
             // IEEE 1800-2023 §13.5: an input actual is assigned to the formal, so a scalar
             // integral actual is converted to the formal's type (truncated, or extended by the
@@ -3233,14 +3090,13 @@ DFGNode* inlineSubroutineCall(
                                                  resolveSourceLoc(*actual, ctx.sm));
             }
             sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{});
-            sub.combDrivers[formal.name] = actualValue.scalar;
-            sub.subroutine_locals.insert(formal.name);  // input formals are locals in sub-ctx
+            writeWholeTarget(sub, writeKey(sub, formal.name, std::nullopt), actualValue.scalar,
+                             resolveSourceLoc(*actual, ctx.sm));
             continue;
         }
         sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
         if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
             outputBindings.emplace_back(formal.name, actual);
-            sub.subroutine_locals.insert(formal.name);
         } else if (formal.direction == slang::parsing::TokenKind::InOutKeyword) {
             throw CompilerError(
                 "inout ports not supported: " + formal.name,
@@ -3254,7 +3110,6 @@ DFGNode* inlineSubroutineCall(
 
     // 5. Elaborate body items
     std::string retName = getFuncName(*decl);
-    sub.subroutine_locals.insert(retName);  // implicit return variable is a local
     if (returnVarType) {
         // A struct return variable has no leaf storage in the sub-context: declare it as the
         // flattened unsigned integer the call's value already carries (HEAD behaviour), so
@@ -3278,7 +3133,6 @@ DFGNode* inlineSubroutineCall(
                         unpacked.clear();
                     declaredType = composeType(std::move(declaredType), {}, unpacked);
                     std::string localName(d->name.valueText());
-                    sub.subroutine_locals.insert(localName);
                     sub.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
                                       SymbolTarget{});
                     if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
@@ -3289,15 +3143,37 @@ DFGNode* inlineSubroutineCall(
                 resolveStatementInPlace(&item->as<StatementSyntax>(), sub);
             }
         }
-        // No explicit return: read implicit function-name variable from combDrivers
-        auto it = sub.combDrivers.find(retName);
-        if (it != sub.combDrivers.end()) result = it->second;
+        // No explicit return: read the implicit function-name variable (declared for non-void)
+        if (returnVarType) result = readCurrent(sub, writeKey(sub, retName, std::nullopt));
     } catch (const ReturnValue& r) {
         result = r.value;
     }
 
-    // The body's writes to module targets are already in the shared write environment. Its
-    // locals (formals, return variable, body locals) have no Module node and die with the call.
+    // The body's writes to module targets are already in the shared write environment. Copy the
+    // output formals to their actuals, then drop the call's locals (formals, return variable,
+    // body locals): they have no Module node and die with the call.
+    for (const auto& [formalOut, actualExpr] : outputBindings) {
+        if (actualExpr->kind != SyntaxKind::IdentifierName)
+            throw CompilerError("Output argument must be a simple identifier",
+                                resolveSourceLoc(invoc, ctx.sm));
+        std::string actualIdent(actualExpr->as<IdentifierNameSyntax>().identifier.valueText());
+        DFGNode* outValue = readCurrent(sub, writeKey(sub, formalOut, std::nullopt));
+        if (!outValue)
+            throw CompilerError("Output argument '" + formalOut + "' not assigned in task body",
+                                resolveSourceLoc(invoc, ctx.sm));
+        // Drive the actual: a caller local's state, or the module target (through the block's
+        // write state inside a procedural block).
+        const auto actualKey = resolveTargetKey(ctx, actualIdent);
+        if (actualKey && isLocalKey(ctx, *actualKey)) {
+            writeWholeTarget(ctx, *actualKey, outValue, resolveSourceLoc(invoc, ctx.sm));
+        } else if (actualKey && targetNode(ctx, *actualKey)) {
+            if (ctx.in_procedural_block) {
+                writeWholeTarget(ctx, *actualKey, outValue, resolveSourceLoc(invoc, ctx.sm));
+            } else {
+                connectTarget(ctx, *actualKey, outValue);
+            }
+        }
+    }
     {
         auto& env = *ctx.write_env;
         for (auto it = env.targets.begin(); it != env.targets.end();) {
@@ -3305,31 +3181,6 @@ DFGNode* inlineSubroutineCall(
         }
         for (auto it = env.arm_written.begin(); it != env.arm_written.end();) {
             it = it->first.sym >= callSymbolMark ? env.arm_written.erase(it) : std::next(it);
-        }
-    }
-
-    // Copy output formals back to caller context
-    for (const auto& [formalOut, actualExpr] : outputBindings) {
-        if (actualExpr->kind != SyntaxKind::IdentifierName)
-            throw CompilerError("Output argument must be a simple identifier",
-                                resolveSourceLoc(invoc, ctx.sm));
-        std::string actualIdent(actualExpr->as<IdentifierNameSyntax>().identifier.valueText());
-        auto it = sub.combDrivers.find(formalOut);
-        if (it == sub.combDrivers.end())
-            throw CompilerError("Output argument '" + formalOut + "' not assigned in task body",
-                                resolveSourceLoc(invoc, ctx.sm));
-        ctx.combDrivers[actualIdent] = it->second;
-        // Also wire to the DFG graph node (or the block environment, when
-        // inside a procedural block) for module-level outputs/internals.
-        if (!ctx.subroutine_locals.count(actualIdent)) {
-            const auto actualKey = resolveTargetKey(ctx, actualIdent);
-            if (actualKey && !isLocalKey(ctx, *actualKey) && targetNode(ctx, *actualKey)) {
-                if (ctx.in_procedural_block) {
-                    writeWholeTarget(ctx, *actualKey, it->second, resolveSourceLoc(invoc, ctx.sm));
-                } else {
-                    connectTarget(ctx, *actualKey, it->second);
-                }
-            }
         }
     }
 
@@ -3488,28 +3339,24 @@ void resolveConditionalStatementInPlace(
     auto conditionNode = buildBooleanConditionNode(predicateExpr, ctx, condLoc);
     const auto baselineDrivers = snapshotDrivers(ctx);
 
-    std::optional<DriverMap> elseDrivers;
     std::optional<PartialDriverMap> elsePartialDrivers;
     WrittenRanges elseWritten;
     if (conditionalStatement->elseClause) {
         const auto& elseClause = conditionalStatement->elseClause->clause;
         restoreDrivers(ctx, baselineDrivers);
         executeConditionalBranch(elseClause->as<StatementSyntax>(), ctx);
-        elseDrivers = modifiedDriversSince(ctx, baselineDrivers);
         elsePartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
         elseWritten = ctx.write_env->arm_written;
     }
 
     restoreDrivers(ctx, baselineDrivers);
     executeConditionalBranch(*conditionalStatement->statement, ctx);
-    DriverMap ifDrivers = modifiedDriversSince(ctx, baselineDrivers);
     PartialDriverMap ifPartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
     WrittenRanges ifWritten = ctx.write_env->arm_written;
 
     restoreDrivers(ctx, baselineDrivers);
     mergeIfBranches(ctx,
-                    {{conditionNode, {std::move(ifDrivers), std::move(ifPartialDrivers), ifWritten}}},
-                    elseDrivers,
+                    {{conditionNode, {std::move(ifPartialDrivers), ifWritten}}},
                     elsePartialDrivers,
                     baselineDrivers,
                     condLoc);
@@ -3563,13 +3410,11 @@ void resolveCaseStatementInPlace(
     }
 
     std::vector<CaseBranch> normalCases;
-    std::optional<DriverMap> defaultDrivers;
     std::optional<PartialDriverMap> defaultPartialDrivers;
     std::optional<WrittenRanges> defaultWritten;
 
     struct PendingConstantSelectorBranch {
         std::vector<DFGNode*> matches;
-        DriverMap modifiedDrivers;
         PartialDriverMap modifiedPartialDrivers;
         WrittenRanges written;
     };
@@ -3580,7 +3425,6 @@ void resolveCaseStatementInPlace(
             const auto& defaultItem = item->as<DefaultCaseItemSyntax>();
             restoreDrivers(ctx, baselineDrivers);
             executeConditionalBranch(defaultItem.clause->as<StatementSyntax>(), ctx);
-            defaultDrivers = modifiedDriversSince(ctx, baselineDrivers);
             defaultPartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
             defaultWritten = ctx.write_env->arm_written;
         } else if (item->kind == SyntaxKind::StandardCaseItem) {
@@ -3608,7 +3452,6 @@ void resolveCaseStatementInPlace(
                 executeConditionalBranch(caseItem.clause->as<StatementSyntax>(), ctx);
                 pendingConstantBranches.push_back({
                     std::move(itemMatches),
-                    modifiedDriversSince(ctx, baselineDrivers),
                     modifiedPartialDriversSince(ctx, baselineDrivers),
                     ctx.write_env->arm_written
                 });
@@ -3639,8 +3482,7 @@ void resolveCaseStatementInPlace(
             executeConditionalBranch(caseItem.clause->as<StatementSyntax>(), ctx);
             normalCases.push_back({
                 {},
-                {modifiedDriversSince(ctx, baselineDrivers),
-                 modifiedPartialDriversSince(ctx, baselineDrivers),
+                {modifiedPartialDriversSince(ctx, baselineDrivers),
                  ctx.write_env->arm_written},
                 std::move(itemValues)
             });
@@ -3652,7 +3494,7 @@ void resolveCaseStatementInPlace(
     }
 
     DFGNode* selectorNode = nullptr;
-    const bool hasDefault = defaultDrivers.has_value();
+    const bool hasDefault = defaultPartialDrivers.has_value();
     CaseMuxPlan plan;
     // Every key of one case MUX, disjoint (first claim wins) and budgeted while it is built.
     std::optional<MuxKeyClaims> claims;
@@ -3688,8 +3530,7 @@ void resolveCaseStatementInPlace(
             branchBits.push_back(itemMatch);
             normalCases.push_back({
                 {},
-                {std::move(branch.modifiedDrivers),
-                 std::move(branch.modifiedPartialDrivers),
+                {std::move(branch.modifiedPartialDrivers),
                  std::move(branch.written)},
                 {}
             });
@@ -3831,7 +3672,6 @@ void resolveCaseStatementInPlace(
                       selectorNode,
                       normalCases,
                       plan,
-                      defaultDrivers,
                       defaultPartialDrivers,
                       defaultWritten,
                       baselineDrivers,
@@ -3870,7 +3710,6 @@ void resolveSequentialBlockStatementInPlace(
                     unpacked.clear();
                 declaredType = composeType(std::move(declaredType), {}, unpacked);
                 std::string localName(decl->name.valueText());
-                ctx.subroutine_locals.insert(localName);
                 ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
                                   SymbolTarget{});
                 if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
@@ -3952,8 +3791,7 @@ void resolveForLoopStatementInPlace(
         iterBodyCtx.enterScope(ScopeKind::Block, ctx.instance_path);
         iterBodyCtx.declareSymbol(loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar});
         resolveStatementInPlace(forLoop->statement.get(), iterBodyCtx);
-        // The write environment is shared with the iteration; only the comb read-cache is copied.
-        ctx.combDrivers = iterBodyCtx.combDrivers;
+        // The write environment is shared with the iteration: nothing to copy back.
 
         iterCtx.values[loopVar] = evaluateStepExpr(
             forLoop->steps[0], loopVar, loopVarType, iterCtx, &ctx.pkgRegistry, loopConst, &ctx.sm);
@@ -4046,7 +3884,6 @@ void resolveProceduralComboInPlace(
     }
     // always_comb is not sequential
     ctx.is_sequential = false;
-    ctx.combDrivers.clear();
     ctx.current_write_origin = proceduralBlockOrigin(ctx, statement);
     ctx.in_procedural_block = true;
     resolveStatementInPlace(statement, ctx);
@@ -4142,7 +3979,6 @@ void resolveProceduralTimingInPlace(
     switch (timingControl->kind){
         case SyntaxKind::ImplicitEventControl:
             ctx.is_sequential = false;
-            ctx.combDrivers.clear();
             break;
         case SyntaxKind::EventControlWithExpression:{
             const auto& eventControl = timingControl->as<EventControlWithExpressionSyntax>();
@@ -4177,9 +4013,6 @@ static void declareLocalAggregateValue(ResolutionContext& ctx,
         node->type = dfgWidthType(leaf.leaf_type);
         leaf.leaf = node;
         ctx.local_nodes[leaf.name] = node;
-        if (ctx.is_subroutine_scope) {
-            ctx.subroutine_locals.insert(leaf.name);
-        }
     }
 
     ModuleNodeBinding binding;
@@ -4898,14 +4731,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }
 
     for (const auto& assign : unresolved.assignStatements) {
-        resCtx.combDrivers.clear();  // each assign statement is independent
         resolveAssignInPlace(assign, resCtx);
     }
 
     // Net declaration assignments are continuous assigns to the declared net.
     for (const auto& signal : unresolved.signals) {
         if (!signal.netInitializer) continue;
-        resCtx.combDrivers.clear();
         resolveNetDeclAssign(signal.name, signal.netInitializer, resCtx);
     }
 

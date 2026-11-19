@@ -71,6 +71,11 @@ struct PartialSliceDriver {
 struct PartialTargetState {
     Type type;
     std::vector<PartialSliceDriver> slices;
+    // The materialized value of `slices` as last published, by the block (write origin) that
+    // published it: what a read of the target in that block sees (readCurrent). Part of the run
+    // state, so a branch baseline restores it with the runs.
+    DFGNode* current = nullptr;
+    std::string current_origin;
 };
 
 // Run state by target (branch baselines and arm deltas): only targets that have runs.
@@ -178,14 +183,6 @@ struct ResolutionState {
         if (!symbols) throw CompilerError("declareSymbol: no symbol table in this context");
         symbols->declare(current_scope, std::move(name), kind, std::move(type), std::move(target));
     }
-    // In combinational blocks, tracks the current driver for each named target.
-    // When a target is assigned (e.g., `x = expr`), the driver is stored here.
-    // Subsequent reads of `x` in the same block return this driver instead of
-    // the bound DFG node, avoiding structural cycles from patterns like:
-    //   x = 42 + count;
-    //   x = 43 + x;   // RHS `x` must resolve to ADD(42, count), not SIGNAL(x)
-    std::map<std::string, DFGNode*> combDrivers;
-
     // Generate-scope fields:
     // instance_path: the generate scope path (e.g. "g_lane[0]") — empty for top-level
     std::string instance_path;
@@ -206,17 +203,17 @@ struct ResolutionState {
     // assignments and submodule output connections use distinct origins.
     std::string current_write_origin;
 
-    // Per-target write state (runs, ownership, conflict tracking), shared by child scopes.
+    // Per-target write state (runs, ownership, conflict tracking), shared by child scopes. Subroutine
+    // locals (formals, return variable, body locals) have a state too, never committed.
     std::shared_ptr<WriteEnv> write_env = std::make_shared<WriteEnv>();
 
     // Subroutine support. Functions are Function symbols in the symbol table (module and
     // package scopes); this is the environment of the module's own scope.
     const SubroutineInfo::DeclScope* module_decl_scope = nullptr;
-    std::set<std::string> subroutine_locals = {};   // names of function-local variables
     std::set<std::string> currently_inlining = {};  // recursion guard
     bool is_subroutine_scope = false;               // true when elaborating a function body
     // Name of the implicit return variable for the current function (empty if not in a function).
-    // Used to convert 'return expr' inside control flow (case/if arms) into combDrivers assignments.
+    // Used to convert 'return expr' inside control flow (case/if arms) into assignments to it.
     std::string current_return_var = {};
 
     // Interface support (set after construction in resolveModule):
@@ -393,6 +390,10 @@ void recordFullWrite(ResolutionContext& ctx,
                      const std::optional<SourceLoc>& writeLoc,
                      const std::string& origin);
 DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name);
+// The value of a target as the current block has written it so far (its runs, materialized when
+// last published); nullptr when this block has not written it, then a read takes the target's
+// storage. Covers combinational targets and subroutine locals, shared across inlined calls.
+DFGNode* readCurrent(const ResolutionContext& ctx, const TargetKey& key);
 
 void writePartialTargetSlice(ResolutionContext& ctx,
                              const std::string& targetName,

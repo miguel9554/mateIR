@@ -221,8 +221,8 @@ int64_t packedSuffixWidth(const Type& type, size_t fromDim) {
 //   Flop            the .q leaves of Module::flops[FlopIndex]
 //   ModuleNodeRef   the leaves of that Module node (module-level and named generate-scope signals)
 //   no target       function/task local or unnamed-generate-scope local: local_aggregate_bindings
-// In a combinational context an earlier write of the same block (combDrivers, keyed by the
-// name as written) wins over the storage node.
+// In a combinational context an earlier write of the same block (readCurrent of the leaf's
+// target) wins over the storage node.
 static std::vector<DFGNode*> readAggregateLeaves(ResolutionContext& ctx, const Symbol& sym,
                                                  const std::string& baseName, const Type& type,
                                                  const std::vector<AggregateLeafBinding>& plan,
@@ -264,8 +264,13 @@ static std::vector<DFGNode*> readAggregateLeaves(ResolutionContext& ctx, const S
     leaves.reserve(plan.size());
     for (size_t i = 0; i < plan.size(); ++i) {
         if (!ctx.is_sequential) {
-            if (auto it = ctx.combDrivers.find(plan[i].name); it != ctx.combDrivers.end()) {
-                leaves.push_back(it->second);
+            if (!plan[i].name.starts_with(baseName)) {
+                throw CompilerError("Aggregate leaf '" + plan[i].name + "' is not a leaf of '" +
+                                    baseName + "'", loc);
+            }
+            const TargetKey leafKey{sym.id, plan[i].name.substr(baseName.size()), TargetRole::Value};
+            if (DFGNode* current = readCurrent(ctx, leafKey)) {
+                leaves.push_back(current);
                 continue;
             }
         }
@@ -410,23 +415,23 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
 
     // A function/task local, formal or return variable only has a value once assigned.
     if (sym->kind == SymKind::SubroutineLocal) {
-        auto it = ctx.combDrivers.find(baseName);
-        if (it == ctx.combDrivers.end()) {
+        DFGNode* current = readCurrent(ctx, TargetKey{sym->id, "", TargetRole::Value});
+        if (!current) {
             throw CompilerError("Function local '" + baseName + "' is read before it is assigned", loc);
         }
         if (!declaredType) {
             throw CompilerError("Function local '" + baseName + "' has no declared type", loc);
         }
-        return ExprValue{.type = *declaredType, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
+        return ExprValue{.type = *declaredType, .scalar = current, .leaves = {}, .leaf_paths = {}};
     }
 
     // An earlier write of the same combinational block wins over the storage node.
     if (!ctx.is_sequential && sym->kind != SymKind::Flop) {
-        if (auto it = ctx.combDrivers.find(baseName); it != ctx.combDrivers.end()) {
+        if (DFGNode* current = readCurrent(ctx, TargetKey{sym->id, "", TargetRole::Value})) {
             if (!declaredType) {
                 throw CompilerError("Symbol '" + baseName + "' has no declared type", loc);
             }
-            return ExprValue{.type = *declaredType, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
+            return ExprValue{.type = *declaredType, .scalar = current, .leaves = {}, .leaf_paths = {}};
         }
     }
     DFGNode* node = scalarStorageNode(ctx, *sym, baseName, loc);

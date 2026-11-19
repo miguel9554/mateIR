@@ -622,11 +622,9 @@ void resolveGenerateMembersInPlace(
     // Process all members
     for (auto* m : members)
         resolveGenerateMemberInPlace(m, scopeCtx);
-    ctx.combDrivers = std::move(scopeCtx.combDrivers);
     ctx.local_nodes = std::move(scopeCtx.local_nodes);
     ctx.local_aggregate_bindings = std::move(scopeCtx.local_aggregate_bindings);
     ctx.current_write_origin = std::move(scopeCtx.current_write_origin);
-    ctx.subroutine_locals = std::move(scopeCtx.subroutine_locals);
     ctx.currently_inlining = std::move(scopeCtx.currently_inlining);
     ctx.is_subroutine_scope = scopeCtx.is_subroutine_scope;
     ctx.current_return_var = std::move(scopeCtx.current_return_var);
@@ -652,9 +650,7 @@ void resolveGenerateMemberInPlace(
                 ResolutionContext childCtx = ctx;
                 childCtx.instance_path = childPath;
                 childCtx.enterScope(ScopeKind::GenBlock, childPath);
-                childCtx.combDrivers = {};
                 resolveGenerateMembersInPlace(block.members, childCtx);
-                ctx.combDrivers = childCtx.combDrivers;
             } else {
                 resolveGenerateMembersInPlace(block.members, ctx);
             }
@@ -684,7 +680,6 @@ void resolveGenerateMemberInPlace(
                 ResolutionContext childCtx = ctx;
                 childCtx.instance_path = childPath;
                 childCtx.enterScope(ScopeKind::GenBlock, childPath);
-                childCtx.combDrivers = {};
 
                 if (selectedBlock->kind == SyntaxKind::GenerateBlock) {
                     resolveGenerateMembersInPlace(
@@ -692,7 +687,6 @@ void resolveGenerateMemberInPlace(
                 } else {
                     resolveGenerateMemberInPlace(selectedBlock, childCtx);
                 }
-                ctx.combDrivers = childCtx.combDrivers;
             } else {
                 // Unnamed block: process without new scope
                 resolveGenerateMemberInPlace(selectedBlock, ctx);
@@ -741,7 +735,6 @@ void resolveGenerateMemberInPlace(
                 iterResCtx.declareSymbol(genvarName, SymKind::Genvar, genvarType, SymbolTarget{});
                 iterResCtx.is_sequential = false;
                 iterResCtx.triggers = {};
-                iterResCtx.combDrivers = {};
 
                 if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
                     resolveGenerateMembersInPlace(
@@ -776,7 +769,6 @@ void resolveGenerateMemberInPlace(
                 ResolutionContext childCtx = ctx;
                 childCtx.instance_path = childPath;
                 childCtx.enterScope(ScopeKind::GenBlock, childPath);
-                childCtx.combDrivers = {};
 
                 if (selectedBlock->kind == SyntaxKind::GenerateBlock) {
                     resolveGenerateMembersInPlace(
@@ -784,7 +776,6 @@ void resolveGenerateMemberInPlace(
                 } else {
                     resolveGenerateMemberInPlace(selectedBlock, childCtx);
                 }
-                ctx.combDrivers = childCtx.combDrivers;
             } else {
                 resolveGenerateMemberInPlace(selectedBlock, ctx);
             }

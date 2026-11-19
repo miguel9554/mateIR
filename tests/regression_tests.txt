@@ -374,3 +374,6 @@ ws_task_multidriver_fail FAIL Multiple drivers for target 'z'
 ws_task_assign_partial_multidriver_fail FAIL Multiple drivers for target 'z'
 ws_task_generate_shadow PASS
 gen_local_shadow_partial PASS
+ws_task_comb_readback PASS
+ws_func_local_partial_twice PASS
+flop_comb_write_fail FAIL flop 'q' is written outside its sequential block

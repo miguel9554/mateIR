@@ -162,6 +162,7 @@ bool extract_reset_from_concat(
     bool resetIsConst = true;
     bool resetIsQ = true;
     std::vector<BitVectorValue> resetParts;
+    int64_t partWidthSum = 0;
 
     for (const auto& input : dNodeDriver->concatParts()) {
         auto* mux = input.node;
@@ -193,6 +194,8 @@ bool extract_reset_from_concat(
                 mux->loc);
         }
 
+        partWidthSum += partWidth;
+
         if (auto constValue = constantValueOfNode(resetBranch)) {
             resetParts.push_back(constValue->resized(partWidth, false));
             resetIsQ = false;
@@ -209,6 +212,15 @@ bool extract_reset_from_concat(
                 std::format("flop '{}' reset CONCAT mixes reset constants and retained .q slices", flop_name),
                 mux->loc);
         }
+    }
+
+    // The reset shape is recovered from D; parts that do not tile D exactly would silently
+    // shift or drop reset bits.
+    if (dNodeDriver->type && dNodeDriver->type->width != partWidthSum) {
+        throw CompilerError(
+            std::format("flop '{}' reset CONCAT parts are {} bits wide but D is {} bits",
+                        flop_name, partWidthSum, dNodeDriver->type->width),
+            dNodeDriver->loc);
     }
 
     if (resetIsConst) {

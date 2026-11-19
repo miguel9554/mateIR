@@ -1,0 +1,14 @@
+module_name: ws_task_partial_write
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - x
+    - k
+    - s
+    - b
+    - q_y
+    - q_z

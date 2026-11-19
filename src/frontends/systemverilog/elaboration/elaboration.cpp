@@ -2629,9 +2629,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     if (hasDynamicBitSelect) {
         const std::string outputName = seqWriteName(baseName, indexSuffix);
 
-        if (!ctx.subroutine_locals.count(outputName))
-            recordFullWrite(ctx, outputName, assignLoc, ctx.current_write_origin);
-
         // Get the current driver (may come from a whole assignment or a materialized partial state).
         DFGNode* currentDriver = envDriver(ctx, outputName);
         if (!currentDriver && ctx.is_sequential) {
@@ -2689,10 +2686,10 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         result->type = dfgWidthType(dynamicBitTargetType);
         result->loc = assignLoc;
 
-        connectNode(outputName, result);
-        if (!ctx.is_sequential) {
-            ctx.combDrivers[outputName] = result;
-        } else {
+        // The result covers the whole target: commit through the single write path so live
+        // partial-slice state is replaced rather than left stale.
+        writeTarget(outputName, result);
+        if (ctx.is_sequential) {
             recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
         }
         return;
@@ -2994,14 +2991,16 @@ DFGNode* inlineSubroutineCall(
     sub.local_aggregate_bindings.clear();
     sub.combDrivers.clear();
     sub.local_nodes.clear();
-    sub.write_states.clear();
+    // The body's writes are checked against the caller's write state exactly like the same
+    // statements written inline: it starts from a copy and keeps the caller's write origin.
+    sub.write_states = ctx.write_states;
     sub.subroutine_locals.clear();
     sub.triggers = {};
     sub.is_sequential = false;
     sub.is_subroutine_scope = true;
     sub.currently_inlining.insert(funcName);
     sub.enterScope(ScopeKind::Function, sub.instance_path);
-    sub.current_write_origin = "subroutine:" + funcName;
+    sub.current_write_origin = ctx.current_write_origin;
     // The implicit return variable has the declared return type (IEEE 1800-2023 §13.4.1; an
     // omitted return type is implicit `logic`).
     std::optional<Type> returnVarType;
@@ -3231,7 +3230,69 @@ DFGNode* inlineSubroutineCall(
 
     // Module-level writes made inside the body landed in the sub-context's
     // block environment; carry them back to the caller.
+    const auto callerBlockDrivers = ctx.block_drivers;
     ctx.block_drivers = std::move(sub.block_drivers);
+
+    // Partial-slice and write state follow the same rule: `sub` started from a copy of the
+    // caller's partial_drivers, so its non-local entries are the caller's plus the body's
+    // writes. Without this, a later merge sees stale partial state next to the new driver.
+    {
+        // Locals of the body, and locals of an enclosing subroutine when this call is nested:
+        // neither has a module node, and the caller's own entries must stay untouched.
+        auto isLocalTarget = [&](const std::string& name) {
+            const size_t cut = name.find_first_of("[.");
+            const std::string base = cut == std::string::npos ? name : name.substr(0, cut);
+            return sub.subroutine_locals.count(name) > 0 || sub.subroutine_locals.count(base) > 0 ||
+                   ctx.subroutine_locals.count(name) > 0 || ctx.subroutine_locals.count(base) > 0;
+        };
+        const auto callLoc = resolveSourceLoc(invoc, ctx.sm);
+        // The body resolved names in its declaring scope; the caller's maps are keyed by names
+        // as seen from the call site. A same-named but different symbol there would be
+        // overwritten, so refuse rather than merge state of two targets.
+        auto requireSameTarget = [&](const std::string& name) {
+            const auto callerKey = ctx.symbols->resolveTarget(ctx.current_scope, name);
+            if (!callerKey) return;
+            const auto bodyKey = ctx.symbols->resolveTarget(sub.current_scope, name);
+            if (!bodyKey || ctx.symbols->qualifiedLeafName(*callerKey) !=
+                                ctx.symbols->qualifiedLeafName(*bodyKey)) {
+                throw CompilerError("Subroutine '" + funcName + "' writes '" + name +
+                                    "', which names a different target at the call site",
+                                    callLoc);
+            }
+        };
+        // Only entries the body changed are carried back (sub started as a copy of the caller's
+        // map, so unchanged entries, including enclosing subroutines' locals, are the caller's).
+        std::vector<std::string> changedPartials;
+        for (auto& [name, state] : sub.partial_drivers) {
+            if (isLocalTarget(name)) continue;
+            if (auto it = ctx.partial_drivers.find(name);
+                it != ctx.partial_drivers.end() && partialStatesEqual(it->second, state)) {
+                continue;
+            }
+            requireSameTarget(name);
+            ctx.partial_drivers.insert_or_assign(name, std::move(state));
+            changedPartials.push_back(name);
+        }
+
+        // Write states: sub's map started as the caller's, so the body's conflict checks
+        // already ran against it; carry the non-local entries back.
+        auto carryWriteState = [&](const std::string& name) {
+            if (isLocalTarget(name)) return;
+            requireSameTarget(name);
+            const std::string key = canonicalTargetKey(sub, name, callLoc);
+            if (auto wsIt = sub.write_states.find(key); wsIt != sub.write_states.end()) {
+                ctx.write_states[key] = wsIt->second;
+            }
+        };
+        for (const auto& [name, node] : ctx.block_drivers) {
+            if (auto it = callerBlockDrivers.find(name);
+                it != callerBlockDrivers.end() && it->second == node) {
+                continue;  // not written by the body
+            }
+            carryWriteState(name);
+        }
+        for (const auto& name : changedPartials) carryWriteState(name);
+    }
 
     // Copy output formals back to caller context
     for (const auto& [formalOut, actualExpr] : outputBindings) {

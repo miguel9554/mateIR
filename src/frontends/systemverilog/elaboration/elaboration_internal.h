@@ -168,8 +168,9 @@ struct ResolutionState {
     // assignments and submodule output connections use distinct origins.
     std::string current_write_origin;
 
-    // Packed targets normalized into canonical partial-write state.
-    // Each target keeps disjoint slice drivers and is materialized as a single CONCAT.
+    // The per-target write state: disjoint runs of the bits actually written, keyed by the
+    // elaborated target name. A single full-width run materializes as the bare expression, several
+    // as one CONCAT; bits no run covers are held (q / the target's storage / X) when materialized.
     PartialDriverMap partial_drivers;
 
     struct WrittenRange {
@@ -211,14 +212,16 @@ struct ResolutionState {
     // Language-metadata sidecar collector (frontend-owned; may be null).
     LangMetadata* lang_meta = nullptr;
 
-    // Block environment (Phase 2a of the procedural refactor): while a
-    // procedural block is being elaborated (in_procedural_block == true),
-    // target writes land in block_drivers instead of on the shared DFG
-    // nodes. The block resolver commits the final environment to the graph
-    // once, at the end of the block (commitBlockDrivers). Keyed by the same
-    // elaborated target names connectDriver uses ("x", "x[2].f", "x.d").
+    // True while a procedural block is being elaborated. Target writes then land only in
+    // partial_drivers (a whole write is one full-width run); the block resolver drives the
+    // graph once, at the end of the block (commitBlockDrivers / combineSequentialFlopWrites).
     bool in_procedural_block = false;
-    std::map<std::string, DFGNode*> block_drivers = {};
+
+    // Bit ranges per elaborated target name assigned by the branch arm (or block) being
+    // elaborated; branch merges start each arm empty and fold the arms back into the enclosing one.
+    // The case no-match X covers exactly these ranges, not the run state (which also holds baseline).
+    using WrittenRanges = std::map<std::string, std::vector<std::pair<int64_t, int64_t>>>;
+    WrittenRanges arm_written;
 
     // FPGA-style declaration initializers on flops. False = ASIC-strict mode.
     // Set after construction in resolveModule; inherited by child().

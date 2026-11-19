@@ -287,11 +287,14 @@ static std::optional<CasezItemPattern> evaluateCasezPattern(
 
 using DriverMap = std::unordered_map<std::string, DFGNode*>;
 
+using WrittenRanges = ResolutionContext::WrittenRanges;
+
 // A branch arm's effect on targets, relative to the shared baseline:
 // whole-target writes and partial-slice state accumulated in that arm.
 struct BranchDelta {
     DriverMap drivers;
     PartialDriverMap partials;
+    WrittenRanges written;  // the bit ranges the arm assigned (nested arms included)
 };
 
 struct ConditionalBranch {
@@ -338,13 +341,12 @@ enum class CaseExpressionKind {
     Variable,
 };
 
-// Branch baseline: value state only (block environment + partial state +
-// comb read-cache). The shared DFG is not touched while a block elaborates,
-// so snapshot/restore are plain map copies.
+// Branch baseline: value state only (run state + comb read-cache). The shared DFG is not
+// touched while a block elaborates, so snapshot/restore are plain map copies.
 struct DriverSnapshot {
-    std::map<std::string, DFGNode*> blockDrivers;
     PartialDriverMap partialDrivers;
     std::map<std::string, DFGNode*> combDrivers;
+    WrittenRanges written;  // ctx.arm_written when the snapshot was taken
 };
 
 static std::optional<DFGOutput> maybeDriver(const DFGNode* node) {
@@ -378,7 +380,7 @@ static DFGNode* lookupDrivenNodeInModule(const ResolutionContext& ctx,
 }
 
 static DriverSnapshot snapshotDrivers(const ResolutionContext& ctx) {
-    return {ctx.block_drivers, ctx.partial_drivers, ctx.combDrivers};
+    return {ctx.partial_drivers, ctx.combDrivers, ctx.arm_written};
 }
 
 DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name) {
@@ -391,10 +393,6 @@ DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name) {
 void connectDriver(ResolutionContext& ctx, const std::string& name, DFGNode* driver) {
     if (ctx.subroutine_locals.count(name)) {
         ctx.combDrivers[name] = driver;
-        return;
-    }
-    if (ctx.in_procedural_block) {
-        ctx.block_drivers[name] = driver;
         return;
     }
     if (auto localIt = ctx.local_nodes.find(name); localIt != ctx.local_nodes.end()) {
@@ -414,13 +412,17 @@ static bool isSequentialFlopWrite(const ResolutionContext& ctx, const std::strin
     return ctx.is_sequential && ctx.in_procedural_block && isFlopDTarget(ctx, name);
 }
 
-// Current driver for a target as seen at this point of the block: the block
-// environment first, then whatever is already committed on the bound node.
+static DFGNode* materializeTarget(ResolutionContext& ctx,
+                                  const std::string& targetName,
+                                  PartialTargetState& state,
+                                  const std::optional<SourceLoc>& loc);
+
+// Current value of a target as seen at this point: the runs written so far (uncovered bits
+// held), else whatever is already committed on the bound node.
+// TODO(5d): the committed read-back below reads the DFG; it goes with the re-keying.
 static DFGNode* envDriver(ResolutionContext& ctx, const std::string& name) {
-    if (ctx.in_procedural_block) {
-        if (auto it = ctx.block_drivers.find(name); it != ctx.block_drivers.end()) {
-            return it->second;
-        }
+    if (auto it = ctx.partial_drivers.find(name); it != ctx.partial_drivers.end()) {
+        return materializeTarget(ctx, name, it->second, std::nullopt);
     }
     if (isSequentialFlopWrite(ctx, name)) return nullptr;
     if (auto* node = lookupTargetNode(ctx, name)) {
@@ -429,20 +431,7 @@ static DFGNode* envDriver(ResolutionContext& ctx, const std::string& name) {
     return nullptr;
 }
 
-// Commit the block environment to the shared DFG once, at block end.
-static void commitBlockDrivers(ResolutionContext& ctx) {
-    ctx.in_procedural_block = false;
-    for (const auto& [name, driver] : ctx.block_drivers) {
-        if (driver) connectDriver(ctx, name, driver);
-    }
-    ctx.block_drivers.clear();
-}
-
 static void sortSlices(PartialTargetState& state);
-static DFGNode* materializePartialTarget(ResolutionContext& ctx,
-                                         const std::string& targetName,
-                                         PartialTargetState& state,
-                                         const std::optional<SourceLoc>& loc);
 static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
                                        const PartialSliceDriver& slice,
                                        int64_t subLow,
@@ -451,11 +440,45 @@ static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
 static DFGNode* lookupSequentialQNode(ResolutionContext& ctx, const std::string& targetName);
 static std::string qLeafNameForError(const ResolutionContext& ctx, const std::string& targetName);
 
-// At the end of a sequential block, fold the bits this block actually wrote
-// into the flop's per-origin written-slice list, then rebuild the flop's
-// next-state driver as: every block's written slices, q.q for the rest.
-// The block's partial state (which also carries q.q hold slices) is dropped,
-// so the next block starts again from the q baseline.
+// Commit the block's targets to the shared DFG once, at block end: every target with a run
+// stamped by this block gets one driver (the materialized runs). A target that this block wrote
+// as a whole needs no state afterwards (full_origin carries the conflict check), which keeps the
+// per-module run state small.
+static void commitBlockDrivers(ResolutionContext& ctx) {
+    ctx.in_procedural_block = false;
+    std::vector<std::string> names;
+    for (const auto& [name, state] : ctx.partial_drivers) {
+        for (const auto& run : state.slices) {
+            if (run.origin && *run.origin == ctx.current_write_origin) {
+                names.push_back(name);
+                break;
+            }
+        }
+    }
+    std::sort(names.begin(), names.end());
+    for (const auto& name : names) {
+        if (isFlopDTarget(ctx, name)) {
+            throw CompilerError("[BUG] flop next-state target '" + name +
+                                "' reached the block commit without being combined");
+        }
+        auto& state = ctx.partial_drivers.at(name);
+        DFGNode* driver = materializeTarget(ctx, name, state, state.slices.front().loc);
+        if (driver) connectDriver(ctx, name, driver);
+        const bool singleFullRun = state.slices.size() == 1 && state.slices.front().low == 0 &&
+                                   state.slices.front().high == state.type.width - 1;
+        if (singleFullRun) {
+            const auto wsIt = ctx.write_states.find(canonicalTargetKey(ctx, name, std::nullopt));
+            if (wsIt != ctx.write_states.end() && wsIt->second.full_origin == ctx.current_write_origin) {
+                ctx.partial_drivers.erase(name);
+            }
+        }
+    }
+}
+
+// At the end of a sequential block, fold the bits this block actually wrote into the flop's
+// per-origin written-slice list, then drive the flop's next state: every block's written slices,
+// q.q (a hold, made when materializing) for the rest. The block's run state is dropped, so the
+// next block starts again from the q baseline.
 static void combineSequentialFlopWrites(ResolutionContext& ctx) {
     std::vector<std::string> names;
     for (const auto& [name, state] : ctx.partial_drivers) {
@@ -464,6 +487,7 @@ static void combineSequentialFlopWrites(ResolutionContext& ctx) {
         if (it == ctx.write_states.end() || it->second.block_written.empty()) continue;
         names.push_back(name);
     }
+    std::sort(names.begin(), names.end());
     for (const auto& name : names) {
         auto& ws = ctx.write_states[canonicalTargetKey(ctx, name, std::nullopt)];
         PartialTargetState state = ctx.partial_drivers.at(name);
@@ -494,31 +518,12 @@ static void combineSequentialFlopWrites(ResolutionContext& ctx) {
         PartialTargetState out;
         out.type = state.type;
         out.slices = ws.committed_slices;
-        std::sort(out.slices.begin(), out.slices.end(),
-                  [](const auto& a, const auto& b) { return a.high > b.high; });
-        DFGNode* qNode = lookupSequentialQNode(ctx, name);
-        if (!qNode) {
-            throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, name), merged.front().loc);
-        }
-        std::vector<PartialSliceDriver> holds;
-        int64_t nextHigh = out.type.width - 1;
-        auto addHold = [&](int64_t lo, int64_t hi) {
-            auto* held = ctx.graph.slice(qNode, ctx.graph.constant(hi), ctx.graph.constant(lo));
-            held->type = dfgWidthType(static_cast<int>(hi - lo + 1));
-            if (merged.front().loc) held->loc = *merged.front().loc;
-            holds.push_back({lo, hi, held, std::nullopt, std::nullopt});
-        };
-        for (const auto& slice : out.slices) {
-            if (slice.high < nextHigh) addHold(slice.high + 1, nextHigh);
-            nextHigh = slice.low - 1;
-        }
-        if (nextHigh >= 0) addHold(0, nextHigh);
-        out.slices.insert(out.slices.end(), holds.begin(), holds.end());
-        materializePartialTarget(ctx, name, out, merged.front().loc);
+        DFGNode* driver = materializeTarget(ctx, name, out, merged.front().loc);
+        if (!driver) throw CompilerError("[BUG] sequential target '" + name + "' has no written bits", merged.front().loc);
+        connectDriver(ctx, name, driver);
         ctx.partial_drivers.erase(name);
     }
-    // Whole-only writes record {0, INT64_MAX} without a partial state; drop them
-    // so no block state outlives the block.
+    // Whole-only writes record {0, INT64_MAX}; drop them so no block state outlives the block.
     for (auto& [key, ws] : ctx.write_states) ws.block_written.clear();
 }
 
@@ -643,75 +648,87 @@ static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
         relLow->loc = *loc;
     }
     auto* idx = ctx.graph.slice(slice.expr, relHigh, relLow);
+    idx->type = dfgWidthType(static_cast<int>(subHigh - subLow + 1));
     if (loc) idx->loc = *loc;
     return idx;
 }
 
-static DFGNode* materializePartialTarget(ResolutionContext& ctx,
-                                         const std::string& targetName,
-                                         PartialTargetState& state,
-                                         const std::optional<SourceLoc>& loc) {
+// The driver of a target's runs: the bare expression of a single full-width run, else one CONCAT,
+// MSB first. Bits no run covers are held: q for a sequential flop write, else the target's own
+// node (X when it has none). nullptr when there are no runs.
+static DFGNode* materializeTarget(ResolutionContext& ctx,
+                                  const std::string& targetName,
+                                  PartialTargetState& state,
+                                  const std::optional<SourceLoc>& loc) {
     sortSlices(state);
-    std::vector<DFGNode*> parts;
-    parts.reserve(static_cast<size_t>(state.type.width));
-    DFGNode* targetNode = lookupTargetNode(ctx, targetName);
+    if (state.slices.empty()) return nullptr;
+    if (state.slices.size() == 1 && state.slices.front().low == 0 &&
+            state.slices.front().high == state.type.width - 1) {
+        return state.slices.front().expr;
+    }
 
-    auto makeRetainedSlice = [&](int64_t low, int64_t high) -> DFGNode* {
-        DFGNode* retained = nullptr;
-        if (targetNode) {
-            retained = ctx.graph.slice(targetNode, ctx.graph.constant(high), ctx.graph.constant(low));
-        } else {
-            retained = ctx.graph.x(Type::makeInteger(static_cast<int>(high - low + 1), state.type.isSigned()));
+    DFGNode* holdNode = nullptr;
+    if (isSequentialFlopWrite(ctx, targetName)) {
+        holdNode = lookupSequentialQNode(ctx, targetName);
+        if (!holdNode) {
+            throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, targetName), loc);
         }
-        retained->type = dfgWidthType(static_cast<int>(high - low + 1));
-        if (loc) retained->loc = *loc;
-        return retained;
+    } else {
+        holdNode = lookupTargetNode(ctx, targetName);
+    }
+
+    auto makeHold = [&](int64_t low, int64_t high) -> DFGNode* {
+        DFGNode* held = nullptr;
+        if (holdNode) {
+            held = ctx.graph.slice(holdNode, ctx.graph.constant(high), ctx.graph.constant(low));
+        } else {
+            held = ctx.graph.x(Type::makeInteger(static_cast<int>(high - low + 1), state.type.isSigned()));
+        }
+        held->type = dfgWidthType(static_cast<int>(high - low + 1));
+        if (loc) held->loc = *loc;
+        return held;
     };
 
+    std::vector<DFGNode*> parts;
+    parts.reserve(state.slices.size() * 2 + 1);
     int64_t nextHigh = state.type.width - 1;
     for (const auto& slice : state.slices) {
         if (slice.high < 0 || slice.low > nextHigh) continue;
         if (slice.high < nextHigh) {
-            parts.push_back(makeRetainedSlice(slice.high + 1, nextHigh));
+            parts.push_back(makeHold(slice.high + 1, nextHigh));
         }
         parts.push_back(slice.expr);
         nextHigh = slice.low - 1;
     }
     if (nextHigh >= 0) {
-        parts.push_back(makeRetainedSlice(0, nextHigh));
+        parts.push_back(makeHold(0, nextHigh));
     }
-    DFGNode* driver = nullptr;
-    if (!parts.empty()) {
-        driver = ctx.graph.concat(parts);
-        driver->type = dfgWidthType(state.type);
-        if (loc) driver->loc = *loc;
-        connectDriver(ctx, targetName, driver);
-    } else if (ctx.in_procedural_block) {
-        ctx.block_drivers.erase(targetName);
-    } else if (auto* node = targetNode) {
-        node->clearDriver();
-    }
+    auto* driver = ctx.graph.concat(parts);
+    driver->type = dfgWidthType(state.type);
+    if (loc) driver->loc = *loc;
     return driver;
 }
 
 static void restoreDrivers(ResolutionContext& ctx, const DriverSnapshot& snapshot) {
     ctx.combDrivers = snapshot.combDrivers;
     ctx.partial_drivers = snapshot.partialDrivers;
-    ctx.block_drivers = snapshot.blockDrivers;
+    // A restored state starts a fresh arm: arm_written holds only what that arm assigns.
+    ctx.arm_written.clear();
+}
+
+// After a branch merge: the enclosing arm has assigned what it had before the branch plus
+// everything any arm of the branch assigned.
+static void addWritten(WrittenRanges& into, const WrittenRanges& from) {
+    for (const auto& [name, ranges] : from) {
+        auto& dst = into[name];
+        for (const auto& range : ranges) {
+            if (dst.empty() || dst.back() != range) dst.push_back(range);
+        }
+    }
 }
 
 static DriverMap modifiedDriversSince(const ResolutionContext& ctx, const DriverSnapshot& baseline) {
     DriverMap modified;
-    if (!ctx.is_subroutine_scope) {
-        for (const auto& [name, node] : ctx.block_drivers) {
-            if (ctx.partial_drivers.contains(name)) continue;
-            if (!node) continue;
-            auto it = baseline.blockDrivers.find(name);
-            if (it == baseline.blockDrivers.end() || it->second != node) {
-                modified[name] = node;
-            }
-        }
-    }
     for (const auto& [name, node] : ctx.combDrivers) {
         if (!ctx.subroutine_locals.count(name)) continue;
         auto it = baseline.combDrivers.find(name);
@@ -781,12 +798,9 @@ static DFGNode* getRetainedDriver(ResolutionContext& ctx,
             return it->second;
         }
     }
-    // Whole-driver retention does not apply to targets with partial state at
-    // the baseline; those are retained via getRetainedPartialState instead.
+    // The value of the bits no run covers. A target with runs at the baseline holds them in those
+    // runs; otherwise whatever is committed on the bound node (TODO(5d): a DFG read-back).
     if (!baseline.partialDrivers.contains(targetName)) {
-        if (auto it = baseline.blockDrivers.find(targetName); it != baseline.blockDrivers.end()) {
-            if (it->second) return it->second;
-        }
         if (!ctx.is_subroutine_scope && !isSequentialFlopWrite(ctx, targetName)) {
             if (auto* node = lookupTargetNode(ctx, targetName)) {
                 if (auto driver = maybeDriver(node)) return driver->node;
@@ -829,8 +843,8 @@ static const Type& lookupTargetTypeOrThrow(const std::string& targetName,
 }
 
 // Type of a partial-merge target, taken from partial state that a write
-// already created (baseline, an arm, or the fallback). A partial merge
-// target always has such state (see isPartialMergeTarget).
+// already created (baseline, an arm, or the fallback). A merged target with run state always
+// has such state.
 static const Type& partialMergeTargetType(
         const std::string& targetName,
         const std::vector<const BranchDelta*>& deltas,
@@ -853,126 +867,26 @@ static const Type& partialMergeTargetType(
     throw CompilerError("No partial state carrying a type for target '" + targetName + "'", loc);
 }
 
-static std::optional<PartialTargetState> getRetainedPartialState(
-        ResolutionContext& ctx,
-        const std::string& targetName,
-        const Type& targetType,
-        const DriverSnapshot& baseline,
-        const std::optional<SourceLoc>& loc) {
-    if (auto it = baseline.partialDrivers.find(targetName); it != baseline.partialDrivers.end()) {
-        return it->second;
-    }
-    DFGNode* retained = getRetainedDriver(ctx, targetName, baseline, loc);
-    if (!retained) return std::nullopt;
-    return makeWholeDriverState(targetType, retained);
-}
-
-// True when `slice` of a branch state carries the retained value over its bits unchanged: its
-// expression is a retained slice's own expression at the same offset, possibly through the
-// contiguous SLICEs a later partial write split it with.
-static bool sliceIsRetained(const PartialSliceDriver& slice,
-                            const std::optional<PartialTargetState>& retained) {
-    if (!retained) return false;
-    const DFGNode* node = slice.expr;
-    int64_t base = 0;  // slice bit j is node bit base + j
-    while (true) {
-        for (const auto& kept : retained->slices) {
-            if (kept.expr == node && kept.low <= slice.low && kept.high >= slice.high &&
-                    base == slice.low - kept.low) {
-                return true;
-            }
-        }
-        if (node->kind() != DFGOp::SLICE || !node->sliceIsContiguous()) return false;
-        base += node->sliceIndices().front();
-        node = node->sliceSource().node;
-    }
-}
-
-// The X state of a partial case target (unique no-match, or an overlapping casez/unique key):
-// X over the bits some state of this case writes, the retained value elsewhere. Bits the case
-// never writes keep the value earlier statements gave them.
-static std::optional<PartialTargetState> buildXPartialState(
-        ResolutionContext& ctx,
-        const Type& targetType,
-        const std::vector<std::optional<PartialTargetState>>& writerStates,
-        const std::optional<PartialTargetState>& retained,
-        const std::optional<SourceLoc>& loc) {
-    std::vector<std::pair<int64_t, int64_t>> written;
-    for (const auto& state : writerStates) {
-        if (!state) continue;
-        for (const auto& slice : state->slices) {
-            if (!sliceIsRetained(slice, retained)) written.emplace_back(slice.low, slice.high);
-        }
-    }
-    std::sort(written.begin(), written.end());
-    std::vector<std::pair<int64_t, int64_t>> merged;
-    for (const auto& [lo, hi] : written) {
-        if (!merged.empty() && lo <= merged.back().second + 1) {
-            merged.back().second = std::max(merged.back().second, hi);
-        } else {
-            merged.emplace_back(lo, hi);
-        }
-    }
-    auto makeX = [&](int64_t lo, int64_t hi) {
-        const bool whole = lo == 0 && hi == targetType.width - 1;
-        auto* x = ctx.graph.x(whole ? targetType
-                                    : Type::makeInteger(static_cast<int>(hi - lo + 1), targetType.isSigned()));
-        if (loc) x->loc = *loc;
-        return x;
-    };
-    if (merged.size() == 1 && merged.front().first == 0 && merged.front().second == targetType.width - 1) {
-        return makeWholeDriverState(targetType, makeX(0, targetType.width - 1));
-    }
-    if (merged.empty()) return retained;
-    PartialTargetState state{retained ? retained->type : targetType, {}};
-    for (const auto& [lo, hi] : merged) state.slices.push_back({lo, hi, makeX(lo, hi), std::nullopt, std::nullopt});
-    if (retained) {
-        for (const auto& kept : retained->slices) {
-            // The parts of `kept` outside every written interval.
-            int64_t next = kept.low;
-            for (const auto& [lo, hi] : merged) {
-                if (hi < next || lo > kept.high) continue;
-                if (lo > next) {
-                    state.slices.push_back({next, lo - 1, buildRelativeSliceExpr(ctx, kept, next, lo - 1, loc),
-                                            kept.origin, kept.loc});
-                }
-                next = hi + 1;
-            }
-            if (next <= kept.high) {
-                state.slices.push_back({next, kept.high, buildRelativeSliceExpr(ctx, kept, next, kept.high, loc),
-                                        kept.origin, kept.loc});
-            }
-        }
-    }
-    std::sort(state.slices.begin(), state.slices.end(),
-              [](const auto& a, const auto& b) { return a.high > b.high; });
-    return state;
-}
-
+// An overlay state of a branch arm: the runs the arm's own state differs by. nullopt = the arm
+// leaves the target as the baseline (the baseline runs, else the base value).
 static std::optional<PartialTargetState> branchPartialStateValue(
-        ResolutionContext& ctx,
         const std::string& targetName,
         const Type& targetType,
-        const BranchDelta& delta,
-        const std::optional<PartialTargetState>& retained,
-        const std::optional<SourceLoc>& loc) {
+        const BranchDelta& delta) {
     if (auto it = delta.partials.find(targetName); it != delta.partials.end()) {
         return it->second;
     }
     if (auto it = delta.drivers.find(targetName); it != delta.drivers.end()) {
         return makeWholeDriverState(targetType, it->second);
     }
-    return retained;
+    return std::nullopt;
 }
 
 static std::optional<PartialTargetState> fallbackPartialStateValue(
-        ResolutionContext& ctx,
         const std::string& targetName,
         const Type& targetType,
         const std::optional<DriverMap>& fallbackBranch,
-        const std::optional<PartialDriverMap>& fallbackPartialBranch,
-        const std::optional<PartialTargetState>& retained,
-        const std::optional<SourceLoc>& loc) {
+        const std::optional<PartialDriverMap>& fallbackPartialBranch) {
     if (fallbackPartialBranch) {
         if (auto it = fallbackPartialBranch->find(targetName); it != fallbackPartialBranch->end()) {
             return it->second;
@@ -983,28 +897,157 @@ static std::optional<PartialTargetState> fallbackPartialStateValue(
             return makeWholeDriverState(targetType, it->second);
         }
     }
-    return retained;
+    return std::nullopt;
 }
 
-static DFGNode* exprForSliceInterval(ResolutionContext& ctx,
-                                     const PartialTargetState& state,
-                                     int64_t low,
-                                     int64_t high,
-                                     const std::optional<SourceLoc>& loc) {
-    for (const auto& slice : state.slices) {
-        if (slice.low <= low && slice.high >= high) {
-            return buildRelativeSliceExpr(ctx, slice, low, high, loc);
+// Bits [low, high] of a whole-target value `base`: the value itself over the full width.
+static DFGNode* baseValueSlice(ResolutionContext& ctx, DFGNode* base, int64_t width,
+                               int64_t low, int64_t high, const std::optional<SourceLoc>& loc) {
+    if (low == 0 && high == width - 1) return base;
+    auto* held = ctx.graph.slice(base, ctx.graph.constant(high), ctx.graph.constant(low));
+    held->type = dfgWidthType(static_cast<int>(high - low + 1));
+    if (loc) held->loc = *loc;
+    return held;
+}
+
+// Appends, MSB first, the pieces that give target bits [low, high] from sources[si..] in
+// priority order, then from `base`. False (with the first uncovered range in `undriven`)
+// when some bit has no source.
+static bool collectRangeParts(ResolutionContext& ctx,
+                              const std::vector<const PartialTargetState*>& sources,
+                              size_t si,
+                              DFGNode* base,
+                              int64_t width,
+                              int64_t low,
+                              int64_t high,
+                              const std::optional<SourceLoc>& loc,
+                              std::vector<DFGNode*>& parts,
+                              std::pair<int64_t, int64_t>& undriven) {
+    if (si == sources.size()) {
+        if (!base) {
+            undriven = {high, low};
+            return false;
+        }
+        parts.push_back(baseValueSlice(ctx, base, width, low, high, loc));
+        return true;
+    }
+    const PartialTargetState* source = sources[si];
+    if (!source) return collectRangeParts(ctx, sources, si + 1, base, width, low, high, loc, parts, undriven);
+    int64_t pos = high;
+    while (pos >= low) {
+        const PartialSliceDriver* run = nullptr;
+        int64_t gapLow = low;
+        for (const auto& candidate : source->slices) {
+            if (candidate.low <= pos && pos <= candidate.high) {
+                run = &candidate;
+                break;
+            }
+            if (candidate.high < pos) gapLow = std::max(gapLow, candidate.high + 1);
+        }
+        if (run) {
+            const int64_t pieceLow = std::max(run->low, low);
+            parts.push_back(buildRelativeSliceExpr(ctx, *run, pieceLow, pos, loc));
+            pos = pieceLow - 1;
+        } else {
+            if (!collectRangeParts(ctx, sources, si + 1, base, width, gapLow, pos, loc, parts, undriven)) {
+                return false;
+            }
+            pos = gapLow - 1;
         }
     }
-    return nullptr;
+    return true;
 }
 
-static std::vector<std::pair<int64_t, int64_t>> computeSlicePartition(
-        const std::vector<std::optional<PartialTargetState>>& states) {
+// The value of target bits [low, high]: `state`'s runs first, `retained`'s runs where it has
+// none, `base` (the whole-target value) elsewhere. nullptr when some bit has no source;
+// `undriven` then holds the first such range.
+static DFGNode* fillRange(ResolutionContext& ctx,
+                          const PartialTargetState* state,
+                          const PartialTargetState* retained,
+                          DFGNode* base,
+                          int64_t width,
+                          int64_t low,
+                          int64_t high,
+                          const std::optional<SourceLoc>& loc,
+                          std::pair<int64_t, int64_t>& undriven) {
+    std::vector<DFGNode*> parts;
+    if (!collectRangeParts(ctx, {state, retained}, 0, base, width, low, high, loc, parts, undriven)) {
+        return nullptr;
+    }
+    if (parts.size() == 1) return parts.front();
+    auto* concat = ctx.graph.concat(parts);
+    concat->type = dfgWidthType(static_cast<int>(high - low + 1));
+    if (loc) concat->loc = *loc;
+    return concat;
+}
+
+// Adds the parts of `retained`'s runs that `merged` does not cover, so a merged overlay replaces
+// the whole state without dropping the baseline.
+static void addRetainedOutside(ResolutionContext& ctx,
+                               PartialTargetState& merged,
+                               const PartialTargetState* retained,
+                               const std::optional<SourceLoc>& loc) {
+    if (!retained) return;
+    std::vector<PartialSliceDriver> overlay = merged.slices;
+    std::sort(overlay.begin(), overlay.end(),
+              [](const auto& a, const auto& b) { return a.low < b.low; });
+    for (const auto& kept : retained->slices) {
+        int64_t next = kept.low;
+        for (const auto& over : overlay) {
+            if (over.high < next || over.low > kept.high) continue;
+            if (over.low > next) {
+                merged.slices.push_back({next, over.low - 1, buildRelativeSliceExpr(ctx, kept, next, over.low - 1, loc),
+                                         kept.origin, kept.loc});
+            }
+            next = over.high + 1;
+        }
+        if (next <= kept.high) {
+            merged.slices.push_back({next, kept.high, buildRelativeSliceExpr(ctx, kept, next, kept.high, loc),
+                                     kept.origin, kept.loc});
+        }
+    }
+    sortSlices(merged);
+}
+
+// The X state of a partial case target (unique no-match, or an overlapping casez/unique key):
+// X over the bits some arm of this case assigns (`written`: the ranges the arms wrote, not their
+// run state, which also holds baseline bits). Bits no arm writes are not part of it (they keep the
+// value earlier statements gave them).
+static std::optional<PartialTargetState> buildXPartialState(
+        ResolutionContext& ctx,
+        const Type& targetType,
+        std::vector<std::pair<int64_t, int64_t>> written,
+        const std::optional<SourceLoc>& loc) {
+    if (written.empty()) return std::nullopt;
+    std::sort(written.begin(), written.end());
+    std::vector<std::pair<int64_t, int64_t>> merged;
+    for (const auto& [lo, hi] : written) {
+        if (!merged.empty() && lo <= merged.back().second + 1) {
+            merged.back().second = std::max(merged.back().second, hi);
+        } else {
+            merged.emplace_back(lo, hi);
+        }
+    }
+    PartialTargetState state{targetType, {}};
+    for (const auto& [lo, hi] : merged) {
+        const bool whole = lo == 0 && hi == targetType.width - 1;
+        auto* x = ctx.graph.x(whole ? targetType
+                                    : Type::makeInteger(static_cast<int>(hi - lo + 1), targetType.isSigned()));
+        if (loc) x->loc = *loc;
+        state.slices.push_back({lo, hi, x, std::nullopt, std::nullopt});
+    }
+    sortSlices(state);
+    return state;
+}
+
+// The elementary intervals of a target's bits, between every run boundary of `states` and
+// `retained`, that some run covers; highest first.
+static std::vector<std::pair<int64_t, int64_t>> computeRunIntervals(
+        const std::vector<const PartialTargetState*>& states) {
     std::set<int64_t> cuts;
-    for (const auto& maybeState : states) {
-        if (!maybeState) continue;
-        for (const auto& slice : maybeState->slices) {
+    for (const auto* state : states) {
+        if (!state) continue;
+        for (const auto& slice : state->slices) {
             cuts.insert(slice.low);
             cuts.insert(slice.high + 1);
         }
@@ -1013,10 +1056,16 @@ static std::vector<std::pair<int64_t, int64_t>> computeSlicePartition(
     if (cuts.empty()) return intervals;
     std::vector<int64_t> sorted(cuts.begin(), cuts.end());
     for (size_t i = 0; i + 1 < sorted.size(); ++i) {
-        int64_t low = sorted[i];
-        int64_t next = sorted[i + 1];
-        if (next <= low) continue;
-        intervals.push_back({low, next - 1});
+        const int64_t low = sorted[i];
+        const int64_t high = sorted[i + 1] - 1;
+        bool covered = false;
+        for (const auto* state : states) {
+            if (!state) continue;
+            for (const auto& slice : state->slices) {
+                if (slice.low <= low && high <= slice.high) covered = true;
+            }
+        }
+        if (covered) intervals.push_back({low, high});
     }
     std::sort(intervals.begin(), intervals.end(),
               [](const auto& a, const auto& b) { return a.second > b.second; });
@@ -1036,29 +1085,37 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
     for (const auto& branch : branches) deltas.push_back(&branch.delta);
     const Type& targetType =
         partialMergeTargetType(targetName, deltas, fallbackPartialBranch, baseline, loc);
-    auto retained = getRetainedPartialState(ctx, targetName, targetType, baseline, loc);
-    auto defaultState = fallbackPartialStateValue(
-        ctx, targetName, targetType, fallbackBranch, fallbackPartialBranch, retained, loc);
-
-    std::vector<std::optional<PartialTargetState>> states;
-    states.push_back(defaultState);
+    const PartialTargetState* retained = nullptr;
+    if (auto it = baseline.partialDrivers.find(targetName); it != baseline.partialDrivers.end()) {
+        retained = &it->second;
+    }
+    DFGNode* base = getRetainedDriver(ctx, targetName, baseline, loc);
+    const auto defaultState =
+        fallbackPartialStateValue(targetName, targetType, fallbackBranch, fallbackPartialBranch);
+    std::vector<std::optional<PartialTargetState>> armStates;
+    armStates.reserve(branches.size());
     for (const auto& branch : branches) {
-        states.push_back(branchPartialStateValue(ctx, targetName, targetType, branch.delta, retained, loc));
+        armStates.push_back(branchPartialStateValue(targetName, targetType, branch.delta));
     }
 
-    auto intervals = computeSlicePartition(states);
-    if (intervals.empty()) return defaultState;
-
+    // Per elementary interval some run covers: each arm's value (its run, else the baseline run,
+    // else the base value) under that arm's condition; bits no state writes stay unwritten.
+    std::vector<const PartialTargetState*> participants{retained};
+    if (defaultState) participants.push_back(&*defaultState);
+    for (const auto& arm : armStates) {
+        if (arm) participants.push_back(&*arm);
+    }
     PartialTargetState merged;
-    if (defaultState) merged.type = defaultState->type;
-    else if (retained) merged.type = retained->type;
-    else merged.type = targetType;
-
-    for (const auto& [low, high] : intervals) {
-        DFGNode* result = defaultState ? exprForSliceInterval(ctx, *defaultState, low, high, loc) : nullptr;
-        for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
-            auto selectedState = branchPartialStateValue(ctx, targetName, targetType, it->delta, retained, loc);
-            DFGNode* selected = selectedState ? exprForSliceInterval(ctx, *selectedState, low, high, loc) : nullptr;
+    merged.type = targetType;
+    std::pair<int64_t, int64_t> undriven;
+    auto valueOf = [&](const std::optional<PartialTargetState>& state, int64_t low, int64_t high) {
+        return fillRange(ctx, state ? &*state : nullptr, retained, base, targetType.width, low, high,
+                         loc, undriven);
+    };
+    for (const auto& [low, high] : computeRunIntervals(participants)) {
+        DFGNode* result = valueOf(defaultState, low, high);
+        for (size_t i = branches.size(); i-- > 0;) {
+            DFGNode* selected = valueOf(armStates[i], low, high);
             if (!selected && !result) continue;
             if (!selected || !result) {
                 throw CompilerError(
@@ -1066,12 +1123,14 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
                     loc);
             }
             if (selected == result) continue;
-            auto* mux = ctx.graph.mux(it->condition, selected, result);
+            auto* mux = ctx.graph.mux(branches[i].condition, selected, result);
+            mux->type = dfgWidthType(static_cast<int>(high - low + 1));
             mux->loc = loc;
             result = mux;
         }
         if (result) merged.slices.push_back({low, high, result, std::nullopt, std::nullopt});
     }
+    if (merged.slices.empty()) return std::nullopt;
     sortSlices(merged);
     return merged;
 }
@@ -1136,38 +1195,31 @@ static std::set<std::string> collectAssignedSignals(
     return assignedSignals;
 }
 
-// A target merges through the partial (slice-interval) path if any arm,
-// the fallback, or the baseline carries partial state for it.
-static bool isPartialMergeTarget(const std::string& signalName,
-                                 const std::vector<const BranchDelta*>& deltas,
-                                 const std::optional<PartialDriverMap>& fallbackPartialBranch,
-                                 const DriverSnapshot& baseline) {
-    if (baseline.partialDrivers.contains(signalName)) return true;
-    for (const auto* delta : deltas) {
-        if (delta->partials.contains(signalName)) return true;
-    }
-    return fallbackPartialBranch && fallbackPartialBranch->contains(signalName);
-}
+static void requireRunWidth(const std::string& targetName, const PartialSliceDriver& run,
+                            const std::optional<SourceLoc>& loc);
 
-// Shared write-back for a merged partial target: stamp the merged slices
-// with this block's origin, record the state, and materialize it into the
-// block environment (refreshing the comb read-cache).
+// Shared write-back for a merged run state: stamp the merged runs with this block's origin,
+// record the state, and refresh the comb read-cache (and, outside a procedural block, the node).
+static void publishTarget(ResolutionContext& ctx, const std::string& targetName,
+                          PartialTargetState& state, const std::optional<SourceLoc>& loc);
 static void applyMergedPartialTarget(ResolutionContext& ctx,
                                      const std::string& signalName,
                                      PartialTargetState merged,
                                      const std::optional<SourceLoc>& loc) {
+    if (merged.slices.empty()) {
+        throw CompilerError("[BUG] merged write state of '" + signalName + "' has no runs", loc);
+    }
+    const bool local = ctx.subroutine_locals.count(signalName) > 0;
     for (auto& slice : merged.slices) {
         slice.origin = ctx.current_write_origin;
         slice.loc = loc;
+        if (!local) requireRunWidth(signalName, slice, loc);
     }
     auto& state = ctx.partial_drivers[signalName] = std::move(merged);
-    DFGNode* aggregate = materializePartialTarget(ctx, signalName, state, loc);
-    if (!ctx.is_sequential && aggregate) {
-        ctx.combDrivers[signalName] = aggregate;
-    }
+    publishTarget(ctx, signalName, state, loc);
 }
 
-// Shared write-back for a merged whole target.
+// Shared write-back for a merged whole value (a subroutine local, which has no runs).
 static void applyMergedWholeTarget(ResolutionContext& ctx,
                                    const std::string& signalName,
                                    DFGNode* merged) {
@@ -1180,6 +1232,8 @@ static void applyMergedWholeTarget(ResolutionContext& ctx,
 // Shared branch-merge walk: for every target assigned in any arm or the
 // fallback, combine the arm values with the shape-specific combiner
 // (if-chain of muxes vs. case selector table) and write the result back.
+// Every target with run state merges through its runs; the whole-value merge is for
+// subroutine locals only.
 template <typename MergePartialFn, typename MergeWholeFn>
 static void forEachMergedTarget(ResolutionContext& ctx,
                                 const std::vector<const BranchDelta*>& deltas,
@@ -1191,11 +1245,18 @@ static void forEachMergedTarget(ResolutionContext& ctx,
                                 MergeWholeFn&& mergeWhole) {
     for (const auto& signalName :
              collectAssignedSignals(deltas, fallbackBranch, fallbackPartialBranch)) {
-        if (isPartialMergeTarget(signalName, deltas, fallbackPartialBranch, baseline)) {
+        bool hasRuns = baseline.partialDrivers.contains(signalName) ||
+                       (fallbackPartialBranch && fallbackPartialBranch->contains(signalName));
+        for (const auto* delta : deltas) hasRuns = hasRuns || delta->partials.contains(signalName);
+        if (hasRuns) {
             if (auto merged = mergePartial(signalName)) {
                 applyMergedPartialTarget(ctx, signalName, std::move(*merged), loc);
             }
         } else {
+            if (!ctx.subroutine_locals.count(signalName)) {
+                throw CompilerError("[BUG] target '" + signalName + "' was assigned in a branch without run state",
+                                    loc);
+            }
             applyMergedWholeTarget(ctx, signalName, mergeWhole(signalName));
         }
     }
@@ -1236,48 +1297,6 @@ static std::string formatBitRange(const Type& type, int64_t high, int64_t low) {
     return "[" + std::to_string(high) + ":" + std::to_string(low) + "]";
 }
 
-// The value of one case arm source state over the target bits [low, high]: the state's own
-// slices, MSB first. The state must drive every bit of the range (an unseeded comb target
-// whose branch leaves a gap is unsupported). Reuses the slice nodes; several slices become one
-// CONCAT typed as the target over [low, high].
-static DFGNode* caseArmDataOverRange(ResolutionContext& ctx,
-                                     const std::string& targetName,
-                                     const std::optional<PartialTargetState>& state,
-                                     const Type& targetType,
-                                     int64_t low,
-                                     int64_t high,
-                                     const std::optional<SourceLoc>& loc) {
-    auto undriven = [&](int64_t h, int64_t l) {
-        return CompilerError("case leaves bits " + formatBitRange(targetType, h, l) + " of '" + targetName +
-                             "' undriven in some branch", loc);
-    };
-    if (!state) throw undriven(high, low);
-    std::vector<const PartialSliceDriver*> slices;
-    slices.reserve(state->slices.size());
-    for (const auto& slice : state->slices) slices.push_back(&slice);
-    std::sort(slices.begin(), slices.end(),
-              [](const auto* a, const auto* b) { return a->high > b->high; });
-    std::vector<DFGNode*> parts;
-    parts.reserve(slices.size());
-    int64_t next = high;
-    for (const auto* slice : slices) {
-        if (slice->low < low || slice->high > next) {
-            throw CompilerError("Case merge: partial slice " + formatBitRange(targetType, slice->high, slice->low) +
-                                " of '" + targetName + "' is outside or overlaps the merged range " +
-                                formatBitRange(targetType, high, low), loc);
-        }
-        if (slice->high < next) throw undriven(next, slice->high + 1);
-        parts.push_back(slice->expr);
-        next = slice->low - 1;
-    }
-    if (next >= low) throw undriven(next, low);
-    if (parts.size() == 1) return parts.front();
-    auto* concat = ctx.graph.concat(parts);
-    concat->type = Type::makeInteger(static_cast<int>(high - low + 1), false);
-    if (loc) concat->loc = *loc;
-    return concat;
-}
-
 // One MUX per target over the case's arms: the X keys, the `default` item's keys and each
 // branch's keys (all disjoint, first match already resolved). The no-match value is the MUX
 // default; there is none when the keys cover every selector value. Each source state builds its
@@ -1289,6 +1308,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
                               const CaseMuxPlan& plan,
                               const std::optional<DriverMap>& fallbackBranch,
                               const std::optional<PartialDriverMap>& fallbackPartialBranch,
+                              const std::optional<WrittenRanges>& fallbackWritten,
                               const DriverSnapshot& baseline,
                               const std::optional<SourceLoc>& loc) {
     std::vector<const BranchDelta*> deltas;
@@ -1361,49 +1381,51 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         return {result, true};
     };
 
-    // One MUX per target over the union [lo, hi] of the bits the participating states drive;
-    // each state's arm data (its whole value over [lo, hi]) is built once.
+    // One MUX per target over the hull [low, high] of the runs of the participating states; each
+    // state's arm data (its value over [low, high]: its runs, else the baseline run, else the
+    // base value) is built once. A state with no runs of its own leaves the target as the baseline.
     auto mergePartial = [&](const std::string& signalName)
             -> std::optional<PartialTargetState> {
         const Type& targetType =
             partialMergeTargetType(signalName, deltas, fallbackPartialBranch, baseline, loc);
-        auto retained = getRetainedPartialState(ctx, signalName, targetType, baseline, loc);
+        const PartialTargetState* retained = nullptr;
+        if (auto it = baseline.partialDrivers.find(signalName); it != baseline.partialDrivers.end()) {
+            retained = &it->second;
+        }
+        DFGNode* base = getRetainedDriver(ctx, signalName, baseline, loc);
         std::vector<std::optional<PartialTargetState>> states(stateCount);
         if (stateUsed[kDefaultItemState]) {
             states[kDefaultItemState] = fallbackPartialStateValue(
-                ctx, signalName, targetType, fallbackBranch, fallbackPartialBranch, retained, loc);
+                signalName, targetType, fallbackBranch, fallbackPartialBranch);
         }
-        if (stateUsed[kRetainedState]) states[kRetainedState] = retained;
         for (size_t i = 0; i < branches.size(); ++i) {
             if (!stateUsed[kFirstBranchState + i]) continue;
-            states[kFirstBranchState + i] = branchPartialStateValue(
-                ctx, signalName, targetType, branches[i].delta, retained, loc);
+            states[kFirstBranchState + i] = branchPartialStateValue(signalName, targetType, branches[i].delta);
         }
         if (stateUsed[kXState]) {
             // Every branch and the `default` item, reachable or not: the bits this case writes.
-            std::vector<std::optional<PartialTargetState>> writers;
-            writers.reserve(branches.size() + 1);
-            for (const auto& branch : branches) {
-                writers.push_back(branchPartialStateValue(ctx, signalName, targetType, branch.delta, retained, loc));
-            }
-            if (fallbackBranch || fallbackPartialBranch) {
-                writers.push_back(fallbackPartialStateValue(
-                    ctx, signalName, targetType, fallbackBranch, fallbackPartialBranch, retained, loc));
-            }
-            states[kXState] = buildXPartialState(ctx, targetType, writers, retained, loc);
-        }
-        if (onlyState) {
-            if (!states[*onlyState]) {
-                caseArmDataOverRange(ctx, signalName, std::nullopt, targetType, 0,
-                                     targetType.width - 1, loc);  // throws: undriven
-            }
-            return states[*onlyState];
+            std::vector<std::pair<int64_t, int64_t>> writers;
+            auto collect = [&](const WrittenRanges& written) {
+                if (auto it = written.find(signalName); it != written.end()) {
+                    writers.insert(writers.end(), it->second.begin(), it->second.end());
+                }
+            };
+            for (const auto& branch : branches) collect(branch.delta.written);
+            if (fallbackWritten) collect(*fallbackWritten);
+            states[kXState] = buildXPartialState(ctx, targetType, std::move(writers), loc);
         }
 
-        PartialTargetState merged;
-        if (defaultState && states[*defaultState]) merged.type = states[*defaultState]->type;
-        else if (retained) merged.type = retained->type;
-        else merged.type = targetType;
+        std::pair<int64_t, int64_t> undriven;
+        auto undrivenError = [&](const std::pair<int64_t, int64_t>& range) {
+            return CompilerError("case leaves bits " + formatBitRange(targetType, range.first, range.second) +
+                                 " of '" + signalName + "' undriven in some branch", loc);
+        };
+        if (onlyState && states[*onlyState]) {
+            PartialTargetState merged = *states[*onlyState];
+            merged.type = targetType;
+            addRetainedOutside(ctx, merged, retained, loc);
+            return merged;
+        }
 
         int64_t low = std::numeric_limits<int64_t>::max();
         int64_t high = std::numeric_limits<int64_t>::min();
@@ -1414,10 +1436,17 @@ static void mergeCaseBranches(ResolutionContext& ctx,
                 high = std::max(high, slice.high);
             }
         }
-        if (low > high) return merged;
+        if (low > high) {
+            // No participating state writes the target: it stays as the baseline, which must
+            // drive it.
+            if (!retained && !base) {
+                throw undrivenError({targetType.width - 1, 0});
+            }
+            return std::nullopt;
+        }
 
         std::vector<DFGNode*> stateData(stateCount, nullptr);
-        // States with equal slice lists (e.g. branches that retain the target) share one node.
+        // States with equal run lists (e.g. branches that leave the target alone) share one node.
         std::map<std::vector<std::tuple<int64_t, int64_t, DFGNode*>>, DFGNode*> dataBySlices;
         for (size_t s = 0; s < stateCount; ++s) {
             if (!stateUsed[s]) continue;
@@ -1426,13 +1455,20 @@ static void mergeCaseBranches(ResolutionContext& ctx,
                 for (const auto& slice : states[s]->slices) key.emplace_back(slice.low, slice.high, slice.expr);
             }
             auto it = dataBySlices.find(key);
-            if (it == dataBySlices.end() || key.empty()) {
-                DFGNode* data = caseArmDataOverRange(ctx, signalName, states[s], merged.type, low, high, loc);
+            if (it == dataBySlices.end()) {
+                DFGNode* data = fillRange(ctx, states[s] ? &*states[s] : nullptr, retained, base,
+                                          targetType.width, low, high, loc, undriven);
+                if (!data) throw undrivenError(undriven);
                 it = dataBySlices.emplace(std::move(key), data).first;
             }
             stateData[s] = it->second;
         }
-        merged.slices.push_back({low, high, build(stateData).node, std::nullopt, std::nullopt});
+        PartialTargetState merged;
+        merged.type = targetType;
+        const Built built = build(stateData);
+        if (built.isMux) built.node->type = dfgWidthType(static_cast<int>(high - low + 1));
+        merged.slices.push_back({low, high, built.node, std::nullopt, std::nullopt});
+        addRetainedOutside(ctx, merged, retained, loc);
         return merged;
     };
 
@@ -1548,15 +1584,24 @@ static DFGNode* normalizeCaseMatchExpr(ResolutionContext& ctx,
 
 
 
-static DFGNode* currentWholeDriverForTarget(ResolutionContext& ctx,
-                                            const std::string& targetName,
-                                            const std::optional<SourceLoc>& loc) {
-    if (ctx.partial_drivers.contains(targetName)) return nullptr;
-    if (auto* driver = envDriver(ctx, targetName)) return driver;
-    if (!ctx.is_sequential) return nullptr;
+// A run drives exactly the bits it names: its expression is hi-lo+1 wide.
+static void requireRunWidth(const std::string& targetName, const PartialSliceDriver& run,
+                            const std::optional<SourceLoc>& loc) {
+    const int64_t width = run.high - run.low + 1;
+    if (!run.expr || !run.expr->hasType() || run.expr->type->width != width) {
+        throw CompilerError(
+            std::format("Write to bits [{}:{}] of '{}' needs a {}-bit value, got {}", run.high, run.low,
+                        targetName, width,
+                        run.expr && run.expr->hasType() ? std::to_string(run.expr->type->width)
+                                                        : std::string("an untyped expression")),
+            loc);
+    }
+}
 
-    if (auto* qNode = lookupSequentialQNode(ctx, targetName)) return qNode;
-    throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, targetName), loc);
+// Records bits [low, high] of a target as assigned by the arm being elaborated.
+static void recordWritten(ResolutionContext& ctx, const std::string& targetName, int64_t low, int64_t high) {
+    auto& ranges = ctx.arm_written[targetName];
+    if (ranges.empty() || ranges.back() != std::pair<int64_t, int64_t>{low, high}) ranges.emplace_back(low, high);
 }
 
 static void setPartialSlice(ResolutionContext& ctx,
@@ -1566,6 +1611,7 @@ static void setPartialSlice(ResolutionContext& ctx,
                             int64_t high,
                             DFGNode* expr,
                             const std::optional<SourceLoc>& loc) {
+    requireRunWidth(targetName, {low, high, expr, std::nullopt, std::nullopt}, loc);
     auto& writeState = ctx.write_states[canonicalTargetKey(ctx, targetName, loc)];
     for (const auto& committed : writeState.committed_slices) {
         if (committed.high < low || committed.low > high) continue;
@@ -1576,6 +1622,7 @@ static void setPartialSlice(ResolutionContext& ctx,
     if (isSequentialFlopWrite(ctx, targetName)) {
         writeState.block_written.push_back({low, high, loc});
     }
+    recordWritten(ctx, targetName, low, high);
     std::vector<PartialSliceDriver> updated;
     updated.reserve(state.slices.size() + 2);
     for (const auto& slice : state.slices) {
@@ -1610,20 +1657,20 @@ static void setPartialSlice(ResolutionContext& ctx,
     sortSlices(state);
 }
 
-static PartialTargetState& ensurePartialTargetState(ResolutionContext& ctx,
-                                                    const std::string& targetName,
-                                                    const Type& targetType,
-                                                    const std::optional<SourceLoc>& loc) {
-    auto it = ctx.partial_drivers.find(targetName);
-    if (it != ctx.partial_drivers.end()) return it->second;
-
-    PartialTargetState state;
-    state.type = targetType;
-    if (DFGNode* driver = currentWholeDriverForTarget(ctx, targetName, loc)) {
-        state.slices.push_back({0, state.type.width - 1, driver, std::nullopt, std::nullopt});
+// After the runs of a target changed: refresh the comb read-cache, and outside a procedural
+// block (nothing commits there) drive the target's node now. A sequential block's next state is
+// combined and driven once, at block end.
+static void publishTarget(ResolutionContext& ctx, const std::string& targetName,
+                          PartialTargetState& state, const std::optional<SourceLoc>& loc) {
+    if (ctx.subroutine_locals.count(targetName)) {
+        if (auto* driver = materializeTarget(ctx, targetName, state, loc)) ctx.combDrivers[targetName] = driver;
+        return;
     }
-    auto [insertedIt, _] = ctx.partial_drivers.emplace(targetName, std::move(state));
-    return insertedIt->second;
+    if (ctx.in_procedural_block && ctx.is_sequential) return;
+    DFGNode* driver = materializeTarget(ctx, targetName, state, loc);
+    if (!driver) throw CompilerError("[BUG] write state of '" + targetName + "' has no runs", loc);
+    if (!ctx.in_procedural_block) connectDriver(ctx, targetName, driver);
+    if (!ctx.is_sequential) ctx.combDrivers[targetName] = driver;
 }
 
 void writePartialTargetSlice(ResolutionContext& ctx,
@@ -1637,28 +1684,33 @@ void writePartialTargetSlice(ResolutionContext& ctx,
     if (writeState.full_origin && *writeState.full_origin != ctx.current_write_origin) {
         throwWriteConflict(targetName, "Multiple drivers", loc, writeState.full_loc);
     }
-    auto& state = ensurePartialTargetState(ctx, targetName, targetType, loc);
+    auto& state = ctx.partial_drivers.try_emplace(targetName, PartialTargetState{targetType, {}}).first->second;
     if (high < low) std::swap(high, low);
     setPartialSlice(ctx, targetName, state, low, high, expr, loc);
-    materializePartialTarget(ctx, targetName, state, loc);
+    publishTarget(ctx, targetName, state, loc);
 }
 
-static void writeWholeTargetAsPartial(ResolutionContext& ctx,
-                                      const std::string& targetName,
-                                      DFGNode* expr,
-                                      const std::optional<SourceLoc>& loc) {
+// A whole-target write: one full-width run replaces every run of the target.
+static void writeWholeTarget(ResolutionContext& ctx,
+                             const std::string& targetName,
+                             DFGNode* expr,
+                             const std::optional<SourceLoc>& loc) {
     auto it = ctx.partial_drivers.find(targetName);
-    if (it == ctx.partial_drivers.end()) {
-        throw CompilerError("No partial state for whole write to '" + targetName + "'", loc);
+    const Type type = it != ctx.partial_drivers.end() ? it->second.type
+                                                      : lookupTargetTypeOrThrow(targetName, ctx, loc);
+    if (type.width <= 0) {
+        throw CompilerError("Whole write to '" + targetName + "', which has no bits", loc);
     }
-    auto& state = it->second;
-    if (isSequentialFlopWrite(ctx, targetName)) {
-        ctx.write_states[canonicalTargetKey(ctx, targetName, loc)].block_written.push_back(
-            {0, state.type.width - 1, loc});
+    auto& state = ctx.partial_drivers.try_emplace(targetName, PartialTargetState{type, {}}).first->second;
+    if (ctx.subroutine_locals.count(targetName)) {
+        // A subroutine local has no write state to check.
+        state.slices.clear();
+        state.slices.push_back({0, type.width - 1, expr, ctx.current_write_origin, loc});
+        recordWritten(ctx, targetName, 0, type.width - 1);
+    } else {
+        setPartialSlice(ctx, targetName, state, 0, type.width - 1, expr, loc);
     }
-    state.slices.clear();
-    state.slices.push_back({0, state.type.width - 1, expr, ctx.current_write_origin, loc});
-    materializePartialTarget(ctx, targetName, state, loc);
+    publishTarget(ctx, targetName, state, loc);
 }
 
 
@@ -1770,18 +1822,19 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         return base;
     };
 
-    // Helper: connect a driver to an output/internal node, checking local nodes first.
-    auto connectNode = [&](const std::string& outputName, DFGOutput driver) {
-        if (ctx.subroutine_locals.count(outputName)) return;  // local var: combDrivers only
-        auto localIt = ctx.local_nodes.find(outputName);
-        if (localIt == ctx.local_nodes.end() && !lookupTargetNode(ctx, outputName)) {
+    // Helper: the target must be a declared node (generate-scope locals first).
+    auto requireTargetNode = [&](const std::string& outputName) {
+        if (!ctx.local_nodes.contains(outputName) && !lookupTargetNode(ctx, outputName)) {
             throw CompilerError("Cannot assign to undeclared: " + outputName,
                                 assignLoc);
         }
-        if (ctx.in_procedural_block) {
-            ctx.block_drivers[outputName] = driver.node;
-            return;
-        }
+    };
+
+    // Helper: connect a driver to an output/internal node, checking local nodes first.
+    // Outside a procedural block only: inside one, writes are runs (writeWholeTarget).
+    auto connectNode = [&](const std::string& outputName, DFGOutput driver) {
+        requireTargetNode(outputName);
+        auto localIt = ctx.local_nodes.find(outputName);
         if (localIt != ctx.local_nodes.end()) {
             ctx.graph.connectDriver(localIt->second, driver);
             return;
@@ -1802,19 +1855,20 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         return base + suffix + ".d";
     };
 
-    // Single write path for a whole-target assignment: multi-driver check,
-    // connect into the block environment, refresh the comb read-cache.
-    // A whole write onto a target with live partial-slice state must replace
-    // that state (not just the aggregate driver), or later partial writes and
-    // branch merges would merge into stale slices.
+    // Single write path for a whole-target assignment: multi-driver check, then one full-width
+    // run in the target's write state (replacing every earlier run), or, outside a procedural
+    // block with no run state, a direct connect. A subroutine local is combDrivers only.
     auto writeTarget = [&](const std::string& outputName, DFGNode* driver) {
-        if (!ctx.subroutine_locals.count(outputName))
-            recordFullWrite(ctx, outputName, assignLoc, ctx.current_write_origin);
-        if (ctx.partial_drivers.contains(outputName)) {
-            writeWholeTargetAsPartial(ctx, outputName, driver, assignLoc);
-            if (!ctx.is_sequential) {
-                if (auto* d = envDriver(ctx, outputName)) ctx.combDrivers[outputName] = d;
-            }
+        const bool local = ctx.subroutine_locals.count(outputName) > 0;
+        if (!local) recordFullWrite(ctx, outputName, assignLoc, ctx.current_write_origin);
+        const bool hasRuns = ctx.partial_drivers.contains(outputName);
+        if (local && !hasRuns) {
+            if (!ctx.is_sequential) ctx.combDrivers[outputName] = driver;
+            return;
+        }
+        if (!local) requireTargetNode(outputName);
+        if (local || ctx.in_procedural_block || hasRuns) {
+            writeWholeTarget(ctx, outputName, driver, assignLoc);
             return;
         }
         connectNode(outputName, driver);
@@ -2829,10 +2883,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 baseName + indexSuffix + "'", assignLoc);
         }
         writePartialTargetSlice(ctx, outputName, *indexedTargetType, rangeHigh, rangeLow, RHSexprNode, assignLoc);
-
-        if (!ctx.is_sequential) {
-            if (auto* driver = envDriver(ctx, outputName)) ctx.combDrivers[outputName] = driver;
-        }
     } else {
         // Normal (non-range) assign path
         writeTarget(seqWriteName(baseName, indexSuffix), RHSexprNode);
@@ -3228,14 +3278,9 @@ DFGNode* inlineSubroutineCall(
         result = r.value;
     }
 
-    // Module-level writes made inside the body landed in the sub-context's
-    // block environment; carry them back to the caller.
-    const auto callerBlockDrivers = ctx.block_drivers;
-    ctx.block_drivers = std::move(sub.block_drivers);
-
-    // Partial-slice and write state follow the same rule: `sub` started from a copy of the
-    // caller's partial_drivers, so its non-local entries are the caller's plus the body's
-    // writes. Without this, a later merge sees stale partial state next to the new driver.
+    // Module-level writes made inside the body landed in the sub-context's run state: `sub`
+    // started from a copy of the caller's partial_drivers, so its non-local entries are the
+    // caller's plus the body's writes. Carry them back, or a later merge misses them.
     {
         // Locals of the body, and locals of an enclosing subroutine when this call is nested:
         // neither has a module node, and the caller's own entries must stay untouched.
@@ -3283,14 +3328,11 @@ DFGNode* inlineSubroutineCall(
             if (auto wsIt = sub.write_states.find(key); wsIt != sub.write_states.end()) {
                 ctx.write_states[key] = wsIt->second;
             }
-        };
-        for (const auto& [name, node] : ctx.block_drivers) {
-            if (auto it = callerBlockDrivers.find(name);
-                it != callerBlockDrivers.end() && it->second == node) {
-                continue;  // not written by the body
+            // The body's writes are assignments of the enclosing arm.
+            if (auto wIt = sub.arm_written.find(name); wIt != sub.arm_written.end()) {
+                ctx.arm_written[name] = wIt->second;
             }
-            carryWriteState(name);
-        }
+        };
         for (const auto& name : changedPartials) carryWriteState(name);
     }
 
@@ -3308,8 +3350,13 @@ DFGNode* inlineSubroutineCall(
         // Also wire to the DFG graph node (or the block environment, when
         // inside a procedural block) for module-level outputs/internals.
         if (!ctx.subroutine_locals.count(actualIdent)) {
-            if (lookupTargetNode(ctx, actualIdent))
-                connectDriver(ctx, actualIdent, it->second);
+            if (lookupTargetNode(ctx, actualIdent)) {
+                if (ctx.in_procedural_block) {
+                    writeWholeTarget(ctx, actualIdent, it->second, resolveSourceLoc(invoc, ctx.sm));
+                } else {
+                    connectDriver(ctx, actualIdent, it->second);
+                }
+            }
         }
     }
 
@@ -3470,26 +3517,32 @@ void resolveConditionalStatementInPlace(
 
     std::optional<DriverMap> elseDrivers;
     std::optional<PartialDriverMap> elsePartialDrivers;
+    WrittenRanges elseWritten;
     if (conditionalStatement->elseClause) {
         const auto& elseClause = conditionalStatement->elseClause->clause;
         restoreDrivers(ctx, baselineDrivers);
         executeConditionalBranch(elseClause->as<StatementSyntax>(), ctx);
         elseDrivers = modifiedDriversSince(ctx, baselineDrivers);
         elsePartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
+        elseWritten = ctx.arm_written;
     }
 
     restoreDrivers(ctx, baselineDrivers);
     executeConditionalBranch(*conditionalStatement->statement, ctx);
     DriverMap ifDrivers = modifiedDriversSince(ctx, baselineDrivers);
     PartialDriverMap ifPartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
+    WrittenRanges ifWritten = ctx.arm_written;
 
     restoreDrivers(ctx, baselineDrivers);
     mergeIfBranches(ctx,
-                    {{conditionNode, {std::move(ifDrivers), std::move(ifPartialDrivers)}}},
+                    {{conditionNode, {std::move(ifDrivers), std::move(ifPartialDrivers), ifWritten}}},
                     elseDrivers,
                     elsePartialDrivers,
                     baselineDrivers,
                     condLoc);
+    ctx.arm_written = baselineDrivers.written;
+    addWritten(ctx.arm_written, ifWritten);
+    addWritten(ctx.arm_written, elseWritten);
 }
 
 void resolveCaseStatementInPlace(
@@ -3539,11 +3592,13 @@ void resolveCaseStatementInPlace(
     std::vector<CaseBranch> normalCases;
     std::optional<DriverMap> defaultDrivers;
     std::optional<PartialDriverMap> defaultPartialDrivers;
+    std::optional<WrittenRanges> defaultWritten;
 
     struct PendingConstantSelectorBranch {
         std::vector<DFGNode*> matches;
         DriverMap modifiedDrivers;
         PartialDriverMap modifiedPartialDrivers;
+        WrittenRanges written;
     };
     std::vector<PendingConstantSelectorBranch> pendingConstantBranches;
 
@@ -3554,6 +3609,7 @@ void resolveCaseStatementInPlace(
             executeConditionalBranch(defaultItem.clause->as<StatementSyntax>(), ctx);
             defaultDrivers = modifiedDriversSince(ctx, baselineDrivers);
             defaultPartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
+            defaultWritten = ctx.arm_written;
         } else if (item->kind == SyntaxKind::StandardCaseItem) {
             const auto& caseItem = item->as<StandardCaseItemSyntax>();
 
@@ -3580,7 +3636,8 @@ void resolveCaseStatementInPlace(
                 pendingConstantBranches.push_back({
                     std::move(itemMatches),
                     modifiedDriversSince(ctx, baselineDrivers),
-                    modifiedPartialDriversSince(ctx, baselineDrivers)
+                    modifiedPartialDriversSince(ctx, baselineDrivers),
+                    ctx.arm_written
                 });
                 continue;
             }
@@ -3610,7 +3667,8 @@ void resolveCaseStatementInPlace(
             normalCases.push_back({
                 {},
                 {modifiedDriversSince(ctx, baselineDrivers),
-                 modifiedPartialDriversSince(ctx, baselineDrivers)},
+                 modifiedPartialDriversSince(ctx, baselineDrivers),
+                 ctx.arm_written},
                 std::move(itemValues)
             });
         } else {
@@ -3658,7 +3716,8 @@ void resolveCaseStatementInPlace(
             normalCases.push_back({
                 {},
                 {std::move(branch.modifiedDrivers),
-                 std::move(branch.modifiedPartialDrivers)},
+                 std::move(branch.modifiedPartialDrivers),
+                 std::move(branch.written)},
                 {}
             });
         }
@@ -3801,8 +3860,12 @@ void resolveCaseStatementInPlace(
                       plan,
                       defaultDrivers,
                       defaultPartialDrivers,
+                      defaultWritten,
                       baselineDrivers,
                       caseLoc);
+    ctx.arm_written = baselineDrivers.written;
+    for (const auto& branch : normalCases) addWritten(ctx.arm_written, branch.delta.written);
+    if (defaultWritten) addWritten(ctx.arm_written, *defaultWritten);
 }
 
 void resolveSequentialBlockStatementInPlace(
@@ -3919,7 +3982,7 @@ void resolveForLoopStatementInPlace(
         ctx.combDrivers = iterBodyCtx.combDrivers;
         ctx.partial_drivers = iterBodyCtx.partial_drivers;
         ctx.write_states = iterBodyCtx.write_states;
-        ctx.block_drivers = std::move(iterBodyCtx.block_drivers);
+        ctx.arm_written = iterBodyCtx.arm_written;
 
         iterCtx.values[loopVar] = evaluateStepExpr(
             forLoop->steps[0], loopVar, loopVarType, iterCtx, &ctx.pkgRegistry, loopConst, &ctx.sm);
@@ -4015,7 +4078,6 @@ void resolveProceduralComboInPlace(
     ctx.combDrivers.clear();
     ctx.current_write_origin = proceduralBlockOrigin(ctx, statement);
     ctx.in_procedural_block = true;
-    ctx.block_drivers.clear();
     resolveStatementInPlace(statement, ctx);
     commitBlockDrivers(ctx);
 }
@@ -4126,7 +4188,6 @@ void resolveProceduralTimingInPlace(
     ctx.triggers = std::move(triggerFacts);
     ctx.current_write_origin = proceduralBlockOrigin(ctx, timingStatement);
     ctx.in_procedural_block = true;
-    ctx.block_drivers.clear();
     resolveStatementInPlace(statement, ctx);
     if (ctx.is_sequential) combineSequentialFlopWrites(ctx);
     commitBlockDrivers(ctx);

@@ -372,4 +372,5 @@ ws_task_partial_write PASS
 ws_struct_flop_dynbit_reset PASS
 ws_task_multidriver_fail FAIL Multiple drivers for target 'z'
 ws_task_assign_partial_multidriver_fail FAIL Multiple drivers for target 'z'
-ws_task_generate_shadow_fail FAIL which names a different target at the call site
+ws_task_generate_shadow PASS
+gen_local_shadow_partial PASS

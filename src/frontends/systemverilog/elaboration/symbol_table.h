@@ -16,6 +16,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -119,6 +120,13 @@ struct TargetKey {
     SymbolId sym = 0;
     std::string leaf;                // path steps below the symbol: ".field" / "[index]", "" = the symbol
     TargetRole role = TargetRole::Value;
+
+    friend bool operator<(const TargetKey& a, const TargetKey& b) {
+        return std::tie(a.sym, a.role, a.leaf) < std::tie(b.sym, b.role, b.leaf);
+    }
+    friend bool operator==(const TargetKey& a, const TargetKey& b) {
+        return a.sym == b.sym && a.role == b.role && a.leaf == b.leaf;
+    }
 };
 
 class SymbolTable {
@@ -194,6 +202,9 @@ public:
     TargetKey withRole(TargetKey key, TargetRole role) const { key.role = role; return key; }
 
     const Scope& scope(ScopeId id) const { return scopes_.at(id); }
+    const Symbol& symbol(SymbolId id) const { return syms_.at(id); }
+    // Symbols declared so far; ids at or above a recorded count were declared after it.
+    size_t symbolCount() const { return syms_.size(); }
 
 private:
     void noteReference(const Scope& sc, const std::string& name,

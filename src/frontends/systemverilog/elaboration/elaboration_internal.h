@@ -73,7 +73,45 @@ struct PartialTargetState {
     std::vector<PartialSliceDriver> slices;
 };
 
-using PartialDriverMap = std::unordered_map<std::string, PartialTargetState>;
+// Run state by target (branch baselines and arm deltas): only targets that have runs.
+using PartialDriverMap = std::map<TargetKey, PartialTargetState>;
+
+// Bit ranges per target assigned by the branch arm (or block) being elaborated; branch merges
+// start each arm empty and fold the arms back into the enclosing one. The case no-match X covers
+// exactly these ranges, not the run state (which also holds baseline).
+using WrittenRanges = std::map<TargetKey, std::vector<std::pair<int64_t, int64_t>>>;
+
+struct WrittenRange {
+    int64_t low;
+    int64_t high;
+    std::optional<SourceLoc> loc;
+};
+
+// Everything the frontend knows about writes to one target (one declared leaf and role). Keyed by
+// TargetKey, so two declarations that share a name (a generate local shadowing a module signal,
+// the same local of two generate iterations) never share state.
+struct WriteState {
+    // The runs written so far: disjoint, only bits actually written. A single full-width run
+    // materializes as the bare expression, several as one CONCAT; bits no run covers are held
+    // (q / the target's storage / X) when materialized. Empty = no live run state.
+    PartialTargetState runs;
+    std::optional<std::string> full_origin;
+    std::optional<SourceLoc> full_loc;
+    // Sequential flop targets: bits written by the block being elaborated (union over all
+    // branches), consumed at block end.
+    std::vector<WrittenRange> block_written;
+    // Slices written by finished sequential blocks (the target's owned bits), stamped with each
+    // block's origin. Only bits actually written; holds are not recorded.
+    std::vector<PartialSliceDriver> committed_slices;
+};
+
+// The write environment of one module: shared by every ResolutionContext of the module's
+// elaboration (generate scopes, loop iterations, inlined subroutines), so writes made in a child
+// are visible to the parent without copying back. Frontend-private: dies with resolveModule.
+struct WriteEnv {
+    std::map<TargetKey, WriteState> targets;
+    WrittenRanges arm_written;
+};
 
 // Elaboration-time view of an interface-typed module port after lowering.
 // Members become ModuleNodes named "<port>.<member>"; directions come from the
@@ -168,30 +206,8 @@ struct ResolutionState {
     // assignments and submodule output connections use distinct origins.
     std::string current_write_origin;
 
-    // The per-target write state: disjoint runs of the bits actually written, keyed by the
-    // elaborated target name. A single full-width run materializes as the bare expression, several
-    // as one CONCAT; bits no run covers are held (q / the target's storage / X) when materialized.
-    PartialDriverMap partial_drivers;
-
-    struct WrittenRange {
-        int64_t low;
-        int64_t high;
-        std::optional<SourceLoc> loc;
-    };
-
-    struct TargetWriteState {
-        std::optional<std::string> full_origin;
-        std::optional<SourceLoc> full_loc;
-        // Sequential flop targets: bits written by the block being elaborated
-        // (union over all branches), consumed at block end.
-        std::vector<WrittenRange> block_written;
-        // Slices written by finished sequential blocks, stamped with each
-        // block's origin. Only bits actually written; holds are not recorded.
-        std::vector<PartialSliceDriver> committed_slices;
-    };
-
-    // Elaborated target key -> user-visible write state accumulated so far.
-    std::unordered_map<std::string, TargetWriteState> write_states;
+    // Per-target write state (runs, ownership, conflict tracking), shared by child scopes.
+    std::shared_ptr<WriteEnv> write_env = std::make_shared<WriteEnv>();
 
     // Subroutine support. Functions are Function symbols in the symbol table (module and
     // package scopes); this is the environment of the module's own scope.
@@ -213,15 +229,9 @@ struct ResolutionState {
     LangMetadata* lang_meta = nullptr;
 
     // True while a procedural block is being elaborated. Target writes then land only in
-    // partial_drivers (a whole write is one full-width run); the block resolver drives the
+    // the write state's runs (a whole write is one full-width run); the block resolver drives the
     // graph once, at the end of the block (commitBlockDrivers / combineSequentialFlopWrites).
     bool in_procedural_block = false;
-
-    // Bit ranges per elaborated target name assigned by the branch arm (or block) being
-    // elaborated; branch merges start each arm empty and fold the arms back into the enclosing one.
-    // The case no-match X covers exactly these ranges, not the run state (which also holds baseline).
-    using WrittenRanges = std::map<std::string, std::vector<std::pair<int64_t, int64_t>>>;
-    WrittenRanges arm_written;
 
     // FPGA-style declaration initializers on flops. False = ASIC-strict mode.
     // Set after construction in resolveModule; inherited by child().
@@ -372,7 +382,6 @@ DFGNode* inlineSubroutineCall(
         ResolutionContext& ctx,
         std::optional<Type>* declaredReturn = nullptr
 );
-void connectDriver(ResolutionContext& ctx, const std::string& name, DFGNode* driver);
 DFGNode* lookupNamedNodeInModule(const ResolutionContext& ctx, const std::string& name);
 
 
@@ -384,8 +393,6 @@ void recordFullWrite(ResolutionContext& ctx,
                      const std::optional<SourceLoc>& writeLoc,
                      const std::string& origin);
 DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name);
-// Validates and drops the partial-write state of names declared in ctx.current_scope.
-void retireScopePartialTargets(ResolutionContext& ctx);
 
 void writePartialTargetSlice(ResolutionContext& ctx,
                              const std::string& targetName,

@@ -626,9 +626,6 @@ void resolveGenerateMembersInPlace(
     ctx.local_nodes = std::move(scopeCtx.local_nodes);
     ctx.local_aggregate_bindings = std::move(scopeCtx.local_aggregate_bindings);
     ctx.current_write_origin = std::move(scopeCtx.current_write_origin);
-    retireScopePartialTargets(scopeCtx);
-    ctx.partial_drivers = std::move(scopeCtx.partial_drivers);
-    ctx.write_states = std::move(scopeCtx.write_states);
     ctx.subroutine_locals = std::move(scopeCtx.subroutine_locals);
     ctx.currently_inlining = std::move(scopeCtx.currently_inlining);
     ctx.is_subroutine_scope = scopeCtx.is_subroutine_scope;
@@ -658,8 +655,6 @@ void resolveGenerateMemberInPlace(
                 childCtx.combDrivers = {};
                 resolveGenerateMembersInPlace(block.members, childCtx);
                 ctx.combDrivers = childCtx.combDrivers;
-                ctx.partial_drivers = childCtx.partial_drivers;
-                ctx.write_states = childCtx.write_states;
             } else {
                 resolveGenerateMembersInPlace(block.members, ctx);
             }
@@ -698,8 +693,6 @@ void resolveGenerateMemberInPlace(
                     resolveGenerateMemberInPlace(selectedBlock, childCtx);
                 }
                 ctx.combDrivers = childCtx.combDrivers;
-                ctx.partial_drivers = childCtx.partial_drivers;
-                ctx.write_states = childCtx.write_states;
             } else {
                 // Unnamed block: process without new scope
                 resolveGenerateMemberInPlace(selectedBlock, ctx);
@@ -756,8 +749,6 @@ void resolveGenerateMemberInPlace(
                 } else {
                     resolveGenerateMemberInPlace(loopGen.block, iterResCtx);
                 }
-                ctx.partial_drivers = iterResCtx.partial_drivers;
-                ctx.write_states = iterResCtx.write_states;
 
                 iterCtx.values[genvarName] = evaluateStepExpr(
                     loopGen.iterationExpr, genvarName, genvarType, iterCtx, &ctx.pkgRegistry,
@@ -794,8 +785,6 @@ void resolveGenerateMemberInPlace(
                     resolveGenerateMemberInPlace(selectedBlock, childCtx);
                 }
                 ctx.combDrivers = childCtx.combDrivers;
-                ctx.partial_drivers = childCtx.partial_drivers;
-                ctx.write_states = childCtx.write_states;
             } else {
                 resolveGenerateMemberInPlace(selectedBlock, ctx);
             }

@@ -1,0 +1,13 @@
+# The gated clock is its own clock domain, independent of clk_i.
+module_name: ext_clkgate
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en_i
+  gclk:
+    source: clk_o
+    polarity: posedge
+async_domain:
+- rst_n

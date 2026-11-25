@@ -1,0 +1,12 @@
+module_name: external_clock_output
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en
+    - d
+    - q

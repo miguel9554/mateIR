@@ -20,10 +20,13 @@ struct ModuleOccurrenceKey {
 
 enum class LocalPortClass { Clock, Reset, Sync, Async };
 
-// What a clock domain's `source` names in the domains YAML. Only Input is a
-// usable clock source today; the others are parsed and stored so a later step
-// can wire them up, and anything that would USE them throws.
-enum class YamlClockSourceKind { None, Input, Output, Internal };
+// What a clock domain's `source` names in the domains YAML. Input is a usable
+// clock source, and so is Output on an external module's sidecar (an independent
+// clock). Source-less and Internal are parsed and stored so a later step can
+// wire them up, and anything that would USE them throws.
+// ExternalOutput (top module only) is an external instance's output port,
+// written `<inst path>.<port>`; it is a usable clock source too.
+enum class YamlClockSourceKind { None, Input, Output, Internal, ExternalOutput };
 
 struct YamlClockDomainFact {
     std::string domain_name;
@@ -33,6 +36,8 @@ struct YamlClockDomainFact {
     std::string source;  // the YAML `source` as written; empty when absent
     edge_t edge;
     std::vector<std::string> matched_ports;
+    // Output ports that carry this domain's clock (external modules only).
+    std::vector<std::string> outputed_at;
 };
 
 struct YamlResetDomainFact {
@@ -54,8 +59,14 @@ struct LocalPortDomainFact {
 
 struct TopClockInputFact {
     std::string domain_name;
+    // The top input the clock arrives on; empty when `external_source` is set.
     std::string input_port;
     edge_t edge;
+    // Set instead of `input_port` when the clock is an external instance's
+    // output: {instance path, Output, port}, the registry clock's source.
+    std::optional<HierSignalRef> external_source;
+    // The top domains YAML the domain was loaded from; empty in infer mode.
+    std::string yaml_path;
     // Output ports on which this clock leaves the module. These ports ARE the
     // clock, not data synchronous to it.
     std::vector<std::string> outputed_at;
@@ -113,9 +124,22 @@ struct TopInputDomainFacts {
     std::map<std::string, ResolvedTopResetDomainFact> resolved_resets;
 };
 
+// An output port of an external (black-box) child instance of a module.
+struct ExternalOutputRef {
+    std::string instance_name;
+    std::string module_name;
+    std::string port_name;
+};
+
 struct EventTriggerFact {
     edge_t edge;
+    // The signal named in the event control. flop_resolve rewrites it to the
+    // module input it is a transparent alias of, so downstream it is that input
+    // exactly as if the input had been written; when the alias ends at an
+    // external child's output instead, it keeps the written name and
+    // `external_output` says where it ends.
     std::string local_signal_name;
+    std::optional<ExternalOutputRef> external_output;
     std::optional<SourceLoc> loc;
 };
 
@@ -172,6 +196,15 @@ struct ModuleDomainFacts {
     // inference already works in global ClockIds. Empty in YAML mode, where the
     // module's own domains sidecar is authoritative.
     std::map<std::string, SyncType> inferred_boundary_ports;
+    // External module only: output ports that are an independent clock source,
+    // with the edges they are used at. Declared by `source: <output port>` in
+    // the sidecar (yaml mode) or inferred from the parent's clock demands
+    // (infer mode). Each instance is its own source.
+    std::map<std::string, std::set<edge_t>> independent_output_clocks;
+    // The subset of those edges something actually uses (a flop, a child clock
+    // port, an `outputed_at` chain), recorded by the pre-pass in
+    // global_domain_resolve. Only used edges become registry clocks.
+    std::map<std::string, std::set<edge_t>> used_output_clock_edges;
     std::map<std::string, YamlClockDomainFact> yaml_clocks;
     std::map<std::string, YamlResetDomainFact> yaml_resets;
     std::map<std::string, FlopTriggerFact> flop_triggers;

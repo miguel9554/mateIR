@@ -1,0 +1,8 @@
+module_name: external_output_reset_yaml_fail
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - d
+    - q

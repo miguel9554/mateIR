@@ -217,6 +217,22 @@ void writeAtomically(const std::string& outputPath, const std::string& contents)
     }
 }
 
+// The edges an external module's output port is used as an independent clock at,
+// as recorded by clock inference: the union over every instance of the type, since
+// the per-type sidecar is what this emits. Empty when the port is not one.
+std::set<edge_t> independentOutputClockEdges(const FrontendDomainFacts& domainFacts,
+                                             const Module& module,
+                                             const std::string& portName) {
+    std::set<edge_t> edges;
+    for (const auto& [key, moduleFacts] : domainFacts.modules) {
+        if (key.module_name != module.name || key.instance_path.elems.empty()) continue;
+        auto it = moduleFacts.independent_output_clocks.find(portName);
+        if (it != moduleFacts.independent_output_clocks.end())
+            edges.insert(it->second.begin(), it->second.end());
+    }
+    return edges;
+}
+
 // An external module's ports are model-boundary IOs, so infer mode classifies
 // them like the top's own and the same file format describes them -- keyed on
 // the module's own port names, since a black box has no name for the top's.
@@ -304,6 +320,30 @@ std::string externalModuleDomainsYaml(const Module& module,
     if (!clockPortByDomain.empty()) {
         yaml << "clock_domains:\n";
         for (const auto& [domain, portName] : clockPortByDomain) {
+            // An output that is its own clock source: no `outputed_at`, since
+            // inference cannot know how it relates to any input clock. Used at
+            // both edges it gets one domain per edge, named as a top input's
+            // are; the port's own ClockSignal is the first (posedge) one, so
+            // the data ports synchronous to it go there.
+            const auto outEdges = independentOutputClockEdges(domainFacts, module, portName);
+            if (!outEdges.empty()) {
+                bool first = true;
+                for (edge_t outEdge : outEdges) {
+                    yaml << "  " << portName
+                         << (outEdges.size() > 1 ? std::format("_{}", clockPolarityName(outEdge))
+                                                  : std::string())
+                         << ":\n";
+                    yaml << "    source: " << portName << "\n";
+                    yaml << "    polarity: " << clockPolarityName(outEdge) << "\n";
+                    yaml << "    inputs_outputs:\n";
+                    if (first) {
+                        for (const auto& name : syncPortsByClockPort[portName])
+                            yaml << "      - " << name << "\n";
+                        first = false;
+                    }
+                }
+                continue;
+            }
             yaml << "  " << portName << ":\n";
             yaml << "    source: " << portName << "\n";
             auto edge = clockEdges.find(domain);
@@ -370,7 +410,15 @@ void emitInferredTopDomainsYaml(const Module& module,
         for (const auto& domainName : orderedClockNames) {
             const auto& clock = topInputs.clocks.at(domainName);
             yaml << "  " << domainName << ":\n";
-            yaml << "    source: " << clock.input_port << "\n";
+            if (clock.external_source) {
+                // `<inst path>.<port>`: the registry's display name for the clock.
+                yaml << "    source: ";
+                for (const auto& elem : clock.external_source->instance_path.elems)
+                    yaml << elem << ".";
+                yaml << clock.external_source->name << "\n";
+            } else {
+                yaml << "    source: " << clock.input_port << "\n";
+            }
             yaml << "    polarity: " << clockPolarityName(clock.edge) << "\n";
             if (!clock.outputed_at.empty()) {
                 yaml << "    outputed_at:\n";

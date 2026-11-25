@@ -1,0 +1,11 @@
+# The gated clock is declared to be the same clock as clk_i, as for a gate whose
+# enable the designer treats as always asserted for timing purposes.
+module_name: ext_clkgate
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    outputed_at:
+    - clk_o
+    inputs_outputs:
+    - en_i

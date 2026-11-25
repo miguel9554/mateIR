@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/passes/flop_resolve.h"
+#include "frontends/systemverilog/passes/clock_reset_demands.h"
 #include "mateir/dfg.h"
 #include "util/source_loc.h"
 
@@ -39,9 +40,56 @@ InstancePath childPath(InstancePath path, const std::string& instanceName) {
     return path;
 }
 
-DFGNode* nodeForTrigger(const Module& resolved, const EventTriggerFact& trigger) {
+const DFGNode* nodeForTrigger(const Module& resolved, const EventTriggerFact& trigger) {
+    if (trigger.external_output) {
+        const DFGNode* leaf = nullptr;
+        for (const auto& child : resolved.hierarchyInstantiation) {
+            if (!child.external || child.instance_name != trigger.external_output->instance_name)
+                continue;
+            forEachOutputNode(child, [&](const ModuleNode& output) {
+                const auto& leaves = moduleNodeLeaves(output);
+                if (output.name == trigger.external_output->port_name && leaves.size() == 1)
+                    leaf = leaves.front();
+            });
+        }
+        return leaf;
+    }
     const auto* input = findInputNode(resolved, trigger.local_signal_name);
     return input ? scalarModuleNode(*input) : nullptr;
+}
+
+// The end of a pure SIGNAL/OUTPUT passthrough chain.
+const DFGNode* stripAlias(const DFGNode* node) {
+    std::set<const DFGNode*> seen;
+    while (node && seen.insert(node).second &&
+            (node->kind() == DFGOp::SIGNAL || node->kind() == DFGOp::OUTPUT)) {
+        auto driver = node->driver();
+        if (!driver || driver->port != 0 || !driver->node) break;
+        node = driver->node;
+    }
+    return node;
+}
+
+// Whether `trigger` is the signal selecting the reset MUX `sel`, either directly
+// or through a transparent alias of it (the trigger's names are resolved to the
+// alias target, but the MUX may select the alias).
+bool triggerSelects(const Module& resolved, const EventTriggerFact& trigger, const DFGNode* sel) {
+    const DFGNode* node = nodeForTrigger(resolved, trigger);
+    if (!node) return false;
+    return node == sel || stripAlias(node) == stripAlias(sel);
+}
+
+// Rewrite a flop trigger's signal to what it is a transparent alias of: the
+// module input (then it is that input from here on), or an external child's
+// output (recorded in `external_output`). Anything else is left as written for
+// the "not an input port" check to report.
+EventTriggerFact resolveTriggerAlias(const Module& resolved,
+                                     const InstancePath& path,
+                                     EventTriggerFact trigger) {
+    auto end = resolveAliasEnd(resolved, path, trigger.local_signal_name);
+    if (end.local_input) trigger.local_signal_name = *end.local_input;
+    else if (end.external_output) trigger.external_output = end.external_output;
+    return trigger;
 }
 
 bool isFlopQValue(const DFGNode* node, const std::string& flop_name) {
@@ -143,10 +191,10 @@ bool extract_reset_from_concat(
     }
 
     auto* mux_sel = firstMux->muxSelector().node;
-    if (nodeForTrigger(resolved, triggers[0]) == mux_sel) {
+    if (triggerSelects(resolved, triggers[0], mux_sel)) {
         reset = triggers[0];
         clock = triggers[1];
-    } else if (nodeForTrigger(resolved, triggers[1]) == mux_sel) {
+    } else if (triggerSelects(resolved, triggers[1], mux_sel)) {
         reset = triggers[1];
         clock = triggers[0];
     } else {
@@ -275,10 +323,10 @@ bool extract_reset(
     // rather than name, because after DFG inlining the trigger's INPUT node is replaced
     // by the parent's bound node (with a different name), and the input binding tracks
     // that replacement.
-    if (nodeForTrigger(resolved, triggers[0]) == mux_sel) {
+    if (triggerSelects(resolved, triggers[0], mux_sel)) {
         reset = triggers[0];
         clock = triggers[1];
-    } else if (nodeForTrigger(resolved, triggers[1]) == mux_sel) {
+    } else if (triggerSelects(resolved, triggers[1], mux_sel)) {
         reset = triggers[1];
         clock = triggers[0];
     } else {
@@ -311,6 +359,7 @@ FlopInfo extractFlopClockAndReset(
     Module& resolved,
     const std::string& flop_name,
     const std::string& instance_path,
+    const InstancePath& instancePath,
     const FlopInfo& flopIn,
     ModuleDomainFacts& moduleFacts,
     DFGNode*& functionalLogic)
@@ -340,7 +389,9 @@ FlopInfo extractFlopClockAndReset(
             "flop_resolve: missing trigger facts for flop '{}' in module '{}'",
             flopIn.name, resolved.name));
     }
-    const auto& triggers = triggerIt->second.triggers;
+    std::vector<EventTriggerFact> triggers;
+    for (const auto& trigger : triggerIt->second.triggers)
+        triggers.push_back(resolveTriggerAlias(resolved, instancePath, trigger));
 
     EventTriggerFact clock;
     EventTriggerFact reset;
@@ -551,7 +602,7 @@ static void resolveFlopsForModule(Module& resolved,
             DFGNode* functional_logic;
             resolved_flops.push_back(
                 extractFlopClockAndReset(
-                    graph, resolved, name, dfgInstancePath, flop, privateFacts, functional_logic));
+                    graph, resolved, name, dfgInstancePath, instance_path, flop, privateFacts, functional_logic));
             // After flop_resolve, every FlopInfo represents one physical flop leaf.
             {
                 auto* dNode = graph.getGraphOutput(dfgInstancePath, name + ".d");
@@ -582,8 +633,18 @@ static void resolveFlopsForModule(Module& resolved,
 
             // Validate clock/reset are input ports; final SyncType assignment happens
             // after global domain resolution in domains_propagate_and_check.
-            find_unique_input(clock.local_signal_name, "clock");  // validate it's an input port
+            // A clock that is a transparent alias of an input is that input (rewritten
+            // above); one that ends at an external child's output is that output.
+            if (!clock.external_output)
+                find_unique_input(clock.local_signal_name, "clock");  // validate it's an input port
             if (reset) {
+                if (reset->external_output) {
+                    throw CompilerError(std::format(
+                        "reset sourced from external module output '{}{}{}.{}' is not supported",
+                        inDFG(instance_path), instance_path.elems.empty() ? "" : ".",
+                        reset->external_output->instance_name, reset->external_output->port_name),
+                        reset->loc);
+                }
                 find_unique_input(reset->local_signal_name, "reset");  // validate it's an input port
             }
 

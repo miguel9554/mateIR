@@ -2,6 +2,7 @@
 
 #include <format>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -53,6 +54,66 @@ std::vector<std::string> expandPattern(
     return matches;
 }
 
+// The external instance output a top module's `source: <inst path>.<port>` names,
+// as the registry clock's source ref. The instance path is the one the registry
+// displays (the instance names joined with '.', which may themselves contain
+// dots for generate scopes), so the port is what follows the last '.'.
+HierSignalRef resolveExternalOutputSource(const Module& top,
+                                          const std::string& moduleName,
+                                          const std::string& domainName,
+                                          const std::string& yamlPath,
+                                          const std::string& source) {
+    auto fail = [&](const std::string& why) {
+        return CompilerError(std::format(
+            "io_domains_set: module '{}': clock domain '{}' in '{}': source '{}' {}",
+            moduleName, domainName, yamlPath, source, why));
+    };
+    const auto dot = source.rfind('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 == source.size()) {
+        throw fail("is neither an input port of the top module nor an external instance "
+                   "output written '<instance path>.<port>'");
+    }
+    const std::string instDisplay = source.substr(0, dot);
+    const std::string portName = source.substr(dot + 1);
+
+    struct Found { InstancePath path; const Module* module; };
+    std::optional<Found> found;
+    auto walk = [&](auto&& self, const Module& module, const InstancePath& path) -> void {
+        for (const auto& child : module.hierarchyInstantiation) {
+            InstancePath childPath = path;
+            childPath.elems.push_back(child.instance_name);
+            std::string display;
+            for (const auto& elem : childPath.elems) {
+                if (!display.empty()) display += ".";
+                display += elem;
+            }
+            if (display == instDisplay) found = Found{childPath, &child};
+            self(self, child, childPath);
+        }
+    };
+    walk(walk, top, {});
+    if (!found) {
+        throw fail(std::format("names instance '{}', which does not exist in module '{}'",
+                               instDisplay, top.name));
+    }
+    if (!found->module->external) {
+        throw fail(std::format(
+            "names instance '{}' (module '{}'), which is not an external module instance; "
+            "only an external instance's output can be a clock source",
+            instDisplay, found->module->name));
+    }
+    if (!findOutputNode(*found->module, portName)) {
+        throw fail(std::format(
+            "names port '{}', which is not an output port of external module '{}'",
+            portName, found->module->name));
+    }
+    return HierSignalRef{
+        .instance_path = found->path,
+        .ns = SignalNamespace::Output,
+        .name = portName,
+    };
+}
+
 } // anonymous namespace
 
 // Shared loader for both callers below. `topInputs` is null when the module is
@@ -67,6 +128,7 @@ static void loadModuleIODomains(Module& module,
     privateFacts.ports.clear();
     privateFacts.yaml_clocks.clear();
     privateFacts.yaml_resets.clear();
+    privateFacts.independent_output_clocks.clear();
     privateFacts.resolved_input_domains.clear();
 
     // 3a. Load & parse YAML
@@ -102,6 +164,7 @@ static void loadModuleIODomains(Module& module,
         std::string input_port; // clock input port name; empty unless source is an input
         std::string source;     // YAML `source`, empty when absent
         YamlClockSourceKind source_kind = YamlClockSourceKind::None;
+        std::optional<HierSignalRef> external_source;  // set for ExternalOutput
         std::string polarity;   // "posedge" or "negedge"
         std::vector<std::string> matched_ports;
         std::vector<std::string> outputed_at;  // output ports carrying this clock
@@ -132,6 +195,11 @@ static void loadModuleIODomains(Module& module,
                     info.input_port = info.source;
                 } else if (outputPortNames.contains(info.source)) {
                     info.source_kind = YamlClockSourceKind::Output;
+                } else if (topInputs && info.source.find('.') != std::string::npos) {
+                    // A top domain may be clocked by an external instance's output.
+                    info.source_kind = YamlClockSourceKind::ExternalOutput;
+                    info.external_source = resolveExternalOutputSource(
+                        module, module.name, domainName, yamlPath, info.source);
                 } else {
                     // Generated clocks are not supported, so an internal signal
                     // is never resolved: the name is informational only.
@@ -181,6 +249,17 @@ static void loadModuleIODomains(Module& module,
                 }
             }
 
+            // An output-sourced clock is an independent clock: the sidecar does
+            // not say how it relates to any input, so no other output can be
+            // declared to carry "the same" clock.
+            if (info.source_kind == YamlClockSourceKind::Output && !info.outputed_at.empty()) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' in '{}' has output-sourced "
+                    "'source: {}' and 'outputed_at'; outputed_at is only supported on a domain "
+                    "whose source is an input port",
+                    module.name, domainName, yamlPath, info.source));
+            }
+
             // Expand inputs_outputs entries
             auto ioList = domainNode["inputs_outputs"];
             if (ioList && ioList.IsSequence()) {
@@ -209,19 +288,23 @@ static void loadModuleIODomains(Module& module,
             // input clock: it must say which one.
             for (const auto& name : info.matched_ports) {
                 if (!inputPortNames.contains(name)) continue;
-                if (info.source_kind != YamlClockSourceKind::Input) {
+                if (info.source_kind != YamlClockSourceKind::Input &&
+                        info.source_kind != YamlClockSourceKind::ExternalOutput) {
                     throw CompilerError(std::format(
                         "io_domains_set: module '{}': clock domain '{}' in '{}' lists input port "
                         "'{}' in inputs_outputs, so its 'source' must be an input port of the "
-                        "module ({})",
+                        "module{} ({})",
                         module.name, domainName, yamlPath, name,
+                        topInputs ? " or an external instance output '<instance path>.<port>'"
+                                  : "",
                         info.source.empty() ? std::string("'source' is missing")
                                             : std::format("'source: {}' is not an input port",
                                                           info.source)));
                 }
             }
 
-            if (topInputs && info.source_kind != YamlClockSourceKind::Input) {
+            if (topInputs && info.source_kind != YamlClockSourceKind::Input &&
+                    info.source_kind != YamlClockSourceKind::ExternalOutput) {
                 throw CompilerError(std::format(
                     "io_domains_set: module '{}': clock domain '{}' in '{}': source '{}' is not "
                     "an input port of the top module; non-input clock sources are not yet "
@@ -238,11 +321,16 @@ static void loadModuleIODomains(Module& module,
                 .source = stored.source,
                 .edge = clockEdge,
                 .matched_ports = stored.matched_ports,
+                .outputed_at = stored.outputed_at,
             };
+            if (stored.source_kind == YamlClockSourceKind::Output)
+                privateFacts.independent_output_clocks[stored.source].insert(clockEdge);
             if (topInputs) topInputs->clocks[domainName] = TopClockInputFact{
                 .domain_name = domainName,
                 .input_port = stored.input_port,
                 .edge = clockEdge,
+                .external_source = stored.external_source,
+                .yaml_path = yamlPath,
                 .outputed_at = stored.outputed_at,
             };
         }
@@ -343,15 +431,24 @@ static void loadModuleIODomains(Module& module,
 
     // Store frontend-private local classification facts. Final public IR sync state
     // is assigned later by domains_propagate_and_check after global domains resolve.
-    // Domains whose clock is not an input port cannot be used yet.
+    // Domains whose clock is neither an input port nor (on an external module)
+    // an output port cannot be used yet.
     std::map<std::string, std::string> unsupportedByDomain;
-    // Non-top modules look their clock up by its input port, not the domain name.
+    // Non-top modules look their clock up by its source port, not the domain name.
     std::map<std::string, std::string> localNameByDomain;
     for (const auto& [domainName, info] : clockDomains) {
         if (info.source_kind == YamlClockSourceKind::Input) {
             localNameByDomain[domainName] = info.input_port;
             continue;
         }
+        if (info.source_kind == YamlClockSourceKind::Output) {
+            // Only reachable for an external module (the top throws at load).
+            localNameByDomain[domainName] = info.source;
+            continue;
+        }
+        // A top domain clocked by an external output: supported, and the domain
+        // name is kept as the ports' local domain name.
+        if (info.source_kind == YamlClockSourceKind::ExternalOutput) continue;
         unsupportedByDomain[domainName] = std::format(
             "clock domain '{}' has {}", domainName,
             info.source.empty() ? std::string("no 'source'")
@@ -399,8 +496,22 @@ static void loadModuleIODomains(Module& module,
             auto portIt = privateFacts.ports.find(portName);
             if (portIt != privateFacts.ports.end()) portIt->second.edge = edge;
         }
+        // An output-sourced clock is demanded by whatever the parent clocks with
+        // it, not by the module's own ports, so only its edge is recorded here.
+        if (info.source_kind == YamlClockSourceKind::Output) {
+            auto outIt = privateFacts.ports.find(info.source);
+            if (outIt != privateFacts.ports.end()) outIt->second.edge = edge;
+            continue;
+        }
         // Clock-class ports of an unsupported domain get no edge, so they raise
         // no clock demand; using them throws in domains_propagate_and_check.
+        if (info.source_kind == YamlClockSourceKind::ExternalOutput) {
+            for (const auto& portName : info.outputed_at) {
+                auto outIt = privateFacts.ports.find(portName);
+                if (outIt != privateFacts.ports.end()) outIt->second.edge = edge;
+            }
+            continue;
+        }
         if (info.source_kind != YamlClockSourceKind::Input) continue;
         for (const auto& portName : info.outputed_at) {
             auto outIt = privateFacts.ports.find(portName);

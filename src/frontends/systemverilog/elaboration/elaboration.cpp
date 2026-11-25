@@ -4019,7 +4019,7 @@ std::vector<EventTriggerFact> extractSignalEventExpression(
         throw CompilerError(
                 "Edge must be posedge or negedge.");
     }
-    triggers.push_back({edge, name, resolveSourceLoc(sigEventExpr, sm)});
+    triggers.push_back({edge, name, std::nullopt, resolveSourceLoc(sigEventExpr, sm)});
     return triggers;
 }
 

@@ -350,6 +350,29 @@ void inferTopClockResetDomains(Module& module, FrontendDomainFacts& domainFacts)
             };
         }
     }
+
+    // An external output that clocks something is a top-level clock domain just
+    // like a top clock input, sourced at `<inst path>.<port>` and named by its
+    // registry display name (with the edge appended when used at both).
+    for (const auto& [key, extFacts] : domainFacts.modules) {
+        if (key.instance_path.elems.empty()) continue;
+        for (const auto& [portName, edges] : extFacts.independent_output_clocks) {
+            HierSignalRef source{key.instance_path, SignalNamespace::Output, portName};
+            std::string display = pathString(key.instance_path) + "." + portName;
+            for (edge_t edge : edges) {
+                std::string domainName = reserveUniqueName(
+                    edges.size() == 1 ? display
+                                      : std::format("{}_{}", display, edgeSuffix(edge)),
+                    usedNames);
+                domainFacts.top_inputs->clocks[domainName] = TopClockInputFact{
+                    .domain_name = domainName,
+                    .input_port = "",
+                    .edge = edge,
+                    .external_source = source,
+                };
+            }
+        }
+    }
 }
 
 void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
@@ -376,6 +399,7 @@ void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
     std::set<BoundarySource> excludedPorts;
     for (const auto& [domainName, clock] : domainFacts.top_inputs->clocks) {
         (void)domainName;
+        if (clock.external_source) continue;
         excludedPorts.insert(BoundarySource{{}, clock.input_port});
     }
     for (const auto& [resetName, reset] : domainFacts.top_inputs->resets) {
@@ -385,6 +409,21 @@ void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
 
     std::map<const DFGNode*, BoundarySource> boundarySourceByLeaf;
     collectBoundarySourceLeaves(module, {}, boundarySourceByLeaf);
+
+    // An external output that clocks something is a clock source, as a top clock
+    // input is: it is classified by clock inference, not as data.
+    for (const auto& [leaf, src] : boundarySourceByLeaf) {
+        (void)leaf;
+        if (src.path.elems.empty()) continue;
+        Module* owner = moduleAtPath(module, src.path);
+        if (!owner) {
+            throw CompilerError(std::format(
+                "top_io_domains_infer: no module at instance path {}", pathString(src.path)));
+        }
+        const auto* extFacts = domainFacts.find({src.path, owner->name});
+        if (extFacts && extFacts->independent_output_clocks.contains(src.port_name))
+            excludedPorts.insert(src);
+    }
 
     std::map<BoundarySource, TopInputInferenceEvidence> evidenceByPort;
     collectFlopConeEvidence(module, {}, domainFacts, boundarySourceByLeaf, excludedPorts,
@@ -421,6 +460,21 @@ void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
         if (!owner) {
             throw CompilerError(std::format(
                 "top_io_domains_infer: no module at instance path {}", pathString(src.path)));
+        }
+        // A port that is a clock source on one instance and data on another
+        // has no single description in the per-type sidecar.
+        for (const auto& [key, otherFacts] : domainFacts.modules) {
+            if (key.module_name != owner->name || key.instance_path.elems.empty() ||
+                    key.instance_path == src.path ||
+                    !otherFacts.independent_output_clocks.contains(src.port_name)) {
+                continue;
+            }
+            throw CompilerError(std::format(
+                "top_io_domains_infer: external module '{}' port '{}' is a clock at instance {} "
+                "but not at instance {}; a domains sidecar is per module type, so declare "
+                "'{}.domains.yaml' instead of relying on inference here",
+                owner->name, src.port_name, pathString(key.instance_path),
+                pathString(src.path), owner->name));
         }
         auto& perType = inferredByExternalType[owner->name];
         auto existing = perType.find(src.port_name);

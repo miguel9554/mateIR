@@ -99,7 +99,9 @@ static void loadModuleIODomains(Module& module,
 
     // Process clock domains
     struct ClockDomainInfo {
-        std::string input_port; // actual clock input port name
+        std::string input_port; // clock input port name; empty unless source is an input
+        std::string source;     // YAML `source`, empty when absent
+        YamlClockSourceKind source_kind = YamlClockSourceKind::None;
         std::string polarity;   // "posedge" or "negedge"
         std::vector<std::string> matched_ports;
         std::vector<std::string> outputed_at;  // output ports carrying this clock
@@ -112,20 +114,47 @@ static void loadModuleIODomains(Module& module,
             auto domainNode = it->second;
 
             ClockDomainInfo info;
-            info.input_port = domainNode["input_name"]
-                ? domainNode["input_name"].as<std::string>()
-                : domainName;
+            if (domainNode["input_name"]) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' in '{}' uses 'input_name', "
+                    "which was replaced by 'source'",
+                    module.name, domainName, yamlPath));
+            }
             info.polarity = domainNode["polarity"].as<std::string>();
             edge_t clockEdge = (info.polarity == "posedge") ? POSEDGE : NEGEDGE;
 
-            // Classify the clock input itself
-            if (auto existing = portClassMap.find(info.input_port);
-                    existing != portClassMap.end() && existing->second.cls != PortClass::Clock) {
+            // The domain name is only a name. `source` says where the clock
+            // comes from: an input, an output, or an internal signal.
+            if (domainNode["source"]) {
+                info.source = domainNode["source"].as<std::string>();
+                if (inputPortNames.contains(info.source)) {
+                    info.source_kind = YamlClockSourceKind::Input;
+                    info.input_port = info.source;
+                } else if (outputPortNames.contains(info.source)) {
+                    info.source_kind = YamlClockSourceKind::Output;
+                } else {
+                    // Generated clocks are not supported, so an internal signal
+                    // is never resolved: the name is informational only.
+                    info.source_kind = YamlClockSourceKind::Internal;
+                }
+            } else if (topInputs) {
                 throw CompilerError(std::format(
-                    "io_domains_set: module '{}': port '{}' classified in multiple domains",
-                    module.name, info.input_port));
+                    "io_domains_set: module '{}': clock domain '{}' in '{}' has no 'source'; "
+                    "a top module's clock domain must name its clock input with 'source'",
+                    module.name, domainName, yamlPath));
             }
-            portClassMap[info.input_port] = {PortClass::Clock, domainName};
+            // (A missing source is valid only for an external module's sidecar.)
+            // Classify the clock source port itself
+            if (info.source_kind == YamlClockSourceKind::Input ||
+                    info.source_kind == YamlClockSourceKind::Output) {
+                if (auto existing = portClassMap.find(info.source);
+                        existing != portClassMap.end() && existing->second.cls != PortClass::Clock) {
+                    throw CompilerError(std::format(
+                        "io_domains_set: module '{}': port '{}' classified in multiple domains",
+                        module.name, info.source));
+                }
+                portClassMap[info.source] = {PortClass::Clock, domainName};
+            }
 
             // Ports on which this clock leaves the module. These ARE the clock,
             // not data synchronous to it, so they are classified Clock.
@@ -176,11 +205,37 @@ static void loadModuleIODomains(Module& module,
                 }
             }
 
+            // Any input port in this domain's data ports means the domain has an
+            // input clock: it must say which one.
+            for (const auto& name : info.matched_ports) {
+                if (!inputPortNames.contains(name)) continue;
+                if (info.source_kind != YamlClockSourceKind::Input) {
+                    throw CompilerError(std::format(
+                        "io_domains_set: module '{}': clock domain '{}' in '{}' lists input port "
+                        "'{}' in inputs_outputs, so its 'source' must be an input port of the "
+                        "module ({})",
+                        module.name, domainName, yamlPath, name,
+                        info.source.empty() ? std::string("'source' is missing")
+                                            : std::format("'source: {}' is not an input port",
+                                                          info.source)));
+                }
+            }
+
+            if (topInputs && info.source_kind != YamlClockSourceKind::Input) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' in '{}': source '{}' is not "
+                    "an input port of the top module; non-input clock sources are not yet "
+                    "supported on the top module",
+                    module.name, domainName, yamlPath, info.source));
+            }
+
             clockDomains[domainName] = std::move(info);
             const auto& stored = clockDomains.at(domainName);
             privateFacts.yaml_clocks[domainName] = YamlClockDomainFact{
                 .domain_name = domainName,
                 .input_port = stored.input_port,
+                .source_kind = stored.source_kind,
+                .source = stored.source,
                 .edge = clockEdge,
                 .matched_ports = stored.matched_ports,
             };
@@ -267,15 +322,6 @@ static void loadModuleIODomains(Module& module,
         }
     }
 
-    // Clock input ports must be inputs
-    for (const auto& [domainName, info] : clockDomains) {
-        if (!findInputNode(module, info.input_port)) {
-            throw CompilerError(std::format(
-                "io_domains_set: module '{}': clock '{}' (port '{}') is not a module input",
-                module.name, domainName, info.input_port));
-        }
-    }
-
     // Reset input ports must be inputs
     for (const auto& [resetName, info] : resets) {
         if (!findInputNode(module, info.signal_name)) {
@@ -297,6 +343,20 @@ static void loadModuleIODomains(Module& module,
 
     // Store frontend-private local classification facts. Final public IR sync state
     // is assigned later by domains_propagate_and_check after global domains resolve.
+    // Domains whose clock is not an input port cannot be used yet.
+    std::map<std::string, std::string> unsupportedByDomain;
+    // Non-top modules look their clock up by its input port, not the domain name.
+    std::map<std::string, std::string> localNameByDomain;
+    for (const auto& [domainName, info] : clockDomains) {
+        if (info.source_kind == YamlClockSourceKind::Input) {
+            localNameByDomain[domainName] = info.input_port;
+            continue;
+        }
+        unsupportedByDomain[domainName] = std::format(
+            "clock domain '{}' has {}", domainName,
+            info.source.empty() ? std::string("no 'source'")
+                                : std::format("non-input source '{}'", info.source));
+    }
     for (const auto& [portName, cls] : portClassMap) {
         LocalPortClass factClass = LocalPortClass::Sync;
         switch (cls.cls) {
@@ -309,9 +369,17 @@ static void loadModuleIODomains(Module& module,
             .port_name = portName,
             .cls = factClass,
             .local_domain_name = cls.cls == PortClass::Sync
-                ? std::optional<std::string>(cls.clock_name)
+                ? std::optional<std::string>(
+                      (!topInputs && localNameByDomain.contains(cls.clock_name))
+                          ? localNameByDomain.at(cls.clock_name)
+                          : cls.clock_name)
                 : std::nullopt,
             .edge = std::nullopt,
+            .unsupported_clock_source =
+                (cls.cls == PortClass::Sync || cls.cls == PortClass::Clock) &&
+                        unsupportedByDomain.contains(cls.clock_name)
+                    ? std::optional<std::string>(unsupportedByDomain.at(cls.clock_name))
+                    : std::nullopt,
         };
         if (cls.cls == PortClass::Sync) {
             if (topInputs) topInputs->sync_inputs[portName] = TopSyncInputFact{
@@ -331,6 +399,9 @@ static void loadModuleIODomains(Module& module,
             auto portIt = privateFacts.ports.find(portName);
             if (portIt != privateFacts.ports.end()) portIt->second.edge = edge;
         }
+        // Clock-class ports of an unsupported domain get no edge, so they raise
+        // no clock demand; using them throws in domains_propagate_and_check.
+        if (info.source_kind != YamlClockSourceKind::Input) continue;
         for (const auto& portName : info.outputed_at) {
             auto outIt = privateFacts.ports.find(portName);
             if (outIt != privateFacts.ports.end()) outIt->second.edge = edge;

@@ -173,7 +173,8 @@ The emitted YAML must include:
 - `clock_domains`;
 - `async_domain`, if non-empty.
 
-Each inferred clock domain should contain `polarity` and `inputs_outputs`.
+Each inferred clock domain should contain `source` (the clock input port),
+`polarity` and `inputs_outputs`.
 Synchronous data inputs inferred into that domain should appear in
 `inputs_outputs`.
 

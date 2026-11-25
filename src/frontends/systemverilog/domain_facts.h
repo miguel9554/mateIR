@@ -20,9 +20,17 @@ struct ModuleOccurrenceKey {
 
 enum class LocalPortClass { Clock, Reset, Sync, Async };
 
+// What a clock domain's `source` names in the domains YAML. Only Input is a
+// usable clock source today; the others are parsed and stored so a later step
+// can wire them up, and anything that would USE them throws.
+enum class YamlClockSourceKind { None, Input, Output, Internal };
+
 struct YamlClockDomainFact {
     std::string domain_name;
+    // The clock input port when source_kind == Input, otherwise empty.
     std::string input_port;
+    YamlClockSourceKind source_kind = YamlClockSourceKind::None;
+    std::string source;  // the YAML `source` as written; empty when absent
     edge_t edge;
     std::vector<std::string> matched_ports;
 };
@@ -38,6 +46,10 @@ struct LocalPortDomainFact {
     LocalPortClass cls;
     std::optional<std::string> local_domain_name;
     std::optional<edge_t> edge;
+    // Set when the port belongs to a YAML clock domain whose source is not an
+    // input port (output, internal or absent). Using such a domain is not yet
+    // supported; holds the reason for the error.
+    std::optional<std::string> unsupported_clock_source = std::nullopt;
 };
 
 struct TopClockInputFact {

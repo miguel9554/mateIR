@@ -510,14 +510,18 @@ def load_domains(filepath: Path, port_names: set[str]) -> DomainConfig:
         port = reset_cfg.get('signal_name', reset_name)
         resets.append(port)
 
-    # clock_domains: object {name: {polarity, input_name?, inputs_outputs: [...]}}
+    # clock_domains: object {name: {source?, polarity, inputs_outputs: [...]}}
     # Multiple domain entries (e.g. posedge/negedge) can share one physical
-    # clock port via input_name; merge their signal lists rather than letting
+    # clock port via source; merge their signal lists rather than letting
     # a later entry silently overwrite an earlier one under the same key.
     clock_domains = {}
     clock_edge_domains: dict[tuple[str, str], list[str]] = {}
     for domain_name, domain_cfg in (data.get('clock_domains') or {}).items():
-        clock_port = domain_cfg.get('input_name', domain_name)
+        # `source` names the clock; the domain key is only a name. A domain
+        # without a source (external sidecar) has no clock port to drive.
+        clock_port = domain_cfg.get('source')
+        if clock_port is None:
+            raise ValueError(f"Clock domain '{domain_name}': missing 'source'")
         raw_signals = domain_cfg.get('inputs_outputs') or []
         clock_domains.setdefault(clock_port, [])
         expanded = _expand_patterns(raw_signals, port_names)

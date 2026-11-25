@@ -296,6 +296,12 @@ SyncType expectedPortSyncType(
     }
 
     const LocalPortDomainFact& portFact = it->second;
+    if (portFact.unsupported_clock_source) {
+        throw CompilerError(std::format(
+            "domains_propagate_and_check: port '{}' in module '{}' at {}: {} "
+            "(clock domains without an input-port source are not yet supported)",
+            port_node.name, module.name, pathString(path), *portFact.unsupported_clock_source));
+    }
     switch (portFact.cls) {
         case LocalPortClass::Clock:
             return ClockSignal{

@@ -500,7 +500,7 @@ class Gen:
         text = "\n".join(head + body + self.lines + outs + ["endmodule", ""])
         names = ["a", "w", "idx"] + [f"o_{s.name}" for s in self.sigs]
         yaml = (f"module_name: fuzz_{self.seed}\n\nresets:\n  rst_n:\n    polarity: negative\n\n"
-                f"clock_domains:\n  clk:\n    polarity: posedge\n    inputs_outputs: [{', '.join(names)}]\n")
+                f"clock_domains:\n  clk:\n    source: clk\n    polarity: posedge\n    inputs_outputs: [{', '.join(names)}]\n")
         return text, yaml
 
 

@@ -115,7 +115,7 @@ def scaffold(d, src, top, clock, cycles):
     y = [f"module_name: {top}", ""]
     if rst:
         y += ["resets:", f"  {rst[0]}:", f"    polarity: {rst[1]}", ""]
-    y += ["clock_domains:", f"  {clk}:", "    polarity: posedge", "    inputs_outputs: [" + ", ".join(io) + "]", ""]
+    y += ["clock_domains:", f"  {clk}:", f"    source: {clk}", "    polarity: posedge", "    inputs_outputs: [" + ", ".join(io) + "]", ""]
     (d / "rtl" / f"{top}.domains.yaml").write_text("\n".join(y))
     (d / "tb" / "uut_tb.sv").write_text(gen_tb_sv(inputs, clk, rst, cycles))
     domains = gen_tb.load_domains(d / "rtl" / f"{top}.domains.yaml", set(names))

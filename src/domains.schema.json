@@ -42,20 +42,20 @@
 
     "clock_domains": {
       "type": "object",
-      "description": "Mapping of top-level clock input domains to their configuration.",
+      "description": "Mapping of clock domain names to their configuration. A key is only a domain name; use 'source' to name the clock signal.",
 
       "additionalProperties": {
         "type": "object",
         "title": "Clock Domain",
-          "description": "Definition of a top-level clock input domain.",
+          "description": "Definition of a clock domain.",
 
         "required": ["polarity"],
 
         "properties": {
 
-          "input_name": {
+          "source": {
             "$ref": "#/$defs/signal_name",
-            "description": "Optional top-level clock input port name. If omitted, the domain name is used."
+            "description": "Where this domain's clock comes from: an input port, an output port, or an internal signal of the module. The domain key is only a name and never implies a port. Required whenever an input port is listed in 'inputs_outputs' (then it must be an input port of the module) and always required in a top module's file; may be omitted only in an external module's sidecar. An internal signal name is accepted but not interpreted (generated clocks are not supported)."
           },
 
           "polarity": {

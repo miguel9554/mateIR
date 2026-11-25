@@ -305,6 +305,7 @@ std::string externalModuleDomainsYaml(const Module& module,
         yaml << "clock_domains:\n";
         for (const auto& [domain, portName] : clockPortByDomain) {
             yaml << "  " << portName << ":\n";
+            yaml << "    source: " << portName << "\n";
             auto edge = clockEdges.find(domain);
             yaml << "    polarity: "
                  << clockPolarityName(edge == clockEdges.end() ? POSEDGE : edge->second) << "\n";
@@ -369,9 +370,7 @@ void emitInferredTopDomainsYaml(const Module& module,
         for (const auto& domainName : orderedClockNames) {
             const auto& clock = topInputs.clocks.at(domainName);
             yaml << "  " << domainName << ":\n";
-            if (clock.input_port != domainName) {
-                yaml << "    input_name: " << clock.input_port << "\n";
-            }
+            yaml << "    source: " << clock.input_port << "\n";
             yaml << "    polarity: " << clockPolarityName(clock.edge) << "\n";
             if (!clock.outputed_at.empty()) {
                 yaml << "    outputed_at:\n";

@@ -4,6 +4,7 @@ resets:
     polarity: negative
 clock_domains:
   HCLK:
+    source: HCLK
     polarity: posedge
     inputs_outputs:
     - dft_cg_enable_i

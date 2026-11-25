@@ -1,6 +1,7 @@
 module_name: domains_output_domain_mismatch_fail
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - d

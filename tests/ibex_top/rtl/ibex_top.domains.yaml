@@ -6,6 +6,7 @@ resets:
 
 clock_domains:
   clk_i:
+    source: clk_i
     polarity: posedge
     inputs_outputs:
     - hart_id_i

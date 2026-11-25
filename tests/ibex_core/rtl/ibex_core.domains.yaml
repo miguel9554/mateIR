@@ -4,6 +4,7 @@ resets:
     polarity: negative
 clock_domains:
   clk_i:
+    source: clk_i
     polarity: posedge
     inputs_outputs:
     - boot_addr_i

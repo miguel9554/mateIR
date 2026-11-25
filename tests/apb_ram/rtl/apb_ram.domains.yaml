@@ -4,6 +4,7 @@ resets:
     polarity: negative
 clock_domains:
   PCLK:
+    source: PCLK
     polarity: posedge
     inputs_outputs:
     - PSEL

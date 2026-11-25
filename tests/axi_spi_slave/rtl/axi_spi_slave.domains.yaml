@@ -6,6 +6,7 @@ resets:
     polarity: positive
 clock_domains:
   axi_aclk:
+    source: axi_aclk
     polarity: posedge
     inputs_outputs:
     - axi_master_aw_ready
@@ -31,6 +32,7 @@ clock_domains:
     - axi_master_w_strb
     - axi_master_w_valid
   spi_sclk:
+    source: spi_sclk
     polarity: posedge
     inputs_outputs:
     - spi_sdi0

@@ -1,12 +1,13 @@
 module_name: global_domains_opposite_edges
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - a
     - y_pos
   clk_n:
-    input_name: clk
+    source: clk
     polarity: negedge
     inputs_outputs:
     - b

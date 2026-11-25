@@ -1,5 +1,6 @@
 module_name: domains_output_classification_fail
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs: []

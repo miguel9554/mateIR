@@ -6,5 +6,6 @@ resets:
 
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs: [a, w, idx, o_up_hi, o_down_hi, o_two, o_3d, o_off, o_off_outer, o_asc, o_asc_dn, o_asc2, o_dyn, o_free]

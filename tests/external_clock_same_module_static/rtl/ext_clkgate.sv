@@ -1,6 +1,6 @@
 // External (black-box) clock gate: only its port list is extracted. Its clk_o
 // is a clock that mate cannot see being made, so the parent's domain facts for
-// it come from inference or from the module's domains sidecar.
+// it come from the module's domains sidecar.
 module ext_clkgate (
     input  logic clk_i,
     input  logic en_i,

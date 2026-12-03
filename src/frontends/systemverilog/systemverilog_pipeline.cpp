@@ -381,17 +381,16 @@ void runMateIRPipeline(MateIR& ir,
         // After flop_resolve so lane merging sees the same graph the backends
         // see and cannot disturb flop pattern matching.
         runPass(8, "vectorize", [&]{ vectorizeDFG(*module.dfg, preOptRoots); });
+        // Only the top is ever inferred; an external module's ports are always
+        // declared by its sidecar, loaded the same way in both modes.
         if (topDomainMode == TopDomainMode::Yaml) {
             runPass(9, "load_top_io_domains", [&]{
                 loadTopIODomains(module, *topDomainPath, domainFacts);
                 loadExternalModuleDomains(module, {}, domainPathsByModule, domainFacts);
             });
         } else {
-            // No sidecar is read in infer mode, for external modules any more
-            // than for the top: an external module's ports are model-boundary
-            // IOs, so its outputs are inferred from where they sink and its
-            // inputs from what drives them, exactly as the top's are.
             runPass(9, "infer_top_clock_reset_domains", [&]{
+                loadExternalModuleDomains(module, {}, domainPathsByModule, domainFacts);
                 inferTopClockResetDomains(module, domainFacts);
             });
         }
@@ -403,6 +402,10 @@ void runMateIRPipeline(MateIR& ir,
             }
         });
         runPass(11, "global_domain_resolve", [&]{
+            scanClockResetUses(ir, domainFacts);
+            if (topDomainMode == TopDomainMode::Infer) {
+                inferTopExternalClockDomains(domainFacts);
+            }
             resolveGlobalDomains(ir, domainFacts);
         });
         if (topDomainMode == TopDomainMode::Infer) {

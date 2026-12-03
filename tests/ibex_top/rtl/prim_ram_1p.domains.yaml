@@ -1,0 +1,25 @@
+# Timing half of prim_ram_1p's interface. mate cannot lower the body (an
+# unpacked array written under `always @`, assertions, a memload include), so an
+# isolated infer run is not possible and this is derived by hand from the RTL.
+# Everything the RAM reads or writes is sampled on clk_i's rising edge, and
+# rdata_o is registered on it.
+# cfg_i is unused in the model (`unused_signals`) and cfg_rsp_o is tied to zero:
+# neither is a real clocked signal, so both are declared async (conservative).
+module_name: prim_ram_1p
+resets:
+  rst_ni:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - req_i
+    - write_i
+    - addr_i
+    - wdata_i
+    - wmask_i
+    - rdata_o
+async_domain:
+- cfg_i
+- cfg_rsp_o

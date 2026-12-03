@@ -287,9 +287,7 @@ const ChildInputConnectionFact* findChildInputConnection(
 }
 
 // The output port `ext` of an external child of the module at `parentPath` is
-// demanded as a clock/reset. Reached from the parent's connection, so in infer
-// mode the inference already recorded the output as an independent clock; in yaml
-// mode the external's sidecar must make it one.
+// demanded as a clock/reset. The external's sidecar must make it a clock.
 void requireExternalOutputClock(FrontendDomainFacts& facts,
                                 const Module& parent,
                                 const InstancePath& parentPath,
@@ -1181,8 +1179,11 @@ private:
 
 } // namespace
 
-void resolveGlobalDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
+void scanClockResetUses(MateIR& ir, FrontendDomainFacts& domainFacts) {
     inferClockResetPortFacts(ir.top, {}, domainFacts);
+}
+
+void resolveGlobalDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
     GlobalDomainResolver resolver(ir, domainFacts);
     resolver.run();
 }

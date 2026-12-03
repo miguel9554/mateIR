@@ -466,14 +466,8 @@ void seedExternalSourceSyncTypes(
     if (module.external) {
         const ModuleDomainFacts& moduleFacts = requireFacts(module, path, facts);
         forEachOutputNode(module, [&](ModuleNode& out) {
-            // In infer mode the domain was inferred from where the output sinks,
-            // by the same rule that classifies a top input; in YAML mode it is
-            // read from the module's mandatory sidecar.
-            auto inferred = moduleFacts.inferred_boundary_ports.find(out.name);
-            SyncType declared =
-                inferred != moduleFacts.inferred_boundary_ports.end()
-                    ? inferred->second
-                    : expectedPortSyncType(module, path, ir, facts, moduleFacts, out);
+            // Read from the module's mandatory sidecar, in both modes.
+            SyncType declared = expectedPortSyncType(module, path, ir, facts, moduleFacts, out);
             validateSyncTypeIds(ir, declared, module, path, out.name);
             out.sync_type = declared;
             for (auto* leaf : moduleNodeLeaves(out)) {

@@ -212,59 +212,16 @@ std::map<LocalPortDemandKey, LocalPortDemand> collectResolvedClockResetDemands(
     return demands;
 }
 
-// The output port `ext` of an external child of the module at `path` is used as
-// a clock or reset (by a flop or a child's port). A clock makes the output an
-// independent clock source of that instance, not tied to any of the external's
-// input clocks (that is the designer's call, in yaml mode); a reset is not
-// supported.
-static void recordInferredExternalOutputClock(FrontendDomainFacts& facts,
-                                       const Module& module,
-                                       const InstancePath& path,
-                                       const ExternalOutputRef& ext,
-                                       const LocalPortDemand& demand,
-                                       const std::optional<SourceLoc>& loc) {
-    InstancePath extPath = appendChildPath(path, ext.instance_name);
-    auto& extFacts = facts.getOrCreate({extPath, ext.module_name});
-    if (demand.cls != LocalPortClass::Clock) {
-        if (extFacts.independent_output_clocks.contains(ext.port_name)) {
-            throw CompilerError(std::format(
-                "infer_top_clock_reset_domains: conflicting inferred clock/reset role for "
-                "external module output '{}.{}' in module '{}' at {}",
-                domainFactsPathString(extPath), ext.port_name, module.name,
-                domainFactsPathString(path)),
-                loc);
-        }
-        throw CompilerError(std::format(
-            "reset sourced from external module output '{}.{}' is not supported",
-            domainFactsPathString(extPath), ext.port_name),
-            loc);
-    }
-    extFacts.independent_output_clocks[ext.port_name].insert(demand.edge);
-    if (!extFacts.ports.contains(ext.port_name)) {
-        extFacts.ports[ext.port_name] = LocalPortDomainFact{
-            .port_name = ext.port_name,
-            .cls = LocalPortClass::Clock,
-            .local_domain_name = std::nullopt,
-            .edge = demand.edge,
-        };
-    }
-}
-
 std::map<LocalPortDemandKey, LocalPortDemand> collectInferredClockResetDemands(
         Module& module,
         const InstancePath& path,
         FrontendDomainFacts& facts) {
     ModuleDomainFacts& moduleFacts = facts.getOrCreate({path, module.name});
-    auto demands = collectLocalClockResetDemands(module, path, moduleFacts);
-    for (const auto& [flopName, flopFact] : moduleFacts.flop_domains) {
-        (void)flopName;
-        if (flopFact.clock.external_output) {
-            recordInferredExternalOutputClock(
-                facts, module, path, *flopFact.clock.external_output,
-                LocalPortDemand{.cls = LocalPortClass::Clock, .edge = flopFact.clock.edge},
-                flopFact.clock.loc);
-        }
-    }
+    // An external module's clock/reset inputs declared in its sidecar are uses,
+    // exactly like a flop's clock: they classify whatever drives them.
+    auto demands = module.external
+        ? collectResolvedClockResetDemands(module, path, moduleFacts)
+        : collectLocalClockResetDemands(module, path, moduleFacts);
 
     for (auto& child : module.hierarchyInstantiation) {
         InstancePath childInstancePath = appendChildPath(path, child.instance_name);
@@ -294,10 +251,10 @@ std::map<LocalPortDemandKey, LocalPortDemand> collectInferredClockResetDemands(
             if (end.local_input) {
                 addClockResetDemand(demands, *end.local_input, demand.cls,
                                     demand.edge, module, path);
-            } else if (end.external_output) {
-                recordInferredExternalOutputClock(facts, module, path, *end.external_output,
-                                                  demand, conn->loc);
-            } else {
+            } else if (!end.external_output) {
+                // (An external output is a clock source, not a demand on any of
+                // this module's inputs; global_domain_resolve checks that the
+                // sidecar makes it one.)
                 throw CompilerError(std::format(
                     "infer_top_clock_reset_domains: unsupported {} connection for {}.{} in "
                     "parent module '{}' at {}: parent signal '{}' is not a resolved "

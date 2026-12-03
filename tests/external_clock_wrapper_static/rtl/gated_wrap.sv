@@ -1,7 +1,7 @@
 // The wrapper's clock and reset inputs feed ONLY the external clock gate: no flop
 // in the wrapper uses them. Their classification comes entirely from the
-// external module's declared clock/reset inputs (yaml mode) or from what drives
-// them (infer mode).
+// external module's declared clock/reset inputs (its domains sidecar), in
+// both yaml and infer mode.
 module gated_wrap (
     input  logic c,
     input  logic r,

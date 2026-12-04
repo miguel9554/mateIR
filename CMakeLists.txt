@@ -165,13 +165,6 @@ set(TRACER_SOURCES
     src/tracer/vcd_backend.cpp
 )
 
-set(VECTOR_SIMULATOR_SOURCES
-    tools/mate-vector-simulator/sim_engine.cpp
-    tools/mate-vector-simulator/simulator_consumer.cpp
-    tools/mate-vector-simulator/simulator.cpp
-    tools/mate-vector-simulator/vcd_writer.cpp
-)
-
 add_library(mate-mateir STATIC ${MATEIR_SOURCES})
 target_include_directories(mate-mateir PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate-mateir PUBLIC mate-bit-vector-value PRIVATE slang::slang)
@@ -243,49 +236,21 @@ target_link_libraries(mate-dpi-codegen PUBLIC
 )
 mate_configure_project_target(mate-dpi-codegen)
 
-add_library(mate-vector-simulator-lib STATIC ${VECTOR_SIMULATOR_SOURCES})
-target_include_directories(mate-vector-simulator-lib PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/mate-vector-simulator
-)
-target_link_libraries(mate-vector-simulator-lib
-    PUBLIC mate-rtl-runtime mate-dpi-codegen mate-vcd-tracer ${CMAKE_DL_LIBS}
-)
-target_compile_definitions(mate-vector-simulator-lib PRIVATE
-    MATE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-)
-mate_configure_project_target(mate-vector-simulator-lib)
-
 add_library(mate-static-analysis STATIC src/consumers/static_analysis/static_analysis.cpp)
 target_include_directories(mate-static-analysis PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate-static-analysis PUBLIC mate-mateir)
 mate_configure_project_target(mate-static-analysis)
 
 add_executable(mate src/main.cpp)
-target_include_directories(mate PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/mate-vector-simulator
-)
+target_include_directories(mate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate PRIVATE
     mate-rtl-runtime-compiler
     mate-static-analysis
-    mate-vector-simulator-lib
     mate-dpi-codegen
     slang::slang
     Threads::Threads
 )
 mate_configure_project_target(mate)
-
-add_executable(mate-vector-simulator tools/mate-vector-simulator/main.cpp)
-target_include_directories(mate-vector-simulator PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/mate-vector-simulator
-)
-target_link_libraries(mate-vector-simulator PRIVATE
-    mate-rtl-runtime-compiler
-    mate-vector-simulator-lib
-)
-mate_configure_project_target(mate-vector-simulator)
 
 add_executable(mate-fixed-value-diff-test tests/unit/fixed_value_diff_test.cpp)
 target_include_directories(mate-fixed-value-diff-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

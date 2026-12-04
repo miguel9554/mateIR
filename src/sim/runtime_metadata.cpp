@@ -610,8 +610,6 @@ MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
             .edge = clock.edge,
             .source_input = source,
         };
-        metadata.clock_domains_by_top_input[metadata.input_leaves.at(source.value).leaf_name]
-            .push_back(clock.id);
         metadata.clocks.push_back(std::move(runtime_clock));
     }
 
@@ -630,9 +628,6 @@ MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
             .active_edge = reset.active_edge,
             .source_input = source,
         };
-        const std::string& leaf_name = metadata.input_leaves.at(source.value).leaf_name;
-        metadata.reset_domains_by_top_input[leaf_name].push_back(reset.id);
-        metadata.reset_top_input_by_id[reset.id] = leaf_name;
         metadata.resets.push_back(std::move(runtime_reset));
     }
 

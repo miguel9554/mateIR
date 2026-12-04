@@ -62,9 +62,6 @@ Build:
 Per-test:
 - `make -C tests/<name>/work/verilator simulate DPI=1` (Verilator vs DPI model)
 - `make -C tests/<name>/work/static analyze`
-- Manual-only (not run by regression): the legacy vector-sim path via
-  `make -C tests/<name>/work/validate validate` and
-  `make -C tests/<name>/work/custom-sim simulate`
 
 Regression uses:
 - `python tests/regression.py`

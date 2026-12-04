@@ -198,7 +198,7 @@ What changed:
   `mate --dpi-lib --top <module> --domains <file> --output-dir <dir>
   --module-name <name> --function-prefix <prefix> <source files...>`. This
   reuses `mate`'s existing frontend compile (the same `mateir`/`RtlRuntimeModel`
-  already built for `--simulate`/`--analyze`) rather than compiling SV twice.
+  already built for `--analyze`) rather than compiling SV twice.
 - New: `mate --dpi-lib` also compiles the generated `<module>_dpi.cpp` and
   `<top_module>_model.cpp` and combines their object files with the object
   members of caller-specified static libraries (`--dpi-link-libs`, typically

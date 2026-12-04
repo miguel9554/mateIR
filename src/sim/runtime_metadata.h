@@ -59,12 +59,6 @@ enum class RuntimeObservableKind {
     FlopQ,
 };
 
-enum class FlopsInitial {
-    Random,
-    AllZeros,
-    AllOnes,
-};
-
 struct RuntimeInputUpdate {
     RuntimeInputId input;
     BitVectorValue value;
@@ -116,7 +110,7 @@ struct RuntimeFlopLeafMetadata {
     const DFGNode* d_node = nullptr;
     const DFGNode* q_node = nullptr;
     // Declaration initializer value, applied at time 0 when the runtime
-    // enables initial values (instead of the FlopsInitial policy).
+    // enables initial values (instead of the flops-initial policy).
     std::optional<BitVectorValue> initial_value;
 };
 
@@ -188,9 +182,6 @@ struct MateIRRuntimeMetadata {
     // and emit exactly one storage entry per distinct traced value, even
     // when multiple names alias it.
     std::vector<RuntimeObservableId> storage_slot_owner;
-    std::map<std::string, std::vector<ClockId>> clock_domains_by_top_input;
-    std::map<std::string, std::vector<ResetId>> reset_domains_by_top_input;
-    std::map<ResetId, std::string> reset_top_input_by_id;
     std::map<ClockId, std::vector<RuntimeFlopId>> flops_by_clock;
     std::map<ResetId, std::vector<RuntimeFlopId>> flops_by_reset;
 

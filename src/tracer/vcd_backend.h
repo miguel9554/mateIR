@@ -10,9 +10,8 @@
 
 // TraceBackend that writes a VCD file using the external cpp-vcd-tracer
 // library (external/cpp-vcd-tracer). This is a direct adapter onto that
-// library's hierarchy/dirty-tracking/dump engine -- unlike the legacy
-// tools/mate-vector-simulator/vcd_writer.h, it has no dependency on MateIR,
-// Module, or SimEngine; it only consumes what Tracer already hands it
+// library's hierarchy/dirty-tracking/dump engine -- it has no dependency on MateIR
+// or Module; it only consumes what Tracer already hands it
 // (TracedSignal/SignalChange), matching the rest of the tracer/ module's
 // no-compiler-internals rule.
 

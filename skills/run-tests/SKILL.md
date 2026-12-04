@@ -18,9 +18,6 @@ Important:
 Per-test workflows:
 - PASS test: `make -C tests/<name>/work/verilator simulate DPI=1`
 - static only: `make -C tests/<name>/work/static analyze`
-- legacy vector-sim path (manual only, not in regression):
-  `make -C tests/<name>/work/validate validate` or
-  `make -C tests/<name>/work/custom-sim simulate`
 
 Regression behavior:
 - runs `tests/check_dfg_api_surface.py`
@@ -30,10 +27,7 @@ Regression behavior:
 Test layout:
 - `rtl/`
 - `tb/`
-- `work/custom-sim/stimuli`
-- `work/custom-sim/output`
 - `work/static`
-- `work/validate`
 - `work/verilator`
 
 Do not invent alternate test entry points unless the repo lacks one.

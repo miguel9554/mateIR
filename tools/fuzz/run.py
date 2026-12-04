@@ -45,9 +45,7 @@ def write_tb_files(name, d):
     g = d / "tb" / "generated"
     g.mkdir(parents=True, exist_ok=True)
     (g / "uut_if.sv").write_text(gen_tb.gen_uut_if(module))
-    (g / "tb.sv").write_text(gen_tb.gen_tb(module, include_rtl=True, include_dpi=True,
-                                           include_recorder=False))
-    (g / "uut_recorder.sv").write_text(gen_tb.gen_recorder(module, domains))
+    (g / "tb.sv").write_text(gen_tb.gen_tb(module, include_rtl=True, include_dpi=True))
     (g / "checker_dpi.sv").write_text(gen_tb.gen_dpi_checker(module, domains))
 
 

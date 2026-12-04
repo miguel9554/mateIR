@@ -202,7 +202,7 @@ MateStatusCode mate_record_inputs(MateInstance* instance,
  *
  * mate_apply_clock/mate_apply_reset remain the self-contained form for callers
  * that drive inputs *as part of* the edge call and need those inputs sampled by
- * this edge (the vector simulator's inputs_before_edge). They evaluate before
+ * this edge (inputs_before_edge style harnesses). They evaluate before
  * committing and therefore cannot honor (1) across domains.
  */
 MateStatusCode mate_commit_clock(MateInstance* instance,

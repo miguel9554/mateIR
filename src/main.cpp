@@ -1,4 +1,3 @@
-#include "simulator_consumer.h"
 #include "consumers/static_analysis/static_analysis.h"
 #include "dpi_codegen/dpi_codegen.h"
 #include "dpi_codegen/dpi_lib_link.h"
@@ -31,12 +30,9 @@ void printUsage(const char* progName) {
               << "  --emit-inferred-synchronizers <dir>\n"
               << "                            Write inferred CDC synchronizer YAMLs to dir (infer mode only)\n"
               << "  --analyze                 Run static analysis consumer on mateir\n"
-              << "  --simulate                Run cycle-based simulation consumer\n"
               << "  --dpi-lib                 Generate DPI glue/native model and compile them into\n"
               << "                            a single static library any SV simulator can link\n"
-              << "  --inputs-dir <dir>        Directory containing input stimuli files\n"
-              << "  --output-dir <dir>        Directory for simulation output, or for --dpi-lib\n"
-              << "                            generated .cpp/.sv output\n"
+              << "  --output-dir <dir>        Directory for --dpi-lib generated .cpp/.sv output\n"
               << "  --module-name <name>      SV module name for --dpi-lib generated wrapper\n"
               << "  --function-prefix <name>  C function name prefix for --dpi-lib generated glue\n"
               << "  --dpi-no-observables      Build a compute-only --dpi-lib model: drop the per-node\n"
@@ -52,13 +48,8 @@ void printUsage(const char* progName) {
               << "                            --dpi-lib output (e.g. sanitizer flags)\n"
               << "  --cxx <path>              C++ compiler for --dpi-lib (default: c++)\n"
               << "  --ar <path>               Archiver for --dpi-lib (default: ar)\n"
-              << "  --flops-initial <mode>    Flop init: random (default), zeros, ones\n"
-              << "  --flops-seed <n>          Seed for random flop initialization\n"
               << "  --strict-flop-init        ASIC-strict mode: reject declaration initializers\n"
               << "                            on flops (e.g. `logic q = 1'b0;`)\n"
-              << "  --flops-ignore-initial-values\n"
-              << "                            Ignore stored flop declaration initial values in\n"
-              << "                            simulation; use the --flops-initial policy instead\n"
               << "  --debug-nodes <n1,n2,...> Comma-separated node names for debug DOTs\n"
               << "  --debug-node-deps <...>   Comma-separated node names to dump direct DFG inputs\n"
               << "  --debug-node-paths <...>  Comma-separated SOURCE=TARGET queries to dump one dependency chain\n"
@@ -148,17 +139,13 @@ std::unique_ptr<Frontend> makeFrontend(const std::string& frontendName) {
 } // namespace
 
 int main(int argc, char** argv) {
-    bool simulateMode = false;
     bool analyzeMode = false;
     bool dpiLibMode = false;
     bool dpiObservables = true;
     bool dumpPasses = false;
     std::string frontendName = "systemverilog";
     std::string topModule;
-    std::string inputsDir;
     std::string outputDir;
-    std::string flopsInitialStr;
-    std::string flopsSeedStr;
     std::string debugNodesStr;
     std::string debugNodeDepsStr;
     std::string debugNodePathsStr;
@@ -179,12 +166,9 @@ int main(int argc, char** argv) {
     TopDomainMode topDomainMode = TopDomainMode::Yaml;
     bool inferSynchronizers = false;
     bool strictFlopInit = false;
-    bool flopsIgnoreInitialValues = false;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--simulate") == 0) {
-            simulateMode = true;
-        } else if (std::strcmp(argv[i], "--analyze") == 0) {
+        if (std::strcmp(argv[i], "--analyze") == 0) {
             analyzeMode = true;
         } else if (std::strcmp(argv[i], "--dpi-lib") == 0) {
             dpiLibMode = true;
@@ -200,14 +184,9 @@ int main(int argc, char** argv) {
             dumpPasses = true;
         } else if (std::strcmp(argv[i], "--strict-flop-init") == 0) {
             strictFlopInit = true;
-        } else if (std::strcmp(argv[i], "--flops-ignore-initial-values") == 0) {
-            flopsIgnoreInitialValues = true;
         } else if (std::strcmp(argv[i], "--frontend") == 0 ||
                    std::strcmp(argv[i], "--top") == 0 ||
-                   std::strcmp(argv[i], "--inputs-dir") == 0 ||
                    std::strcmp(argv[i], "--output-dir") == 0 ||
-                   std::strcmp(argv[i], "--flops-initial") == 0 ||
-                   std::strcmp(argv[i], "--flops-seed") == 0 ||
                    std::strcmp(argv[i], "--debug-nodes") == 0 ||
                    std::strcmp(argv[i], "--debug-node-deps") == 0 ||
                    std::strcmp(argv[i], "--debug-node-paths") == 0 ||
@@ -231,10 +210,7 @@ int main(int argc, char** argv) {
             std::string value = argv[++i];
             if (opt == "--frontend") frontendName = value;
             else if (opt == "--top") topModule = value;
-            else if (opt == "--inputs-dir") inputsDir = value;
             else if (opt == "--output-dir") outputDir = value;
-            else if (opt == "--flops-initial") flopsInitialStr = value;
-            else if (opt == "--flops-seed") flopsSeedStr = value;
             else if (opt == "--debug-nodes") debugNodesStr = value;
             else if (opt == "--debug-node-deps") debugNodeDepsStr = value;
             else if (opt == "--debug-node-paths") debugNodePathsStr = value;
@@ -277,13 +253,7 @@ int main(int argc, char** argv) {
         if (sourceFiles.size() > 1 && topModule.empty()) {
             throw CompilerError("Multiple source files require --top <module>");
         }
-        if (simulateMode) {
-            if (topModule.empty()) throw CompilerError("--simulate requires --top <module>");
-            if (inputsDir.empty()) throw CompilerError("--simulate requires --inputs-dir <dir>");
-            if (outputDir.empty()) throw CompilerError("--simulate requires --output-dir <dir>");
-        }
         if (dpiLibMode) {
-            if (simulateMode) throw CompilerError("--dpi-lib cannot be combined with --simulate");
             if (topModule.empty()) throw CompilerError("--dpi-lib requires --top <module>");
             if (outputDir.empty()) throw CompilerError("--dpi-lib requires --output-dir <dir>");
             if (moduleName.empty()) throw CompilerError("--dpi-lib requires --module-name <name>");
@@ -364,32 +334,6 @@ int main(int argc, char** argv) {
                                            parseDebugNodes(debugNodeDepsStr),
                                            parseDebugNodePaths(debugNodePathsStr));
             analyzer.consume(mateir);
-        }
-
-        if (simulateMode) {
-            SimConfig simConfig;
-            simConfig.source_files = sourceFiles;
-            simConfig.top_module = topModule;
-            simConfig.inputs_dir = inputsDir;
-            simConfig.output_dir = outputDir;
-            simConfig.parameters = frontendOptions.parameters;
-            if (!flopsInitialStr.empty()) {
-                if (flopsInitialStr == "random") simConfig.flops_initial = FlopsInitial::Random;
-                else if (flopsInitialStr == "zeros") simConfig.flops_initial = FlopsInitial::AllZeros;
-                else if (flopsInitialStr == "ones") simConfig.flops_initial = FlopsInitial::AllOnes;
-                else throw CompilerError("--flops-initial must be random, zeros, or ones");
-            }
-            if (!flopsSeedStr.empty()) {
-                simConfig.flops_initial_seed = std::stoull(flopsSeedStr);
-            }
-            simConfig.flops_use_initial_values = !flopsIgnoreInitialValues;
-
-            std::cout << "========================================\n";
-            std::cout << "Running simulation...\n";
-            std::cout << "========================================\n";
-            RtlRuntimeModel runtimeModel(std::move(mateir));
-            SimulatorConsumer simulator(std::move(simConfig));
-            simulator.consume(runtimeModel);
         }
 
         if (dpiLibMode) {

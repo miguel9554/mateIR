@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate testbench files (uut_if.sv, tb.sv, uut_recorder.sv) from RTL + domains.yaml."""
+"""Generate testbench files (uut_if.sv, tb.sv, checker_dpi.sv) from RTL + domains.yaml."""
 
 import re
 import sys
@@ -654,11 +654,10 @@ def gen_uut_if(module: ModuleInfo) -> str:
     return '\n'.join(lines)
 
 
-def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = False,
-           include_recorder: bool = True) -> str:
+def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = False) -> str:
     """Generates tb.sv with the RTL module and the DPI model.
 
-    INCLUDE_SOURCE_RTL / INCLUDE_DPI_MODULE / INCLUDE_UUT_RECORDER are
+    INCLUDE_SOURCE_RTL / INCLUDE_DPI_MODULE are
     declared as localparams set directly from this function's arguments (no
     derived logic in the SV template), documenting exactly what's in this
     particular tb.sv. They are NOT used as SV `if` guards around the RTL
@@ -691,7 +690,6 @@ def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = Fal
         lines.append('module tb;')
     lines.append(f'    localparam bit INCLUDE_SOURCE_RTL = {1 if include_rtl else 0};')
     lines.append(f'    localparam bit INCLUDE_DPI_MODULE = {1 if include_dpi else 0};')
-    lines.append(f'    localparam bit INCLUDE_UUT_RECORDER = {1 if include_recorder else 0};')
 
     inputs = [p for p in module.ports if p.direction == 'input' and not p.iface_member]
     outputs = [p for p in module.ports if p.direction == 'output' and not p.iface_member]
@@ -764,9 +762,6 @@ def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = Fal
         lines.append(',\n'.join(port_conns))
         lines.append('    );')
         lines.append('    uut_tb uut_tb(.*);')
-        lines.append('    if (INCLUDE_UUT_RECORDER) begin : g_recorder')
-        lines.append('        uut_recorder u_recorder(.*);')
-        lines.append('    end')
     lines.append('    tb_common u_tb_common();')
 
     # DPI: a true runtime `if`, unlike RTL above -- dpi_if and dpi_uut are
@@ -889,118 +884,6 @@ def gen_dpi_checker(module: ModuleInfo, domains: DomainConfig) -> str:
     return '\n'.join(lines)
 
 
-def gen_recorder(module: ModuleInfo, domains: DomainConfig) -> str:
-    lines = []
-    import_clause = (' ' + ' '.join(module.imports)) if module.imports else ''
-    has_ifaces = any(p.interface_type for p in module.ports)
-    lines.append(f'module uut_recorder{import_clause}(')
-    # Nested interface instances are not reachable through a modport'd port,
-    # so use a plain interface port when the UUT has interface ports.
-    lines.append('    uut_if _if' if has_ifaces else '    uut_if.slave _if')
-    lines.append(');')
-    lines.append('    localparam string base_dir = "../custom-sim/stimuli";')
-    lines.append('')
-    lines.append('    let path(name) = {base_dir, "/", name};')
-
-    input_ports = {p.name: p for p in module.ports if p.direction == 'input'}
-    all_clocks = list(domains.clock_domains.keys())
-    all_resets = list(domains.resets)
-    async_signals = set(all_clocks) | set(all_resets) | set(domains.async_domain)
-
-    def recorder_inst(inst_name, filepath_expr, type_str, is_sync, length_expr, clk_expr, data_expr):
-        sync_val = '1' if is_sync else '0'
-        clk_conn = f"_if.{clk_expr}" if is_sync else "'0"
-        lines.append(f'    recorder#(')
-        lines.append(f'        .filepath({filepath_expr}),')
-        lines.append(f'        .TYPE({type_str}),')
-        lines.append(f'        .IS_SYNC({sync_val}),')
-        lines.append(f'        .LENGTH({length_expr})')
-        lines.append(f'    ) {inst_name}(')
-        lines.append(f'        .clk({clk_conn}),')
-        lines.append(f'        .data({data_expr})')
-        lines.append(f'    );')
-
-    def length_and_data(port, signal_expr):
-        """Return (length_expr, data_expr) for a scalar or single-dim unpacked port."""
-        if port.unpacked_dims and port.unpacked_dims.count('[') == 1:
-            length_expr = port.unpacked_dims[1:-1]
-            return length_expr, signal_expr
-        return '1', f"'{{ {signal_expr} }}"
-
-    # Async recorders (clocks first, then resets, then async_domain)
-    # Skip ports with struct leaves + unpacked dims or multi-dim unpacked arrays.
-    def recordable(port):
-        if port.struct_leaves and port.struct_packed_dims:
-            return False
-        if not port.unpacked_dims:
-            return True
-        return port.unpacked_dims.count('[') == 1 and not port.struct_leaves
-
-    async_ports = []
-    for clk in all_clocks:
-        if clk in input_ports and recordable(input_ports[clk]):
-            async_ports.append(clk)
-    for rst in all_resets:
-        if rst in input_ports and recordable(input_ports[rst]):
-            async_ports.append(rst)
-    for sig in domains.async_domain:
-        if sig in input_ports and recordable(input_ports[sig]):
-            async_ports.append(sig)
-
-    if async_ports:
-        lines.append('')
-        lines.append('    // Async recorders')
-        for sig in async_ports:
-            inst_name = f'u_{sig.replace(".", "_")}_recorder'
-            # Shorten reset instance name
-            if sig in all_resets:
-                inst_name = f'u_{sig.replace("_n", "").replace("rst", "rst")}_recorder'
-            port = input_ports[sig]
-            if port.struct_leaves:
-                for leaf_name, leaf_type in port.struct_leaves:
-                    leaf_suffix = leaf_name.replace('.', '_')
-                    length_expr, data_expr = length_and_data(port, f'_if.{sig}.{leaf_name}')
-                    recorder_inst(f'{inst_name}_{leaf_suffix}',
-                                  f'path("{sig}.{leaf_name}.txt")',
-                                  leaf_type, False, length_expr, None, data_expr)
-            else:
-                type_str = port_type_str(port, use_resolved=True)
-                length_expr, data_expr = length_and_data(port, f'_if.{sig}')
-                recorder_inst(inst_name, f'path("{sig}.txt")',
-                              type_str, False, length_expr, None, data_expr)
-
-    # Sync recorders - only for input signals in clock domains
-    sync_entries = []
-    for clk, sigs in domains.clock_domains.items():
-        for sig in sigs:
-            if sig in input_ports and recordable(input_ports[sig]):
-                sync_entries.append((clk, input_ports[sig]))
-
-    if sync_entries:
-        lines.append('')
-        lines.append('    // Sync recorders')
-        for clk, port in sync_entries:
-            if port.struct_leaves:
-                for leaf_name, leaf_type in port.struct_leaves:
-                    leaf_suffix = leaf_name.replace('.', '_')
-                    length_expr, data_expr = length_and_data(port, f'_if.{port.name}.{leaf_name}')
-                    recorder_inst(f'u_{port.name.replace(".", "_")}_{leaf_suffix}_recorder',
-                                  f'path("{port.name}.{leaf_name}.txt")',
-                                  leaf_type, True, length_expr, clk, data_expr)
-            else:
-                type_str = port_type_str(port, use_resolved=True)
-                length_expr, data_expr = length_and_data(port, f'_if.{port.name}')
-                recorder_inst(f'u_{port.name.replace(".", "_")}_recorder',
-                              f'path("{port.name}.txt")',
-                              type_str, True, length_expr, clk, data_expr)
-
-    lines.append('')
-    lines.append('endmodule')
-    lines.append('')
-
-    return '\n'.join(lines)
-
-
 def main():
     import argparse
     parser = argparse.ArgumentParser()
@@ -1010,12 +893,12 @@ def main():
                              'and compare them every cycle via checker_dpi.')
     parser.add_argument('--dpi-only', action='store_true',
                         help='Generate a tb.sv with only the DPI model instantiated -- no RTL '
-                             'uut, no stimuli recorder, no checker_dpi comparison. For isolated '
+                             'uut, no checker_dpi comparison. For isolated '
                              'DPI simulation-performance measurement; pair with --rtl-only run '
                              'on the same module for an apples-to-apples comparison.')
     parser.add_argument('--rtl-only', action='store_true',
-                        help='Generate a tb.sv with only the RTL module instantiated and no '
-                             'stimuli recorder -- no DPI, no checker_dpi. For isolated RTL '
+                        help='Generate a tb.sv with only the RTL module instantiated -- '
+                             'no DPI, no checker_dpi. For isolated RTL '
                              'simulation-performance measurement, symmetric with --dpi-only.')
     args = parser.parse_args()
 
@@ -1051,16 +934,14 @@ def main():
         path.write_text(content)
 
     if args.dpi_only:
-        tb_content = gen_tb(module, include_rtl=False, include_dpi=True, include_recorder=False)
+        tb_content = gen_tb(module, include_rtl=False, include_dpi=True)
     elif args.rtl_only:
-        tb_content = gen_tb(module, include_rtl=True, include_dpi=False, include_recorder=False)
+        tb_content = gen_tb(module, include_rtl=True, include_dpi=False)
     else:
-        tb_content = gen_tb(module, include_rtl=True, include_dpi=args.dpi,
-                            include_recorder=not args.dpi)
+        tb_content = gen_tb(module, include_rtl=True, include_dpi=args.dpi)
 
     write(output_dir / 'uut_if.sv', gen_uut_if(module))
     write(output_dir / 'tb.sv', tb_content)
-    write(output_dir / 'uut_recorder.sv', gen_recorder(module, domains))
     write(output_dir / 'checker_dpi.sv', gen_dpi_checker(module, domains))
 
     print(f"Generated testbench files in {output_dir}")

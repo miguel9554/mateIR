@@ -164,6 +164,8 @@ static bool hasSimplificationRules(DFGOp op) {
         case DFGOp::ADD:
         case DFGOp::SUB:
         case DFGOp::MUL:
+        case DFGOp::BITWISE_AND:
+        case DFGOp::BITWISE_OR:
         case DFGOp::EQ:
         case DFGOp::LT:
         case DFGOp::LE:
@@ -316,6 +318,26 @@ static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
             if (constOperandEquals(lhs, allOnes) && widthOf(rhs) == width) {
                 node->rewriteToUnary(DFGOp::UNARY_NEGATE, DFGOutput(rhs));
                 return true;
+            }
+            break;
+        }
+        case DFGOp::BITWISE_AND:
+        case DFGOp::BITWISE_OR: {
+            // Absorbing operand: x & 0 -> 0, x | ones -> ones. Both operands
+            // are as wide as the node (the evaluator requires equal widths),
+            // so "all-ones" is judged at the result width. CONSTs are
+            // two-state; X is a separate DFGOp::X node and never matches.
+            // Logical &&/|| arrive here as 1-bit AND/OR.
+            auto [lhs, rhs] = binaryNodes(node);
+            if (widthOf(lhs) != width || widthOf(rhs) != width) break;
+            if (node->kind() == DFGOp::BITWISE_AND) {
+                if ((isConstZero(lhs) || isConstZero(rhs)) && makeZero(node)) return true;
+            } else {
+                const BitVectorValue allOnes = BitVectorValue::ones(width, false);
+                if ((constOperandEquals(lhs, allOnes) || constOperandEquals(rhs, allOnes)) &&
+                    rewriteToConstValue(node, allOnes)) {
+                    return true;
+                }
             }
             break;
         }

@@ -768,8 +768,8 @@ void assignModuleNodeSyncTypes(
                 if (!std::holds_alternative<StaticSignal>(propagated) &&
                         !sameTimingClaim(propagated, expected)) {
                     throw CompilerError(std::format(
-                        "domains_propagate_and_check: port '{}' of module '{}' is declared {} "
-                        "in the domains YAML, but the design makes it {}",
+                        "domains_propagate_and_check: output port '{}' of module '{}' is declared {} "
+                        "in the domains YAML, but the design drives it {}",
                         module_node.name, module.name,
                         syncTypeDescription(ir, expected),
                         syncTypeDescription(ir, propagated)));

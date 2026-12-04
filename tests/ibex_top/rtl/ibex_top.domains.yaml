@@ -9,6 +9,8 @@ clock_domains:
     source: clk_i
     polarity: posedge
     inputs_outputs:
+    - test_en_i
+    - alert_major_bus_o
     - hart_id_i
     - boot_addr_i
     - instr_req_o
@@ -54,12 +56,10 @@ clock_domains:
     - instr_addr_shadow_o
 
 async_domain:
-- test_en_i
 - ram_cfg_icache_tag_i
 - ram_cfg_rsp_icache_tag_o
 - ram_cfg_icache_data_i
 - ram_cfg_rsp_icache_data_o
 - alert_minor_o
 - alert_major_internal_o
-- alert_major_bus_o
 - scan_rst_ni

@@ -82,15 +82,21 @@ std::map<std::string, std::string> discoverSidecarsByModule(
         const std::vector<std::string>& domainFiles,
         const std::vector<std::string>& suffixes,
         const std::string& kind) {
+    // A bare file name ("top.sv") has an empty parent path: it lives in the
+    // current directory, which must be searched like any other.
+    auto dirOf = [](const std::string& path) {
+        std::filesystem::path dir = std::filesystem::path(path).parent_path();
+        return dir.empty() ? std::filesystem::path(".") : dir;
+    };
     std::set<std::filesystem::path> searchDirs;
     for (const auto& path : sourceFiles)
-        searchDirs.insert(std::filesystem::path(path).parent_path());
+        searchDirs.insert(dirOf(path));
     for (const auto& path : domainFiles)
-        searchDirs.insert(std::filesystem::path(path).parent_path());
+        searchDirs.insert(dirOf(path));
 
     std::map<std::string, std::string> pathsByModule;
     for (const auto& dir : searchDirs) {
-        if (dir.empty() || !std::filesystem::exists(dir)) continue;
+        if (!std::filesystem::exists(dir)) continue;
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
             if (!entry.is_regular_file()) continue;
             std::string filename = entry.path().filename().string();

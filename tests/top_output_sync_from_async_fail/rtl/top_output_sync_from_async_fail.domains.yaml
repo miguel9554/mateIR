@@ -1,0 +1,11 @@
+module_name: top_output_sync_from_async_fail
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - d
+    - q
+    - q_comb
+async_domain:
+- a

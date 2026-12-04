@@ -1,0 +1,19 @@
+module_name: external_input_wrong_instance_clock_fail
+async_domain: [as]
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [d]
+  clk2:
+    source: clk2
+    polarity: posedge
+    inputs_outputs: [e]
+  gd1:
+    source: u1.clk_o
+    polarity: posedge
+    inputs_outputs: [q]
+  gd2:
+    source: u2.clk_o
+    polarity: posedge
+    inputs_outputs: [q2]

@@ -35,8 +35,8 @@ std::vector<std::string> topInputOrder(const Module& module) {
 // Output ports are derived, not inferred: by emission time propagation has
 // already resolved each one's sync_type, so record that. An output whose domain
 // is not determinable from the design alone -- a purely combinational function
-// of inputs, say -- propagates to Async, which is the honest answer to emit and
-// the one the designer then promotes by hand.
+// of inputs, say -- propagates to Async, which is the honest answer to emit. (Declaring such an
+// output sync in the YAML is rejected: declared domains must match the design.)
 TopInputDomainFacts withOutputPortFacts(const Module& module, TopInputDomainFacts topInputs) {
     std::map<ClockId, std::string> domainNameById;
     for (const auto& [domainName, resolved] : topInputs.resolved_clocks)

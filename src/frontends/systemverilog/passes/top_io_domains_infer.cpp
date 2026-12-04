@@ -133,21 +133,30 @@ void collectFlopConeEvidence(
             evidenceByPort);
 }
 
-// A top input that reaches a boundary sink -- a top output, or an external
-// module's input, which enters a black box -- leaves mate's view without being
-// sampled.
+// A top input that reaches a boundary sink leaves mate's view without being
+// sampled: a top output, or an external module's input that its sidecar does
+// not declare sync. An external input declared sync to clock X is instead a
+// sampling point on X, exactly like a flop clocked by X, so it feeds the same
+// evidence set as flops (X resolved from the sidecar's declaration).
+// Reaching a boundary sink never forces async; it only picks the reason
+// (OutputOnly vs Unused) when there is no sampling evidence
+// (outputReachablePorts is read only where that reason is chosen).
 void collectBoundarySinkReachability(
         Module& module,
         const InstancePath& path,
+        const FrontendDomainFacts& domainFacts,
         const std::map<const DFGNode*, std::string>& topInputByLeaf,
         const std::set<std::string>& excludedPorts,
+        std::map<std::string, TopInputInferenceEvidence>& evidenceByPort,
         std::set<std::string>& outputReachablePorts) {
-    auto walkSink = [&](ModuleNode& sink) {
+    auto walkCone = [&](ModuleNode& sink) {
         std::set<std::string> conePorts;
         for (DFGNode* leaf : moduleNodeLeaves(sink))
             walkConeForTopInputs(leaf, topInputByLeaf, conePorts);
-
-        for (const auto& portName : conePorts) {
+        return conePorts;
+    };
+    auto walkSink = [&](ModuleNode& sink) {
+        for (const auto& portName : walkCone(sink)) {
             if (!excludedPorts.contains(portName))
                 outputReachablePorts.insert(portName);
         }
@@ -156,13 +165,45 @@ void collectBoundarySinkReachability(
     if (path.elems.empty()) {
         forEachOutputNode(module, walkSink);
     } else if (module.external) {
-        forEachInputNode(module, walkSink);
+        const auto* extFacts = domainFacts.find(ModuleOccurrenceKey{path, module.name});
+        if (!extFacts) {
+            throw CompilerError(std::format(
+                "top_io_domains_infer: missing domain facts for external module '{}' at {}",
+                module.name, pathString(path)));
+        }
+        forEachInputNode(module, [&](ModuleNode& input) {
+            auto portIt = extFacts->ports.find(input.name);
+            if (portIt == extFacts->ports.end() ||
+                    portIt->second.cls != LocalPortClass::Sync) {
+                walkSink(input);
+                return;
+            }
+            if (!portIt->second.local_domain_name) {
+                throw CompilerError(std::format(
+                    "top_io_domains_infer: sync port '{}' of external instance '{}' has no "
+                    "local clock domain fact",
+                    input.name, pathString(path)));
+            }
+            auto resolvedIt =
+                extFacts->resolved_input_domains.find(*portIt->second.local_domain_name);
+            if (resolvedIt == extFacts->resolved_input_domains.end() ||
+                    !resolvedIt->second.clock_domain) {
+                throw CompilerError(std::format(
+                    "top_io_domains_infer: port '{}' of external instance '{}' references "
+                    "unresolved clock domain '{}'",
+                    input.name, pathString(path), *portIt->second.local_domain_name));
+            }
+            for (const auto& portName : walkCone(input)) {
+                if (!excludedPorts.contains(portName))
+                    evidenceByPort[portName].clock_domains.insert(*resolvedIt->second.clock_domain);
+            }
+        });
     }
 
     for (auto& sub : module.hierarchyInstantiation)
         collectBoundarySinkReachability(sub, childPath(path, sub.instance_name),
-                                        topInputByLeaf, excludedPorts,
-                                        outputReachablePorts);
+                                        domainFacts, topInputByLeaf, excludedPorts,
+                                        evidenceByPort, outputReachablePorts);
 }
 
 std::optional<std::string> resolvedTopClockDomainName(
@@ -390,7 +431,8 @@ void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
                             evidenceByPort);
 
     std::set<std::string> outputReachablePorts;
-    collectBoundarySinkReachability(module, {}, topInputByLeaf, excludedPorts,
+    collectBoundarySinkReachability(module, {}, domainFacts, topInputByLeaf,
+                                    excludedPorts, evidenceByPort,
                                     outputReachablePorts);
 
     // Every top input that is not a clock or reset, in a stable order.

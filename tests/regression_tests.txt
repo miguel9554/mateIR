@@ -393,3 +393,9 @@ domains_source_not_output_port_fail FAIL which is not an output port of external
 external_clock_nontransparent_fail FAIL references clock signal 'gm' which is not an input port
 external_clock_data_source_fail FAIL does not declare that port a clock
 external_clock_source_polarity_fail FAIL with the opposite polarity
+external_input_async_fail FAIL input port 'en_i' of external instance
+external_input_other_clock_fail FAIL input port 'en_i' of external instance
+top_output_sync_from_async_fail FAIL but the design makes it async
+external_input_wrong_instance_clock_fail FAIL input port 'y_i' of external instance 'u2'
+external_input_async_driven_sync_fail FAIL input port 'a_i' of external instance 'u1'
+folded_const_declared_output PASS

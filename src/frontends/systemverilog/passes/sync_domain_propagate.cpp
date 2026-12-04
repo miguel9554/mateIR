@@ -658,7 +658,11 @@ FlopDInputDomain flopDInputDomainForLeaves(
 SyncType syncTypeForModuleNodeLeaves(
         const ModuleNode& module_node,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
-    return syncTypeForLeaves(moduleNodeLeaves(module_node), nodeSync);
+    auto leaves = moduleNodeLeaves(module_node);
+    // Leaves that are all folded constants carry no timing: static, not the
+    // async that merging an empty set would give (same rule as flop D inputs).
+    if (!hasNonConstFanin(leaves)) return StaticSignal{};
+    return syncTypeForLeaves(leaves, nodeSync);
 }
 
 // Whether two sync types make the same timing claim. Only the domain identity
@@ -674,14 +678,6 @@ bool sameTimingClaim(const SyncType& a, const SyncType& b) {
     if (const auto* reset = std::get_if<ResetSignal>(&a))
         return reset->reset_domain == std::get<ResetSignal>(b).reset_domain;
     return true;  // Async and Static name no domain.
-}
-
-// The design shows no timing for this node: a purely combinational function of
-// inputs, or a compile-time constant. A declaration then has nothing to
-// contradict, so the designer's claim stands.
-bool carriesNoTiming(const SyncType& sync_type) {
-    return std::holds_alternative<AsyncSignal>(sync_type) ||
-           std::holds_alternative<StaticSignal>(sync_type);
 }
 
 std::string syncTypeDescription(const MateIR& ir, const SyncType& sync_type) {
@@ -700,7 +696,8 @@ void assignModuleNodeSyncTypes(
         const InstancePath& path,
         const MateIR& ir,
         const FrontendDomainFacts& facts,
-        const std::map<const DFGNode*, SyncType>& nodeSync) {
+        const std::map<const DFGNode*, SyncType>& nodeSync,
+        const ModuleDomainFacts* parentFacts = nullptr) {
     const ModuleDomainFacts& moduleFacts = requireFacts(module, path, facts);
 
     auto assignInput = [&](ModuleNode& input) {
@@ -715,6 +712,45 @@ void assignModuleNodeSyncTypes(
             input.sync_type = expectedPortSyncType(module, path, ir, facts, moduleFacts, input);
         } else {
             input.sync_type = syncTypeForModuleNodeLeaves(input, nodeSync);
+            if (module.external) {
+                // An external data input is a boundary sink, like a top-level
+                // output: the design must give it exactly the domain the
+                // module's sidecar declares for it. A constant driver has no
+                // timing, so it cannot violate any declared domain.
+                SyncType expected = expectedPortSyncType(
+                    module, path, ir, facts, moduleFacts, input);
+                if (!std::holds_alternative<StaticSignal>(input.sync_type) &&
+                        !sameTimingClaim(input.sync_type, expected)) {
+                    std::string where;
+                    if (parentFacts) {
+                        for (const auto& conn : parentFacts->child_input_connections) {
+                            if (conn.child_instance_path == path && conn.child_port == input.name &&
+                                    conn.loc) {
+                                where = std::format(" (connection at {})", conn.loc->str());
+                                break;
+                            }
+                        }
+                    }
+                    std::string declared = syncTypeDescription(ir, expected);
+                    if (const auto* exp = std::get_if<SyncSignal>(&expected)) {
+                        auto portIt = moduleFacts.ports.find(input.name);
+                        if (portIt != moduleFacts.ports.end() &&
+                                portIt->second.local_domain_name) {
+                            declared = std::format(
+                                "sync to clock domain '{}' (resolved to top clock '{}')",
+                                *portIt->second.local_domain_name,
+                                clockLabel(ir, exp->clock_domain));
+                        }
+                    }
+                    throw CompilerError(std::format(
+                        "domains_propagate_and_check: input port '{}' of external instance '{}' "
+                        "(module '{}', sidecar '{}.domains.yaml') is declared {}, "
+                        "but the design drives it {}{}",
+                        input.name, pathString(path), module.name, module.name,
+                        declared,
+                        syncTypeDescription(ir, input.sync_type), where));
+                }
+            }
         }
         validateSyncTypeIds(ir, input.sync_type, module, path, input.name);
     };
@@ -724,17 +760,12 @@ void assignModuleNodeSyncTypes(
         if (moduleFacts.ports.contains(module_node.name)) {
             SyncType expected = expectedPortSyncType(
                 module, path, ir, facts, moduleFacts, module_node);
-            if (std::holds_alternative<AsyncSignal>(propagated) &&
-                    !std::holds_alternative<AsyncSignal>(expected)) {
-                // The design cannot show this port's domain, so the declaration
-                // stands: the designer knows what the design alone does not say.
-                module_node.sync_type = std::move(expected);
-            } else {
-                // At the top the YAML is the complete interface spec, so a
-                // declaration the design contradicts is a bug in the spec, not
-                // something to discard silently. Ports the design has no timing
-                // for are handled above and are never a contradiction.
-                if (path.elems.empty() && !carriesNoTiming(propagated) &&
+            if (path.elems.empty()) {
+                // Top output: the YAML is the complete interface spec, and the
+                // design must give the port exactly the declared domain. A
+                // constant driver has no timing, so it cannot violate any
+                // declared domain.
+                if (!std::holds_alternative<StaticSignal>(propagated) &&
                         !sameTimingClaim(propagated, expected)) {
                     throw CompilerError(std::format(
                         "domains_propagate_and_check: port '{}' of module '{}' is declared {} "
@@ -744,6 +775,14 @@ void assignModuleNodeSyncTypes(
                         syncTypeDescription(ir, propagated)));
                 }
                 module_node.sync_type = std::move(propagated);
+            } else if (module.external) {
+                // External outputs are seeded from the sidecar declaration.
+                module_node.sync_type = std::move(expected);
+            } else {
+                throw CompilerError(std::format(
+                    "domains_propagate_and_check: internal error: declared domain facts on "
+                    "driven port '{}' of non-top, non-external instance '{}' (module '{}')",
+                    module_node.name, pathString(path), module.name));
             }
         } else {
             module_node.sync_type = std::move(propagated);
@@ -755,7 +794,8 @@ void assignModuleNodeSyncTypes(
     forEachDrivenNode(module, assignDrivenModuleNode);
 
     for (auto& sub : module.hierarchyInstantiation)
-        assignModuleNodeSyncTypes(sub, childPath(path, sub.instance_name), ir, facts, nodeSync);
+        assignModuleNodeSyncTypes(
+            sub, childPath(path, sub.instance_name), ir, facts, nodeSync, &moduleFacts);
 }
 
 void collectFlopDSyncTypes(

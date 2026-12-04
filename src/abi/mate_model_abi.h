@@ -181,24 +181,30 @@ MateStatusCode mate_record_inputs(MateInstance* instance,
 /*
  * Commit-only clock/reset edges, plus an explicit settle. Split out of
  * mate_apply_clock/mate_apply_reset so a caller can process every edge landing
- * in one simulation instant before evaluating once:
+ * in one simulation pass before evaluating once:
  *
  *     mate_settle_if_dirty(...)   // restore the settled invariant, if needed
- *     for each domain with an edge this instant: mate_commit_clock/reset(...)
+ *     mate_begin_edges(..., epoch) // pre-edge FlopD snapshot, once per pass
+ *     for each domain with an edge this pass: mate_commit_clock/reset(...)
  *     mate_settle(...)
  *
- * Two properties fall out of committing with no evaluation in between.
- * (1) Flop D storage is only ever refreshed by an evaluation, so every domain
- *     committing in the same instant reads the same pre-edge D snapshot --
- *     matching RTL, where all non-blocking updates sample pre-edge values --
- *     and the commit order becomes unobservable.
- * (2) The pre-edge D snapshot is the one left by the previous settle, so the
- *     instance must BE settled when the commits run. A caller that records
- *     inputs without evaluating (mate_record_inputs) breaks that, so it calls
- *     mate_settle_if_dirty first: that evaluates only when an input write
- *     actually changed a value, which is once per instant at most and never at
- *     all for a harness whose inputs settle before the edge. Doing it once,
- *     ahead of every commit, also keeps property (1) intact.
+ * (1) mate_commit_clock reads flop D from the snapshot taken by
+ *     mate_begin_edges, never from live storage. The snapshot is retaken only
+ *     when the epoch differs from the one it was taken under; the SV wrapper
+ *     toggles its epoch bit with a non-blocking assignment, so the epoch
+ *     changes exactly once per NBA region. Every commit in one scheduler pass
+ *     therefore reads the same pre-edge D values -- matching RTL, where all
+ *     edge-triggered processes sample before the NBA region -- even when the
+ *     caller runs this sequence several times in the pass (a clock edge that
+ *     arrives a delta late) and settles in between. After an NBA region the
+ *     snapshot is retaken, so a flop-derived clock samples post-NBA values,
+ *     as in RTL. A commit with no snapshot taken since mate_instance_init fails.
+ * (2) The snapshot is copied from live D, so the instance must BE settled when
+ *     mate_begin_edges runs. A caller that records inputs without evaluating
+ *     (mate_record_inputs) breaks that, so it calls mate_settle_if_dirty first:
+ *     that evaluates only when an input write actually changed a value.
+ * mate_settle and mate_apply_clock neither take nor invalidate the snapshot:
+ * do not mix mate_apply_clock with mate_commit_clock under one epoch.
  *
  * mate_apply_clock/mate_apply_reset remain the self-contained form for callers
  * that drive inputs *as part of* the edge call and need those inputs sampled by
@@ -215,6 +221,16 @@ MateStatusCode mate_commit_reset(MateInstance* instance,
                                  int32_t reset_id,
                                  MateEdge edge,
                                  MateStatus* status);
+/*
+ * Pre-edge FlopD snapshot, tagged by a 1-bit epoch. If the tag differs from
+ * `epoch`, copies the current FlopD (as left by the last settle) and sets the
+ * tag; otherwise a no-op. mate_commit_clock reads the snapshot, so every
+ * commit in one scheduler pass sees the same pre-edge values however many
+ * times the caller's edge block runs. Call it after mate_settle_if_dirty and
+ * before the first commit. mate_commit_clock fails if no snapshot exists since
+ * mate_instance_init.
+ */
+MateStatusCode mate_begin_edges(MateInstance* instance, int32_t epoch, MateStatus* status);
 MateStatusCode mate_settle(MateInstance* instance, MateStatus* status);
 MateStatusCode mate_settle_if_dirty(MateInstance* instance, MateStatus* status);
 MateStatusCode mate_apply_clock(MateInstance* instance,

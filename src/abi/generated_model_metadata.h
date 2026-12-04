@@ -102,9 +102,13 @@ using GeneratedResetApplyFn = void (*)(std::span<NativeWordSlot> storage);
 // Commits FlopD -> FlopQ storage for a single clock domain, honoring async
 // reset priority (a flop is skipped if any of its reset domains is currently
 // at its active level, read from `inputs`).
+// FlopD values are read from `flopd` (indexed like `storage`), not from
+// `storage`: the caller passes either the live storage or the pre-edge
+// snapshot taken by mate_begin_edges.
 using GeneratedClockCommitFn = void (*)(
     std::span<const NativeWordSlot> inputs,
-    std::span<NativeWordSlot> storage);
+    std::span<NativeWordSlot> storage,
+    std::span<const NativeWordSlot> flopd);
 
 // Applies FlopsInitial to every flop Q leaf in the design, in generated
 // (flop-declaration) order. When use_initial_values is true, flops with a
@@ -144,6 +148,9 @@ struct GeneratedModelMetadata {
     std::vector<GeneratedClockCommitFn> clock_commit;
     // Set alongside evaluate_combinational for native models.
     GeneratedFlopsInitFn flops_init = nullptr;
+    // Storage (observable) indices of every FlopD leaf slot, unique. The ABI
+    // keeps an epoch-tagged pre-edge copy of exactly these slots.
+    std::vector<size_t> flopd_storage_indices;
 };
 
 } // namespace mate::abi

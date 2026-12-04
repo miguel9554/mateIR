@@ -122,6 +122,7 @@ struct MateModel {
     std::vector<mate::abi::GeneratedResetApplyFn> reset_apply;
     std::vector<mate::abi::GeneratedClockCommitFn> clock_commit;
     mate::abi::GeneratedFlopsInitFn flops_init = nullptr;
+    std::vector<size_t> flopd_storage_indices;
 };
 
 // One contiguous word buffer for a list of storage slots, with a static
@@ -163,6 +164,12 @@ struct MateInstance {
     // edge path depends on: flop D is only trustworthy as a pre-edge snapshot
     // while this is false. See mate_settle_if_dirty.
     bool inputs_dirty = false;
+    // Pre-edge FlopD snapshot (mate_begin_edges): slots parallel to
+    // observable_slots, only the model's FlopD indices are backed by words.
+    // snapshot_epoch is -1 until the first mate_begin_edges after init.
+    std::vector<uint64_t> flopd_snapshot_words;
+    std::vector<NativeWordSlot> flopd_snapshot_slots;
+    int32_t snapshot_epoch = -1;
 };
 
 namespace {
@@ -435,8 +442,19 @@ void commitClockEdge(MateInstance& instance,
         // so D already holds the pre-edge values and re-deriving them here
         // would both waste a full sweep and let an earlier domain's commit
         // leak into a later one at the same instant.
-        if (evaluate_before_commit) evaluateAndPublish(instance);
-        instance.model->clock_commit.at(clock_id)(instance.input_slots, instance.observable_slots);
+        if (evaluate_before_commit) {
+            evaluateAndPublish(instance);
+            instance.model->clock_commit.at(clock_id)(instance.input_slots, instance.observable_slots,
+                                                      instance.observable_slots);
+        } else {
+            if (instance.snapshot_epoch < 0) {
+                throw mate::CompilerError(
+                    "Mate ABI: mate_commit_clock without a pre-edge snapshot "
+                    "(mate_begin_edges was not called since init)");
+            }
+            instance.model->clock_commit.at(clock_id)(instance.input_slots, instance.observable_slots,
+                                                      instance.flopd_snapshot_slots);
+        }
     }
 }
 
@@ -740,6 +758,13 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
     model.reset_apply = generated_metadata.reset_apply;
     model.clock_commit = generated_metadata.clock_commit;
     model.flops_init = generated_metadata.flops_init;
+    model.flopd_storage_indices = generated_metadata.flopd_storage_indices;
+    for (size_t idx : model.flopd_storage_indices) {
+        if (idx >= model.observable_storage.size()) {
+            throw mate::CompilerError(std::format(
+                "Mate ABI: FlopD storage index {} out of range", idx));
+        }
+    }
     if (model.reset_apply.size() != model.resets.size()) {
         throw mate::CompilerError(std::format(
             "Mate ABI: generated model has {} reset-apply functions but {} reset domains",
@@ -801,6 +826,22 @@ MateStatusCode mate_instance_create(const MateModel* model,
         instance->input_slots = makeWordSlots(instance->input_words);
         instance->output_slots = makeWordSlots(instance->output_words);
         instance->observable_slots = makeWordSlots(instance->observable_words);
+        {
+            MateInstance& inst = *instance;
+            inst.flopd_snapshot_slots.assign(inst.observable_slots.size(), NativeWordSlot{});
+            size_t total = 0;
+            for (size_t idx : checked_model.flopd_storage_indices) {
+                total += static_cast<size_t>(inst.observable_slots.at(idx).nwords);
+            }
+            inst.flopd_snapshot_words.assign(total, 0);
+            size_t offset = 0;
+            for (size_t idx : checked_model.flopd_storage_indices) {
+                const int32_t n = inst.observable_slots.at(idx).nwords;
+                inst.flopd_snapshot_slots.at(idx) =
+                    NativeWordSlot{inst.flopd_snapshot_words.data() + offset, n};
+                offset += static_cast<size_t>(n);
+            }
+        }
         *out_instance = instance.release();
     });
 }
@@ -823,6 +864,7 @@ MateStatusCode mate_instance_init(MateInstance* instance,
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
         std::mt19937_64 rng(seed);
+        checked.snapshot_epoch = -1;
         checked.model->flops_init(checked.observable_slots, flops_initial,
                                   use_initial_values != 0, rng);
         applyRawInputUpdates(checked, async_inputs, async_count);
@@ -1169,6 +1211,22 @@ MateStatusCode mate_commit_reset(MateInstance* instance,
         MateInstance& checked = checkedInstance(instance);
         commitResetEdge(checked, static_cast<size_t>(reset_id),
                         checkedReset(checked, reset_id), edge);
+    });
+}
+
+MateStatusCode mate_begin_edges(MateInstance* instance, int32_t epoch, MateStatus* status) {
+    return guard(status, [&]() {
+        MateInstance& checked = checkedInstance(instance);
+        if (epoch != 0 && epoch != 1) {
+            throw mate::CompilerError(std::format("Mate ABI: invalid edge epoch {}", epoch));
+        }
+        if (checked.snapshot_epoch == epoch) return;
+        for (size_t idx : checked.model->flopd_storage_indices) {
+            const NativeWordSlot& src = checked.observable_slots[idx];
+            const NativeWordSlot& dst = checked.flopd_snapshot_slots[idx];
+            std::copy(src.words, src.words + src.nwords, dst.words);
+        }
+        checked.snapshot_epoch = epoch;
     });
 }
 

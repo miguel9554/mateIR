@@ -1377,6 +1377,18 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << ");\n";
     out << "}\n\n";
 
+    // Pre-edge FlopD snapshot, epoch-tagged; see mate_begin_edges.
+    out << "void " << config.function_prefix << "_begin_edges(void* context_handle,\n"
+        << "                           uint64_t time_ns,\n"
+        << "                           svBit epoch)";
+    out << " {\n";
+    out << "        auto& context = checkedContext(context_handle);\n";
+    out << "        MateStatus status{};\n";
+    out << "        (void)time_ns;\n";
+    out << "        check(mate_begin_edges(context.instance, epoch ? 1 : 0, &status), status, \""
+        << config.function_prefix << "_begin_edges\");\n";
+    out << "}\n\n";
+
     // One settle for every edge that landed in this simulation instant. Kept
     // separate from the commits above so all of them read the same pre-edge
     // flop D snapshot; see mate_commit_clock's contract.
@@ -1640,6 +1652,12 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     emitSvImportArgs(out, {}, output_leaves, ports);
     out << "    );\n\n";
 
+    out << "    import \"DPI-C\" function void " << config.function_prefix << "_begin_edges(\n";
+    out << "        input chandle ctx,\n";
+    out << "        input longint unsigned time_ns,\n";
+    out << "        input bit epoch\n";
+    out << "    );\n\n";
+
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_settle(\n";
     emitSvImportArgs(out, {}, output_leaves, ports);
     out << "    );\n\n";
@@ -1821,6 +1839,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
 
     out << "    chandle ctx;\n";
     out << "    logic initialized;\n";
+    out << "    logic nba_epoch = 1'b0;\n";
     // Set when +MATE_DPI_TRACE enabled the tracer. An edge that commits nothing
     // still has to settle while tracing: a clock/reset signal is re-registered
     // as its own internal observable in every submodule scope it enters, and
@@ -2045,11 +2064,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         }
     };
 
-    // Every edge in this instant commits first; the single settle below then
-    // evaluates once. Because nothing evaluates between commits, they all read
-    // the pre-edge flop D snapshot left by the previous settle -- which is both
-    // what RTL non-blocking semantics require for coincident edges in different
-    // domains, and what makes the commit order unobservable.
+    // Every edge seen by this run commits first; the single settle below then
+    // evaluates once. All commits read the pre-edge flop D snapshot taken by
+    // _begin_edges under the current nba_epoch, which changes only in the NBA
+    // region: a clock edge that reaches this block in a later run of the same
+    // scheduler pass (e.g. an external clock output a delta late) still reads
+    // pre-edge D. That is what RTL non-blocking semantics require for
+    // coincident edges in different domains, and it makes the commit order
+    // unobservable.
     //
     // need_settle is accumulated rather than assumed: an edge that commits
     // nothing (a clock's inactive edge, a reset's non-active edge) changes only
@@ -2058,6 +2080,8 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "            " << config.function_prefix << "_settle_if_dirty(\n";
     emitSvCallArgs(out, {}, output_leaves, ports);
     out << "            );\n";
+    out << "            " << config.function_prefix << "_begin_edges(ctx, $time, nba_epoch);\n";
+    out << "            nba_epoch <= ~nba_epoch;\n";
     out << "            need_settle = trace_active;\n";
     for (size_t clock_index : ports.clocks) {
         const auto& clock = ports.inputs[clock_index];
@@ -2962,6 +2986,7 @@ struct NativeFlopCommitCode {
     std::vector<std::string> reset_apply_fn_names;
     std::vector<std::string> clock_commit_fn_names;
     std::string flops_init_fn_name;
+    std::vector<size_t> flopd_storage_indices;
 };
 
 // Emits, per clock/reset domain, native FlopD->FlopQ commit and reset-apply
@@ -2997,6 +3022,14 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
             "mate-dpi-codegen: reset domain {} has no runtime metadata", id.value));
     };
 
+    {
+        std::set<size_t> flopd_indices;
+        for (const auto& flop : rt.flops) {
+            for (const auto& leaf : flop.leaves) flopd_indices.insert(flopDStorageIndex(leaf.d_node));
+        }
+        result.flopd_storage_indices.assign(flopd_indices.begin(), flopd_indices.end());
+    }
+
     out << "namespace {\n\n";
 
     for (size_t reset_index = 0; reset_index < rt.resets.size(); ++reset_index) {
@@ -3030,7 +3063,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         const std::string fn_name = std::format("applyClockDomain{}", clock_index);
         result.clock_commit_fn_names.push_back(fn_name);
         out << "void " << fn_name
-            << "(std::span<const mate::abi::NativeWordSlot> inputs, std::span<mate::abi::NativeWordSlot> storage) {\n";
+            << "(std::span<const mate::abi::NativeWordSlot> inputs, std::span<mate::abi::NativeWordSlot> storage, std::span<const mate::abi::NativeWordSlot> flopd) {\n";
         auto flop_it = rt.flops_by_clock.find(clock_meta.domain_id);
         if (flop_it != rt.flops_by_clock.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
@@ -3052,8 +3085,8 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                 for (const auto& leaf : flop.leaves) {
                     out << "        mate::wordops::copyBits(storage[" << flopQStorageIndex(leaf.q_node)
                         << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords, "
-                        << leaf.type.width << ", 0, storage[" << flopDStorageIndex(leaf.d_node)
-                        << "].words, storage[" << flopDStorageIndex(leaf.d_node) << "].nwords, "
+                        << leaf.type.width << ", 0, flopd[" << flopDStorageIndex(leaf.d_node)
+                        << "].words, flopd[" << flopDStorageIndex(leaf.d_node) << "].nwords, "
                         << leaf.type.width << ", 0, " << leaf.type.width << ");\n";
                 }
                 out << "    }\n";
@@ -3279,6 +3312,12 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     }
     out << "};\n";
     out << "    metadata.flops_init = &" << flop_commit_code.flops_init_fn_name << ";\n";
+    out << "    metadata.flopd_storage_indices = {";
+    for (size_t i = 0; i < flop_commit_code.flopd_storage_indices.size(); ++i) {
+        if (i) out << ", ";
+        out << flop_commit_code.flopd_storage_indices[i];
+    }
+    out << "};\n";
     out << "\n";
     out << "    return mate::abi::createNativeModel(metadata, out_model, status);\n";
     out << "}\n";

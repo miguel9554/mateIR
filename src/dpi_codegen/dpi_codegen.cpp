@@ -212,6 +212,17 @@ std::string svPathExpr(std::string_view base, const AggregatePath& path) {
     return out;
 }
 
+// SV net a clock port is observed on: a top clock pin by its port name, an
+// external-output clock by its (sanitized) wrapper net.
+std::string clockNetName(const Port& port) {
+    if (!port.external) return port.name;
+    if (port.leaves.size() != 1) {
+        throw CompilerError(std::format(
+            "mate-dpi-codegen: external clock '{}' must be scalar", port.name));
+    }
+    return port.leaves.front().net_name;
+}
+
 std::string svInputLeafExpr(const PortLeaf& leaf) {
     if (leaf.external) return leaf.net_name;
     return svPathExpr(leaf.port_name, leaf.path);
@@ -491,6 +502,13 @@ void bundleExternalNet(ExternalPortNet& net, const ModuleNode& node, const std::
 // input ports are sinks driven by mate, so they become model OUTPUTS. Clock and
 // reset ports driven straight by a top pin are excluded from the DPI surface
 // entirely and wired with a continuous assign instead.
+bool isRuntimeClockSource(const MateIRRuntimeMetadata& metadata, RuntimeInputId id) {
+    for (const auto& clock : metadata.clocks) {
+        if (clock.source_input == id) return true;
+    }
+    return false;
+}
+
 void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
     const auto& metadata = model.metadata();
 
@@ -501,12 +519,31 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
             if (input.node) clockResetLeafName[input.node] = input.leaf_name;
         }
     }
-    auto sinkDriver = [](const DFGNode* sink) -> const DFGNode* {
-        const DFGNode* driver = nullptr;
-        DFGTraversal::forEachInput(sink, [&](size_t, const DFGOutput& in) {
-            if (!driver) driver = in.node;
-        });
-        return driver;
+    // Looks through plain named-wire aliases; twin of externalSinkDriver in
+    // runtime_metadata.cpp.
+    auto sinkDriver = [&clockResetLeafName](const DFGNode* sink) -> const DFGNode* {
+        const DFGNode* driver = sink;
+        std::set<const DFGNode*> visited;
+        for (;;) {
+            if (clockResetLeafName.contains(driver)) return driver;
+            if (!visited.insert(driver).second) {
+                throw CompilerError(std::format(
+                    "DPI codegen: internal error: alias cycle while resolving the driver of "
+                    "external sink '{}'", sink->name));
+            }
+            const DFGNode* next = nullptr;
+            size_t count = 0;
+            DFGTraversal::forEachInput(driver, [&](size_t, const DFGOutput& in) {
+                if (!next) next = in.node;
+                ++count;
+            });
+            if (driver != sink) {
+                if (driver->kind() != DFGOp::SIGNAL || count != 1) return driver;
+            } else if (count == 0) {
+                return nullptr;
+            }
+            driver = next;
+        }
     };
 
     std::function<void(const Module&, const std::string&)> walk =
@@ -570,7 +607,20 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
                         });
                         const LeafIndex leaf_index{
                             .port = index, .leaf = port.leaves.size() - 1};
-                        if (input->kind == RuntimeInputKind::Sync) {
+                        if (input->kind == RuntimeInputKind::Clock &&
+                                isRuntimeClockSource(metadata, input->id)) {
+                            // An external output that sources a clock domain is a
+                            // wrapper clock exactly like a top clock pin. A
+                            // Clock-kind output sourcing NO domain (an
+                            // outputed_at carrier) stays a plain async input:
+                            // its flops commit on the input clock.
+                            if (node.binding.aggregate_leaves.size() != 1) {
+                                throw CompilerError(std::format(
+                                    "mate-dpi-codegen: external clock output '{}' must be scalar",
+                                    port.name));
+                            }
+                            ports.clocks.push_back(index);
+                        } else if (input->kind == RuntimeInputKind::Sync) {
                             ports.sync_inputs.push_back(leaf_index);
                         } else {
                             ports.async_inputs.push_back(leaf_index);
@@ -613,7 +663,7 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
                                 .net_name = net_name,
                                 .type = leaf.leaf_type,
                                 .is_input = true,
-                                .passthrough_source = passthrough->second,
+                                .passthrough_source = leafIdentifier(passthrough->second),
                             });
                             bundleExternalNet(instance.ports.back(), node, path, ranges,
                                               leaf_pos);
@@ -776,11 +826,26 @@ ModelPorts collectPorts(const RtlRuntimeModel& model, const PortTypeNames& port_
         ports.outputs.push_back(std::move(port));
     });
 
+    collectExternalPorts(model, ports);
+
     if (ports.clocks.empty()) {
         throw CompilerError("mate-dpi-codegen: supported DPI shape requires at least one clock input");
     }
 
-    collectExternalPorts(model, ports);
+    // Every runtime clock must be observed by exactly the wrapper clock whose
+    // leaf is its source; a silent miss would leave its flops never committed.
+    for (const auto& clock : metadata.clocks) {
+        const std::string& source_leaf = metadata.input_leaves.at(clock.source_input.value).leaf_name;
+        bool matched = false;
+        for (size_t index : ports.clocks) {
+            if (ports.inputs[index].leaves.front().leaf_name == source_leaf) matched = true;
+        }
+        if (!matched) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: clock domain '{}' (source '{}') matches no wrapper clock",
+                clock.display_name, source_leaf));
+        }
+    }
     return ports;
 }
 
@@ -1847,7 +1912,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // settle would leave them stale in the waveform even though no simulation
     // state depends on them.
     out << "    logic trace_active;\n";
-    for (size_t index : ports.clocks) out << "    logic last_" << ports.inputs[index].name << ";\n";
+    for (size_t index : ports.clocks) out << "    logic last_" << clockNetName(ports.inputs[index]) << ";\n";
     for (size_t index : ports.resets) out << "    logic last_" << ports.inputs[index].name << ";\n";
     out << "\n";
     out << "    initial begin\n";
@@ -1885,7 +1950,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "        initialized = 1'b0;\n";
     for (size_t index : ports.clocks) {
         const auto& clock = ports.inputs[index];
-        out << "        last_" << clock.name << " = " << clock.name << ";\n";
+        out << "        last_" << clockNetName(clock) << " = " << clockNetName(clock) << ";\n";
     }
     for (size_t index : ports.resets) {
         const auto& reset = ports.inputs[index];
@@ -2010,7 +2075,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     for (size_t index : ports.clocks) {
         if (!first_event) out << " or ";
         first_event = false;
-        out << ports.inputs[index].name;
+        out << clockNetName(ports.inputs[index]);
     }
     for (size_t index : ports.resets) {
         if (!first_event) out << " or ";
@@ -2020,7 +2085,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << ") begin\n";
     for (size_t index : ports.clocks) {
         const auto& clock = ports.inputs[index];
-        out << "        logic " << clock.name << "_changed;\n";
+        out << "        logic " << clockNetName(clock) << "_changed;\n";
     }
     for (size_t index : ports.resets) {
         const auto& reset = ports.inputs[index];
@@ -2030,7 +2095,8 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "\n";
     for (size_t index : ports.clocks) {
         const auto& clock = ports.inputs[index];
-        out << "        " << clock.name << "_changed = (" << clock.name << " !== last_" << clock.name << ");\n";
+        const std::string net = clockNetName(clock);
+        out << "        " << net << "_changed = (" << net << " !== last_" << net << ");\n";
     }
     for (size_t index : ports.resets) {
         const auto& reset = ports.inputs[index];
@@ -2040,7 +2106,8 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "        if (!initialized) begin\n";
     for (size_t index : ports.clocks) {
         const auto& clock = ports.inputs[index];
-        out << "            if (" << clock.name << "_changed) last_" << clock.name << " = " << clock.name << ";\n";
+        const std::string net = clockNetName(clock);
+        out << "            if (" << net << "_changed) last_" << net << " = " << net << ";\n";
     }
     for (size_t index : ports.resets) {
         const auto& reset = ports.inputs[index];
@@ -2087,13 +2154,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         const auto& clock = ports.inputs[clock_index];
         const bool clock_drives_logic =
             sourceSignalDrivesLogic(model, clockSourceNode(model, clock));
-        out << "            if (" << clock.name << "_changed) begin\n";
-        out << "                last_" << clock.name << " = " << clock.name << ";\n";
+        const std::string net = clockNetName(clock);
+        out << "            if (" << net << "_changed) begin\n";
+        out << "                last_" << net << " = " << net << ";\n";
         for (edge_t edge : {POSEDGE, NEGEDGE}) {
             const auto& runtime_clock = runtimeClockForPortEdge(model, clock, edge);
             const bool active_edge = runtime_clock.edge == edge;
             out << (edge == POSEDGE ? "                if" : "                else if")
-                << " (" << clock.name << " === 1'b" << (edge == POSEDGE ? "1" : "0") << ") begin\n";
+                << " (" << net << " === 1'b" << (edge == POSEDGE ? "1" : "0") << ") begin\n";
             out << "                    " << config.function_prefix << "_commit_"
                 << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "(\n";
             emitSvCallArgs(out, {}, {}, ports);
@@ -2101,14 +2169,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             if (active_edge || clock_drives_logic) {
                 out << "                    need_settle = 1'b1;\n";
             } else {
-                out << "                    // inactive edge and " << clock.name
+                out << "                    // inactive edge and " << net
                     << " drives no logic: nothing can have changed\n";
             }
             out << "                end\n";
         }
         out << "                else begin\n";
         out << "                    $fatal(1, \"" << config.module_name
-            << " only accepts 2-state " << clock.name << " values\");\n";
+            << " only accepts 2-state " << net << " values\");\n";
         out << "                end\n";
         out << "            end\n\n";
     }

@@ -1,0 +1,12 @@
+# The gated clock is its own clock domain: the sidecar does not say it is the
+# same clock as clk_i.
+module_name: ext_late_gate
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en_i
+  gclk:
+    source: clk_o
+    polarity: posedge

@@ -10,3 +10,9 @@ clock_domains:
     - en
     - d
     - q
+  gclk:
+    source: u_cg.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - cnt_a_o
+    - cnt_b_o

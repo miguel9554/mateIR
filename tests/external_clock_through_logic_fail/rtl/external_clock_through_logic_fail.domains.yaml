@@ -1,0 +1,16 @@
+module_name: external_clock_through_logic_fail
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en
+  gclk:
+    source: u_cg.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - dg
+    - r_o

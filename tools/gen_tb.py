@@ -554,7 +554,10 @@ def validate(module: ModuleInfo, domains: DomainConfig):
     special_signals = all_clocks | all_resets | all_async
 
     # Clocks and resets must be input ports
-    for sig in all_clocks | all_resets:
+    # A clock domain sourced at an external instance output ('u_cg.clk_o') has
+    # no port: the checker samples the RTL net hierarchically (gen_dpi_checker).
+    hier_clocks = {c for c in all_clocks if '.' in c and c not in port_names}
+    for sig in (all_clocks - hier_clocks) | all_resets:
         if sig not in port_names:
             raise ValueError(f"Async signal '{sig}' is not a port of module '{module.name}'")
         if port_dirs[sig] != 'input':
@@ -845,11 +848,17 @@ def gen_dpi_checker(module: ModuleInfo, domains: DomainConfig) -> str:
         lines.append(f'    int fail_{ident(name)} = 0;')
     lines.append('')
 
+    port_names = {p.name for p in module.ports}
     for (clock_port, polarity), sigs in sync_by_domain.items():
         checked = sigs + [n for n in async_outs if n not in sigs]
         if not checked:
             continue
-        lines.append(f'    always @({polarity} rtl_if.{clock_port}) begin')
+        if clock_port in port_names or '.' not in clock_port:
+            clock_ref = f'rtl_if.{clock_port}'
+        else:
+            # Source at an external instance output: the RTL DUT is `tb.uut`.
+            clock_ref = f'tb.uut.{clock_port}'
+        lines.append(f'    always @({polarity} {clock_ref}) begin')
         for name in checked:
             i = ident(name)
             lines.append(f'        if (dpi_if.{name} !== rtl_if.{name}) begin')

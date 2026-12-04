@@ -1,0 +1,3 @@
+# s samples the clk_i-domain counter from the divided-clock domain.
+synchronizer_flops:
+  - s

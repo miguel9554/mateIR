@@ -1,0 +1,16 @@
+module_name: external_clock_divider_dpi
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - cnt_o
+  dclk:
+    source: u_div.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - s_o
+    - t_o

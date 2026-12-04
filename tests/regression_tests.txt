@@ -400,3 +400,11 @@ external_input_wrong_instance_clock_fail FAIL input port 'y_i' of external insta
 external_input_async_driven_sync_fail FAIL input port 'a_i' of external instance 'u1'
 folded_const_declared_output PASS
 fold_absorbing_identities PASS
+external_clock_output PASS
+external_clock_edges_static PASS
+external_clock_cross_dpi PASS
+external_clock_late_edge_dpi PASS
+external_clock_sync_input_dpi PASS
+external_clock_feeds_external_dpi PASS
+external_clock_divider_dpi PASS
+external_clock_through_logic_fail FAIL parent signal 'c2' is not a resolved clock input alias

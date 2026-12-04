@@ -1,0 +1,9 @@
+# The divided clock is its own (independent) clock domain.
+module_name: ext_div
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+  dclk:
+    source: clk_o
+    polarity: posedge

@@ -820,10 +820,13 @@ private:
                               const HierSignalRef& source,
                               edge_t activeEdge,
                               ResetId id) {
-        if (!facts_.top_inputs || !source.instance_path.elems.empty() ||
-                source.ns != SignalNamespace::Input) {
-            return;
+        if (!source.instance_path.elems.empty() || source.ns != SignalNamespace::Input) {
+            throw CompilerError(std::format(
+                "global_domain_resolve: reset '{}' for top port '{}' has a non-top-input "
+                "source; resets sourced at instance outputs must be rejected upstream",
+                source.name, topPort));
         }
+        if (!facts_.top_inputs) return;
         for (const auto& [resetName, reset] : facts_.top_inputs->resets) {
             if (reset.signal_name != topPort || reset.active_edge != activeEdge) continue;
             facts_.top_inputs->resolved_resets[resetName] = ResolvedTopResetDomainFact{

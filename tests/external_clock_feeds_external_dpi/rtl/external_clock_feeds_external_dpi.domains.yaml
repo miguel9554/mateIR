@@ -1,0 +1,17 @@
+module_name: external_clock_feeds_external_dpi
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en
+  gclk:
+    source: u_cg.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - dg
+    - m_o
+    - r_o

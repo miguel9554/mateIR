@@ -1,0 +1,13 @@
+module_name: ws_func_local_partial_twice
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - x
+    - q_1
+    - q_2
+    - q_3

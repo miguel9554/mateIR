@@ -1,0 +1,31 @@
+module_name: packed_array_of_structs
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - sel
+    - a_q
+    - b_q
+    - vec_q
+    - pick_q
+    - pat_q
+    - dflt_q
+    - lp_q
+    - lpd_q
+    - lp1_code_q
+    - done_q
+    - o1_q
+    - o2_q
+    - o3_q
+    - z1_q
+    - z2_q
+    - nz_q
+    - c3_q
+    - c4_q

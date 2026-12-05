@@ -21,10 +21,7 @@ def main():
     (base / "rtl").mkdir(parents=True)
     (base / "tb").mkdir()
     (base / "work" / "verilator").mkdir(parents=True)
-    (base / "work" / "custom-sim" / "stimuli").mkdir(parents=True)
     (base / "work" / "static").mkdir(parents=True)
-    (base / "work" / "vcd-diff").mkdir(parents=True)
-    (base / "work" / "validate").mkdir(parents=True)
 
     # RTL stub
     (base / "rtl" / f"{module}.v").write_text(
@@ -46,6 +43,7 @@ resets:
 
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs: []
 """)
@@ -58,10 +56,6 @@ f"""module uut_tb(
 endmodule
 """)
 
-    # Custom-sim Makefile — symlink to shared template
-    custom_sim_makefile = base / "work" / "custom-sim" / "Makefile"
-    os.symlink("../../../common/custom-sim.mk", custom_sim_makefile)
-
     # TB common dir
     tb_common_path = base / "tb" / "common"
     os.symlink("../../common/tb", tb_common_path)
@@ -73,13 +67,7 @@ endmodule
     # Static analysis Makefile — symlink to shared template
     os.symlink("../../../common/static.mk", base / "work" / "static" / "Makefile")
 
-    # VCD-diff Makefile — symlink to shared template
-    os.symlink("../../../common/vcd-diff.mk", base / "work" / "vcd-diff" / "Makefile")
-
-    # Validate Makefile — symlink to shared template
-    os.symlink("../../../common/validate.mk", base / "work" / "validate" / "Makefile")
-
-    # Generate TB files (uut_if.sv, tb.sv, uut_recorder.sv)
+    # Generate TB files (uut_if.sv, tb.sv, checker_dpi.sv)
     gen_tb = Path(__file__).resolve().parent / "gen_tb.py"
     subprocess.run([sys.executable, str(gen_tb), module], check=True)
 

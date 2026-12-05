@@ -1,5 +1,6 @@
 module_name: top_domains_infer_with_domains_fail
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs: []

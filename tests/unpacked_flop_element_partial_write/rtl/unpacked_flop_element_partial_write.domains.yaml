@@ -1,0 +1,19 @@
+module_name: unpacked_flop_element_partial_write
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - en
+    - d_i
+    - o_basic
+    - o_ifelse
+    - o_gen_rst
+    - o_gen_norst
+    - o_2d
+    - o_whole

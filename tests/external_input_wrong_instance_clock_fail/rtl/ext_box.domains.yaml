@@ -1,0 +1,15 @@
+module_name: ext_box
+clock_domains:
+  ci:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - x_i
+    - y_i
+  gclk:
+    source: clk_o
+    polarity: posedge
+    inputs_outputs:
+    - z_o
+async_domain:
+- a_i

@@ -1,0 +1,4 @@
+# a and b deliberately sample each other's (independent, here) clock domain.
+synchronizer_flops:
+  - a
+  - b

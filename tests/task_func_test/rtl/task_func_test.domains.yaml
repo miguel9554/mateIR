@@ -4,9 +4,16 @@ resets:
     polarity: negative
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - a
     - b
     - c
     - sel
+    - diff_out
+    - max_out
+    - min_out
+    - mux_out
+    - pop_out
+    - result_out

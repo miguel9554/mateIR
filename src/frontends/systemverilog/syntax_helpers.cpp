@@ -1,6 +1,7 @@
 #include "frontends/systemverilog/syntax_helpers.h"
 
 #include "util/source_loc.h"
+#include "util/source_loc_resolve.h"
 
 #include <stdexcept>
 #include <vector>
@@ -42,7 +43,8 @@ std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSynt
     return params;
 }
 
-UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
+UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
+                                     const slang::SourceManager& sm) {
     UnresolvedModule info;
     info.name = std::string(header.name.valueText());
 
@@ -55,6 +57,7 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
             bool isWildcard = (item->item.kind == slang::parsing::TokenKind::Star);
             spec.item = isWildcard ? std::nullopt
                                    : std::optional<std::string>(item->item.valueText());
+            spec.loc = resolveSourceLoc(*item, sm);
             info.headerImports.push_back(spec);
         }
     }
@@ -73,6 +76,31 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
         }
 
         auto& ansiPorts = header.ports->as<AnsiPortListSyntax>();
+        // IEEE 1800-2023 23.2.2.3: a port with no direction inherits direction
+        // (and, if it also has no type, the data type) from the previous port.
+        TokenKind prevDir = TokenKind::Unknown;
+        const DataTypeSyntax* prevType = nullptr;
+        auto resolveInherited = [&](TokenKind dir, const DataTypeSyntax& dt,
+                                    const std::string& portName,
+                                    TokenKind& outDir, const DataTypeSyntax*& outType) {
+            outDir = dir;
+            outType = &dt;
+            if (dir != TokenKind::Unknown) return;
+            // A named type here may be a bare interface port (`my_if p`), which must
+            // keep failing; only implicit types (omitted or dims-only) inherit.
+            if (!prevType || prevDir == TokenKind::Unknown ||
+                dt.kind != SyntaxKind::ImplicitType) {
+                throw CompilerError(
+                    "Port '" + portName + "' has no direction. If this is an "
+                    "interface port, a declaration-site modport is required "
+                    "(e.g. my_if.master " + portName + ")");
+            }
+            outDir = prevDir;
+            if (dt.kind == SyntaxKind::ImplicitType) {
+                auto& imp = dt.as<ImplicitTypeSyntax>();
+                if (!imp.signing && imp.dimensions.empty()) outType = prevType;
+            }
+        };
         for (auto* member : ansiPorts.ports) {
             if (member->kind != SyntaxKind::ImplicitAnsiPort) {
                 throw CompilerError("Only implicit ANSI ports supported");
@@ -105,8 +133,13 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
             }
             else if (port.header->kind == SyntaxKind::VariablePortHeader) {
                 auto& varHeader = port.header->as<VariablePortHeaderSyntax>();
-                auto dir = varHeader.direction.kind;
-                UnresolvedType typeInfo = extractDataType(*varHeader.dataType);
+                TokenKind dir;
+                const DataTypeSyntax* dtSyn;
+                resolveInherited(varHeader.direction.kind, *varHeader.dataType, portName,
+                                 dir, dtSyn);
+                prevDir = dir;
+                prevType = dtSyn;
+                UnresolvedType typeInfo = extractDataType(*dtSyn);
 
                 UnresolvedSignal portInfo{
                     .name = portName,
@@ -136,8 +169,13 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header) {
             }
             else if (port.header->kind == SyntaxKind::NetPortHeader) {
                 auto& netHeader = port.header->as<NetPortHeaderSyntax>();
-                auto dir = netHeader.direction.kind;
-                UnresolvedType typeInfo = extractDataType(*netHeader.dataType);
+                TokenKind dir;
+                const DataTypeSyntax* dtSyn;
+                resolveInherited(netHeader.direction.kind, *netHeader.dataType, portName,
+                                 dir, dtSyn);
+                prevDir = dir;
+                prevType = dtSyn;
+                UnresolvedType typeInfo = extractDataType(*dtSyn);
 
                 if (port.declarator->initializer) {
                     throw CompilerError(

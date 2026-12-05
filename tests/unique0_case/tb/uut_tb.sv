@@ -1,0 +1,43 @@
+module uut_tb(
+    uut_if.master _if
+);
+
+    initial begin
+        _if.clk = 1'b0;
+        forever #5ns _if.clk = ~_if.clk;
+    end
+
+    initial begin
+        _if.rst_n = 1'b1;
+        #1ns  _if.rst_n = 1'b0;
+        #21ns _if.rst_n = 1'b1;
+    end
+
+    // Stimulus only: inputs from an LFSR.
+    always @(posedge _if.clk) begin
+        logic [63:0] lfsr;
+        logic [63:0] r;
+
+        lfsr = 64'h1D87_2C35_9E3B_4F11;
+        _if.sel <= '0;
+        _if.raw <= '0;
+        _if.d <= '0;
+
+        wait (_if.rst_n == 1'b0);
+        wait (_if.rst_n == 1'b1);
+
+        repeat (1000) begin
+            lfsr = {lfsr[62:0], lfsr[63] ^ lfsr[62] ^ lfsr[60] ^ lfsr[59]};
+            r = lfsr;
+            @(posedge _if.clk) begin
+                _if.sel <= r[21:20];
+                _if.raw <= r[19:16];
+                _if.d <= r[15:8];
+            end
+        end
+
+        repeat (4) @(posedge _if.clk);
+        $finish;
+    end
+
+endmodule

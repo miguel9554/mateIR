@@ -1,0 +1,23 @@
+module_name: wide_constants_case_fill
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - enum_y
+    - item70_y
+    - casez36_y
+    - casez70_y
+    - if_y
+    - fill_q
+    - init_q
+    - pat_q
+    - ones_y
+    - sel_ones_y
+    - cast_ones_y

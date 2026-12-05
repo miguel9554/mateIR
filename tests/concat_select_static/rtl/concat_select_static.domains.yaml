@@ -1,0 +1,16 @@
+module_name: concat_select_static
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - in
+    - o_bit
+    - o_part
+    - o_rep
+    - o_repp

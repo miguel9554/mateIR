@@ -1,11 +1,14 @@
 module_name: struct_top_ports
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
-      - in_s
+    - in_s
+    - out_s
+async_domain:
+- _my_modport_if.my_value
+- m_my_if.my_value

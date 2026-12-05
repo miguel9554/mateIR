@@ -1,8 +1,9 @@
 #include "dpi_codegen/dpi_codegen.h"
 
+#include "mateir/dfg_types.h"
 #include "mateir/module.h"
 #include "sim/runtime_model.h"
-#include "sim/word_ops.h"
+#include "util/word_ops.h"
 #include "util/source_loc.h"
 
 #include <algorithm>
@@ -40,6 +41,11 @@ struct PortLeaf {
     RuntimeInputKind input_kind = RuntimeInputKind::Async;
     std::optional<ClockId> clock_domain;
     std::optional<ResetId> reset_domain;
+    // External-module boundary leaf: not a pin of the generated wrapper but an
+    // internal net wired to the external instance the wrapper declares. All SV
+    // expressions for it use `net_name` instead of the port path.
+    bool external = false;
+    std::string net_name;
 };
 
 struct Port {
@@ -50,6 +56,35 @@ struct Port {
     RuntimeInputKind input_kind = RuntimeInputKind::Async;
     std::optional<ClockId> clock_domain;
     std::optional<ResetId> reset_domain;
+    bool external = false;
+};
+
+// One port of an external instance, as the generated wrapper must wire it.
+struct ExternalPortNet {
+    std::string port_name;   // port on the external module ("clk")
+    std::string net_name;    // wrapper net ("u_ram__clk")
+    Type type;
+    bool is_input = false;   // input port of the external module (mate drives it)
+    // Set for clock/reset ports driven straight by a top clock/reset pin. Those
+    // are wired with a continuous assign and never routed through the DPI: an
+    // NBA-delayed clock would shift the edge by a delta cycle.
+    std::optional<std::string> passthrough_source;
+    // Set when this leaf is one field of a packed-struct port. The instance
+    // port is then connected once, to the packed `bundle_net` of
+    // `bundle_width` bits, and this leaf net is assigned to/from its
+    // [bundle_high:bundle_low] range.
+    std::optional<std::string> bundle_net;
+    int bundle_width = 0;
+    int bundle_high = 0;
+    int bundle_low = 0;
+};
+
+struct ExternalInstance {
+    std::string instance_name;  // dotted path from the top ("u_ram")
+    std::string sv_instance_name;
+    std::string module_type;
+    std::vector<std::pair<std::string, int64_t>> parameters;
+    std::vector<ExternalPortNet> ports;
 };
 
 struct LeafIndex {
@@ -64,6 +99,7 @@ struct ModelPorts {
     std::vector<size_t> resets;
     std::vector<LeafIndex> async_inputs;
     std::vector<LeafIndex> sync_inputs;
+    std::vector<ExternalInstance> external_instances;
 };
 
 using Config = DpiCodegenConfig;
@@ -122,9 +158,18 @@ std::string svUnpackedDims(const Type& type) {
     return out.str();
 }
 
+std::string svPackedDims(const Type& type) {
+    std::ostringstream out;
+    for (const auto& dim : type.packed_dims) {
+        out << " [" << dim.left << ":" << dim.right << "]";
+    }
+    return out.str();
+}
+
 std::string svPortDecl(std::string_view direction, const Port& port) {
     if (port.sv_type_name) {
-        return std::format("    {} {} {}{}", direction, *port.sv_type_name, port.name,
+        return std::format("    {} {}{} {}{}", direction, *port.sv_type_name,
+                           svPackedDims(port.type), port.name,
                            svUnpackedDims(port.type));
     }
     return std::format("    {} logic {}{}{}", direction, svRange(port.type), port.name,
@@ -133,6 +178,20 @@ std::string svPortDecl(std::string_view direction, const Port& port) {
 
 std::string leafIdentifier(std::string_view leaf_name) {
     return sanitizeIdentifier(leaf_name);
+}
+
+// Runtime-metadata leaf name for a DFG node. Top port leaves carry an empty
+// instance_path so their bare name is the leaf name; external-module boundary
+// leaves are registered under their instance-scoped name ("u_ram.rdata").
+const RuntimeInputLeafMetadata* findInputForNode(const MateIRRuntimeMetadata& metadata,
+                                                const DFGNode* node) {
+    if (!node->instance_path.empty()) {
+        if (const auto* scoped =
+                metadata.findInput(node->instance_path + "." + node->name)) {
+            return scoped;
+        }
+    }
+    return metadata.findInput(node->name);
 }
 
 std::string nextOutputLeafName(const PortLeaf& leaf) {
@@ -153,11 +212,24 @@ std::string svPathExpr(std::string_view base, const AggregatePath& path) {
     return out;
 }
 
+// SV net a clock port is observed on: a top clock pin by its port name, an
+// external-output clock by its (sanitized) wrapper net.
+std::string clockNetName(const Port& port) {
+    if (!port.external) return port.name;
+    if (port.leaves.size() != 1) {
+        throw CompilerError(std::format(
+            "mate-dpi-codegen: external clock '{}' must be scalar", port.name));
+    }
+    return port.leaves.front().net_name;
+}
+
 std::string svInputLeafExpr(const PortLeaf& leaf) {
+    if (leaf.external) return leaf.net_name;
     return svPathExpr(leaf.port_name, leaf.path);
 }
 
 std::string svOutputLeafExpr(const PortLeaf& leaf) {
+    if (leaf.external) return leaf.net_name;
     return svPathExpr(leaf.port_name, leaf.path);
 }
 
@@ -176,7 +248,11 @@ std::string svDpiInputSignal(const Port& port, const PortLeaf& leaf) {
 
 std::string svOutputLeafValueExpr(const Port& port, const PortLeaf& leaf) {
     if (!port.sv_type_name) return nextOutputLeafName(leaf);
-    if (leaf.path.empty()) return std::format("{}'({})", *port.sv_type_name, nextOutputLeafName(leaf));
+    // A packed array of enums is one vector of the elements' enum type, which
+    // cannot be a cast target; it takes the raw bits.
+    if (leaf.path.empty() && port.type.packed_dims.empty()) {
+        return std::format("{}'({})", *port.sv_type_name, nextOutputLeafName(leaf));
+    }
     return nextOutputLeafName(leaf);
 }
 
@@ -230,6 +306,28 @@ std::string fixedValueType(const Type& type) {
 
 std::string fixedValueFromTypeExpr(int64_t value, const Type& type) {
     return std::format("{}::fromI64({})", fixedValueType(type), value);
+}
+
+// A CONST's value (at `type`, as DFGNode::constValue returns it). Values up to
+// 64 bits keep the fromI64 form; wider ones are built from their words.
+std::string fixedValueFromTypeExpr(const BitVectorValue& value, const Type& type) {
+    if (value.width() != type.width) {
+        throw CompilerError(std::format(
+            "mate-dpi-codegen: constant width {} does not match type width {}",
+            value.width(), type.width));
+    }
+    if (type.width <= 64) {
+        return fixedValueFromTypeExpr(value.toInt64("mate-dpi-codegen constant"), type);
+    }
+    const int nwords = (type.width + 63) / 64;
+    std::string words;
+    for (int i = 0; i < nwords; ++i) {
+        const int low = 64 * i;
+        const int high = std::min(low + 63, type.width - 1);
+        words += std::format("{}0x{:x}ULL", i ? ", " : "", value.slice(high, low).lowU64());
+    }
+    return std::format("{}::fromWords(std::array<uint64_t, {}>{{{}}}.data(), {})",
+                       fixedValueType(type), nwords, words, nwords);
 }
 
 std::string boolLiteral(bool value) {
@@ -354,6 +452,264 @@ std::optional<std::string> svTypeNameForPort(const PortTypeNames& port_type_name
     return it->second;
 }
 
+// Bit range [high, low] of each leaf of an external packed-struct port. Leaves
+// are flattened in declaration order, which in a packed struct is MSB-first,
+// so the ranges follow from the leaf widths alone. Scalar and vector ports
+// have no ranges (they connect leaf-for-port).
+std::vector<std::pair<int, int>> externalPortLeafRanges(const ModuleNode& node,
+                                                        const std::string& path) {
+    if (!node.type.isStruct()) return {};
+    if (!node.type.isPackedStruct()) {
+        throw CompilerError(std::format(
+            "mate-dpi-codegen: external instance '{}' port '{}' is an unpacked struct",
+            path, node.name));
+    }
+    std::vector<std::pair<int, int>> ranges;
+    int high = node.type.width - 1;
+    for (const auto& leaf : node.binding.aggregate_leaves) {
+        const int width = leaf.leaf_type.width;
+        if (width <= 0) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: external instance '{}' port '{}' leaf '{}' has no width",
+                path, node.name, leaf.name));
+        }
+        ranges.emplace_back(high, high - width + 1);
+        high -= width;
+    }
+    if (high != -1) {
+        throw CompilerError(std::format(
+            "mate-dpi-codegen: external instance '{}' port '{}': leaf widths do not add up "
+            "to the port width {}", path, node.name, node.type.width));
+    }
+    return ranges;
+}
+
+// Point a leaf net at its range of the port's packed bundle net.
+void bundleExternalNet(ExternalPortNet& net, const ModuleNode& node, const std::string& path,
+                       const std::vector<std::pair<int, int>>& ranges, size_t leaf_index) {
+    if (ranges.empty()) return;
+    net.bundle_net = leafIdentifier(path + "." + node.name);
+    net.bundle_width = node.type.width;
+    net.bundle_high = ranges[leaf_index].first;
+    net.bundle_low = ranges[leaf_index].second;
+}
+
+// Append synthetic ports for every external module instance, and record how the
+// generated wrapper must instantiate and wire each one.
+//
+// Direction is reversed relative to the external module's own declaration: its
+// output ports are producer-less sources, so they become model INPUTS; its
+// input ports are sinks driven by mate, so they become model OUTPUTS. Clock and
+// reset ports driven straight by a top pin are excluded from the DPI surface
+// entirely and wired with a continuous assign instead.
+bool isRuntimeClockSource(const MateIRRuntimeMetadata& metadata, RuntimeInputId id) {
+    for (const auto& clock : metadata.clocks) {
+        if (clock.source_input == id) return true;
+    }
+    return false;
+}
+
+void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
+    const auto& metadata = model.metadata();
+
+    // Top clock/reset input leaves, for pass-through detection.
+    std::map<const DFGNode*, std::string> clockResetLeafName;
+    for (const auto& input : metadata.input_leaves) {
+        if (input.kind == RuntimeInputKind::Clock || input.kind == RuntimeInputKind::Reset) {
+            if (input.node) clockResetLeafName[input.node] = input.leaf_name;
+        }
+    }
+    // Looks through plain named-wire aliases; twin of externalSinkDriver in
+    // runtime_metadata.cpp.
+    auto sinkDriver = [&clockResetLeafName](const DFGNode* sink) -> const DFGNode* {
+        const DFGNode* driver = sink;
+        std::set<const DFGNode*> visited;
+        for (;;) {
+            if (clockResetLeafName.contains(driver)) return driver;
+            if (!visited.insert(driver).second) {
+                throw CompilerError(std::format(
+                    "DPI codegen: internal error: alias cycle while resolving the driver of "
+                    "external sink '{}'", sink->name));
+            }
+            const DFGNode* next = nullptr;
+            size_t count = 0;
+            DFGTraversal::forEachInput(driver, [&](size_t, const DFGOutput& in) {
+                if (!next) next = in.node;
+                ++count;
+            });
+            if (driver != sink) {
+                if (driver->kind() != DFGOp::SIGNAL || count != 1) return driver;
+            } else if (count == 0) {
+                return nullptr;
+            }
+            driver = next;
+        }
+    };
+
+    std::function<void(const Module&, const std::string&)> walk =
+        [&](const Module& module, const std::string& path) {
+            if (module.external) {
+                ExternalInstance instance{
+                    .instance_name = path,
+                    .sv_instance_name = sanitizeIdentifier(path),
+                    .module_type = module.name,
+                    .parameters = {},
+                    .ports = {},
+                };
+                for (const auto& param : module.parameters) {
+                    auto value = param.value.asInt64();
+                    if (!value) {
+                        throw CompilerError(std::format(
+                            "mate-dpi-codegen: external instance '{}' parameter '{}' has a "
+                            "non-integer value and cannot be re-emitted",
+                            path, param.name));
+                    }
+                    instance.parameters.emplace_back(param.name, *value);
+                }
+
+                // Output ports -> model inputs.
+                forEachOutputNode(module, [&](const ModuleNode& node) {
+                    const size_t index = ports.inputs.size();
+                    Port port{
+                        .name = path + "." + node.name,
+                        .type = node.type,
+                        .sv_type_name = std::nullopt,
+                        .leaves = {},
+                        .input_kind = RuntimeInputKind::Async,
+                        .clock_domain = std::nullopt,
+                        .reset_domain = std::nullopt,
+                        .external = true,
+                    };
+                    const auto ranges = externalPortLeafRanges(node, path);
+                    for (size_t leaf_pos = 0; leaf_pos < node.binding.aggregate_leaves.size();
+                         ++leaf_pos) {
+                        const auto& leaf = node.binding.aggregate_leaves[leaf_pos];
+                        const std::string leaf_name = path + "." + leaf.name;
+                        const auto* input = metadata.findInput(leaf_name);
+                        if (!input) {
+                            throw CompilerError(std::format(
+                                "mate-dpi-codegen: runtime metadata is missing external "
+                                "boundary input '{}'", leaf_name));
+                        }
+                        const std::string net_name = leafIdentifier(leaf_name);
+                        port.input_kind = input->kind;
+                        port.clock_domain = input->clock_domain;
+                        port.leaves.push_back(PortLeaf{
+                            .port_name = port.name,
+                            .leaf_name = leaf_name,
+                            .type = leaf.leaf_type,
+                            .path = {},
+                            .input_kind = input->kind,
+                            .clock_domain = input->clock_domain,
+                            .reset_domain = std::nullopt,
+                            .external = true,
+                            .net_name = net_name,
+                        });
+                        const LeafIndex leaf_index{
+                            .port = index, .leaf = port.leaves.size() - 1};
+                        if (input->kind == RuntimeInputKind::Clock &&
+                                isRuntimeClockSource(metadata, input->id)) {
+                            // An external output that sources a clock domain is a
+                            // wrapper clock exactly like a top clock pin. A
+                            // Clock-kind output sourcing NO domain (an
+                            // outputed_at carrier) stays a plain async input:
+                            // its flops commit on the input clock.
+                            if (node.binding.aggregate_leaves.size() != 1) {
+                                throw CompilerError(std::format(
+                                    "mate-dpi-codegen: external clock output '{}' must be scalar",
+                                    port.name));
+                            }
+                            ports.clocks.push_back(index);
+                        } else if (input->kind == RuntimeInputKind::Sync) {
+                            ports.sync_inputs.push_back(leaf_index);
+                        } else {
+                            ports.async_inputs.push_back(leaf_index);
+                        }
+                        instance.ports.push_back(ExternalPortNet{
+                            .port_name = node.name,
+                            .net_name = net_name,
+                            .type = leaf.leaf_type,
+                            .is_input = false,
+                            .passthrough_source = std::nullopt,
+                        });
+                        bundleExternalNet(instance.ports.back(), node, path, ranges, leaf_pos);
+                    }
+                    ports.inputs.push_back(std::move(port));
+                });
+
+                // Input ports -> model outputs, except pass-through clock/reset.
+                forEachInputNode(module, [&](const ModuleNode& node) {
+                    Port port{
+                        .name = path + "." + node.name,
+                        .type = node.type,
+                        .sv_type_name = std::nullopt,
+                        .leaves = {},
+                        .input_kind = RuntimeInputKind::Async,
+                        .clock_domain = std::nullopt,
+                        .reset_domain = std::nullopt,
+                        .external = true,
+                    };
+                    const auto ranges = externalPortLeafRanges(node, path);
+                    for (size_t leaf_pos = 0; leaf_pos < node.binding.aggregate_leaves.size();
+                         ++leaf_pos) {
+                        const auto& leaf = node.binding.aggregate_leaves[leaf_pos];
+                        const std::string leaf_name = path + "." + leaf.name;
+                        const std::string net_name = leafIdentifier(leaf_name);
+
+                        auto passthrough = clockResetLeafName.find(sinkDriver(leaf.leaf));
+                        if (passthrough != clockResetLeafName.end()) {
+                            instance.ports.push_back(ExternalPortNet{
+                                .port_name = node.name,
+                                .net_name = net_name,
+                                .type = leaf.leaf_type,
+                                .is_input = true,
+                                .passthrough_source = leafIdentifier(passthrough->second),
+                            });
+                            bundleExternalNet(instance.ports.back(), node, path, ranges,
+                                              leaf_pos);
+                            continue;
+                        }
+
+                        const auto* output = metadata.findOutput(leaf_name);
+                        if (!output) {
+                            throw CompilerError(std::format(
+                                "mate-dpi-codegen: runtime metadata is missing external "
+                                "boundary output '{}'", leaf_name));
+                        }
+                        port.leaves.push_back(PortLeaf{
+                            .port_name = port.name,
+                            .leaf_name = leaf_name,
+                            .type = leaf.leaf_type,
+                            .path = {},
+                            .input_kind = RuntimeInputKind::Async,
+                            .clock_domain = std::nullopt,
+                            .reset_domain = std::nullopt,
+                            .external = true,
+                            .net_name = net_name,
+                        });
+                        instance.ports.push_back(ExternalPortNet{
+                            .port_name = node.name,
+                            .net_name = net_name,
+                            .type = leaf.leaf_type,
+                            .is_input = true,
+                            .passthrough_source = std::nullopt,
+                        });
+                        bundleExternalNet(instance.ports.back(), node, path, ranges, leaf_pos);
+                    }
+                    if (!port.leaves.empty()) ports.outputs.push_back(std::move(port));
+                });
+
+                ports.external_instances.push_back(std::move(instance));
+            }
+
+            for (const auto& sub : module.hierarchyInstantiation) {
+                walk(sub, path.empty() ? sub.instance_name : path + "." + sub.instance_name);
+            }
+        };
+
+    walk(model.top(), "");
+}
+
 ModelPorts collectPorts(const RtlRuntimeModel& model, const PortTypeNames& port_type_names) {
     ModelPorts ports;
     const auto& top = model.top();
@@ -470,8 +826,25 @@ ModelPorts collectPorts(const RtlRuntimeModel& model, const PortTypeNames& port_
         ports.outputs.push_back(std::move(port));
     });
 
+    collectExternalPorts(model, ports);
+
     if (ports.clocks.empty()) {
         throw CompilerError("mate-dpi-codegen: supported DPI shape requires at least one clock input");
+    }
+
+    // Every runtime clock must be observed by exactly the wrapper clock whose
+    // leaf is its source; a silent miss would leave its flops never committed.
+    for (const auto& clock : metadata.clocks) {
+        const std::string& source_leaf = metadata.input_leaves.at(clock.source_input.value).leaf_name;
+        bool matched = false;
+        for (size_t index : ports.clocks) {
+            if (ports.inputs[index].leaves.front().leaf_name == source_leaf) matched = true;
+        }
+        if (!matched) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: clock domain '{}' (source '{}') matches no wrapper clock",
+                clock.display_name, source_leaf));
+        }
     }
     return ports;
 }
@@ -1069,6 +1442,18 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << ");\n";
     out << "}\n\n";
 
+    // Pre-edge FlopD snapshot, epoch-tagged; see mate_begin_edges.
+    out << "void " << config.function_prefix << "_begin_edges(void* context_handle,\n"
+        << "                           uint64_t time_ns,\n"
+        << "                           svBit epoch)";
+    out << " {\n";
+    out << "        auto& context = checkedContext(context_handle);\n";
+    out << "        MateStatus status{};\n";
+    out << "        (void)time_ns;\n";
+    out << "        check(mate_begin_edges(context.instance, epoch ? 1 : 0, &status), status, \""
+        << config.function_prefix << "_begin_edges\");\n";
+    out << "}\n\n";
+
     // One settle for every edge that landed in this simulation instant. Kept
     // separate from the commits above so all of them read the same pre-edge
     // flop D snapshot; see mate_commit_clock's contract.
@@ -1332,6 +1717,12 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     emitSvImportArgs(out, {}, output_leaves, ports);
     out << "    );\n\n";
 
+    out << "    import \"DPI-C\" function void " << config.function_prefix << "_begin_edges(\n";
+    out << "        input chandle ctx,\n";
+    out << "        input longint unsigned time_ns,\n";
+    out << "        input bit epoch\n";
+    out << "    );\n\n";
+
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_settle(\n";
     emitSvImportArgs(out, {}, output_leaves, ports);
     out << "    );\n\n";
@@ -1413,10 +1804,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     std::vector<std::string> port_decls;
     for (const auto& port : ports.inputs) {
         if (iface_member_ports.contains(port.name)) continue;
+        // External boundary nets are internal to the wrapper, never pins: the
+        // wrapper must stay pin-compatible with the real top module.
+        if (port.external) continue;
         port_decls.push_back(svPortDecl("input ", port));
     }
     for (const auto& port : ports.outputs) {
         if (iface_member_ports.contains(port.name)) continue;
+        if (port.external) continue;
         port_decls.push_back(svPortDecl("output", port));
     }
     for (const auto& group : iface_groups) {
@@ -1443,8 +1838,73 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     }
     out << "\n";
 
+    // External module instances. The simulator has the real RTL, so the wrapper
+    // instantiates it and wires it to the model boundary: sinks are driven from
+    // the DPI, sources feed back in, and clock/reset pass through untouched.
+    for (const auto& instance : ports.external_instances) {
+        // A sink net is refreshed by the unclocked combinational block and
+        // committed again by the clocked edge block -- the same two-writer
+        // pattern the wrapper already uses for every output leaf, and
+        // intentional here. Verilator reports that as MULTIDRIVEN, so waive it
+        // on these wrapper-internal nets only.
+        out << "    /* verilator lint_off MULTIDRIVEN */\n";
+        for (const auto& net : instance.ports) {
+            out << "    logic " << svRange(net.type) << net.net_name << ";\n";
+        }
+        out << "    /* verilator lint_on MULTIDRIVEN */\n";
+        // Packed-struct ports: one packed net per port, connected to the
+        // instance; each field leaf net maps to its bit range.
+        std::set<std::string> declared_bundles;
+        for (const auto& net : instance.ports) {
+            if (!net.bundle_net || !declared_bundles.insert(*net.bundle_net).second) continue;
+            out << "    logic [" << (net.bundle_width - 1) << ":0] " << *net.bundle_net << ";\n";
+        }
+        for (const auto& net : instance.ports) {
+            if (!net.passthrough_source) continue;
+            out << "    assign " << net.net_name << " = " << *net.passthrough_source << ";\n";
+        }
+        for (const auto& net : instance.ports) {
+            if (!net.bundle_net) continue;
+            const std::string range =
+                std::format("{}[{}:{}]", *net.bundle_net, net.bundle_high, net.bundle_low);
+            if (net.is_input) {
+                out << "    assign " << range << " = " << net.net_name << ";\n";
+            } else {
+                out << "    assign " << net.net_name << " = " << range << ";\n";
+            }
+        }
+        // One connection per instance port: leaf nets for scalar/vector
+        // ports, the bundle net once for a packed-struct port.
+        std::vector<std::pair<std::string, std::string>> connections;
+        std::set<std::string> connected_bundles;
+        for (const auto& net : instance.ports) {
+            if (!net.bundle_net) {
+                connections.emplace_back(net.port_name, net.net_name);
+            } else if (connected_bundles.insert(*net.bundle_net).second) {
+                connections.emplace_back(net.port_name, *net.bundle_net);
+            }
+        }
+        out << "    " << instance.module_type;
+        if (!instance.parameters.empty()) {
+            out << " #(\n";
+            for (size_t i = 0; i < instance.parameters.size(); ++i) {
+                out << "        ." << instance.parameters[i].first << "("
+                    << instance.parameters[i].second << ")"
+                    << (i + 1 == instance.parameters.size() ? "\n" : ",\n");
+            }
+            out << "    )";
+        }
+        out << " " << instance.sv_instance_name << " (\n";
+        for (size_t i = 0; i < connections.size(); ++i) {
+            out << "        ." << connections[i].first << "(" << connections[i].second << ")"
+                << (i + 1 == connections.size() ? "\n" : ",\n");
+        }
+        out << "    );\n\n";
+    }
+
     out << "    chandle ctx;\n";
     out << "    logic initialized;\n";
+    out << "    logic nba_epoch = 1'b0;\n";
     // Set when +MATE_DPI_TRACE enabled the tracer. An edge that commits nothing
     // still has to settle while tracing: a clock/reset signal is re-registered
     // as its own internal observable in every submodule scope it enters, and
@@ -1452,7 +1912,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // settle would leave them stale in the waveform even though no simulation
     // state depends on them.
     out << "    logic trace_active;\n";
-    for (size_t index : ports.clocks) out << "    logic last_" << ports.inputs[index].name << ";\n";
+    for (size_t index : ports.clocks) out << "    logic last_" << clockNetName(ports.inputs[index]) << ";\n";
     for (size_t index : ports.resets) out << "    logic last_" << ports.inputs[index].name << ";\n";
     out << "\n";
     out << "    initial begin\n";
@@ -1490,7 +1950,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "        initialized = 1'b0;\n";
     for (size_t index : ports.clocks) {
         const auto& clock = ports.inputs[index];
-        out << "        last_" << clock.name << " = " << clock.name << ";\n";
+        out << "        last_" << clockNetName(clock) << " = " << clockNetName(clock) << ";\n";
     }
     for (size_t index : ports.resets) {
         const auto& reset = ports.inputs[index];
@@ -1522,8 +1982,13 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
                                const std::set<std::string>* filter) {
         std::vector<std::string> names;
         for (LeafIndex index : indices) {
-            const std::string& name = ports.inputs[index.port].name;
-            if (filter && !filter->contains(name)) continue;
+            const auto& port = ports.inputs[index.port];
+            // Filtering keys off the port name (what the comb analysis reports),
+            // but an external boundary leaf is sensed through its wrapper net,
+            // not through its dotted instance path.
+            if (filter && !filter->contains(port.name)) continue;
+            const std::string name =
+                port.external ? inputLeaf(ports, index).net_name : port.name;
             if (std::find(names.begin(), names.end(), name) == names.end()) {
                 names.push_back(name);
             }
@@ -1576,7 +2041,15 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         for (LeafIndex index : comb_output_leaves) {
             const auto& port = ports.outputs[index.port];
             const auto& output = outputLeaf(ports, index);
-            out << "            " << svOutputLeafExpr(output) << " = "
+            // External sinks use a non-blocking assign so the external module
+            // always samples their PRE-edge values. Both this block and the
+            // external module's own always_ff can trigger on the same clock
+            // edge in unspecified order; a blocking write here would let the
+            // external module commit post-edge data. NBA lands strictly after
+            // every active-region always_ff, which is what RTL does. Top
+            // outputs keep blocking assigns so their behaviour is unchanged.
+            const char* assign_op = output.external ? "<=" : "=";
+            out << "            " << svOutputLeafExpr(output) << " " << assign_op << " "
                 << svOutputLeafValueExpr(port, output) << ";\n";
         }
         out << "        end\n";
@@ -1602,7 +2075,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     for (size_t index : ports.clocks) {
         if (!first_event) out << " or ";
         first_event = false;
-        out << ports.inputs[index].name;
+        out << clockNetName(ports.inputs[index]);
     }
     for (size_t index : ports.resets) {
         if (!first_event) out << " or ";
@@ -1612,7 +2085,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << ") begin\n";
     for (size_t index : ports.clocks) {
         const auto& clock = ports.inputs[index];
-        out << "        logic " << clock.name << "_changed;\n";
+        out << "        logic " << clockNetName(clock) << "_changed;\n";
     }
     for (size_t index : ports.resets) {
         const auto& reset = ports.inputs[index];
@@ -1622,7 +2095,8 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "\n";
     for (size_t index : ports.clocks) {
         const auto& clock = ports.inputs[index];
-        out << "        " << clock.name << "_changed = (" << clock.name << " !== last_" << clock.name << ");\n";
+        const std::string net = clockNetName(clock);
+        out << "        " << net << "_changed = (" << net << " !== last_" << net << ");\n";
     }
     for (size_t index : ports.resets) {
         const auto& reset = ports.inputs[index];
@@ -1632,7 +2106,8 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "        if (!initialized) begin\n";
     for (size_t index : ports.clocks) {
         const auto& clock = ports.inputs[index];
-        out << "            if (" << clock.name << "_changed) last_" << clock.name << " = " << clock.name << ";\n";
+        const std::string net = clockNetName(clock);
+        out << "            if (" << net << "_changed) last_" << net << " = " << net << ";\n";
     }
     for (size_t index : ports.resets) {
         const auto& reset = ports.inputs[index];
@@ -1656,11 +2131,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         }
     };
 
-    // Every edge in this instant commits first; the single settle below then
-    // evaluates once. Because nothing evaluates between commits, they all read
-    // the pre-edge flop D snapshot left by the previous settle -- which is both
-    // what RTL non-blocking semantics require for coincident edges in different
-    // domains, and what makes the commit order unobservable.
+    // Every edge seen by this run commits first; the single settle below then
+    // evaluates once. All commits read the pre-edge flop D snapshot taken by
+    // _begin_edges under the current nba_epoch, which changes only in the NBA
+    // region: a clock edge that reaches this block in a later run of the same
+    // scheduler pass (e.g. an external clock output a delta late) still reads
+    // pre-edge D. That is what RTL non-blocking semantics require for
+    // coincident edges in different domains, and it makes the commit order
+    // unobservable.
     //
     // need_settle is accumulated rather than assumed: an edge that commits
     // nothing (a clock's inactive edge, a reset's non-active edge) changes only
@@ -1669,18 +2147,21 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "            " << config.function_prefix << "_settle_if_dirty(\n";
     emitSvCallArgs(out, {}, output_leaves, ports);
     out << "            );\n";
+    out << "            " << config.function_prefix << "_begin_edges(ctx, $time, nba_epoch);\n";
+    out << "            nba_epoch <= ~nba_epoch;\n";
     out << "            need_settle = trace_active;\n";
     for (size_t clock_index : ports.clocks) {
         const auto& clock = ports.inputs[clock_index];
         const bool clock_drives_logic =
             sourceSignalDrivesLogic(model, clockSourceNode(model, clock));
-        out << "            if (" << clock.name << "_changed) begin\n";
-        out << "                last_" << clock.name << " = " << clock.name << ";\n";
+        const std::string net = clockNetName(clock);
+        out << "            if (" << net << "_changed) begin\n";
+        out << "                last_" << net << " = " << net << ";\n";
         for (edge_t edge : {POSEDGE, NEGEDGE}) {
             const auto& runtime_clock = runtimeClockForPortEdge(model, clock, edge);
             const bool active_edge = runtime_clock.edge == edge;
             out << (edge == POSEDGE ? "                if" : "                else if")
-                << " (" << clock.name << " === 1'b" << (edge == POSEDGE ? "1" : "0") << ") begin\n";
+                << " (" << net << " === 1'b" << (edge == POSEDGE ? "1" : "0") << ") begin\n";
             out << "                    " << config.function_prefix << "_commit_"
                 << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "(\n";
             emitSvCallArgs(out, {}, {}, ports);
@@ -1688,14 +2169,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             if (active_edge || clock_drives_logic) {
                 out << "                    need_settle = 1'b1;\n";
             } else {
-                out << "                    // inactive edge and " << clock.name
+                out << "                    // inactive edge and " << net
                     << " drives no logic: nothing can have changed\n";
             }
             out << "                end\n";
         }
         out << "                else begin\n";
         out << "                    $fatal(1, \"" << config.module_name
-            << " only accepts 2-state " << clock.name << " values\");\n";
+            << " only accepts 2-state " << net << " values\");\n";
         out << "                end\n";
         out << "            end\n\n";
     }
@@ -1813,60 +2294,64 @@ struct NativeCombinationalCode {
 // so bigger chunks only buy superlinear per-function compile cost.
 constexpr size_t kCombinationalChunkCostBudget = 4000;
 
-// MUX arms sharing a data value share one generated `case` body, and when the
-// arms cover the selector's full value range the largest group becomes the
-// switch `default:` (its labels are provably exhaustive, so dropping them
-// cannot silently mask a missing arm — the throwing default stays whenever
-// coverage is partial). Wide decode muxes (e.g. a 4096-arm CSR read mux with
-// ~130 distinct values) therefore emit — and cost — per distinct value, not
-// per arm. Arms group by value identity: CONSTs by (value, width, sign),
-// anything else by data node.
+// MUX arms sharing a data value share one generated `case` body. With no MUX
+// default the keys cover every selector value (DFG invariant), so the largest
+// group (most keys) becomes the switch `default:` (first on ties, groups in
+// first-appearance order); with a MUX default every group's keys are
+// emitted and the default data is the `default:`. Wide decode muxes (e.g. a
+// 4096-arm CSR read mux with ~130 distinct values) therefore emit — and cost
+// — per distinct value, not per arm. Arms group by value identity: CONSTs by
+// (value, width, sign), anything else by data node. Exact keys are labels of
+// one `switch (selector)`; masked keys get one `switch (selector & M)` per
+// distinct mask M (keys are disjoint, so the switches' order is free).
 struct MuxEmissionGroup {
     size_t representative_arm = 0;
-    std::vector<int64_t> selector_codes;
+    std::vector<DFGMuxKey> keys;
 };
 
 struct MuxEmissionPlan {
     std::vector<MuxEmissionGroup> groups;
-    // Index into groups emitted as `default:`; nullopt keeps the throwing
-    // default and emits every group's labels explicitly.
+    // Index into groups emitted as `default:` when the MUX has no default.
     std::optional<size_t> default_group;
+    // The MUX's own default data, emitted as `default:`.
+    const DFGNode* default_data = nullptr;
 
     size_t generatedLineCount() const {
         size_t labels = 0;
+        std::set<std::string> masks;
         for (size_t i = 0; i < groups.size(); ++i) {
             if (default_group && *default_group == i) continue;
-            labels += groups[i].selector_codes.size();
+            labels += groups[i].keys.size();
+            for (const DFGMuxKey& key : groups[i].keys) {
+                if (!key.isExact()) masks.insert(key.mask.toHexString());
+            }
         }
-        return labels + groups.size();
+        return labels + groups.size() + masks.size() + (default_data ? 1 : 0);
     }
 };
 
 MuxEmissionPlan muxEmissionPlan(const DFGNode* node) {
-    using ArmKey = std::tuple<const DFGNode*, int64_t, int, bool>;
+    using ArmKey = std::tuple<const DFGNode*, std::string, int>;
     MuxEmissionPlan plan;
     std::map<ArmKey, size_t> group_for_key;
     for (size_t i = 0; i < node->muxArmCount(); ++i) {
         const DFGNode* data = node->muxArmData(i).node;
         ArmKey key = data->kind() == DFGOp::CONST
-            ? ArmKey{nullptr, data->constValue(),
-                     data->type ? data->type->width : -1,
-                     data->type && data->type->isSigned()}
-            : ArmKey{data, 0, 0, false};
+            ? ArmKey{nullptr, data->constValue().toHexString(),
+                     data->type ? data->type->width : -1}
+            : ArmKey{data, std::string(), 0};
         auto [it, inserted] = group_for_key.try_emplace(key, plan.groups.size());
         if (inserted) plan.groups.push_back({i, {}});
-        plan.groups[it->second].selector_codes.push_back(node->muxArmValue(i));
+        const auto& keys = node->muxArmKeys(i);
+        auto& group_keys = plan.groups[it->second].keys;
+        group_keys.insert(group_keys.end(), keys.begin(), keys.end());
     }
 
-    const DFGNode* selector = node->muxSelector().node;
-    const bool full_coverage =
-        selector->type && selector->type->width > 0 && selector->type->width < 63 &&
-        node->muxArmCount() == (uint64_t{1} << selector->type->width);
-    if (full_coverage) {
+    plan.default_data = node->muxDefault();
+    if (!plan.default_data) {
         size_t largest = 0;
         for (size_t i = 1; i < plan.groups.size(); ++i) {
-            if (plan.groups[i].selector_codes.size() >
-                plan.groups[largest].selector_codes.size()) largest = i;
+            if (plan.groups[i].keys.size() > plan.groups[largest].keys.size()) largest = i;
         }
         plan.default_group = largest;
     }
@@ -1906,11 +2391,13 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                 "mate-dpi-codegen: DFG node '{}' has no resolved type",
                 node ? node->str() : "<null>"));
         }
+        // Node types are width-only: every generated value is a FixedValue<W, false>.
+        if (const std::string why = dfgNodeTypeShapeViolation(*node->type); !why.empty()) {
+            throw CompilerError(std::format(
+                "[BUG] mate-dpi-codegen: DFG node '{}' has a non-width-only type ({})",
+                node->str(), why));
+        }
         return *node->type;
-    };
-
-    auto compareIsSigned = [&](const DFGNode* lhs, const DFGNode* rhs) {
-        return checkedType(lhs).isSigned() && checkedType(rhs).isSigned();
     };
 
     constexpr std::string_view kChunkParams =
@@ -2001,11 +2488,17 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         return std::format("t{}", topo_index_for_node.at(node));
     };
 
-    auto resizeExpr = [&](const std::string& expr, const Type& type) {
-        return std::format("({}).resized<{}, {}>()",
-                           expr,
-                           type.width,
-                           boolLiteral(type.isSigned()));
+    // `expr` is the value of `src`, used where a value of `type` is required. The widths
+    // must already be equal (the DFG equal-width contract); nothing is extended or relabelled.
+    auto sameWidthExpr = [&](const std::string& expr, const DFGNode* src, const Type& type,
+                             const DFGNode* user) {
+        const Type& src_type = checkedType(src);
+        if (src_type.width != type.width) {
+            throw CompilerError(std::format(
+                "[BUG] mate-dpi-codegen: {} reads {} ({} bits) where {} bits are required",
+                user->str(), src->str(), src_type.width, type.width));
+        }
+        return expr;
     };
 
     auto loadExpr = [&](std::string_view slots_name, size_t index, const Type& type) {
@@ -2046,7 +2539,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
 
             const auto& type = checkedType(node);
             if (node->kind() == DFGOp::INPUT) {
-                if (const auto* input = model.metadata().findInput(node->name)) {
+                if (const auto* input = findInputForNode(model.metadata(), node)) {
                     return loadExpr("inputs", input->id.value, type);
                 }
                 if (auto storage_index = storageIndexForObservable(
@@ -2088,7 +2581,56 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                 continue;
             }
 
+            // Per-op lowering must match the reference semantics in
+            // mateir/dfg_eval.cpp, which compile-time rewrites
+            // (constant_fold) evaluate through.
             std::string expr;
+            {
+                // Equal-width contract (dfg_types checkDfgOperandContracts): the
+                // producer made the widths equal; nothing is extended here.
+                auto requireWidth = [&](const DFGNode* operand, int want) {
+                    if (checkedType(operand).width != want) {
+                        throw CompilerError(std::format(
+                            "[BUG] mate-dpi-codegen: {} operand {} is {} bits, expected {}",
+                            node->str(), operand->str(), checkedType(operand).width, want));
+                    }
+                };
+                switch (kind) {
+                    case DFGOp::ADD: case DFGOp::SUB: case DFGOp::MUL:
+                    case DFGOp::BITWISE_AND: case DFGOp::BITWISE_OR:
+                    case DFGOp::BITWISE_XOR: case DFGOp::BITWISE_XNOR: {
+                        auto in = node->binaryInputs();
+                        requireWidth(in.lhs.node, type.width);
+                        requireWidth(in.rhs.node, type.width);
+                        break;
+                    }
+                    case DFGOp::EQ: case DFGOp::LT: case DFGOp::LE: case DFGOp::GT:
+                    case DFGOp::GE: case DFGOp::SLT: case DFGOp::SLE: case DFGOp::SGT:
+                    case DFGOp::SGE: {
+                        auto in = node->binaryInputs();
+                        requireWidth(in.rhs.node, checkedType(in.lhs.node).width);
+                        requireWidth(node, 1);
+                        break;
+                    }
+                    case DFGOp::SHL: case DFGOp::SHR: case DFGOp::ASR:
+                        requireWidth(node->binaryInputs().lhs.node, type.width);
+                        break;
+                    case DFGOp::UNARY_NEGATE: case DFGOp::BITWISE_NOT:
+                        requireWidth(node->unaryInputs().operand.node, type.width);
+                        break;
+                    case DFGOp::SIGNAL: case DFGOp::OUTPUT:
+                        if (auto driver = node->driver()) requireWidth(driver->node, type.width);
+                        break;
+                    case DFGOp::MUX:
+                        for (size_t i = 0; i < node->muxArmCount(); ++i) {
+                            requireWidth(node->muxArmData(i).node, type.width);
+                        }
+                        if (node->muxDefault()) requireWidth(node->muxDefault(), type.width);
+                        break;
+                    default:
+                        break;
+                }
+            }
             switch (kind) {
                 case DFGOp::SIGNAL:
                 case DFGOp::OUTPUT:
@@ -2106,16 +2648,10 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                     auto inputs = node->binaryInputs();
                     const char* op =
                         kind == DFGOp::ADD ? "add" : (kind == DFGOp::SUB ? "sub" : "mul");
-                    const bool operands_signed =
-                        compareIsSigned(inputs.lhs.node, inputs.rhs.node);
-                    expr = std::format("{}.resized<{}, {}>().{}({}.resized<{}, {}>())",
+                    expr = std::format("{}.{}({})",
                                        nodeValue(inputs.lhs.node),
-                                       type.width,
-                                       boolLiteral(operands_signed),
                                        op,
-                                       nodeValue(inputs.rhs.node),
-                                       type.width,
-                                       boolLiteral(operands_signed));
+                                       nodeValue(inputs.rhs.node));
                     break;
                 }
 
@@ -2126,9 +2662,15 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                 case DFGOp::LT:
                 case DFGOp::LE:
                 case DFGOp::GT:
-                case DFGOp::GE: {
+                case DFGOp::GE:
+                case DFGOp::SLT:
+                case DFGOp::SLE:
+                case DFGOp::SGT:
+                case DFGOp::SGE: {
                     auto inputs = node->binaryInputs();
-                    const bool is_signed = compareIsSigned(inputs.lhs.node, inputs.rhs.node);
+                    // The op alone picks the reading; operand node signs are not consulted.
+                    const bool is_signed = kind == DFGOp::SLT || kind == DFGOp::SLE ||
+                                           kind == DFGOp::SGT || kind == DFGOp::SGE;
                     const std::string less = is_signed
                         ? std::format("{}.signedLt({})",
                                       nodeValue(inputs.lhs.node),
@@ -2143,14 +2685,14 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                         : std::format("{}.unsignedLt({})",
                                       nodeValue(inputs.rhs.node),
                                       nodeValue(inputs.lhs.node));
-                    if (kind == DFGOp::LT) {
+                    if (kind == DFGOp::LT || kind == DFGOp::SLT) {
                         expr = std::format("mate::FixedValue<1, false>::fromU64(({}) ? 1 : 0)", less);
-                    } else if (kind == DFGOp::LE) {
+                    } else if (kind == DFGOp::LE || kind == DFGOp::SLE) {
                         expr = std::format("mate::FixedValue<1, false>::fromU64((({}) || {}.eq({})) ? 1 : 0)",
                                            less,
                                            nodeValue(inputs.lhs.node),
                                            nodeValue(inputs.rhs.node));
-                    } else if (kind == DFGOp::GT) {
+                    } else if (kind == DFGOp::GT || kind == DFGOp::SGT) {
                         expr = std::format("mate::FixedValue<1, false>::fromU64(({}) ? 1 : 0)", reverse_less);
                     } else {
                         expr = std::format("mate::FixedValue<1, false>::fromU64(!({}) ? 1 : 0)", less);
@@ -2176,28 +2718,107 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
 
                 case DFGOp::MUX: {
                     const auto plan = muxEmissionPlan(node);
+                    const int key_width = node->muxKeyWidth();
+                    const DFGNode* default_data = plan.default_data
+                        ? plan.default_data
+                        : node->muxArmData(plan.groups.at(*plan.default_group).representative_arm).node;
+                    auto groupData = [&](const MuxEmissionGroup& group) {
+                        const DFGNode* arm = node->muxArmData(group.representative_arm).node;
+                        return sameWidthExpr(nodeValue(arm), arm, type, node);
+                    };
+                    auto emitted = [&](size_t g) { return !(plan.default_group && *plan.default_group == g); };
                     expr = std::format("[&]() -> {} {{\n", fixedValueType(type));
-                    expr += std::format("        const int64_t selector = static_cast<int64_t>({}.lowU64());\n",
-                                        nodeValue(node->muxSelector().node));
-                    expr += "        switch (selector) {\n";
-                    for (size_t g = 0; g < plan.groups.size(); ++g) {
-                        if (plan.default_group && *plan.default_group == g) continue;
-                        const auto& group = plan.groups[g];
-                        expr += "           ";
-                        for (int64_t code : group.selector_codes) {
-                            expr += std::format(" case {}:", code);
+                    if (key_width <= 64) {
+                        // Masks in first-appearance order; labels >= 2^63 need an unsigned switch.
+                        std::vector<std::string> masks;
+                        std::map<std::string, uint64_t> mask_bits;
+                        bool unsigned_labels = false;
+                        for (size_t g = 0; g < plan.groups.size(); ++g) {
+                            if (!emitted(g)) continue;
+                            for (const DFGMuxKey& key : plan.groups[g].keys) {
+                                unsigned_labels |= (key.value.lowU64() >> 63) != 0 ||
+                                                   (!key.isExact() && (key.mask.lowU64() >> 63) != 0);
+                                if (key.isExact()) continue;
+                                const std::string m = key.mask.toHexString();
+                                if (mask_bits.try_emplace(m, key.mask.lowU64()).second) masks.push_back(m);
+                            }
                         }
-                        expr += std::format(" return {};\n",
-                                            resizeExpr(nodeValue(node->muxArmData(group.representative_arm).node), type));
-                    }
-                    if (plan.default_group) {
-                        const auto& group = plan.groups[*plan.default_group];
-                        expr += std::format("            default: return {};\n",
-                                            resizeExpr(nodeValue(node->muxArmData(group.representative_arm).node), type));
+                        const std::string ctype = unsigned_labels ? "uint64_t" : "int64_t";
+                        auto label = [&](uint64_t v) {
+                            return unsigned_labels ? std::format("{}ULL", v)
+                                                   : std::format("{}", static_cast<int64_t>(v));
+                        };
+                        expr += std::format("        const {} selector = static_cast<{}>({}.lowU64());\n",
+                                            ctype, ctype, nodeValue(node->muxSelector().node));
+                        for (const std::string& m : masks) {
+                            expr += std::format("        switch (selector & {}) {{\n", label(mask_bits.at(m)));
+                            for (size_t g = 0; g < plan.groups.size(); ++g) {
+                                if (!emitted(g)) continue;
+                                std::string labels;
+                                for (const DFGMuxKey& key : plan.groups[g].keys) {
+                                    if (key.isExact() || key.mask.toHexString() != m) continue;
+                                    labels += std::format(" case {}:", label(key.value.lowU64()));
+                                }
+                                if (labels.empty()) continue;
+                                expr += std::format("           {} return {};\n", labels, groupData(plan.groups[g]));
+                            }
+                            expr += "            default: break;\n";
+                            expr += "        }\n";
+                        }
+                        bool any_exact = false;
+                        for (size_t g = 0; g < plan.groups.size(); ++g) {
+                            if (!emitted(g)) continue;
+                            for (const DFGMuxKey& key : plan.groups[g].keys) any_exact |= key.isExact();
+                        }
+                        if (masks.empty() || any_exact) {
+                            expr += "        switch (selector) {\n";
+                            for (size_t g = 0; g < plan.groups.size(); ++g) {
+                                if (!emitted(g)) continue;
+                                std::string labels;
+                                for (const DFGMuxKey& key : plan.groups[g].keys) {
+                                    if (key.isExact()) labels += std::format(" case {}:", label(key.value.lowU64()));
+                                }
+                                if (labels.empty()) continue;
+                                expr += std::format("           {} return {};\n", labels, groupData(plan.groups[g]));
+                            }
+                            expr += std::format("            default: return {};\n",
+                                                sameWidthExpr(nodeValue(default_data), default_data, type, node));
+                            expr += "        }\n";
+                        } else {
+                            expr += std::format("        return {};\n", sameWidthExpr(nodeValue(default_data), default_data, type, node));
+                        }
                     } else {
-                        expr += "            default: throw std::runtime_error(\"Mate native model: MUX selector has no matching arm\");\n";
+                        // Wider than 64 bits: a key whose mask fits one 64-bit window compares
+                        // that window; any other key compares the whole selector.
+                        const Type key_type = Type::makeInteger(key_width, false);
+                        expr += std::format("        const auto selector = {};\n",
+                                            sameWidthExpr(nodeValue(node->muxSelector().node), node->muxSelector().node, key_type, node));
+                        for (size_t g = 0; g < plan.groups.size(); ++g) {
+                            if (!emitted(g)) continue;
+                            for (const DFGMuxKey& key : plan.groups[g].keys) {
+                                int lo = 0;
+                                while (lo < key_width && !key.mask.getBit(lo)) ++lo;
+                                int hi = key_width - 1;
+                                while (hi > lo && !key.mask.getBit(hi)) --hi;
+                                std::string test;
+                                if (lo == key_width) {
+                                    test = "true";
+                                } else if (hi - lo < 64 && !key.isExact()) {
+                                    test = std::format("(selector.shr({}, false).lowU64() & 0x{:x}ULL) == 0x{:x}ULL",
+                                                       lo, key.mask.slice(hi, lo).lowU64(),
+                                                       key.value.slice(hi, lo).lowU64());
+                                } else if (key.isExact()) {
+                                    test = std::format("selector.eq({})", fixedValueFromTypeExpr(key.value, key_type));
+                                } else {
+                                    test = std::format("selector.bitwiseAnd({}).eq({})",
+                                                       fixedValueFromTypeExpr(key.mask, key_type),
+                                                       fixedValueFromTypeExpr(key.value, key_type));
+                                }
+                                expr += std::format("        if ({}) return {};\n", test, groupData(plan.groups[g]));
+                            }
+                        }
+                        expr += std::format("        return {};\n", sameWidthExpr(nodeValue(default_data), default_data, type, node));
                     }
-                    expr += "        }\n";
                     expr += "    }()";
                     break;
                 }
@@ -2297,7 +2918,8 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             }
 
             const std::string var = localName(node);
-            out << "    const auto " << var << " = " << resizeExpr(expr, type) << ";\n";
+            // The explicit type is the width contract: a mismatched expression does not compile.
+            out << "    const " << fixedValueType(type) << " " << var << " = " << expr << ";\n";
             local_value_expr[node] = var;
 
             // Internal observables are write-only as far as compute goes:
@@ -2389,7 +3011,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         const auto& type = checkedType(node);
         std::string value_expr;
         if (node->kind() == DFGOp::INPUT) {
-            const auto* input = model.metadata().findInput(node->name);
+            const auto* input = findInputForNode(model.metadata(), node);
             if (!input) {
                 throw CompilerError(std::format(
                     "mate-dpi-codegen: internal observable '{}' is bound to INPUT node '{}' "
@@ -2432,6 +3054,7 @@ struct NativeFlopCommitCode {
     std::vector<std::string> reset_apply_fn_names;
     std::vector<std::string> clock_commit_fn_names;
     std::string flops_init_fn_name;
+    std::vector<size_t> flopd_storage_indices;
 };
 
 // Emits, per clock/reset domain, native FlopD->FlopQ commit and reset-apply
@@ -2467,6 +3090,14 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
             "mate-dpi-codegen: reset domain {} has no runtime metadata", id.value));
     };
 
+    {
+        std::set<size_t> flopd_indices;
+        for (const auto& flop : rt.flops) {
+            for (const auto& leaf : flop.leaves) flopd_indices.insert(flopDStorageIndex(leaf.d_node));
+        }
+        result.flopd_storage_indices.assign(flopd_indices.begin(), flopd_indices.end());
+    }
+
     out << "namespace {\n\n";
 
     for (size_t reset_index = 0; reset_index < rt.resets.size(); ++reset_index) {
@@ -2479,8 +3110,14 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
             for (RuntimeFlopId flop_id : flop_it->second) {
                 const auto& flop = rt.flops.at(flop_id.value);
                 if (!flop.reset_value.has_value()) continue;
+                const auto& reset_value = flop.reset_value.value();
                 for (const auto& leaf : flop.leaves) {
-                    out << "    " << fixedValueFromTypeExpr(flop.reset_value.value(), leaf.type)
+                    // Extend (by the value's own signedness) or truncate to the
+                    // leaf, as fromI64 of the former int64 reset value did.
+                    const auto leaf_reset = reset_value
+                        .resized(leaf.type.width, reset_value.isSigned())
+                        .resized(leaf.type.width, leaf.type.isSigned());
+                    out << "    " << fixedValueFromTypeExpr(leaf_reset, leaf.type)
                         << ".copyToWords(storage[" << flopQStorageIndex(leaf.q_node)
                         << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords);\n";
                 }
@@ -2494,7 +3131,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         const std::string fn_name = std::format("applyClockDomain{}", clock_index);
         result.clock_commit_fn_names.push_back(fn_name);
         out << "void " << fn_name
-            << "(std::span<const mate::abi::NativeWordSlot> inputs, std::span<mate::abi::NativeWordSlot> storage) {\n";
+            << "(std::span<const mate::abi::NativeWordSlot> inputs, std::span<mate::abi::NativeWordSlot> storage, std::span<const mate::abi::NativeWordSlot> flopd) {\n";
         auto flop_it = rt.flops_by_clock.find(clock_meta.domain_id);
         if (flop_it != rt.flops_by_clock.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
@@ -2516,8 +3153,8 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                 for (const auto& leaf : flop.leaves) {
                     out << "        mate::wordops::copyBits(storage[" << flopQStorageIndex(leaf.q_node)
                         << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords, "
-                        << leaf.type.width << ", 0, storage[" << flopDStorageIndex(leaf.d_node)
-                        << "].words, storage[" << flopDStorageIndex(leaf.d_node) << "].nwords, "
+                        << leaf.type.width << ", 0, flopd[" << flopDStorageIndex(leaf.d_node)
+                        << "].words, flopd[" << flopDStorageIndex(leaf.d_node) << "].nwords, "
                         << leaf.type.width << ", 0, " << leaf.type.width << ");\n";
                 }
                 out << "    }\n";
@@ -2576,7 +3213,12 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         for (const auto& flop : rt.flops) {
             for (const auto& leaf : flop.leaves) {
                 if (!leaf.initial_value.has_value()) continue;
-                out << "        " << fixedValueFromTypeExpr(leaf.initial_value.value(), leaf.type)
+                // Extend (by the value's own signedness) or truncate to the leaf, as the
+                // reset value is.
+                const auto& initial = leaf.initial_value.value();
+                const auto leaf_initial = initial.resized(leaf.type.width, initial.isSigned())
+                                              .resized(leaf.type.width, leaf.type.isSigned());
+                out << "        " << fixedValueFromTypeExpr(leaf_initial, leaf.type)
                     << ".copyToWords(storage[" << flopQStorageIndex(leaf.q_node)
                     << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords);\n";
             }
@@ -2603,7 +3245,7 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     std::ostringstream out;
     out << "#include \"abi/abi_native.h\"\n\n";
     out << "#include \"sim/fixed_value.h\"\n";
-    out << "#include \"sim/word_ops.h\"\n\n";
+    out << "#include \"util/word_ops.h\"\n\n";
     out << "#include <random>\n";
     out << "#include <span>\n";
     out << "#include <stdexcept>\n";
@@ -2738,6 +3380,12 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     }
     out << "};\n";
     out << "    metadata.flops_init = &" << flop_commit_code.flops_init_fn_name << ";\n";
+    out << "    metadata.flopd_storage_indices = {";
+    for (size_t i = 0; i < flop_commit_code.flopd_storage_indices.size(); ++i) {
+        if (i) out << ", ";
+        out << flop_commit_code.flopd_storage_indices[i];
+    }
+    out << "};\n";
     out << "\n";
     out << "    return mate::abi::createNativeModel(metadata, out_model, status);\n";
     out << "}\n";

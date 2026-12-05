@@ -1,0 +1,16 @@
+module_name: unique0_case
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - sel
+    - raw
+    - d
+    - a_q
+    - b_q
+    - c_q
+    - e_q

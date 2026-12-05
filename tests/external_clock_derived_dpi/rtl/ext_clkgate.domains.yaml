@@ -1,0 +1,18 @@
+# gclk_n is an INDEPENDENT clock (a negedge-derived clock is not edge-subset of
+# its posedge root, so derived_from is rejected across polarities).
+# The gated clock is a DERIVED clock: its own edges (none while the gate is
+# disabled), but synchronous to clk_i for domain/CDC analysis.
+module_name: ext_clkgate
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en_i
+  gclk_p:
+    source: clk_o
+    polarity: posedge
+    derived_from: clk_i
+  gclk_n:
+    source: clk_o
+    polarity: negedge

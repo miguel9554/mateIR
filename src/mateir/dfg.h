@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mateir/types.h"
+#include "util/bit_vector_value.h"
 #include "util/source_loc.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <string>
@@ -36,17 +38,22 @@ enum class DFGOp {
                 // codegen decomposes it (shift / strided loop / per-bit).
     CONCAT,     // Concatenation: in[0..N-1] = parts, MSB-first
     // MUX
-    MUX,        // Exhaustive value mux: in[0]=sel, in[1..]=data arms keyed by mux_values
+    MUX,        // Keyed select: in[0]=sel, in[1..n]=arm data, in[n+1]=default (optional);
+                // each arm holds disjoint (value, mask) keys (DFGMuxPayload)
     // Comparison ops
     EQ,         // Equal (==)
-    LT,         // Less than (<)
-    LE,         // Less or equal (<=)
-    GT,         // Greater than (>)
-    GE,         // Greater or equal (>=)
+    LT,         // Less than (<), operands read as unsigned
+    LE,         // Less or equal (<=), operands read as unsigned
+    GT,         // Greater than (>), operands read as unsigned
+    GE,         // Greater or equal (>=), operands read as unsigned
+    SLT,        // Signed less than (<), operands read as two's complement
+    SLE,        // Signed less or equal (<=)
+    SGT,        // Signed greater than (>)
+    SGE,        // Signed greater or equal (>=)
     // Shift ops
     SHL,        // Shift left (<< and <<<)
     SHR,        // Logical shift right (>>)
-    ASR,        // Arithmetic shift right (>>>)
+    ASR,        // Arithmetic shift right (>>>): always fills with the sign bit
     // Binary bitwise/logical ops
     BITWISE_NOT,
     BITWISE_AND,
@@ -78,6 +85,10 @@ inline const char* to_string(DFGOp op) {
         case DFGOp::LE: return "LE";
         case DFGOp::GT: return "GT";
         case DFGOp::GE: return "GE";
+        case DFGOp::SLT: return "SLT";
+        case DFGOp::SLE: return "SLE";
+        case DFGOp::SGT: return "SGT";
+        case DFGOp::SGE: return "SGE";
         case DFGOp::SHL: return "SHL";
         case DFGOp::SHR: return "SHR";
         case DFGOp::ASR: return "ASR";
@@ -122,6 +133,10 @@ inline int expectedInputs(DFGOp op) {
         case DFGOp::LE:     return 2;
         case DFGOp::GT:     return 2;
         case DFGOp::GE:     return 2;
+        case DFGOp::SLT:    return 2;
+        case DFGOp::SLE:    return 2;
+        case DFGOp::SGT:    return 2;
+        case DFGOp::SGE:    return 2;
         case DFGOp::SHL:    return 2;
         case DFGOp::SHR:    return 2;
         case DFGOp::ASR:    return 2;
@@ -154,6 +169,11 @@ struct std::formatter<mate::DFGOp> : std::formatter<const char*> {
 namespace mate {
 
 struct DFGNode; // forward declare
+
+// A DFG node's type is the width of its value, an unsigned integer: no sign, packed dims, enum or
+// struct. Signedness lives in ops (SLT.., ASR, SLICE repeating the MSB) and in Module types.
+inline Type dfgWidthType(int width) { return Type::makeInteger(width, false); }
+inline Type dfgWidthType(const Type& type) { return dfgWidthType(type.width); }
 struct DFG;     // forward declare
 struct DFGTraversal; // forward declare
 
@@ -166,25 +186,139 @@ struct DFGOutput {
     }
 };
 
+// One MUX match key: matches iff (sel & mask) == value. Raw bit patterns at
+// the selector's width (no sign). mask all-ones = exact value; value & ~mask
+// must be 0.
+struct DFGMuxKey {
+    BitVectorValue value;
+    BitVectorValue mask;
+
+    static DFGMuxKey exact(const BitVectorValue& value) {
+        const BitVectorValue bits = value.resized(value.width(), false);
+        return {bits, BitVectorValue::ones(bits.width(), false)};
+    }
+    int width() const { return value.width(); }
+    bool isExact() const { return mask.reductionAnd(); }
+    // A selector wider than the key must have zero bits above the key width;
+    // anything else is a width mismatch the caller should have caught.
+    bool matches(const BitVectorValue& selector) const {
+        if (selector.width() > width() && selector.shr(static_cast<uint64_t>(width()), false).reductionOr()) {
+            throw CompilerError(std::format(
+                "[BUG] MUX key match: selector 'h{} has bits above the {}-bit key width",
+                selector.toHexString(), width()));
+        }
+        return selector.resized(width(), false).bitwiseAnd(mask).eq(value);
+    }
+    bool operator==(const DFGMuxKey& other) const {
+        return width() == other.width() && value.eq(other.value) && mask.eq(other.mask);
+    }
+    // "'h<value>" for an exact key, "'h<value>/'h<mask>" otherwise.
+    std::string str() const {
+        if (isExact()) return "'h" + value.toHexString();
+        return "'h" + value.toHexString() + "/'h" + mask.toHexString();
+    }
+};
+
+// A MUX arm: the data selected when any of its keys matches. keys is non-empty.
 struct DFGMuxArm {
-    int64_t value;
+    std::vector<DFGMuxKey> keys;
     DFGOutput data;
 };
 
 struct DFGInputPayload {};
 struct DFGOutputPayload { std::optional<DFGOutput> driver; };
 struct DFGSignalPayload { std::optional<DFGOutput> driver; };
-struct DFGConstPayload { int64_t value; };
+// CONST raw bits, at least 64 wide, zero-extended (an int64 keeps its two's-complement pattern).
+// constValue() reads them at the node's width, truncated or zero-extended; the DFG has no sign,
+// so a signed extension is an explicit op (SLICE repeating the MSB).
+struct DFGConstPayload {
+    BitVectorValue bits;
+
+    static DFGConstPayload of(int64_t value) {
+        return {BitVectorValue::fromI64(value, 64, false)};
+    }
+    static DFGConstPayload of(const BitVectorValue& value) {
+        if (value.isAggregate()) throw CompilerError("CONST payload cannot be an aggregate");
+        const int width = std::max(64, value.width());
+        return {value.resized(width, false)};
+    }
+};
 struct DFGXPayload {};
 struct DFGUnaryPayload { DFGOp op; DFGOutput operand; };
 struct DFGBinaryPayload { DFGOp op; DFGOutput lhs; DFGOutput rhs; };
 // SLICE: result bit j = source bit bit_indices[j] (0-based from LSB,
-// repetition allowed). The frontend authors the node's result type; for
-// contiguous ranges type_propagation still computes the legacy type when the
-// creator left it unset.
+// repetition allowed). The result is unsigned, indices.size() bits wide.
 struct DFGSlicePayload { DFGOutput source; std::vector<int64_t> bit_indices; };
 struct DFGConcatPayload { std::vector<DFGOutput> parts; };
-struct DFGMuxPayload { DFGOutput selector; std::vector<DFGMuxArm> arms; };
+// MUX: the data of the one arm with a matching key, else default_data.
+// Arms are order-free: all keys are pairwise disjoint (also within an arm).
+// default_data is absent iff the keys cover every selector value.
+// Inputs: [0]=selector, [1+i]=arm i, [1+n]=default (if present).
+struct DFGMuxPayload {
+    DFGOutput selector;
+    std::vector<DFGMuxArm> arms;
+    std::optional<DFGOutput> default_data;
+};
+
+// Throws a CompilerError (located at `where` when given) unless `payload`
+// satisfies the MUX invariants: at least 2 data inputs (arms + default), each
+// arm at least one key, every key of one width w > 0 with value & ~mask == 0,
+// keys pairwise disjoint (within an arm too), and with no default the keys
+// cover every selector value: sum of 2^(w - popcount(mask)) == 2^w.
+void validateMuxPayload(const DFGMuxPayload& payload, const DFGNode* where,
+                        const std::optional<SourceLoc>& loc = std::nullopt);
+
+// Most keys one MUX built from a case (or a vectorize refinement) may hold;
+// more is a located resource-limit error.
+inline constexpr size_t kMuxKeyBudget = size_t{1} << 16;
+
+// Masked-key algebra over keys of one width.
+// Canonical key order: by value, then by mask.
+bool muxKeyLess(const DFGMuxKey& a, const DFGMuxKey& b);
+// Some value matches both keys: (v1 ^ v2) & m1 & m2 == 0.
+bool muxKeysOverlap(const DFGMuxKey& a, const DFGMuxKey& b);
+// The values matching both keys; requires muxKeysOverlap(a, b).
+DFGMuxKey muxKeyIntersect(const DFGMuxKey& a, const DFGMuxKey& b);
+// Appends to `out` disjoint keys whose union is j minus i (at most
+// popcount(m_i & ~m_j) keys; j itself when the keys do not overlap).
+void muxKeySubtract(const DFGMuxKey& j, const DFGMuxKey& i, std::vector<DFGMuxKey>& out);
+// Number of selector values the key matches, 2^(w - popcount(mask)), as a
+// (w + 1)-bit unsigned value.
+BitVectorValue muxKeyValueCount(const DFGMuxKey& key);
+
+// Case (1'b1) branch keys over an n-bit selector whose bit i is branch i's
+// match. Priority (first match): bit i set, bits below it clear. Exactly
+// one-hot (unique): bit i set, every other bit clear.
+DFGMuxKey muxPriorityOneHotKey(int branch, int width);
+DFGMuxKey muxExactOneHotKey(int branch, int width);
+
+// A growing set of pairwise-disjoint keys of one width. claim(key) returns
+// the part of `key` no earlier claim covers, as disjoint keys, and adds it to
+// the set (first claim wins). The running key count is checked as each piece
+// is produced: more than `budget` keys throws `what` at `loc` before the full
+// remainder exists.
+class MuxKeyClaims {
+public:
+    MuxKeyClaims(int width, size_t budget, std::optional<SourceLoc> loc, std::string what);
+    std::vector<DFGMuxKey> claim(const DFGMuxKey& key);
+    // The part of `key` not claimed yet, without claiming it.
+    std::vector<DFGMuxKey> unclaimed(const DFGMuxKey& key) const;
+    size_t size() const { return exact_.size() + masked_.size(); }
+    // The claimed keys cover every selector value.
+    bool coversAll() const;
+
+private:
+    void checkBudget(size_t pending) const;
+
+    int width_;
+    size_t budget_;
+    std::optional<SourceLoc> loc_;
+    std::string what_;
+    std::vector<DFGMuxKey> exact_;
+    std::unordered_set<std::string> exactValues_;
+    std::vector<DFGMuxKey> masked_;
+    BitVectorValue covered_;
+};
 
 struct DFGUnaryInputs {
     DFGOutput operand;
@@ -224,6 +358,18 @@ inline bool isUnaryDFGOp(DFGOp op) {
     }
 }
 
+// Equality and the six ordering compares (unsigned LT..GE, signed SLT..SGE).
+inline bool isCompareDFGOp(DFGOp op) {
+    switch (op) {
+        case DFGOp::EQ:
+        case DFGOp::LT: case DFGOp::LE: case DFGOp::GT: case DFGOp::GE:
+        case DFGOp::SLT: case DFGOp::SLE: case DFGOp::SGT: case DFGOp::SGE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 inline bool isBinaryDFGOp(DFGOp op) {
     switch (op) {
         case DFGOp::ADD:
@@ -234,6 +380,10 @@ inline bool isBinaryDFGOp(DFGOp op) {
         case DFGOp::LE:
         case DFGOp::GT:
         case DFGOp::GE:
+        case DFGOp::SLT:
+        case DFGOp::SLE:
+        case DFGOp::SGT:
+        case DFGOp::SGE:
         case DFGOp::SHL:
         case DFGOp::SHR:
         case DFGOp::ASR:
@@ -255,7 +405,8 @@ struct DFGNode {
     // For inlined sub-module nodes: "inst" or "inst.subinst"
     std::string instance_path;
 
-    // Type info (width, signedness) — set on leaf nodes, propagated by type pass
+    // Width-only type (dfgWidthType): unsigned, no dims/enum/struct. Set at construction by the
+    // creator; operator nodes get it from the forward rule (dfg_types.cpp).
     std::optional<Type> type;
 
     // Source location in the original Verilog (set during elaboration)
@@ -264,7 +415,6 @@ struct DFGNode {
 private:
     DFGPayload payload_;
     mutable std::vector<DFGOutput> input_cache_;
-    mutable std::vector<int64_t> mux_value_cache_;
 
 public:
     struct ConstructionKey {
@@ -316,6 +466,7 @@ private:
         } else if (auto* p = std::get_if<DFGMuxPayload>(&payload_)) {
             input_cache_.push_back(p->selector);
             for (const auto& arm : p->arms) input_cache_.push_back(arm.data);
+            if (p->default_data) input_cache_.push_back(*p->default_data);
         }
         return input_cache_;
     }
@@ -362,14 +513,13 @@ public:
         return std::get<DFGConcatPayload>(payload_).parts;
     }
 
-    int64_t constValue() const { return std::get<DFGConstPayload>(payload_).value; }
-
-    const std::vector<int64_t>& muxValues() const {
-        mux_value_cache_.clear();
-        for (const auto& arm : std::get<DFGMuxPayload>(payload_).arms) {
-            mux_value_cache_.push_back(arm.value);
-        }
-        return mux_value_cache_;
+    // The constant's raw bits at this node's width (stored bits truncated or zero-extended to
+    // type->width, unsigned); the stored bits when the node is untyped. Callers that need a
+    // plain integer use constValue().toInt64(context), which throws when it does not fit.
+    BitVectorValue constValue() const {
+        const auto& bits = std::get<DFGConstPayload>(payload_).bits;
+        if (!type || type->width <= 0) return bits;
+        return bits.resized(type->width, false);
     }
 
     int num_outputs() const { return 1; }
@@ -377,40 +527,81 @@ public:
     DFGOutput output(int port = 0) { return {this, port}; }
 
     bool isMux() const { return opValue() == DFGOp::MUX; }
-    DFGOutput muxSelector() const { return std::get<DFGMuxPayload>(payload_).selector; }
-    size_t muxArmCount() const { return std::get<DFGMuxPayload>(payload_).arms.size(); }
-    int64_t muxArmValue(size_t index) const { return std::get<DFGMuxPayload>(payload_).arms.at(index).value; }
-    DFGOutput muxArmData(size_t index) const { return std::get<DFGMuxPayload>(payload_).arms.at(index).data; }
+    const DFGMuxPayload& muxPayload() const { return std::get<DFGMuxPayload>(payload_); }
+    DFGOutput muxSelector() const { return muxPayload().selector; }
+    size_t muxArmCount() const { return muxPayload().arms.size(); }
+    DFGOutput muxArmData(size_t index) const { return muxPayload().arms.at(index).data; }
+    const std::vector<DFGMuxKey>& muxArmKeys(size_t index) const {
+        return muxPayload().arms.at(index).keys;
+    }
+    // The default ("others") data, nullptr when the keys cover every value.
+    DFGNode* muxDefault() const {
+        const auto& p = muxPayload();
+        return p.default_data ? p.default_data->node : nullptr;
+    }
+    // Data inputs: the arms, then the default when present.
+    size_t muxDataCount() const { return muxArmCount() + (muxDefault() ? 1 : 0); }
+    // Width of the keys (all keys share one width, see validateMuxPayload).
+    int muxKeyWidth() const { return muxArmKeys(0).at(0).width(); }
 
-    int muxArmIndexForValue(int64_t value) const {
-        const auto& arms = std::get<DFGMuxPayload>(payload_).arms;
+    // Index of the arm with a key matching `selector` (read as a raw pattern
+    // at the key width), or -1 when none matches (the default is selected).
+    int muxSelectIndex(const BitVectorValue& selector) const {
+        const auto& arms = muxPayload().arms;
         for (size_t i = 0; i < arms.size(); ++i) {
-            if (arms[i].value == value) return static_cast<int>(i);
+            for (const auto& key : arms[i].keys) {
+                if (key.matches(selector)) return static_cast<int>(i);
+            }
         }
         return -1;
     }
 
-    DFGNode* muxDataForValue(int64_t value) const {
-        int index = muxArmIndexForValue(value);
-        return index >= 0 ? muxArmData(static_cast<size_t>(index)).node : nullptr;
+    // The data selected for `selector`: the matching arm, else the default;
+    // nullptr when neither exists.
+    DFGNode* muxDataForValue(const BitVectorValue& selector) const {
+        const int index = muxSelectIndex(selector);
+        return index >= 0 ? muxArmData(static_cast<size_t>(index)).node : muxDefault();
     }
+    DFGNode* muxDataForValue(uint64_t selector) const {
+        const int width = muxKeyWidth();
+        if (width < 64 && selector >> width != 0) {
+            throw CompilerError(std::format(
+                "muxDataForValue: value {} does not fit the {}-bit keys of {}", selector, width, str()),
+                this);
+        }
+        return muxDataForValue(BitVectorValue::fromU64(selector, 64, false));
+    }
+
+    // Arms in a canonical order independent of construction order: keys
+    // sorted within each arm, arms sorted by their smallest key (disjoint
+    // keys make that a total order).
+    std::vector<DFGMuxArm> canonicalMuxArms() const;
 
     void setMuxSelector(DFGOutput sel) {
         std::get<DFGMuxPayload>(payload_).selector = sel;
     }
 
-    // Swap only data edges at arm positions i and j; mux_values stays fixed
-    // so selector codes remain attached to their positions.
-    // Use this when inverting the selector signal (e.g. MUX(!s,...) → MUX(s,...)).
-    void swapMuxArmData(size_t i, size_t j) {
-        auto& arms = std::get<DFGMuxPayload>(payload_).arms;
-        std::swap(arms.at(i).data, arms.at(j).data);
+    // Swap only the data of data slots a and b (slot i < muxArmCount() is
+    // arm i, slot muxArmCount() is the default); the keys stay in place.
+    // Use this when inverting the selector (e.g. MUX(!s,...) -> MUX(s,...)).
+    void swapMuxData(size_t a, size_t b) {
+        auto& p = std::get<DFGMuxPayload>(payload_);
+        auto slot = [&](size_t i) -> DFGOutput& {
+            if (i < p.arms.size()) return p.arms[i].data;
+            if (i == p.arms.size() && p.default_data) return *p.default_data;
+            throw CompilerError(std::format("swapMuxData: slot {} out of range", i), this);
+        };
+        std::swap(slot(a), slot(b));
     }
 
+    // A 1-bit selector with exactly 2 data inputs, in any shape: one arm plus
+    // a default, or two exact arms {0} and {1}. Read the data through
+    // muxDataForValue(0/1), never by position.
     bool isBinaryMux() const {
-        return opValue() == DFGOp::MUX && muxArmCount() == 2 &&
-               muxArmIndexForValue(0) >= 0 &&
-               muxArmIndexForValue(1) >= 0;
+        if (opValue() != DFGOp::MUX || muxDataCount() != 2) return false;
+        const DFGNode* sel = muxSelector().node;
+        if (sel->type && sel->type->width != 1) return false;
+        return muxKeyWidth() == 1;
     }
 
     DFGNode(ConstructionKey, DFGPayload payload) : payload_(std::move(payload)) {}
@@ -441,8 +632,8 @@ public:
         throw CompilerError(std::format("clearDriver: target {} is not OUTPUT or SIGNAL", str()), this);
     }
 
-    void rewriteToConst(int64_t value) {
-        payload_ = DFGConstPayload{value};
+    void rewriteToConst(const BitVectorValue& value) {
+        payload_ = DFGConstPayload::of(value);
         name.clear();
     }
 
@@ -485,7 +676,9 @@ public:
         }
         if (auto* p = std::get_if<DFGMuxPayload>(&payload_)) {
             if (index == 0) p->selector = replacement;
-            else p->arms.at(index - 1).data = replacement;
+            else if (index - 1 < p->arms.size()) p->arms[index - 1].data = replacement;
+            else if (index - 1 == p->arms.size() && p->default_data) p->default_data = replacement;
+            else throw CompilerError("replaceInputAt: MUX index out of range", this);
             return;
         }
         throw CompilerError("replaceInputAt: node has no inputs", this);
@@ -510,7 +703,7 @@ public:
         std::string result = to_string(opValue());
         if (!instance_path.empty()) result += "@" + instance_path;
         if (!name.empty()) result += "(" + name + ")";
-        if (opValue() == DFGOp::CONST) result += "[" + std::to_string(constValue()) + "]";
+        if (opValue() == DFGOp::CONST) result += "['h" + constValue().toHexString() + "]";
         result += "#" + std::to_string(debug_id);
         return result;
     }
@@ -520,9 +713,8 @@ inline std::string dfgInputRole(const DFGNode& node, size_t index) {
     switch (node.kind()) {
         case DFGOp::MUX:
             if (index == 0) return "selector";
-            if (index > 0 && index - 1 < node.muxValues().size()) {
-                return "data[" + std::to_string(node.muxValues()[index - 1]) + "]";
-            }
+            if (index - 1 < node.muxArmCount()) return "arm[" + std::to_string(index - 1) + "]";
+            if (index - 1 == node.muxArmCount() && node.muxDefault()) return "default";
             break;
         case DFGOp::SLICE:
             if (index == 0) return "source";
@@ -533,6 +725,19 @@ inline std::string dfgInputRole(const DFGNode& node, size_t index) {
             break;
     }
     return std::to_string(index);
+}
+
+// Short edge label for MUX input `index` (dot, debug dumps): "sel", "dflt",
+// "k=<key>" for a single-key arm, else "a[i]".
+inline std::string dfgMuxEdgeLabel(const DFGNode& node, size_t index) {
+    if (index == 0) return "sel";
+    if (index - 1 < node.muxArmCount()) {
+        const auto& keys = node.muxArmKeys(index - 1);
+        if (keys.size() == 1) return "k=" + keys.front().str();
+        return "a[" + std::to_string(index - 1) + "]";
+    }
+    if (index - 1 == node.muxArmCount() && node.muxDefault()) return "dflt";
+    return "";
 }
 
 // Affine view of a slice's index pattern: lane i, bit j reads source bit
@@ -616,6 +821,11 @@ struct std::formatter<mate::DFGNode*> : std::formatter<std::string> {
 
 namespace mate {
 
+// Build-time type for a freshly created operator node (dfg_types.cpp): the forward rule's
+// result when it derives one from the already-typed operands, nullopt otherwise (the creator
+// then authors the type itself).
+std::optional<Type> dfgBuildTimeType(const DFGNode& node);
+
 struct DFG {
     std::vector<std::unique_ptr<DFGNode>> nodes;
 
@@ -696,6 +906,37 @@ struct DFG {
         outputs[nodeKey(node->instance_path, node->name)] = node;
     }
 
+    // Positions in `nodes` are the stable node identity: debug_id restarts per
+    // DFG and survives inlining, so it is not unique in a flattened graph, and
+    // addresses depend on allocation. `nodes` order is creation order.
+    std::unordered_map<const DFGNode*, size_t> nodePositions() const {
+        std::unordered_map<const DFGNode*, size_t> position;
+        position.reserve(nodes.size());
+        for (size_t i = 0; i < nodes.size(); ++i) position.emplace(nodes[i].get(), i);
+        return position;
+    }
+
+    // Roots in an address-ordered set, returned in creation order. Throws if a
+    // root is not owned by this graph.
+    std::vector<DFGNode*> sortedByCreationOrder(const std::unordered_set<DFGNode*>& roots) const {
+        const auto position = nodePositions();
+        std::vector<std::pair<size_t, DFGNode*>> keyed;
+        keyed.reserve(roots.size());
+        for (DFGNode* node : roots) {
+            if (!node) continue;
+            auto it = position.find(node);
+            if (it == position.end()) {
+                throw CompilerError("DFG::sortedByCreationOrder: root is not a node of this graph");
+            }
+            keyed.emplace_back(it->second, node);
+        }
+        std::sort(keyed.begin(), keyed.end());
+        std::vector<DFGNode*> result;
+        result.reserve(keyed.size());
+        for (auto& [_, node] : keyed) result.push_back(node);
+        return result;
+    }
+
     // Remove map entries whose node is not in the alive set (used by DCE)
     void pruneByAliveSet(const std::unordered_set<DFGNode*>& alive) {
         std::erase_if(constants, [&alive](const auto& kv) { return !alive.count(kv.second); });
@@ -736,7 +977,11 @@ public:
         return nodes.back().get();
     }
     DFGNode* named_constant(int64_t v, const std::string& instance_path, const std::string& name) {
-        nodes.push_back(makeNode(DFGConstPayload{v}, name));
+        return named_constant(BitVectorValue::fromI64(v, 64, false), instance_path, name);
+    }
+    DFGNode* named_constant(const BitVectorValue& v, const std::string& instance_path,
+                            const std::string& name) {
+        nodes.push_back(makeNode(DFGConstPayload::of(v), name));
         nodes.back()->instance_path = instance_path;
         nodes.back()->type = Type::makeInteger(32, false);
         constants[nodeKey(instance_path, name)] = nodes.back().get();
@@ -744,7 +989,10 @@ public:
     }
 
     DFGNode* constant(int64_t v) {
-        nodes.push_back(makeNode(DFGConstPayload{v}));
+        return constant(BitVectorValue::fromI64(v, 64, false));
+    }
+    DFGNode* constant(const BitVectorValue& v) {
+        nodes.push_back(makeNode(DFGConstPayload::of(v)));
         nodes.back()->type = Type::makeInteger(32, false);
         return nodes.back().get();
     }
@@ -753,7 +1001,7 @@ public:
         auto n = name.empty()
             ? makeNode(DFGXPayload{})
             : makeNode(DFGXPayload{}, name);
-        n->type = type;
+        n->type = dfgWidthType(type);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
@@ -766,8 +1014,7 @@ public:
     }
 
     // Create a SLICE node reading the given source bits (LSB-first,
-    // repetition allowed). The caller owns the node's result type; contiguous
-    // ranges left untyped get the legacy type from type_propagation.
+    // repetition allowed). Typed at build: unsigned, indices.size() bits.
     DFGNode* slice(DFGNode* source, std::vector<int64_t> bit_indices,
                    const std::string& name = "") {
         if (!source) throw CompilerError("slice: null source");
@@ -778,6 +1025,7 @@ public:
         auto n = name.empty()
             ? makeNode(DFGSlicePayload{DFGOutput(source), std::move(bit_indices)})
             : makeNode(DFGSlicePayload{DFGOutput(source), std::move(bit_indices)}, name);
+        n->type = dfgBuildTimeType(*n);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
@@ -802,7 +1050,8 @@ public:
         if (!high || high->kind() != DFGOp::CONST || !low || low->kind() != DFGOp::CONST) {
             throw CompilerError("slice: high/low must be CONST nodes", source);
         }
-        return slice(source, high->constValue(), low->constValue(), name);
+        return slice(source, high->constValue().toInt64("slice high bound"),
+                     low->constValue().toInt64("slice low bound"), name);
     }
 
     // Create a CONCAT node: concatenation of parts, MSB-first
@@ -869,6 +1118,22 @@ public:
         return binaryOp(DFGOp::GE, a, b, name);
     }
 
+    DFGNode* slt(DFGNode* a, DFGNode* b, const std::string& name = "") {
+        return binaryOp(DFGOp::SLT, a, b, name);
+    }
+
+    DFGNode* sle(DFGNode* a, DFGNode* b, const std::string& name = "") {
+        return binaryOp(DFGOp::SLE, a, b, name);
+    }
+
+    DFGNode* sgt(DFGNode* a, DFGNode* b, const std::string& name = "") {
+        return binaryOp(DFGOp::SGT, a, b, name);
+    }
+
+    DFGNode* sge(DFGNode* a, DFGNode* b, const std::string& name = "") {
+        return binaryOp(DFGOp::SGE, a, b, name);
+    }
+
     DFGNode* shl(DFGNode* a, DFGNode* b, const std::string& name = "") {
         return binaryOp(DFGOp::SHL, a, b, name);
     }
@@ -881,30 +1146,28 @@ public:
         return binaryOp(DFGOp::ASR, a, b, name);
     }
 
-    DFGNode* mux(DFGNode* sel,
-                 const std::vector<int64_t>& selectorValues,
-                 const std::vector<DFGNode*>& data,
-                 const std::string& name = "") {
-        if (selectorValues.size() != data.size()) {
-            throw CompilerError("mux: selectorValues and data must have same size");
-        }
-        if (selectorValues.size() < 2) {
-            throw CompilerError("mux: must have at least two data arms");
-        }
-        std::vector<DFGMuxArm> arms;
-        arms.reserve(data.size());
-        for (size_t i = 0; i < data.size(); ++i) {
-            arms.push_back({selectorValues[i], DFGOutput(data[i])});
-        }
+    // MUX over `arms` (disjoint keys) with an optional default; throws
+    // unless the payload satisfies validateMuxPayload.
+    DFGNode* mux(DFGNode* sel, std::vector<DFGMuxArm> arms,
+                 std::optional<DFGOutput> defaultData = std::nullopt,
+                 const std::string& name = "",
+                 const std::optional<SourceLoc>& loc = std::nullopt) {
+        DFGMuxPayload payload{DFGOutput(sel), std::move(arms), defaultData};
+        validateMuxPayload(payload, nullptr, loc);
         auto n = name.empty()
-            ? makeNode(DFGMuxPayload{DFGOutput(sel), std::move(arms)})
-            : makeNode(DFGMuxPayload{DFGOutput(sel), std::move(arms)}, name);
+            ? makeNode(std::move(payload))
+            : makeNode(std::move(payload), name);
+        n->type = dfgBuildTimeType(*n);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
 
+    // Binary mux: arms {1 -> t}, {0 -> f}, no default; inputs [sel, t, f].
     DFGNode* mux(DFGNode* sel, DFGNode* t, DFGNode* f, const std::string& name = "") {
-        return mux(sel, {1, 0}, {t, f}, name);
+        return mux(sel,
+                   {{{DFGMuxKey::exact(BitVectorValue::fromU64(1, 1, false))}, DFGOutput(t)},
+                    {{DFGMuxKey::exact(BitVectorValue::fromU64(0, 1, false))}, DFGOutput(f)}},
+                   std::nullopt, name);
     }
 
     // Helper for unary operations (single input)
@@ -1026,42 +1289,19 @@ public:
             if (node->kind() == DFGOp::MUX) {
                 if (actual < 3) {
                     throw CompilerError(std::format(
-                        "DFG validate: MUX {} has {} inputs (expected selector + at least 2 arms)",
+                        "DFG validate: MUX {} has {} inputs (expected selector + at least 2 data inputs)",
                         node->str(), actual), node.get());
                 }
-                const auto& muxValues = node->muxValues();
-                if (muxValues.size() + 1 != node->rawInputs().size()) {
-                    throw CompilerError(std::format(
-                        "DFG validate: MUX {} has {} arms but {} mux_values",
-                        node->str(), actual - 1, muxValues.size()), node.get());
-                }
-                std::set<int64_t> seenValues(muxValues.begin(), muxValues.end());
-                if (seenValues.size() != muxValues.size()) {
-                    throw CompilerError(std::format(
-                        "DFG validate: MUX {} has duplicate selector values", node->str()), node.get());
-                }
+                validateMuxPayload(node->muxPayload(), node.get());
                 auto* selector = node->muxSelector().node;
-                if (!selector || !selector->hasType()) {
+                if (!selector->hasType()) {
                     continue;
                 }
-                int width = selector->type->width;
-                if (width <= 0 || width >= 63) {
+                const int width = selector->type->width;
+                if (width <= 0 || width != node->muxKeyWidth()) {
                     throw CompilerError(std::format(
-                        "DFG validate: MUX {} has unsupported selector width {}",
-                        node->str(), width), node.get());
-                }
-                int64_t expectedArms = int64_t(1) << width;
-                if (static_cast<int64_t>(muxValues.size()) != expectedArms) {
-                    throw CompilerError(std::format(
-                        "DFG validate: MUX {} has {} arms for selector width {} (expected {})",
-                        node->str(), muxValues.size(), width, expectedArms), node.get());
-                }
-                for (int64_t value = 0; value < expectedArms; ++value) {
-                    if (!seenValues.contains(value)) {
-                        throw CompilerError(std::format(
-                            "DFG validate: MUX {} is missing selector value {}",
-                            node->str(), value), node.get());
-                    }
+                        "DFG validate: MUX {} has {}-bit keys for selector width {}",
+                        node->str(), node->muxKeyWidth(), width), node.get());
                 }
             } else if (node->kind() == DFGOp::SLICE) {
                 const auto& indices = node->sliceIndices();

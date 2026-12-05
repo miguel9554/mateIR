@@ -17,22 +17,29 @@ cdc_sidecar_missing_fail FAIL without a declared synchronizer
 cdc_sidecar_unknown_flop_fail FAIL unknown synchronizer flop
 const_only_dynamic_fail FAIL DIV operation requires constant operands
 const_only_ops PASS
+constant_fold_semantics PASS
 continuous_partial_vector_read PASS
 cordic PASS
 counter_top PASS
 cross_module_async_to_sync_fail FAIL samples Async input without a declared synchronizer
 domains_synchronized_into_reject_fail FAIL synchronized_into is no longer supported
 domains_internal_yaml_reject_fail FAIL main domains YAML is only supported for top module
-domains_output_classification_fail FAIL is not a top-level input
+domains_output_classification_fail FAIL is not classified in any clock
+domains_missing_source_fail FAIL has no 'source'
+domains_input_port_in_output_sourced_domain_fail FAIL so its 'source' must be an input port
 enum_local_test PASS
 enum_top_test PASS
-enum_cast_width_fail FAIL cast width mismatch
+enum_cast_truncate PASS
+named_cast_conversion PASS
+const_cast_stale_mux_arm_ext PASS
+function_formal_types PASS
+function_actual_conversion PASS
+enum_return_integer_fail FAIL cannot assign integer to enum type 'e_t' without cast
 full_then_partial_write_conflict FAIL Multiple drivers for target 'bus'
 func_test PASS
 general_features_test PASS
 case_constant_expression PASS
 case_constant_expr_wide_selector_fail FAIL Constant-expression case selector must be exactly 1 bit wide
-case_constant_expr_nonbinary_selector_fail FAIL Constant-expression case selector must be 1'b0 or 1'b1
 case_constant_expr_wide_item_fail FAIL Constant-expression case items must be scalar 1-bit expressions
 case_constant_expr_mixed_items_fail FAIL Constant-expression case requires variable case items
 case_constant_expr_const_items_fail FAIL Constant-expression case requires variable case items
@@ -83,6 +90,10 @@ partial_branch_merge PASS
 phase8_multiclock_cdc_fail FAIL samples Async input without a declared synchronizer
 phase8_same_clock_merge PASS
 pkg_scope_test PASS
+packed_array_pattern_pkg_const PASS
+wide_constants PASS
+wide_constants_case_fill PASS
+external_struct_ports PASS
 ref_arg_fail FAIL ref ports not supported
 same_origin_partial_overwrite PASS
 static_func_fail FAIL Only 'automatic' functions/tasks are supported
@@ -102,6 +113,8 @@ struct_package_port_typedef_mismatch_fail FAIL whole-struct assignment requires 
 struct_conditional_expr PASS
 struct_if_branch_merge PASS
 struct_case_branch_merge PASS
+struct_field_dq_comb PASS
+struct_field_dq_flop PASS
 struct_conditional_typedef_mismatch_fail FAIL whole-struct conditional requires matching typedef names
 struct_if_struct_condition_fail FAIL whole struct cannot be used as a boolean condition
 struct_ternary_struct_condition_fail FAIL whole struct cannot be used as a boolean condition
@@ -117,6 +130,10 @@ struct_anonymous_decl_fail FAIL anonymous struct declarations are not supported
 struct_unpacked_field_fail FAIL struct fields cannot be unpacked arrays
 struct_member_default_fail FAIL struct member initializers/defaults are not supported
 struct_function_local PASS
+struct_formal_member_read PASS
+struct_return_call_member PASS
+struct_task_output_formal PASS
+struct_formal_nested PASS
 struct_instance_port_typedef_mismatch_fail FAIL whole-struct assignment requires matching typedef names
 struct_port_scalar_assign_fail FAIL struct/vector assignment is not supported
 struct_top_ports PASS
@@ -139,13 +156,15 @@ unpacked_reverse_index PASS
 inside_operator PASS
 unique_if_fail FAIL unique/unique0 modifiers are not supported on if
 unique0_if_fail FAIL unique/unique0 modifiers are not supported on if
-unique0_case_fail FAIL unique0 modifiers are not supported on case
+unique0_case PASS
 casez_variable_expr PASS
 casez_constant_expr_fail FAIL casez is not supported with a constant-expression selector
-casez_unique0_fail FAIL unique0 modifiers are not supported on case
+casez_unique0 PASS
 packed_struct_conv PASS
 ibex_compressed_decoder PASS
 arithmetic_ops PASS
+assign_width_conversion PASS
+assign_context_width PASS
 shift_operator_matrix PASS
 ibex_core PASS
 iface_params PASS
@@ -160,3 +179,242 @@ iface_nba_member_fail FAIL Non-blocking assignment to a member of interface port
 iface_drive_input_member_fail FAIL Cannot drive interface member
 iface_clk_member PASS
 iface_clk_member_data_fail FAIL uses clock signal
+apb_ram PASS
+external_unconnected_port_fail FAIL port 'din' is not connected
+external_unpacked_port_fail FAIL port 'dout' has unpacked dimensions
+external_sidecar_unknown_module_fail FAIL is not declared in any source file
+domains_output_domain_mismatch_fail FAIL is declared async in the domains YAML, but the design drives it
+external_missing_domains_fail FAIL has no 'ext_nodomains.domains.yaml' sidecar
+external_missing_domains_infer_fail FAIL has no 'ext_nodomains.domains.yaml' sidecar
+external_declared_async_fail FAIL samples Async input without a declared synchronizer
+external_output_reset_fail FAIL reset sourced from external module output 'u_rg.rst_o' is not supported
+external_output_reset_yaml_fail FAIL reset sourced from external module output 'u_rg.rst_o' is not supported
+external_output_clock_no_domain_fail FAIL declares no clock domain that makes it a clock
+domains_clock_as_data_fail FAIL operates on clock domain 'clk' as data
+domains_async_poison_fail FAIL samples Async input without a declared synchronizer
+packed_array_named_types PASS
+packed_array_named_types_unpacked_fail FAIL packed dimensions cannot be applied to a type that has unpacked dimensions
+packed_array_of_structs PASS
+packed_array_of_structs_oob_fail FAIL out of bounds
+packed_array_of_structs_range_fail FAIL Range-select on a packed array of structs is not supported
+packed_array_of_structs_unpacked_concat_fail FAIL Cannot concatenate an unpacked array constant
+packed_struct_array_port_conn PASS
+packed_member_pattern_items PASS
+packed_array_top_ports PASS
+zero_replication_concat PASS
+zero_replication_standalone_fail FAIL Zero replication is only legal inside a concatenation
+zero_replication_all_zero_fail FAIL Concatenation has no positive-size operands
+net_decl_initializer PASS
+net_decl_initializer_multi_driver_fail FAIL Multiple drivers for target 'x'
+net_decl_initializer_partial_multi_driver_fail FAIL Multiple drivers for target 'x'
+variable_initializer_non_flop_fail FAIL Initializer on variable declaration 'x'
+unpacked_flop_element_partial_write PASS
+flop_slices_different_clocks_fail FAIL is written from blocks with different clocks
+flop_slices_multi_block PASS
+flop_slices_generate_blocks PASS
+flop_slices_generate_overlap_fail FAIL Overlapping partial writes
+flop_slices_mixed_reset_fail FAIL is written from blocks with different reset behavior
+flop_slices_mixed_reset_rev_fail FAIL is written from blocks with different reset behavior
+flop_slices_mixed_reset_order_fail FAIL is written from blocks with different reset behavior
+flop_slices_reset_unwritten_bits_fail FAIL not written by any reset block
+flop_slices_different_reset_edge_fail FAIL is written from blocks with different reset behavior
+flop_slices_cross_block_overlap_fail FAIL Overlapping partial writes
+flop_slices_scope_and_generate PASS
+ansi_port_inherit PASS
+packed_nd_select_write PASS
+packed_nd_select_read PASS
+packed_chain_select_read PASS
+packed_chain_select_indexed_read PASS
+packed_chain_select_write PASS
+rhs_bit_select_oob_fail FAIL Packed index 9 out of bounds
+const_if_branch_error_fail FAIL Packed index 9 out of bounds
+package_const_index PASS
+case_const_select_error_fail FAIL Division by zero in constant expression
+wide_param_const_if PASS
+const_eval_unsupported_dynamic PASS
+const_eval_zero_repl_probe PASS
+const_index_div_zero_fail FAIL const_index_div_zero_fail.sv:5:18: Division by zero in constant expression
+const_index_too_wide_fail FAIL does not fit in 64 bits
+const_literal_4state_fail FAIL 4-state constant '4'b10x1'
+const_eval_string_wide_fail FAIL const_eval_string_wide_fail.sv:10:13: Unsupported expression kind in DFG building: StringLiteralExpression
+output_port_package_index PASS
+implicit_port_override PASS
+implicit_port_unmatched_fail FAIL has no same-named signal in the instantiating scope
+enum_const_context PASS
+ieee_self_type_bits PASS
+enum_package_initializer PASS
+implicit_port_unmatched_output_fail FAIL Implicit port connection '.*': output port 'z'
+generate_for_module_function PASS
+lookup_genloop_local PASS
+lookup_func_block_local PASS
+lookup_genlocal_shadow PASS
+gen_outport_local_target PASS
+gen_nested_inherited PASS
+gen_sibling_same_name PASS
+gen_local_struct_flop PASS
+gen_multi_driver_fail FAIL Overlapping partial writes for target 'w'
+gen_sibling_leak_fail FAIL Undeclared
+assign_undeclared_located_fail FAIL assign_undeclared_located_fail.sv:6:12: Cannot assign to undeclared: nope
+gen_iter_distinct_drivers PASS
+gen_iter_assign_multidriver_fail FAIL Multiple drivers for target 'w'
+gen_iter_partial_assign_multidriver_fail FAIL Overlapping partial writes for target 'w'
+gen_iter_nested_multidriver_fail FAIL Multiple drivers for target 'w'
+shadow_param_by_genlocal PASS
+shadow_enum_by_local PASS
+shadow_genvar_param PASS
+gen_local_flop_read PASS
+func_lexical_scope_flop PASS
+func_lexical_scope_param PASS
+func_lexical_scope_wire_array PASS
+func_lexical_scope_gen_decl FAIL Unsupported member inside generate block: FunctionDeclaration
+
+import_explicit_function PASS
+import_pkg_function_uses_pkg_const PASS
+import_local_hides_wildcard PASS
+import_explicit_conflict_fail FAIL conflicts with a local declaration
+import_ambiguous_wildcard_fail FAIL potentially visible from more than one wildcard import
+import_ambiguous_wildcard_unreferenced PASS
+import_unknown_package_fail FAIL Unknown package: no_such_pkg
+import_wildcard_function_shadowed PASS
+import_explicit_type_and_enum PASS
+import_ambiguous_const_context_fail FAIL potentially visible from more than one wildcard import
+const_context_net_not_constant_fail FAIL is not a constant
+port_inline_enum_vs_wildcard PASS
+wildcard_referenced_then_declared_fail FAIL referenced through a wildcard import before
+const_context_shadowing_signal_fail FAIL is not a constant
+import_const_width_wildcard_and_scoped_pass PASS
+import_param_override_pkg_const_pass PASS
+import_enum_case_and_width_pass PASS
+iface_member_no_module_scope_fail FAIL not found in context
+iface_member_own_param_override_pass PASS
+wildcard_local_localparam_chain_typedef_pass PASS
+wildcard_local_localparam_sizes_typedef_pass PASS
+const_misspelled_param_fail FAIL const_misspelled_param_fail.sv:10:12: Parameter 'WIDHT' not found
+include_localparam_order PASS
+include_wildcard_hidden_by_included_decl PASS
+bits_signal_wildcard_located_fail FAIL bits_signal_wildcard_located_fail.sv:13:24: $bits argument is not a known type
+dfg_inline_struct_dq_port PASS
+gen_localparam_typedef_order PASS
+gen_nested_order PASS
+gen_outer_ref_pass PASS
+gen_use_before_decl_fail FAIL is used before its declaration
+module_use_before_decl_fail FAIL is used before its declaration
+packed_chain_select_plain_read PASS
+packed_chain_select_plain_oob_fail FAIL out of bounds
+packed_chain_select_enum_read PASS
+packed_chain_select_signed_read PASS
+concat_select_dynamic PASS
+concat_select_static PASS
+concat_select_indexed PASS
+concat_select_forms PASS
+packed_chain_select_multi_oob_fail FAIL packed_chain_select_multi_oob_fail.v:6:16: Packed index 4 out of bounds [3:0]
+packed_chain_select_plain_range_oob_fail FAIL packed_chain_select_plain_range_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]
+packed_chain_select_plain_indexed_oob_fail FAIL packed_chain_select_plain_indexed_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]
+chain_select_unpacked_elem PASS
+chain_select_struct_member PASS
+chain_select_gen_flop PASS
+chain_select_signed_base PASS
+dyn_select_wide_index PASS
+lhs_chain_select_forms PASS
+lhs_dynamic_select_forms PASS
+lhs_struct_member_select PASS
+dyn_elem_write_multi PASS
+int_atom_select PASS
+struct_whole_part_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet
+struct_whole_dynamic_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet
+output_port_select_targets PASS
+output_port_select_dynamic_fail FAIL requires constant select indices
+output_port_select_oob_fail FAIL Packed index 9 out of bounds
+output_port_select_chain_oob_fail FAIL Packed index 3 out of bounds [2:1]
+output_port_select_struct_fail FAIL Bit/part-select write to packed struct 's' is not supported yet
+output_port_select_overlap_fail FAIL Overlapping partial writes for target 'v'
+const_select_localparam PASS
+packed_array_range_select PASS
+port_target_stale_seq PASS
+struct_array_range_rhs_fail FAIL Range-select on a packed array of structs is not supported
+struct_array_range_lhs_fail FAIL Range-select on a packed array of structs is not supported
+struct_array_range_localparam_fail FAIL Range-select on a packed array of structs is not supported
+struct_array_range_port_fail FAIL Range-select on a packed array of structs is not supported
+literal_types PASS
+param_literal_types PASS
+param_override_types PASS
+generate_int_types PASS
+enum_value_types PASS
+enum_overflow_fail FAIL overflows the 2-bit base type
+enum_duplicate_value_fail FAIL have the same value 1
+enum_literal_size_fail FAIL sized literal of 3 bits does not match the 2-bit base type
+enum_value_range_fail FAIL enum value -1 is out of range for base type 'logic[3:0]'
+enum_value_range_signed_fail FAIL enum value 15 is out of range for base type 'logic signed[3:0]'
+loop_var_wrap_fail FAIL Loop never terminates: loop variable 'j' repeats the value 0
+const_eval_ieee PASS
+compound_assign_func_ff PASS
+compound_assign_in_ff_fail FAIL Compound assignments are blocking and are not supported in sequential blocks
+context_chain_self_and_shift PASS
+enum_conditional_arith_fail FAIL enum type 'e_t' cannot be used with operator ADD
+compare_case_context PASS
+port_connection_context PASS
+port_implicit_width_mismatch_fail FAIL Implicit port connection of input port 'x'
+port_output_to_input_fail FAIL is connected to 'x', which is not a drivable net or variable in the parent
+case_partial_target_flop PASS
+case_partial_target_comb PASS
+case_unique_partial_write PASS
+case_wide_target_bytes PASS
+case_partial_gap_fail FAIL case leaves bits [5:2] of 'x' undriven in some branch
+case_sparse_16bit PASS
+dyn_read_sparse PASS
+case_wide_selector_72 PASS
+casez_first_match PASS
+casez_pad_wildcard PASS
+case_signed_selector PASS
+case_onehot_many PASS
+case_full_coverage PASS
+casez_unique_overlap PASS
+casez_key_budget_fail FAIL case statement needs more than 65536 MUX keys
+param_override_typed_ok PASS
+param_override_localparam_fail FAIL is a localparam, which cannot be overridden
+param_override_unknown_name_fail FAIL has no parameter 'NOPE'
+param_override_enum_int_fail FAIL an explicit cast is required
+param_override_struct_mismatch_fail FAIL does not match the declared aggregate type
+param_override_array_shape_fail FAIL does not match the declared aggregate type
+ws_dynbit_after_slice_comb PASS
+ws_dynbit_after_slice_seq PASS
+ws_task_partial_write PASS
+ws_struct_flop_dynbit_reset PASS
+ws_task_multidriver_fail FAIL Multiple drivers for target 'z'
+ws_task_assign_partial_multidriver_fail FAIL Multiple drivers for target 'z'
+ws_task_generate_shadow PASS
+gen_local_shadow_partial PASS
+ws_task_comb_readback PASS
+ws_func_local_partial_twice PASS
+flop_comb_write_fail FAIL flop 'q' is written outside its sequential block
+ws_task_out_width PASS
+domains_source_not_external_instance_fail FAIL which is not an external module instance
+domains_source_not_output_port_fail FAIL which is not an output port of external module
+external_clock_nontransparent_fail FAIL references clock signal 'gm' which is not an input port
+external_clock_data_source_fail FAIL does not declare that port a clock
+external_clock_source_polarity_fail FAIL with the opposite polarity
+external_input_async_fail FAIL input port 'en_i' of external instance
+external_input_other_clock_fail FAIL input port 'en_i' of external instance
+top_output_sync_from_async_fail FAIL but the design drives it async
+external_input_wrong_instance_clock_fail FAIL input port 'y_i' of external instance 'u2'
+external_input_async_driven_sync_fail FAIL input port 'a_i' of external instance 'u1'
+folded_const_declared_output PASS
+fold_absorbing_identities PASS
+external_clock_output PASS
+external_clock_edges_static PASS
+external_clock_cross_dpi PASS
+external_clock_late_edge_dpi PASS
+external_clock_sync_input_dpi PASS
+external_clock_feeds_external_dpi PASS
+external_clock_divider_dpi PASS
+external_clock_through_logic_fail FAIL parent signal 'c2' is not a resolved clock input alias
+external_clock_output_same PASS
+external_clock_derived_dpi PASS
+external_clock_forwarded_dpi PASS
+external_clock_derived_unrelated_fail FAIL cross-domain violation
+external_clock_derived_unknown_fail FAIL names no clock domain of this sidecar
+external_clock_derived_input_source_fail FAIL so its 'source' must be an output port
+external_clock_derived_top_fail FAIL derived_from is only supported in external module sidecars
+external_clock_derived_cycle_fail FAIL forms a cycle
+external_clock_derived_self_fail FAIL names the domain itself
+external_clock_derived_polarity_fail FAIL must have the same polarity as its root

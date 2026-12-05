@@ -1,10 +1,13 @@
 module_name: struct_literal_named_members
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs: []
+async_domain:
+- out_flag
+- out_x
+- out_y

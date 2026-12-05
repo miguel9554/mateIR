@@ -1,8 +1,11 @@
 #pragma once
 
+#include "util/bit_vector_value.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <ostream>
+#include <stdexcept>
 #include <memory>
 #include <string>
 #include <variant>
@@ -39,14 +42,17 @@ struct IntegerInfo {
 };
 
 struct EnumMember {
-    std::string name;
-    int64_t     value;
+    std::string    name;
+    // The member's value at the enum's base type: Type::width bits, EnumInfo::is_signed
+    // (IEEE 1800-2023 6.19).
+    BitVectorValue value;
 };
 
 struct EnumInfo {
     std::string                type_name;
     std::vector<EnumMember>    members;
     // width lives on Type::width, not here
+    bool is_signed = true;  // the base integral type's sign (a plain `enum` is int)
 };
 
 struct StructField {
@@ -82,12 +88,19 @@ struct Type {
                             std::vector<Dimension> unpacked_dims = {});
 
     static Type makeEnum(std::string type_name, int width,
-                         std::vector<EnumMember> members);
+                         std::vector<EnumMember> members, bool is_signed);
 
     static Type makeStruct(std::string type_name,
                            std::string type_identity,
                            bool is_packed,
                            std::vector<StructField> fields);
+
+    // The sign the value has once it becomes its base integral type: an enum's base sign
+    // (IEEE 1800-2023 §6.19.3), else isSigned(). isSigned() stays false for an enum.
+    bool integralSigned() const {
+        if (std::holds_alternative<EnumInfo>(metadata)) return std::get<EnumInfo>(metadata).is_signed;
+        return isSigned();
+    }
 
     bool isSigned() const {
         if (std::holds_alternative<IntegerInfo>(metadata)) {
@@ -96,9 +109,48 @@ struct Type {
         return false;
     }
 
-    bool isEnum() const { return kind == TypeKind::Enum; }
+    // A packed array of enums (`state_e [3:0]`) is an integral vector, not an
+    // enum value; it keeps kind Enum so selecting an element yields the enum.
+    bool isEnum() const { return kind == TypeKind::Enum && packed_dims.empty(); }
     bool isStruct() const { return kind == TypeKind::Struct; }
     bool isPackedStruct() const { return isStruct() && structInfo().is_packed; }
+    // Struct with no packed and no unpacked dimensions.
+    bool isSingleStruct() const {
+        return isStruct() && packed_dims.empty() && unpacked_dims.empty();
+    }
+    // True when the type is an array whose elements are separate leaves:
+    // any unpacked array, or a packed array of structs.
+    bool hasElementLeaves() const {
+        return !unpacked_dims.empty() || (isStruct() && !packed_dims.empty());
+    }
+    // The outermost array dimension: first unpacked dim if any, else first
+    // packed dim.
+    const Dimension& outerDim() const {
+        if (!unpacked_dims.empty()) return unpacked_dims.front();
+        if (!packed_dims.empty()) return packed_dims.front();
+        throw std::logic_error("Type::outerDim: type has no dimensions");
+    }
+    // The type with its outermost array dimension stripped. Stripping a
+    // packed dim divides the width by that dim's size.
+    Type elementType() const {
+        Type elem = *this;
+        if (!unpacked_dims.empty()) {
+            elem.unpacked_dims.erase(elem.unpacked_dims.begin());
+            return elem;
+        }
+        if (!packed_dims.empty()) {
+            const int count = packed_dims.front().size();
+            if (count <= 0 || width % count != 0) {
+                throw std::logic_error(
+                    "Type::elementType: width is not a multiple of the outer packed dimension");
+            }
+            elem.width = width / count;
+            elem.packed_dims.erase(elem.packed_dims.begin());
+            return elem;
+        }
+        throw std::logic_error("Type::elementType: type has no dimensions");
+    }
+
     bool isAggregate() const { return isStruct() || !unpacked_dims.empty(); }
 
     const EnumInfo& enumInfo() const {

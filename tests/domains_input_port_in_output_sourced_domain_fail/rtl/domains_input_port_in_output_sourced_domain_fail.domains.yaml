@@ -1,0 +1,11 @@
+module_name: domains_input_port_in_output_sourced_domain_fail
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: []
+  q_domain:
+    source: q
+    polarity: posedge
+    inputs_outputs:
+    - d

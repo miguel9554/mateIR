@@ -17,13 +17,14 @@ Type Type::makeInteger(int width, bool is_signed,
 }
 
 Type Type::makeEnum(std::string type_name, int width,
-                    std::vector<EnumMember> members) {
+                    std::vector<EnumMember> members, bool is_signed) {
     return Type{
         .kind = TypeKind::Enum,
         .width = width,
         .metadata = EnumInfo{
             .type_name = std::move(type_name),
-            .members = std::move(members)
+            .members = std::move(members),
+            .is_signed = is_signed
         },
         .packed_dims = {},
         .unpacked_dims = {}

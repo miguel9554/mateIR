@@ -92,7 +92,7 @@ private:
 // declarations, and modports. Everything else throws.
 UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
                                      const slang::SourceManager& sm) {
-    auto headerInfo = extractModuleHeader(*node.header);
+    auto headerInfo = extractModuleHeader(*node.header, sm);
 
     UnresolvedInterface iface;
     iface.name = std::move(headerInfo.name);
@@ -254,7 +254,15 @@ public:
     UnresolvedModule* currentModule = nullptr;
     UnresolvedPackage* currentPackage = nullptr;
 
-    explicit IRBuilderVisitor(const slang::SourceManager& sm) : sm(sm) {}
+    const std::set<std::string>* externalModules = nullptr;
+
+    explicit IRBuilderVisitor(const slang::SourceManager& sm,
+                              const std::set<std::string>& externalModules)
+        : sm(sm), externalModules(&externalModules) {}
+
+    bool isExternalModule(const std::string& name) const {
+        return externalModules->contains(name);
+    }
 
     // Module members we support and will visit
     static constexpr SyntaxKind allowedMembers[] = {
@@ -320,7 +328,7 @@ public:
             return;
         }
 
-        auto headerInfo = extractModuleHeader(*node.header);
+        auto headerInfo = extractModuleHeader(*node.header, sm);
 
         auto module = std::make_unique<UnresolvedModule>();
         module->name = std::move(headerInfo.name);
@@ -331,6 +339,16 @@ public:
         module->outputs = std::move(headerInfo.outputs);
         module->interfacePorts = std::move(headerInfo.interfacePorts);
         module->headerImports = std::move(headerInfo.headerImports);
+
+        // External modules are extracted header-only: the body is never visited
+        // and no flops are discovered. This is required, not merely an
+        // optimization -- `allowedMembers` rejects the initial/final blocks and
+        // other constructs that realistic external models are written with.
+        if (isExternalModule(module->name)) {
+            module->is_external = true;
+            modules.push_back(std::move(module));
+            return;
+        }
 
         // Set current module context
         currentModule = module.get();
@@ -422,6 +440,9 @@ public:
                     .name = std::string(declarator->name.valueText()),
                     .type = type,
                     .dimensions = {&(declarator->dimensions)},
+                    .netInitializer = declarator->initializer
+                        ? declarator->initializer->expr.get()
+                        : nullptr,
                 });
         }
         std::move(signals.begin(), signals.end(),
@@ -487,6 +508,7 @@ public:
             bool isWildcard = (item->item.kind == slang::parsing::TokenKind::Star);
             spec.item = isWildcard ? std::nullopt
                                    : std::optional<std::string>(item->item.valueText());
+            spec.loc = resolveSourceLoc(*item, sm);
             destination->push_back(std::move(spec));
         }
     }
@@ -498,7 +520,7 @@ public:
         const bool fileScope = !currentModule && !currentPackage;
         const std::string typeName(node.name.valueText());
         if (node.type->kind == SyntaxKind::EnumType) {
-            UnresolvedTypedef td{.name = typeName, .syntax = node.type};
+            UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
             if (currentPackage) {
                 currentPackage->enumTypedefs.push_back(td);
             } else if (currentModule) {
@@ -509,7 +531,7 @@ public:
             return;
         }
         if (node.type->kind == SyntaxKind::StructType) {
-            UnresolvedTypedef td{.name = typeName, .syntax = node.type};
+            UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
             if (currentPackage) {
                 currentPackage->structTypedefs.push_back(td);
             } else if (currentModule) {
@@ -678,24 +700,34 @@ std::optional<std::string> externalPortTypeName(
     }
 
     const auto& named = signal.type.syntax->as<NamedTypeSyntax>();
+    // Packed dimensions after a type name (`T [3:0] p`) parse as selectors on
+    // the final name component; the type name is the bare identifier.
+    auto identifierText = [](const NameSyntax& name) -> std::optional<std::string> {
+        if (name.kind == SyntaxKind::IdentifierName) {
+            return std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+        }
+        if (name.kind == SyntaxKind::IdentifierSelectName) {
+            return std::string(name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+        }
+        return std::nullopt;
+    };
     if (named.name->kind == SyntaxKind::ScopedName) {
         const auto& scoped = named.name->as<ScopedNameSyntax>();
-        if (scoped.left->kind != SyntaxKind::IdentifierName ||
-            scoped.right->kind != SyntaxKind::IdentifierName) {
+        if (scoped.left->kind != SyntaxKind::IdentifierName) {
             return std::nullopt;
         }
+        const auto type_name = identifierText(*scoped.right);
+        if (!type_name) return std::nullopt;
         const std::string package_name(
             scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-        const std::string type_name(
-            scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-        return package_name + "::" + type_name;
+        return package_name + "::" + *type_name;
     }
 
-    if (named.name->kind != SyntaxKind::IdentifierName) {
+    const auto bare_name = identifierText(*named.name);
+    if (!bare_name) {
         return std::nullopt;
     }
-    const std::string type_name(
-        named.name->as<IdentifierNameSyntax>().identifier.valueText());
+    const std::string type_name = *bare_name;
     auto imported = resolveImportedTypeName(type_name, global_imports, header_imports, packages);
     if (imported) return imported;
     // Compilation-unit ($unit) scope typedefs are referenceable by their bare
@@ -710,8 +742,8 @@ std::optional<std::string> externalPortTypeName(
     return std::nullopt;
 }
 
-ExtractedIR buildIR(const SyntaxTree& tree) {
-    IRBuilderVisitor visitor(tree.sourceManager());
+ExtractedIR buildIR(const SyntaxTree& tree, const std::set<std::string>& externalModules) {
+    IRBuilderVisitor visitor(tree.sourceManager(), externalModules);
     tree.root().visit(visitor);
     return ExtractedIR{
         std::move(visitor.modules),

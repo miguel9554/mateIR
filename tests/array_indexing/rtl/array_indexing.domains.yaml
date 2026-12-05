@@ -4,6 +4,7 @@ resets:
     polarity: negative
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - stim
@@ -12,3 +13,52 @@ clock_domains:
     - slice_base
     - nzb_dyn_idx
     - nzb_dyn_base
+    - grid_elem_const
+    - mixed_leaf_const
+    - mixed_word_const
+    - nzb_bitsel_mid_q
+    - nzb_bitsel_msb_q
+    - nzb_case_q
+    - nzb_cat_q
+    - nzb_cnt_q
+    - nzb_full_norst
+    - nzb_full_q
+    - nzb_gflop_db_q
+    - nzb_gflop_dp_q
+    - nzb_gflop_sb_q
+    - nzb_gflop_sp_q
+    - nzb_gsig_db_q
+    - nzb_gsig_dp_q
+    - nzb_gsig_sb_q
+    - nzb_gsig_sp_q
+    - nzb_iflop_db_q
+    - nzb_iflop_dp_q
+    - nzb_lower_q
+    - nzb_msig_db_q
+    - nzb_msig_dp_q
+    - nzb_msig_sb_q
+    - nzb_msig_sp_q
+    - nzb_mux_q
+    - nzb_oflop_db_q
+    - nzb_oflop_dp_q
+    - nzb_oflop_q
+    - nzb_oflop_sb_q
+    - nzb_oflop_sp_q
+    - nzb_upper_q
+    - nzb_wide_all_q
+    - nzb_wide_bitsel_q
+    - nzb_wide_lo_q
+    - nzb_xor_q
+    - packed_elem_const
+    - packed_equal
+    - packed_slice_const
+    - packed_word_math
+    - packed_word_q
+    - signed_sum
+    - unpacked_elem_const
+    - unpacked_flat_q
+    - grid_elem_var
+    - mixed_leaf_var
+    - packed_slice_minus
+    - packed_slice_plus
+    - unpacked_elem_var

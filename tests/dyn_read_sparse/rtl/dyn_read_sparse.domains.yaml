@@ -1,0 +1,29 @@
+module_name: dyn_read_sparse
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - in
+    - bi
+    - ei
+    - up
+    - dn
+    - ai
+    - si
+    - ui
+    - us
+    - y_bit
+    - y_elem
+    - y_up
+    - y_dn
+    - y_asc
+    - y_sbit
+    - y_mem_q
+    - y_smem_q
+    - y_bit63
+    - y_mem63
+    - y_smem64

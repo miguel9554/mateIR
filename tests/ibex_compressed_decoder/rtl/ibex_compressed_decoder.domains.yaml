@@ -1,13 +1,16 @@
 module_name: ibex_compressed_decoder
-
 resets:
   rst_ni:
     polarity: negative
-
 clock_domains:
   clk_i:
+    source: clk_i
     polarity: posedge
     inputs_outputs:
-      - valid_i
-      - id_in_ready_i
-      - instr_i
+    - valid_i
+    - id_in_ready_i
+    - instr_i
+    - gets_expanded_o
+    - illegal_instr_o
+    - instr_o
+    - is_compressed_o

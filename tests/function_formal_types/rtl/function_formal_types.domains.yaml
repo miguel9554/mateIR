@@ -1,0 +1,21 @@
+module_name: function_formal_types
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a
+    - b
+    - s
+    - k
+    - sel_o
+    - cat_o
+    - sgn_o
+    - loc_o
+    - ret_o
+    - truth_o

@@ -7,6 +7,9 @@
 namespace mate {
 
 void inferTopClockResetDomains(Module& module, FrontendDomainFacts& domainFacts);
+// Adds a top clock domain for each external output clock the sidecars declare
+// and the design uses. Runs after scanClockResetUses, before resolveGlobalDomains.
+void inferTopExternalClockDomains(FrontendDomainFacts& domainFacts);
 void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts);
 
 } // namespace mate

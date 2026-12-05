@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate testbench files (uut_if.sv, tb.sv, uut_recorder.sv) from RTL + domains.yaml."""
+"""Generate testbench files (uut_if.sv, tb.sv, checker_dpi.sv) from RTL + domains.yaml."""
 
 import re
 import sys
@@ -28,7 +28,11 @@ class Port:
     named_struct_type: str  # preserved named type text for struct ports
     struct_leaves: list[tuple[str, str]]  # [("field.sub", "logic [N:0]"), ...]
     unpacked_dims: str = ""  # unpacked dimensions on the declarator, e.g. "[IC_NUM_WAYS]"
+    # Packed dims written after a struct type name (`rsp_t [1:0] x`); other
+    # named types fold them into param_dims.
+    struct_packed_dims: str = ""
     resolved_unpacked_dims: str = ""  # unpacked dims with params substituted
+    resolved_struct_packed_dims: str = ""  # struct_packed_dims with params substituted
     interface_type: str = ""  # interface type for interface ports, e.g. "my_if"
     interface_modport: str = ""  # optional modport on interface ports, e.g. "master"
     # True for pseudo-ports representing interface-port members ("bus.data"),
@@ -231,7 +235,19 @@ def parse_module(filepath: Path) -> ModuleInfo:
                     type_name = str(dt.name).strip()
                 except AttributeError:
                     type_name = ''
+                # Packed dims after the type name (`T [3:0] p`) arrive as
+                # selectors on the name; split them from the type name.
+                name_match = re.fullmatch(
+                    r'([A-Za-z_$][\w$]*(?:\s*::\s*[A-Za-z_$][\w$]*)*)\s*((?:\[.*\])?)',
+                    type_name, re.DOTALL)
+                if name_match is None:
+                    raise ValueError(
+                        f"Cannot parse type name '{type_name}' of port '{port_name}'")
+                type_name = re.sub(r'\s+', '', name_match.group(1))
+                named_packed_dims = ' '.join(
+                    re.findall(r'\[[^\]]*\]', name_match.group(2)))
                 named_struct_type = ""
+                struct_packed_dims = ""
                 struct_leaves: list[tuple[str, str]] = []
                 unqualified_name = type_name.split("::")[-1]
                 lookup_name = type_name if type_name in typedef_map else unqualified_name
@@ -239,7 +255,12 @@ def parse_module(filepath: Path) -> ModuleInfo:
                     td_kind, is_signed, param_dims = typedef_map[lookup_name]
                     if 'StructType' in td_kind:
                         named_struct_type = type_name
+                        struct_packed_dims = named_packed_dims
                         struct_leaves = struct_leaves_map.get(lookup_name, [])
+                    elif named_packed_dims:
+                        # Port dims are the outer (leftmost) packed dims.
+                        param_dims = ' '.join(
+                            d for d in (named_packed_dims, param_dims) if d)
                     interface_type = ""
                     interface_modport = ""
                 elif not direction:
@@ -259,8 +280,14 @@ def parse_module(filepath: Path) -> ModuleInfo:
                     interface_modport = ""
                 resolved_dims = resolve_dims(param_dims)
             else:
+                inherit_prev = None
                 if not direction:
-                    raise ValueError(f"Unsupported directionless port '{port_name}'")
+                    # IEEE 1800-2023 23.2.2.3: inherit direction (and type if
+                    # none is given) from the previous ANSI port.
+                    if not ports or not ports[-1].direction:
+                        raise ValueError(f"Unsupported directionless port '{port_name}'")
+                    inherit_prev = ports[-1]
+                    direction = inherit_prev.direction
                 # Standard integer / implicit / logic type
                 try:
                     is_signed = (dt.signing.kind == pyslang.TokenKind.SignedKeyword)
@@ -270,8 +297,13 @@ def parse_module(filepath: Path) -> ModuleInfo:
                 for dim in dt.dimensions:
                     dim_parts.append(str(dim).strip())
                 param_dims = ' '.join(dim_parts)
+                if inherit_prev is not None and not is_signed and not param_dims \
+                        and 'ImplicitType' in kind_name:
+                    is_signed = inherit_prev.is_signed
+                    param_dims = inherit_prev.param_dims
                 resolved_dims = resolve_dims(param_dims)
                 named_struct_type = ""
+                struct_packed_dims = ""
                 struct_leaves = []
                 interface_type = ""
                 interface_modport = ""
@@ -290,6 +322,8 @@ def parse_module(filepath: Path) -> ModuleInfo:
                 param_dims=param_dims,
                 resolved_dims=resolved_dims,
                 named_struct_type=named_struct_type,
+                struct_packed_dims=struct_packed_dims,
+                resolved_struct_packed_dims=resolve_dims(struct_packed_dims),
                 struct_leaves=struct_leaves,
                 unpacked_dims=port_unpacked_dims,
                 resolved_unpacked_dims=resolve_dims(port_unpacked_dims),
@@ -392,6 +426,9 @@ def port_type_str(port: Port, use_resolved: bool = False) -> str:
             return f'{port.interface_type}.{port.interface_modport}'
         return port.interface_type
     if port.named_struct_type:
+        dims = port.resolved_struct_packed_dims if use_resolved else port.struct_packed_dims
+        if dims:
+            return f'{port.named_struct_type} {dims}'
         return port.named_struct_type
     parts = ['logic']
     if port.is_signed:
@@ -400,48 +437,6 @@ def port_type_str(port: Port, use_resolved: bool = False) -> str:
     if dims:
         parts.append(dims)
     return ' '.join(parts)
-
-
-def _eval_dim_expr(text: str) -> int | None:
-    """Evaluate a dimension bound: an integer expression over + - * / ( )."""
-    text = text.strip()
-    if not re.fullmatch(r"[\d\s()+\-*/]+", text):
-        return None
-    try:
-        return int(eval(compile(text, "<dim>", "eval"), {"__builtins__": {}}, {}))
-    except Exception:
-        return None
-
-
-def unpacked_index_suffixes(unpacked_dims: str) -> list[str]:
-    """Declaration-order index suffixes for (possibly multi-dim) unpacked
-    ranges, e.g. "[0:1][0:1]" -> ["[0][0]", "[0][1]", "[1][0]", "[1][1]"].
-    Bounds may be integer arithmetic (params already substituted). Empty list
-    when any dimension cannot be evaluated."""
-    if not unpacked_dims:
-        return []
-    bodies = re.findall(r"\[([^\]]*)\]", unpacked_dims)
-    if not bodies:
-        return []
-    per_dim: list[list[int]] = []
-    for body in bodies:
-        if ':' in body:
-            left_text, right_text = body.split(':', 1)
-            left = _eval_dim_expr(left_text)
-            right = _eval_dim_expr(right_text)
-            if left is None or right is None:
-                return []
-            step = 1 if left <= right else -1
-            per_dim.append(list(range(left, right + step, step)))
-        else:
-            count = _eval_dim_expr(body)
-            if count is None:
-                return []
-            per_dim.append(list(range(count)))
-    suffixes = ['']
-    for indices in per_dim:
-        suffixes = [s + f'[{i}]' for s in suffixes for i in indices]
-    return suffixes
 
 
 def single_unpacked_indices(unpacked_dims: str) -> list[int]:
@@ -470,6 +465,8 @@ class DomainConfig:
     module_name: str
     resets: list[str]                    # actual reset port names
     clock_domains: dict[str, list[str]]  # clock_port -> [signal_names] (wildcards expanded)
+    # (clock_port, polarity) -> [signal_names]; a clock domain is the pair.
+    clock_edge_domains: dict[tuple[str, str], list[str]]
     async_domain: list[str]              # async port names (wildcards expanded)
 
 
@@ -513,16 +510,27 @@ def load_domains(filepath: Path, port_names: set[str]) -> DomainConfig:
         port = reset_cfg.get('signal_name', reset_name)
         resets.append(port)
 
-    # clock_domains: object {name: {polarity, input_name?, inputs_outputs: [...]}}
+    # clock_domains: object {name: {source?, polarity, inputs_outputs: [...]}}
     # Multiple domain entries (e.g. posedge/negedge) can share one physical
-    # clock port via input_name; merge their signal lists rather than letting
+    # clock port via source; merge their signal lists rather than letting
     # a later entry silently overwrite an earlier one under the same key.
     clock_domains = {}
+    clock_edge_domains: dict[tuple[str, str], list[str]] = {}
     for domain_name, domain_cfg in (data.get('clock_domains') or {}).items():
-        clock_port = domain_cfg.get('input_name', domain_name)
+        # `source` names the clock; the domain key is only a name. A domain
+        # without a source (external sidecar) has no clock port to drive.
+        clock_port = domain_cfg.get('source')
+        if clock_port is None:
+            raise ValueError(f"Clock domain '{domain_name}': missing 'source'")
         raw_signals = domain_cfg.get('inputs_outputs') or []
         clock_domains.setdefault(clock_port, [])
-        clock_domains[clock_port].extend(_expand_patterns(raw_signals, port_names))
+        expanded = _expand_patterns(raw_signals, port_names)
+        clock_domains[clock_port].extend(expanded)
+        polarity = domain_cfg['polarity']
+        if polarity not in ('posedge', 'negedge'):
+            raise ValueError(
+                f"Clock domain '{domain_name}': invalid polarity {polarity!r}")
+        clock_edge_domains.setdefault((clock_port, polarity), []).extend(expanded)
 
     # async_domain: list of names/wildcards
     raw_async = data.get('async_domain') or []
@@ -532,6 +540,7 @@ def load_domains(filepath: Path, port_names: set[str]) -> DomainConfig:
         module_name=module_name,
         resets=resets,
         clock_domains=clock_domains,
+        clock_edge_domains=clock_edge_domains,
         async_domain=async_domain,
     )
 
@@ -545,7 +554,10 @@ def validate(module: ModuleInfo, domains: DomainConfig):
     special_signals = all_clocks | all_resets | all_async
 
     # Clocks and resets must be input ports
-    for sig in all_clocks | all_resets:
+    # A clock domain sourced at an external instance output ('u_cg.clk_o') has
+    # no port: the checker samples the RTL net hierarchically (gen_dpi_checker).
+    hier_clocks = {c for c in all_clocks if '.' in c and c not in port_names}
+    for sig in (all_clocks - hier_clocks) | all_resets:
         if sig not in port_names:
             raise ValueError(f"Async signal '{sig}' is not a port of module '{module.name}'")
         if port_dirs[sig] != 'input':
@@ -559,21 +571,23 @@ def validate(module: ModuleInfo, domains: DomainConfig):
                 raise ValueError(f"Signal '{sig}' appears in multiple clock domains")
             domain_signals.add(sig)
 
+    # The domains file specifies the whole interface, so every port -- input and
+    # output -- must be classified. An interface container port carries no
+    # direction of its own (its members are separate ports, classified
+    # individually as '<port>.<member>'), so it is not a data port itself.
     for port in module.ports:
-        if port.direction != 'input':
+        if port.direction not in ('input', 'output'):
             continue
         if port.name not in special_signals and port.name not in domain_signals:
             raise ValueError(
-                f"Input port '{port.name}' is not in any clock domain, reset, or async_domain"
+                f"Port '{port.name}' is not in any clock domain, reset, or async_domain"
             )
 
-    # All domain signals must be actual top-level input ports.
+    # All domain signals must be actual ports; either direction is allowed.
     for clk, sigs in domains.clock_domains.items():
         for sig in sigs:
             if sig not in port_names:
                 raise ValueError(f"Domain signal '{sig}' is not a port of module '{module.name}'")
-            if port_dirs[sig] != 'input':
-                raise ValueError(f"Domain signal '{sig}' must be an input port")
 
 
 def gen_uut_if(module: ModuleInfo) -> str:
@@ -643,11 +657,10 @@ def gen_uut_if(module: ModuleInfo) -> str:
     return '\n'.join(lines)
 
 
-def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = False,
-           include_recorder: bool = True) -> str:
+def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = False) -> str:
     """Generates tb.sv with the RTL module and the DPI model.
 
-    INCLUDE_SOURCE_RTL / INCLUDE_DPI_MODULE / INCLUDE_UUT_RECORDER are
+    INCLUDE_SOURCE_RTL / INCLUDE_DPI_MODULE are
     declared as localparams set directly from this function's arguments (no
     derived logic in the SV template), documenting exactly what's in this
     particular tb.sv. They are NOT used as SV `if` guards around the RTL
@@ -680,7 +693,6 @@ def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = Fal
         lines.append('module tb;')
     lines.append(f'    localparam bit INCLUDE_SOURCE_RTL = {1 if include_rtl else 0};')
     lines.append(f'    localparam bit INCLUDE_DPI_MODULE = {1 if include_dpi else 0};')
-    lines.append(f'    localparam bit INCLUDE_UUT_RECORDER = {1 if include_recorder else 0};')
 
     inputs = [p for p in module.ports if p.direction == 'input' and not p.iface_member]
     outputs = [p for p in module.ports if p.direction == 'output' and not p.iface_member]
@@ -753,9 +765,6 @@ def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = Fal
         lines.append(',\n'.join(port_conns))
         lines.append('    );')
         lines.append('    uut_tb uut_tb(.*);')
-        lines.append('    if (INCLUDE_UUT_RECORDER) begin : g_recorder')
-        lines.append('        uut_recorder u_recorder(.*);')
-        lines.append('    end')
     lines.append('    tb_common u_tb_common();')
 
     # DPI: a true runtime `if`, unlike RTL above -- dpi_if and dpi_uut are
@@ -801,36 +810,19 @@ def gen_tb(module: ModuleInfo, include_rtl: bool = True, include_dpi: bool = Fal
 
 def gen_dpi_checker(module: ModuleInfo, domains: DomainConfig) -> str:
     lines = []
-    primary_clk = list(domains.clock_domains.keys())[0]
 
-    # Build checker entries: (port, leaf_name_or_None, leaf_type_or_None)
-    entries: list[tuple[Port, str | None, str | None]] = []
-    for port in module.ports:
-        if port.direction != 'output':
-            continue
-        if port.unpacked_dims:
-            suffixes = unpacked_index_suffixes(
-                port.resolved_unpacked_dims or port.unpacked_dims)
-            if not suffixes:
-                raise ValueError(
-                    f"checker_dpi: cannot enumerate unpacked dims "
-                    f"'{port.unpacked_dims}' of output port '{port.name}'")
-            if port.struct_leaves:
-                for suffix in suffixes:
-                    for leaf_name, leaf_type in port.struct_leaves:
-                        entries.append((port, f'{suffix}.{leaf_name}', leaf_type))
-            else:
-                type_str = port_type_str(port, use_resolved=True)
-                for suffix in suffixes:
-                    entries.append((port, suffix, type_str))
-            continue
-        if port.struct_leaves:
-            for leaf_name, leaf_type in port.struct_leaves:
-                entries.append((port, leaf_name, leaf_type))
-        else:
-            entries.append((port, None, None))
-
-    n = len(entries)
+    # Each output port is compared as a whole value through the interface
+    # ports, so no dimension or type text is needed.
+    out_names = [p.name for p in module.ports if p.direction == 'output']
+    async_outs = [n for n in out_names if n in set(domains.async_domain)]
+    sync_by_domain: dict[tuple[str, str], list[str]] = {}
+    for key, sigs in domains.clock_edge_domains.items():
+        sync_by_domain[key] = [n for n in out_names if n in set(sigs)]
+    for n in out_names:
+        if n not in set(domains.async_domain) and not any(
+                n in sigs for sigs in sync_by_domain.values()):
+            raise ValueError(
+                f"checker_dpi: output port '{n}' is in no clock domain or async_domain")
 
     all_imports = ['import tb_pkg::*;'] + list(module.imports)
 
@@ -847,40 +839,47 @@ def gen_dpi_checker(module: ModuleInfo, domains: DomainConfig) -> str:
         lines.append('    uut_if.master dpi_if,')
         lines.append('    uut_if.master rtl_if')
     lines.append(');')
-    lines.append(f'    localparam int N = {n};')
-    lines.append('    int fails[N];')
+
+    def ident(name: str) -> str:
+        return re.sub(r'\W', '_', name)
+
+    for name in out_names:
+        lines.append(f'    int pass_{ident(name)} = 0;')
+        lines.append(f'    int fail_{ident(name)} = 0;')
     lines.append('')
 
-    for i, (port, leaf_name, leaf_type) in enumerate(entries):
-        if leaf_name is not None:
-            leaf_suffix = (
-                leaf_name.replace('.', '_')
-                .replace('[', '_')
-                .replace(']', '')
-                .replace(':', '_')
-                .strip('_')
-            )
-            if leaf_name.startswith('['):
-                sig_name = f'{port.name}{leaf_name}'
-            else:
-                sig_name = f'{port.name}.{leaf_name}'
-            inst = f'u_{port.name}_{leaf_suffix}'
-            type_str = leaf_type
+    port_names = {p.name for p in module.ports}
+    for (clock_port, polarity), sigs in sync_by_domain.items():
+        checked = sigs + [n for n in async_outs if n not in sigs]
+        if not checked:
+            continue
+        if clock_port in port_names or '.' not in clock_port:
+            clock_ref = f'rtl_if.{clock_port}'
         else:
-            sig_name = port.name
-            inst = f"u_{port.name.replace('.', '_')}"
-            type_str = port_type_str(port, use_resolved=True)
-        lines.append(
-            f'    signal_checker #(.TYPE({type_str}), .NAME("{sig_name}")) {inst}'
-            f' (.clk(rtl_if.{primary_clk}), .a(dpi_if.{sig_name}), .b(rtl_if.{sig_name}),'
-            f' .fail_count(fails[{i}]));'
-        )
+            # Source at an external instance output: the RTL DUT is `tb.uut`.
+            clock_ref = f'tb.uut.{clock_port}'
+        lines.append(f'    always @({polarity} {clock_ref}) begin')
+        for name in checked:
+            i = ident(name)
+            lines.append(f'        if (dpi_if.{name} !== rtl_if.{name}) begin')
+            lines.append(f'            fail_{i}++;')
+            lines.append(
+                f'            $display("[%0t]   {name}: %s mismatch a=%p b=%p", '
+                f'$realtime, red("MISMATCH"), dpi_if.{name}, rtl_if.{name});')
+            lines.append('        end')
+            lines.append(f'        else pass_{i}++;')
+        lines.append('    end')
+        lines.append('')
 
-    lines.append('')
     lines.append('    final begin')
     lines.append('        int total_fail;')
     lines.append('        total_fail = 0;')
-    lines.append('        foreach (fails[i]) total_fail += fails[i];')
+    for name in out_names:
+        i = ident(name)
+        lines.append(f'        total_fail += fail_{i};')
+        lines.append(
+            f'        $display("[%0t]   {name}: %s pass=%0d fail=%0d", $realtime, '
+            f'(fail_{i} == 0) ? green("PASS") : red("FAIL"), pass_{i}, fail_{i});')
     lines.append('        if (total_fail != 0) begin')
     lines.append('            $display("[%0t] %s", $realtime, red($sformatf("FAIL: DPI and RTL mismatched (%0d total failures)", total_fail)));')
     lines.append('            $fatal(1);')
@@ -888,116 +887,6 @@ def gen_dpi_checker(module: ModuleInfo, domains: DomainConfig) -> str:
     lines.append('            $display("[%0t] %s", $realtime, green("PASS: 100% match between DPI and RTL"));')
     lines.append('        end')
     lines.append('    end')
-    lines.append('endmodule')
-    lines.append('')
-
-    return '\n'.join(lines)
-
-
-def gen_recorder(module: ModuleInfo, domains: DomainConfig) -> str:
-    lines = []
-    import_clause = (' ' + ' '.join(module.imports)) if module.imports else ''
-    has_ifaces = any(p.interface_type for p in module.ports)
-    lines.append(f'module uut_recorder{import_clause}(')
-    # Nested interface instances are not reachable through a modport'd port,
-    # so use a plain interface port when the UUT has interface ports.
-    lines.append('    uut_if _if' if has_ifaces else '    uut_if.slave _if')
-    lines.append(');')
-    lines.append('    localparam string base_dir = "../custom-sim/stimuli";')
-    lines.append('')
-    lines.append('    let path(name) = {base_dir, "/", name};')
-
-    input_ports = {p.name: p for p in module.ports if p.direction == 'input'}
-    all_clocks = list(domains.clock_domains.keys())
-    all_resets = list(domains.resets)
-    async_signals = set(all_clocks) | set(all_resets) | set(domains.async_domain)
-
-    def recorder_inst(inst_name, filepath_expr, type_str, is_sync, length_expr, clk_expr, data_expr):
-        sync_val = '1' if is_sync else '0'
-        clk_conn = f"_if.{clk_expr}" if is_sync else "'0"
-        lines.append(f'    recorder#(')
-        lines.append(f'        .filepath({filepath_expr}),')
-        lines.append(f'        .TYPE({type_str}),')
-        lines.append(f'        .IS_SYNC({sync_val}),')
-        lines.append(f'        .LENGTH({length_expr})')
-        lines.append(f'    ) {inst_name}(')
-        lines.append(f'        .clk({clk_conn}),')
-        lines.append(f'        .data({data_expr})')
-        lines.append(f'    );')
-
-    def length_and_data(port, signal_expr):
-        """Return (length_expr, data_expr) for a scalar or single-dim unpacked port."""
-        if port.unpacked_dims and port.unpacked_dims.count('[') == 1:
-            length_expr = port.unpacked_dims[1:-1]
-            return length_expr, signal_expr
-        return '1', f"'{{ {signal_expr} }}"
-
-    # Async recorders (clocks first, then resets, then async_domain)
-    # Skip ports with struct leaves + unpacked dims or multi-dim unpacked arrays.
-    def recordable(port):
-        if not port.unpacked_dims:
-            return True
-        return port.unpacked_dims.count('[') == 1 and not port.struct_leaves
-
-    async_ports = []
-    for clk in all_clocks:
-        if clk in input_ports and recordable(input_ports[clk]):
-            async_ports.append(clk)
-    for rst in all_resets:
-        if rst in input_ports and recordable(input_ports[rst]):
-            async_ports.append(rst)
-    for sig in domains.async_domain:
-        if sig in input_ports and recordable(input_ports[sig]):
-            async_ports.append(sig)
-
-    if async_ports:
-        lines.append('')
-        lines.append('    // Async recorders')
-        for sig in async_ports:
-            inst_name = f'u_{sig.replace(".", "_")}_recorder'
-            # Shorten reset instance name
-            if sig in all_resets:
-                inst_name = f'u_{sig.replace("_n", "").replace("rst", "rst")}_recorder'
-            port = input_ports[sig]
-            if port.struct_leaves:
-                for leaf_name, leaf_type in port.struct_leaves:
-                    leaf_suffix = leaf_name.replace('.', '_')
-                    length_expr, data_expr = length_and_data(port, f'_if.{sig}.{leaf_name}')
-                    recorder_inst(f'{inst_name}_{leaf_suffix}',
-                                  f'path("{sig}.{leaf_name}.txt")',
-                                  leaf_type, False, length_expr, None, data_expr)
-            else:
-                type_str = port_type_str(port, use_resolved=True)
-                length_expr, data_expr = length_and_data(port, f'_if.{sig}')
-                recorder_inst(inst_name, f'path("{sig}.txt")',
-                              type_str, False, length_expr, None, data_expr)
-
-    # Sync recorders - only for input signals in clock domains
-    sync_entries = []
-    for clk, sigs in domains.clock_domains.items():
-        for sig in sigs:
-            if sig in input_ports and recordable(input_ports[sig]):
-                sync_entries.append((clk, input_ports[sig]))
-
-    if sync_entries:
-        lines.append('')
-        lines.append('    // Sync recorders')
-        for clk, port in sync_entries:
-            if port.struct_leaves:
-                for leaf_name, leaf_type in port.struct_leaves:
-                    leaf_suffix = leaf_name.replace('.', '_')
-                    length_expr, data_expr = length_and_data(port, f'_if.{port.name}.{leaf_name}')
-                    recorder_inst(f'u_{port.name.replace(".", "_")}_{leaf_suffix}_recorder',
-                                  f'path("{port.name}.{leaf_name}.txt")',
-                                  leaf_type, True, length_expr, clk, data_expr)
-            else:
-                type_str = port_type_str(port, use_resolved=True)
-                length_expr, data_expr = length_and_data(port, f'_if.{port.name}')
-                recorder_inst(f'u_{port.name.replace(".", "_")}_recorder',
-                              f'path("{port.name}.txt")',
-                              type_str, True, length_expr, clk, data_expr)
-
-    lines.append('')
     lines.append('endmodule')
     lines.append('')
 
@@ -1013,12 +902,12 @@ def main():
                              'and compare them every cycle via checker_dpi.')
     parser.add_argument('--dpi-only', action='store_true',
                         help='Generate a tb.sv with only the DPI model instantiated -- no RTL '
-                             'uut, no stimuli recorder, no checker_dpi comparison. For isolated '
+                             'uut, no checker_dpi comparison. For isolated '
                              'DPI simulation-performance measurement; pair with --rtl-only run '
                              'on the same module for an apples-to-apples comparison.')
     parser.add_argument('--rtl-only', action='store_true',
-                        help='Generate a tb.sv with only the RTL module instantiated and no '
-                             'stimuli recorder -- no DPI, no checker_dpi. For isolated RTL '
+                        help='Generate a tb.sv with only the RTL module instantiated -- '
+                             'no DPI, no checker_dpi. For isolated RTL '
                              'simulation-performance measurement, symmetric with --dpi-only.')
     args = parser.parse_args()
 
@@ -1054,16 +943,14 @@ def main():
         path.write_text(content)
 
     if args.dpi_only:
-        tb_content = gen_tb(module, include_rtl=False, include_dpi=True, include_recorder=False)
+        tb_content = gen_tb(module, include_rtl=False, include_dpi=True)
     elif args.rtl_only:
-        tb_content = gen_tb(module, include_rtl=True, include_dpi=False, include_recorder=False)
+        tb_content = gen_tb(module, include_rtl=True, include_dpi=False)
     else:
-        tb_content = gen_tb(module, include_rtl=True, include_dpi=args.dpi,
-                            include_recorder=not args.dpi)
+        tb_content = gen_tb(module, include_rtl=True, include_dpi=args.dpi)
 
     write(output_dir / 'uut_if.sv', gen_uut_if(module))
     write(output_dir / 'tb.sv', tb_content)
-    write(output_dir / 'uut_recorder.sv', gen_recorder(module, domains))
     write(output_dir / 'checker_dpi.sv', gen_dpi_checker(module, domains))
 
     print(f"Generated testbench files in {output_dir}")

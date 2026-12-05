@@ -4,6 +4,7 @@ resets:
     polarity: negative
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - a
@@ -14,3 +15,13 @@ clock_domains:
     - inner_sel
     - outer_case_sel
     - inner_case_sel
+    - y_case_arst
+    - y_case_norst
+    - y_if_arst
+    - y_if_norst
+    - y_nested_case_arst
+    - y_nested_case_norst
+    - y_nested_if_arst
+    - y_nested_if_norst
+    - y_plain_arst
+    - y_plain_norst

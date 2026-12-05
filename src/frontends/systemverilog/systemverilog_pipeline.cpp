@@ -9,7 +9,10 @@
 #include "frontends/systemverilog/passes/dce.h"
 #include "frontends/systemverilog/passes/dfg_inline.h"
 #include "frontends/systemverilog/passes/domains_propagate_and_check.h"
+#include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/elaboration.h"
+#include "frontends/systemverilog/elaboration/symbol_table.h"
+#include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/passes/flop_resolve.h"
 #include "frontends/systemverilog/passes/global_domain_resolve.h"
 #include "frontends/systemverilog/passes/io_domains_set.h"
@@ -17,10 +20,14 @@
 #include "frontends/systemverilog/passes/top_io_domains_infer.h"
 #include "frontends/systemverilog/passes/type_propagation.h"
 #include "frontends/systemverilog/domain_facts.h"
+#include "mateir/dfg_types.h"
 #include "mateir/lang_metadata.h"
 #include "util/debug.h"
 
 #include "yaml-cpp/yaml.h"
+#include "slang/diagnostics/DiagnosticEngine.h"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxTree.h"
 
 #include <filesystem>
 #include <format>
@@ -68,40 +75,101 @@ std::string loadTopDomainPath(
     return *topDomainPath;
 }
 
-std::map<std::string, std::string> loadCdcPathsByModule(
+// Scan the directories holding the given files for "<module><suffix>" sidecars.
+// `kind` names the sidecar in the duplicate-sidecar error message.
+std::map<std::string, std::string> discoverSidecarsByModule(
         const std::vector<std::string>& sourceFiles,
-        const std::vector<std::string>& domainFiles) {
+        const std::vector<std::string>& domainFiles,
+        const std::vector<std::string>& suffixes,
+        const std::string& kind) {
+    // A bare file name ("top.sv") has an empty parent path: it lives in the
+    // current directory, which must be searched like any other.
+    auto dirOf = [](const std::string& path) {
+        std::filesystem::path dir = std::filesystem::path(path).parent_path();
+        return dir.empty() ? std::filesystem::path(".") : dir;
+    };
     std::set<std::filesystem::path> searchDirs;
     for (const auto& path : sourceFiles)
-        searchDirs.insert(std::filesystem::path(path).parent_path());
+        searchDirs.insert(dirOf(path));
     for (const auto& path : domainFiles)
-        searchDirs.insert(std::filesystem::path(path).parent_path());
+        searchDirs.insert(dirOf(path));
 
-    std::map<std::string, std::string> cdcPathsByModule;
+    std::map<std::string, std::string> pathsByModule;
     for (const auto& dir : searchDirs) {
-        if (dir.empty() || !std::filesystem::exists(dir)) continue;
+        if (!std::filesystem::exists(dir)) continue;
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
             if (!entry.is_regular_file()) continue;
             std::string filename = entry.path().filename().string();
             std::string moduleName;
-            if (filename.ends_with(".cdc.yaml")) {
-                moduleName = filename.substr(0, filename.size() - std::string(".cdc.yaml").size());
-            } else if (filename.ends_with(".cdc.yml")) {
-                moduleName = filename.substr(0, filename.size() - std::string(".cdc.yml").size());
-            } else {
-                continue;
+            for (const auto& suffix : suffixes) {
+                if (filename.size() > suffix.size() && filename.ends_with(suffix)) {
+                    moduleName = filename.substr(0, filename.size() - suffix.size());
+                    break;
+                }
             }
+            if (moduleName.empty()) continue;
 
             std::string path = entry.path().string();
-            if (cdcPathsByModule.contains(moduleName)) {
+            if (pathsByModule.contains(moduleName)) {
                 throw CompilerError(std::format(
-                    "Duplicate CDC sidecar for module '{}': '{}' and '{}'",
-                    moduleName, cdcPathsByModule[moduleName], path));
+                    "Duplicate {} sidecar for module '{}': '{}' and '{}'",
+                    kind, moduleName, pathsByModule[moduleName], path));
             }
-            cdcPathsByModule[moduleName] = path;
+            pathsByModule[moduleName] = path;
         }
     }
-    return cdcPathsByModule;
+    return pathsByModule;
+}
+
+std::map<std::string, std::string> loadCdcPathsByModule(
+        const std::vector<std::string>& sourceFiles,
+        const std::vector<std::string>& domainFiles) {
+    return discoverSidecarsByModule(sourceFiles, domainFiles,
+                                    {".cdc.yaml", ".cdc.yml"}, "CDC");
+}
+
+// Every module's domains sidecar, keyed by module name. Only external modules
+// are looked up here -- the top module's own file arrives via --domains -- but
+// discovery cannot tell them apart, so it collects all of them.
+std::map<std::string, std::string> loadDomainPathsByModule(
+        const std::vector<std::string>& sourceFiles,
+        const std::vector<std::string>& domainFiles) {
+    return discoverSidecarsByModule(sourceFiles, domainFiles,
+                                    {".domains.yaml", ".domains.yml"}, "domains");
+}
+
+std::string instancePathString(const InstancePath& path) {
+    std::string out;
+    for (const auto& elem : path.elems) {
+        if (!out.empty()) out += ".";
+        out += elem;
+    }
+    return out.empty() ? "<top>" : out;
+}
+
+// An external module's body is never elaborated, so the domain of each of its
+// ports is knowable only from its sidecar. There is no inference to fall back
+// on: a missing file is an error, not a reason to guess.
+void loadExternalModuleDomains(
+        Module& module,
+        const InstancePath& path,
+        const std::map<std::string, std::string>& domainPathsByModule,
+        FrontendDomainFacts& domainFacts) {
+    for (auto& sub : module.hierarchyInstantiation) {
+        InstancePath subPath = path;
+        subPath.elems.push_back(sub.instance_name);
+        if (sub.external) {
+            auto it = domainPathsByModule.find(sub.name);
+            if (it == domainPathsByModule.end()) {
+                throw CompilerError(std::format(
+                    "external module '{}' (instance '{}') has no '{}.domains.yaml' sidecar; "
+                    "mate never sees its body, so every port's clock domain must be declared",
+                    sub.name, instancePathString(subPath), sub.name));
+            }
+            loadExternalIODomains(sub, subPath, it->second, domainFacts);
+        }
+        loadExternalModuleDomains(sub, subPath, domainPathsByModule, domainFacts);
+    }
 }
 
 bool debugPathMatches(const std::string& currentPath,
@@ -161,14 +229,17 @@ void runMateIRPipeline(MateIR& ir,
                        const std::optional<std::string>& emitInferredDomainsPath,
                        const std::optional<std::string>& emitInferredSynchronizersDir,
                        const std::map<std::string, std::string>& cdcPathsByModule,
+                       const std::map<std::string, std::string>& domainPathsByModule,
                        FrontendDomainFacts& domainFacts,
                        const std::vector<DebugNodeSpec>& debugSpecs,
-                       bool dumpPasses) {
+                       bool dumpPasses,
+                       DfgTypeCheckMode checkDfgTypesMode) {
     Module& topModule = ir.top;
 
     validateDebugSpecsBeforePipeline(topModule, debugSpecs, "debug_dfg_nodes");
 
     std::set<size_t> satisfiedDebugSpecs;
+    DfgTypeCheckReport typeCheckReport;
 
     std::function<void(Module&, const std::string&)> runPipeline =
             [&](Module& module, const std::string& currentPath) {
@@ -202,6 +273,10 @@ void runMateIRPipeline(MateIR& ir,
             std::cout << "========================================" << std::endl;
             module.dfg->validate();
 
+            DfgTypeSnapshot typesBefore;
+            if (checkDfgTypesMode != DfgTypeCheckMode::Off && passName == "type_propagation") {
+                typesBefore = snapshotDfgTypes(*module.dfg);
+            }
             try {
                 passFn();
                 module.dfg->validate();
@@ -213,6 +288,26 @@ void runMateIRPipeline(MateIR& ir,
                 std::ofstream(std::format("{}/{:02}_{}_ERROR.dot", dir, number, passName))
                     << module.dfg->toDot(passName + "_ERROR", errorNodes);
                 throw;
+            }
+
+            if (checkDfgTypesMode == DfgTypeCheckMode::Check) {
+                assertDfgNodeTypeShape(*module.dfg, std::format("{:02}_{}", number, passName));
+                assertDfgContracts(*module.dfg, std::format("{:02}_{}", number, passName),
+                                   module.name,
+                                   passName == "type_propagation" ? &typesBefore : nullptr);
+            }
+            if (checkDfgTypesMode == DfgTypeCheckMode::Log && passName == "type_propagation") {
+                ieee::compareRecorded(*module.dfg, passName);
+            }
+            if (checkDfgTypesMode == DfgTypeCheckMode::Log) {
+                typeCheckReport.merge(
+                    checkDfgTypes(*module.dfg, std::format("{:02}_{}", number, passName)));
+                const std::string numbered = std::format("{:02}_{}", number, passName);
+                checkDfgOperandContracts(*module.dfg, numbered, module.name, typeCheckReport);
+                if (passName == "type_propagation") {
+                    checkTypePropagationChanges(*module.dfg, typesBefore, numbered, module.name,
+                                                typeCheckReport);
+                }
             }
 
             std::string dir = DEBUG_OUTPUT_DIR + "/" + module.name;
@@ -292,12 +387,16 @@ void runMateIRPipeline(MateIR& ir,
         // After flop_resolve so lane merging sees the same graph the backends
         // see and cannot disturb flop pattern matching.
         runPass(8, "vectorize", [&]{ vectorizeDFG(*module.dfg, preOptRoots); });
+        // Only the top is ever inferred; an external module's ports are always
+        // declared by its sidecar, loaded the same way in both modes.
         if (topDomainMode == TopDomainMode::Yaml) {
             runPass(9, "load_top_io_domains", [&]{
                 loadTopIODomains(module, *topDomainPath, domainFacts);
+                loadExternalModuleDomains(module, {}, domainPathsByModule, domainFacts);
             });
         } else {
             runPass(9, "infer_top_clock_reset_domains", [&]{
+                loadExternalModuleDomains(module, {}, domainPathsByModule, domainFacts);
                 inferTopClockResetDomains(module, domainFacts);
             });
         }
@@ -309,6 +408,10 @@ void runMateIRPipeline(MateIR& ir,
             }
         });
         runPass(11, "global_domain_resolve", [&]{
+            scanClockResetUses(ir, domainFacts);
+            if (topDomainMode == TopDomainMode::Infer) {
+                inferTopExternalClockDomains(domainFacts);
+            }
             resolveGlobalDomains(ir, domainFacts);
         });
         if (topDomainMode == TopDomainMode::Infer) {
@@ -373,6 +476,14 @@ void runMateIRPipeline(MateIR& ir,
 
     assertNamedEntitiesUnchanged(namedEntitiesBefore, topModule);
 
+    if (checkDfgTypesMode == DfgTypeCheckMode::Log) {
+        const std::string checkDir = DEBUG_OUTPUT_DIR + "/" + topModule.name;
+        std::filesystem::create_directories(checkDir);
+        std::ofstream(checkDir + "/dfg_type_check.log") << formatDfgTypeCheckLog(typeCheckReport);
+        std::ofstream(checkDir + "/dfg_operand_check.log") << formatDfgOperandLog(typeCheckReport);
+        std::cerr << formatDfgTypeCheckSummary(typeCheckReport) << std::endl;
+    }
+
     // Attach the language-metadata sidecar only now that all passes have run:
     // passes never had an access path to it. Then verify every record.
     ir.lang_metadata = std::move(langMeta);
@@ -392,7 +503,78 @@ void runMateIRPipeline(MateIR& ir,
     }
 }
 
+// A `--params NAME=TEXT` value: TEXT parsed as an SV constant expression (literals and operators;
+// no names) and evaluated at its self-determined type, as a #() override value is
+// (evaluateParamOverride); resolveParameter converts it to the declared type.
+ConstantValue evaluateCliParam(const std::string& name, const std::string& text) {
+    using namespace slang::syntax;
+    const std::string source = "module __mate_cli_params #(parameter __v = " + text + "); endmodule\n";
+    const std::string bufferName = "--params " + name;
+    auto tree = SyntaxTree::fromFileInMemory(source, SyntaxTree::getDefaultSourceManager(),
+                                             bufferName);
+    auto fail = [&](const std::string& why) -> CompilerError {
+        return CompilerError("--params " + name + "=" + text + ": " + why);
+    };
+    // Warnings are fine (e.g. a literal too large for its default width); only errors fail.
+    for (const auto& diag : tree->diagnostics()) {
+        if (diag.isError()) {
+            slang::DiagnosticEngine engine(tree->sourceManager());
+            throw fail("not an SV constant expression (" + std::string(engine.getMessage(diag.code)) +
+                       ")");
+        }
+    }
+    if (tree->root().kind != SyntaxKind::CompilationUnit) {
+        throw fail("not an SV constant expression");
+    }
+    const auto& unit = tree->root().as<CompilationUnitSyntax>();
+    if (unit.members.size() != 1 || unit.members[0]->kind != SyntaxKind::ModuleDeclaration) {
+        throw fail("not an SV constant expression");
+    }
+    const auto& header = *unit.members[0]->as<ModuleDeclarationSyntax>().header;
+    if (!header.parameters || header.parameters->declarations.size() != 1 ||
+        header.parameters->declarations[0]->kind != SyntaxKind::ParameterDeclaration) {
+        throw fail("not an SV constant expression");
+    }
+    const auto& decl = header.parameters->declarations[0]->as<ParameterDeclarationSyntax>();
+    if (decl.declarators.size() != 1 || !decl.declarators[0]->initializer) {
+        throw fail("not an SV constant expression");
+    }
+    SymbolTable table;
+    const ScopeId cliScope = table.addScope(InvalidScope, ScopeKind::Module, "");
+    try {
+        return evaluateConstant(decl.declarators[0]->initializer->expr, std::nullopt,
+                                ParameterContext{}, nullptr, ConstScope{&table, cliScope},
+                                &tree->sourceManager());
+    } catch (const CompilerError& error) {
+        throw fail(error.what());
+    }
+}
+
 } // namespace
+
+std::set<std::string> loadExternalModuleNames(
+        const std::vector<std::string>& sourceFiles,
+        const std::vector<std::string>& domainFiles) {
+    auto pathsByModule = discoverSidecarsByModule(
+        sourceFiles, domainFiles, {".external.yaml", ".external.yml"}, "external-module");
+
+    std::set<std::string> names;
+    for (const auto& [moduleName, path] : pathsByModule) {
+        YAML::Node cfg = YAML::LoadFile(path);
+        if (!cfg["module_name"]) {
+            throw CompilerError(std::format(
+                "External-module sidecar '{}' is missing 'module_name' key", path));
+        }
+        std::string declared = cfg["module_name"].as<std::string>();
+        if (declared != moduleName) {
+            throw CompilerError(std::format(
+                "External-module sidecar '{}' declares module_name '{}', which does not "
+                "match the file name (expected '{}')", path, declared, moduleName));
+        }
+        names.insert(declared);
+    }
+    return names;
+}
 
 MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
                                   const slang::SourceManager& sourceManager,
@@ -400,12 +582,12 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
     MateIR ir;
     FrontendDomainFacts domainFacts;
     LangMetadata langMeta;
+    ieee::setCheckEnabled(options.check_dfg_types == DfgTypeCheckMode::Log);
     ir.top = [&]() -> Module {
         if (options.top_module) {
             ParameterContext topParams;
             for (const auto& [name, value] : options.parameters) {
-                topParams.values[name] =
-                    ConstantValue::bits(Type::makeInteger(64, true), value);
+                topParams.values[name] = evaluateCliParam(name, value);
             }
             return resolveModules(extracted.modules, extracted.packages, extracted.interfaces,
                                   extracted.globalImports,
@@ -459,12 +641,15 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
         topDomainPath = loadTopDomainPath(options.domain_files, ir.top.name);
     }
     auto cdcPathsByModule = loadCdcPathsByModule(options.source_files, options.domain_files);
+    auto domainPathsByModule =
+        loadDomainPathsByModule(options.source_files, options.domain_files);
     runMateIRPipeline(ir, std::move(langMeta), topDomainPath, options.top_domain_mode,
                       options.infer_synchronizers,
                       options.emit_inferred_domains_path,
                       options.emit_inferred_synchronizers_dir,
-                      cdcPathsByModule, domainFacts, options.debug_dfg_nodes,
-                      options.dump_passes);
+                      cdcPathsByModule, domainPathsByModule, domainFacts,
+                      options.debug_dfg_nodes, options.dump_passes,
+                      options.check_dfg_types);
 
     return ir;
 }

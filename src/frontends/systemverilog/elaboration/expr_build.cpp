@@ -1,6 +1,8 @@
 #include "frontends/systemverilog/elaboration/expr_build.h"
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
+#include "frontends/systemverilog/elaboration/expr_types.h"
+#include "frontends/systemverilog/elaboration/select_path.h"
 #include "frontends/systemverilog/elaboration/type_resolve.h"
 #include "frontends/systemverilog/passes/type_propagation.h"
 #include "frontends/systemverilog/syntax_helpers.h"
@@ -17,8 +19,10 @@
 #include <format>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -27,28 +31,59 @@ using namespace slang::syntax;
 namespace mate {
 
 // Forward declarations for file-local helpers (definitions below, original order).
-static bool isFlopBaseName(const ResolutionContext& ctx, const std::string& baseName);
-static DFGNode* lookupLeafNode(ResolutionContext& ctx, const std::string& name);
-static const ModuleNodeBinding* lookupAggregateBinding(const ResolutionContext& ctx,
-                                                       const std::string& baseName);
-static std::vector<DFGNode*> lookupAggregateLeaves(ResolutionContext& ctx,
-                                                   const std::string& baseName,
-                                                   const Type& type);
-static std::vector<AggregatePath> lookupAggregateLeafPaths(ResolutionContext& ctx,
-                                                           const std::string& baseName,
-                                                           const Type& type);
+
+std::vector<Type> aggregateLeafTypes(const Type& type) {
+    std::vector<AggregateLeafBinding> plan;
+    collectAggregateLeafPlan(type, "", {}, plan);
+    std::vector<Type> types;
+    types.reserve(plan.size());
+    for (const auto& leaf : plan) types.push_back(leaf.leaf_type);
+    return types;
+}
+
+// A scalar ExprValue for a node reused from elsewhere (an operand, a call result): the node
+// keeps whatever type it already has.
+static ExprValue sharedScalarValue(const Type& type, DFGNode* node) {
+    return ExprValue{.type = type, .scalar = node, .leaves = {}, .leaf_paths = {}};
+}
+
+// A CONST holding a bit-vector constant (packed structs flattened) of any width; values that fit
+// an int64 keep the int64 form (T3a.4 decision 3).
+static DFGNode* constantNodeOfValue(ResolutionContext& ctx, const ConstantValue& value) {
+    if (const auto small = value.asInt64()) return ctx.graph.constant(*small);
+    return ctx.graph.constant(value.toBitVectorValue());
+}
+
+// A scalar ExprValue carrying its IEEE self-determined type. A node freshly built by the
+// expression and still untyped takes that type here; a typed node (or a CONST, which carries
+// its own sign handling) is never retyped.
+static ExprValue scalarValue(const Type& type, DFGNode* node) {
+    if (node && !node->hasType() && node->kind() != DFGOp::CONST && type.width > 0 &&
+        type.unpacked_dims.empty() && !type.isStruct()) {
+        node->type = dfgWidthType(type);
+    }
+    return sharedScalarValue(type, node);
+}
+
+// True for `{0{...}}`; evaluates only the multiplier, never the operand.
+static bool isZeroReplication(const ExpressionSyntax* e, ResolutionContext& ctx) {
+    if (e->kind != SyntaxKind::MultipleConcatenationExpression) return false;
+    auto& rep = e->as<MultipleConcatenationExpressionSyntax>();
+    return evaluateConstantExpr(rep.expression, ctx.params, ctx.sm, *e,
+                                &ctx.pkgRegistry, ctx.constScope()) == 0;
+}
 static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const ConstantValue& cv,
                                             const std::optional<SourceLoc>& loc,
                                             DFG& graph);
-static ExprValue selectStaticUnpacked(const ExprValue& value, int64_t idx);
-static DFGNode* zeroScalarForType(DFG& graph, const Type& type);
-static ExprValue selectDynamicUnpacked(const ExprValue& value,
-                                       DFGNode* selectorExprNode,
+static ExprValue selectStaticElement(const ExprValue& value, int64_t idx);
+static ExprValue selectDynamicElement(const ExprValue& value,
+                                       const ExprValue& selector,
                                        ResolutionContext& ctx,
                                        const std::optional<SourceLoc>& loc);
-static ExprValue selectDynamicPackedSingleBit(const ExprValue& value,
-                                              DFGNode* selectorExprNode,
+static ExprValue selectDynamicPackedElement(const ExprValue& value,
+                                              const SelectStep& step,
+                                              const ExprValue& selector,
                                               ResolutionContext& ctx,
                                               const std::optional<SourceLoc>& loc);
 static ExprValue selectStructField(const ExprValue& value,
@@ -59,12 +94,6 @@ static ExprValue applySelector(const ExprValue& input,
                                ResolutionContext& ctx,
                                const std::optional<SourceLoc>& loc);
 static std::string frontendTypeName(const Type& type);
-static void validateNamedTypeCastWidth(const ExprValue& sourceValue,
-                                       const Type& targetType,
-                                       const std::optional<SourceLoc>& loc);
-static void validateEnumEquality(const ExprValue& lhs,
-                                 const ExprValue& rhs,
-                                 const std::optional<SourceLoc>& loc);
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
                                    const ExprValue& rhs,
                                    const std::optional<SourceLoc>& loc);
@@ -75,9 +104,6 @@ static ExprValue retagConstOrReturnValue(ExprValue value,
                                          const Type& targetType,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc);
-static void rejectFrontendEnum(const ExprValue& value,
-                               const char* opName,
-                               const std::optional<SourceLoc>& loc);
 static ExprValue constantValueToExprValue(const ConstantValue& value,
                                           ResolutionContext& ctx,
                                           const SourceLoc& loc,
@@ -92,20 +118,21 @@ static ExprValue buildPackedArrayPatternExprValue(
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc);
 
-DFGNode* lowerTruth(DFGNode* value,
+DFGNode* lowerTruth(const ExprValue& value,
                            ResolutionContext& ctx,
                            const std::optional<SourceLoc>& loc) {
-    if (value->hasType() && value->type->unpacked_dims.empty() && value->type->width == 1) {
-        return value;
+    if (!value.scalar || !value.type.unpacked_dims.empty()) {
+        throw CompilerError("Truth value of a non-scalar expression", loc);
     }
+    if (value.type.width == 1) return value.scalar;
 
-    auto* node = ctx.graph.reductionOr(value);
+    auto* node = ctx.graph.reductionOr(value.scalar);
     node->type = Type::makeInteger(1, false);
     if (loc) node->loc = *loc;
     return node;
 }
 
-DFGNode* lowerLogicalNot(DFGNode* value,
+DFGNode* lowerLogicalNot(const ExprValue& value,
                                 ResolutionContext& ctx,
                                 const std::optional<SourceLoc>& loc) {
     auto* node = ctx.graph.bitwiseNot(lowerTruth(value, ctx, loc));
@@ -115,8 +142,8 @@ DFGNode* lowerLogicalNot(DFGNode* value,
 }
 
 DFGNode* lowerLogicalBinary(DFGOp op,
-                                   DFGNode* lhs,
-                                   DFGNode* rhs,
+                                   const ExprValue& lhs,
+                                   const ExprValue& rhs,
                                    ResolutionContext& ctx,
                                    const std::optional<SourceLoc>& loc) {
     auto* truthLhs = lowerTruth(lhs, ctx, loc);
@@ -140,170 +167,145 @@ DFGNode* lowerLogicalBinary(DFGOp op,
     return node;
 }
 
-DFGNode* resolveIdentifier(
-        const std::string baseName,
-        ResolutionContext& ctx,
-        bool throw_on_not_found,
-        const std::set<std::string>& flopNames
-){
-    std::string signalName = baseName;
-
-    // In sequential blocks, flops on RHS use .q suffix
-    if (flopNames.contains(baseName)) {
-        signalName = baseName + ".q";
-    }
-    DFGNode* node = lookupNamedNodeInModule(ctx, signalName);
-    if (throw_on_not_found && node == nullptr) {
-        throw CompilerError("Undeclared signal: '" + signalName + "'");
-    }
-    return node;
-}
-
+// Declared types come from the symbol table only (never from DFG node types).
+// nullptr means the name is not declared in this scope chain.
 const Type* lookupDeclaredType(const std::string& baseName,
-                                       const ResolutionContext& ctx) {
-    if (auto it = ctx.local_declared_types.find(baseName); it != ctx.local_declared_types.end()) {
-        return &it->second;
+                               const ResolutionContext& ctx) {
+    if (!ctx.symbols) throw CompilerError("lookupDeclaredType: no symbol table in this context");
+    const Type* type = ctx.symbols->lookupType(ctx.current_scope, baseName);
+    if (type) return type;
+    // A symbol the elaborator leaves untyped (function formal): no declared type to report.
+    if (const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName); sym && !sym->typed) {
+        return nullptr;
     }
-    auto localIt = ctx.local_nodes.find(baseName);
-    if (localIt != ctx.local_nodes.end() && localIt->second && localIt->second->hasType()) {
-        return &(*localIt->second->type);
-    }
-    if (auto* exactLeaf = lookupNamedNodeInModule(ctx, baseName);
-        exactLeaf && exactLeaf->hasType()) {
-        return &(*exactLeaf->type);
-    }
-
-    if (auto* node = findNode(*ctx.thisModule, baseName)) return &node->type;
-    for (const auto& flop : ctx.thisModule->flops) {
-        if (flop.name == baseName) {
-            return &flop.type;
+    // Null path only: a name the module knows about must have a table entry.
+    bool known = ctx.local_nodes.contains(baseName);
+    if (!known && ctx.thisModule) {
+        known = findNode(*ctx.thisModule, baseName) != nullptr;
+        if (!known) {
+            for (const auto& flop : ctx.thisModule->flops) {
+                if (flop.name == baseName) { known = true; break; }
+            }
         }
     }
-
+    if (known) {
+        throw CompilerError("Symbol table has no declared type for '" + baseName +
+                            "' known to module '" +
+                            (ctx.thisModule ? ctx.thisModule->name : std::string()) + "'");
+    }
     return nullptr;
 }
 
 const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,
-                                                 const std::string& indexSuffix,
-                                                 const ResolutionContext& ctx) {
-    if (indexSuffix.empty()) return lookupDeclaredType(baseName, ctx);
-    const std::string fullName = baseName + indexSuffix;
-    auto localIt = ctx.local_nodes.find(fullName);
-    if (localIt != ctx.local_nodes.end() && localIt->second && localIt->second->hasType()) {
-        return &(*localIt->second->type);
-    }
-    if (auto* signal = lookupNamedNodeInModule(ctx, fullName); signal && signal->hasType()) {
-        return &(*signal->type);
-    }
-    return nullptr;
-}
-
-int64_t packedIndexOffsetFromLsb(const Dimension& dim, int64_t idx) {
-    int64_t lo = std::min(dim.left, dim.right);
-    int64_t hi = std::max(dim.left, dim.right);
-    if (idx < lo || idx > hi) {
-        throw CompilerError(std::format(
-            "Packed index {} out of bounds [{}:{}]", idx, dim.left, dim.right));
-    }
-    return std::llabs(idx - dim.right);
+                                         const std::string& indexSuffix,
+                                         const ResolutionContext& ctx) {
+    return lookupDeclaredType(baseName + indexSuffix, ctx);
 }
 
 int64_t packedSuffixWidth(const Type& type, size_t fromDim) {
-    int64_t width = 1;
-    for (size_t i = fromDim; i < type.packed_dims.size(); ++i) {
-        width *= type.packed_dims[i].size();
+    // Width of the packed dims from `fromDim` inward, times the base width:
+    // type.width divided by the sizes of the stripped leading dims.
+    int64_t stripped = 1;
+    const size_t end = std::min(fromDim, type.packed_dims.size());
+    for (size_t i = 0; i < end; ++i) {
+        stripped *= type.packed_dims[i].size();
     }
-    return width;
+    if (stripped <= 0 || type.width % stripped != 0) {
+        throw CompilerError("Packed type width is not a multiple of its packed dimensions");
+    }
+    return type.width / stripped;
 }
 
-static bool isFlopBaseName(const ResolutionContext& ctx, const std::string& baseName) {
-    return ctx.flopNames.contains(baseName) || ctx.local_flop_names.count(baseName) > 0;
-}
-
-static DFGNode* lookupLeafNode(ResolutionContext& ctx, const std::string& name) {
-    if (!ctx.is_sequential) {
-        if (auto it = ctx.combDrivers.find(name); it != ctx.combDrivers.end()) {
-            return it->second;
+// Leaf nodes of an aggregate-valued symbol's current value, in collectAggregateLeafPlan order.
+// The storage comes from the resolved Symbol, never from a same-named entry of another scope:
+//   Flop            the .q leaves of Module::flops[FlopIndex]
+//   ModuleNodeRef   the leaves of that Module node (module-level and named generate-scope signals)
+//   no target       function/task local or unnamed-generate-scope local: local_aggregate_bindings
+// In a combinational context an earlier write of the same block (readCurrent of the leaf's
+// target) wins over the storage node.
+static std::vector<DFGNode*> readAggregateLeaves(ResolutionContext& ctx, const Symbol& sym,
+                                                 const std::string& baseName, const Type& type,
+                                                 const std::vector<AggregateLeafBinding>& plan,
+                                                 const std::optional<SourceLoc>& loc) {
+    if (sym.kind == SymKind::Flop) {
+        const auto* fi = std::get_if<FlopIndex>(&sym.target);
+        if (!fi || fi->index >= ctx.thisModule->flops.size()) {
+            throw CompilerError("Flop symbol '" + baseName + "' has no flop storage", loc);
         }
-    }
-    if (auto it = ctx.local_nodes.find(name); it != ctx.local_nodes.end()) {
-        return it->second;
-    }
-    return lookupNamedNodeInModule(ctx, name);
-}
-
-static const ModuleNodeBinding* lookupAggregateBinding(const ResolutionContext& ctx,
-                                                       const std::string& baseName) {
-    if (auto it = ctx.local_aggregate_bindings.find(baseName);
-        it != ctx.local_aggregate_bindings.end()) {
-        return &it->second;
-    }
-    if (auto* node = findNode(*ctx.thisModule, baseName)) {
-        return &node->binding;
-    }
-    return nullptr;
-}
-
-static std::vector<DFGNode*> lookupAggregateLeaves(ResolutionContext& ctx,
-                                                   const std::string& baseName,
-                                                   const Type& type) {
-    if (const auto* binding = lookupAggregateBinding(ctx, baseName);
-        binding && !binding->aggregate_leaves.empty()) {
-        std::vector<DFGNode*> leaves;
-        leaves.reserve(binding->aggregate_leaves.size());
-        const bool readFlopQ = isFlopBaseName(ctx, baseName);
-        for (const auto& leaf : binding->aggregate_leaves) {
-            if (!ctx.is_sequential) {
-                if (auto driverIt = ctx.combDrivers.find(leaf.name);
-                    driverIt != ctx.combDrivers.end()) {
-                    leaves.push_back(driverIt->second);
-                    continue;
-                }
-            }
-            if (readFlopQ) {
-                DFGNode* qLeaf = lookupLeafNode(ctx, leaf.name + ".q");
-                if (!qLeaf) throw CompilerError("Could not find aggregate leaf: " + leaf.name + ".q");
-                leaves.push_back(qLeaf);
-            } else {
-                if (!leaf.leaf) throw CompilerError("Could not find aggregate leaf binding for: " + leaf.name);
-                leaves.push_back(leaf.leaf);
-            }
+        const auto& q = ctx.thisModule->flops[fi->index].binding.q_leaves;
+        if (q.size() != plan.size()) {
+            throw CompilerError("Flop '" + baseName + "' has " + std::to_string(q.size()) +
+                                " q leaves, declared type '" + describeType(type) + "' has " +
+                                std::to_string(plan.size()), loc);
         }
-        return leaves;
+        return q;
     }
-
+    const ModuleNodeBinding* binding = nullptr;
+    if (const auto* ref = std::get_if<ModuleNodeRef>(&sym.target)) {
+        const ModuleNode* node = findNode(*ctx.thisModule, ref->name);
+        if (!node) throw CompilerError("Module has no node '" + ref->name + "' for '" + baseName + "'", loc);
+        binding = &node->binding;
+    } else if (std::holds_alternative<std::monostate>(sym.target)) {
+        auto it = ctx.local_aggregate_bindings.find(baseName);
+        if (it == ctx.local_aggregate_bindings.end()) {
+            throw CompilerError("Local aggregate '" + baseName + "' has no storage in this scope", loc);
+        }
+        binding = &it->second;
+    } else {
+        throw CompilerError("Aggregate symbol '" + baseName + "' has no value storage", loc);
+    }
+    if (binding->aggregate_leaves.size() != plan.size()) {
+        throw CompilerError("Aggregate '" + baseName + "' has " +
+                            std::to_string(binding->aggregate_leaves.size()) +
+                            " stored leaves, declared type '" + describeType(type) + "' has " +
+                            std::to_string(plan.size()), loc);
+    }
     std::vector<DFGNode*> leaves;
-    std::vector<AggregateLeafBinding> plan;
-    collectAggregateLeafPlan(type, baseName, {}, plan);
     leaves.reserve(plan.size());
-    const bool readFlopQ = isFlopBaseName(ctx, baseName);
-    for (const auto& leafPlan : plan) {
-        std::string leafName = leafPlan.name + (readFlopQ ? ".q" : "");
-        DFGNode* leaf = lookupLeafNode(ctx, leafName);
-        if (!leaf) {
-            throw CompilerError("Could not find aggregate leaf: " + leafName);
+    for (size_t i = 0; i < plan.size(); ++i) {
+        if (!ctx.is_sequential) {
+            if (!plan[i].name.starts_with(baseName)) {
+                throw CompilerError("Aggregate leaf '" + plan[i].name + "' is not a leaf of '" +
+                                    baseName + "'", loc);
+            }
+            const TargetKey leafKey{sym.id, plan[i].name.substr(baseName.size()), TargetRole::Value};
+            if (DFGNode* current = readCurrent(ctx, leafKey)) {
+                leaves.push_back(current);
+                continue;
+            }
         }
+        DFGNode* leaf = binding->aggregate_leaves[i].leaf;
+        if (!leaf) throw CompilerError("Aggregate '" + baseName + "' has no node for leaf '" + plan[i].name + "'", loc);
         leaves.push_back(leaf);
     }
     return leaves;
 }
 
-static std::vector<AggregatePath> lookupAggregateLeafPaths(ResolutionContext& ctx,
-                                                           const std::string& baseName,
-                                                           const Type& type) {
-    if (const auto* binding = lookupAggregateBinding(ctx, baseName);
-        binding && !binding->aggregate_leaves.empty()) {
-        std::vector<AggregatePath> out;
-        out.reserve(binding->aggregate_leaves.size());
-        for (const auto& leaf : binding->aggregate_leaves) out.push_back(leaf.path);
-        return out;
+// Storage node of a scalar Net / Var / Port / Flop symbol (same rules as readAggregateLeaves).
+static DFGNode* scalarStorageNode(ResolutionContext& ctx, const Symbol& sym,
+                                  const std::string& baseName,
+                                  const std::optional<SourceLoc>& loc) {
+    DFGNode* node = nullptr;
+    if (sym.kind == SymKind::Flop) {
+        const auto* fi = std::get_if<FlopIndex>(&sym.target);
+        if (!fi || fi->index >= ctx.thisModule->flops.size()) {
+            throw CompilerError("Flop symbol '" + baseName + "' has no flop storage", loc);
+        }
+        const auto& q = ctx.thisModule->flops[fi->index].binding.q_leaves;
+        if (q.size() != 1) {
+            throw CompilerError("Scalar flop '" + baseName + "' has " + std::to_string(q.size()) +
+                                " q leaves", loc);
+        }
+        node = q.front();
+    } else if (const auto* ref = std::get_if<ModuleNodeRef>(&sym.target)) {
+        node = lookupNamedNodeInModule(ctx, ref->name);
+    } else if (std::holds_alternative<std::monostate>(sym.target)) {
+        if (auto it = ctx.local_nodes.find(baseName); it != ctx.local_nodes.end()) node = it->second;
     }
-    std::vector<AggregateLeafBinding> plan;
-    collectAggregateLeafPlan(type, baseName, {}, plan);
-    std::vector<AggregatePath> out;
-    out.reserve(plan.size());
-    for (const auto& leaf : plan) out.push_back(leaf.path);
-    return out;
+    if (!node || !node->hasType()) {
+        throw CompilerError("Symbol '" + baseName + "' has no typed storage node", loc);
+    }
+    return node;
 }
 
 static ExprValue exprValueFromConstantParam(const std::string& baseName,
@@ -324,9 +326,8 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
         std::vector<AggregatePath> leafPaths;
         leafPaths.reserve(plan.size());
         for (size_t i = 0; i < plan.size(); ++i) {
-            auto* n = graph.constant(
-                fieldLeafValues[i]->requireInt64("Parameter field '" + plan[i].name + "'", loc));
-            n->type = plan[i].leaf_type;
+            auto* n = graph.constant(fieldLeafValues[i]->toBitVectorValue());
+            n->type = dfgWidthType(plan[i].leaf_type);
             if (loc) n->loc = *loc;
             leaves.push_back(n);
             leafPaths.push_back(plan[i].path);
@@ -336,68 +337,117 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
             .scalar = nullptr,
             .leaves = leaves,
             .leaf_paths = leafPaths,
+            .leaf_types = aggregateLeafTypes(type),
         };
     }
-    auto* n = graph.constant(cv.requireBitPatternInt64("DFG parameter '" + baseName + "'", loc));
-    n->type = type;
+    auto* n = graph.constant(cv.toBitVectorValue());
+    n->type = dfgWidthType(type);
     if (loc) n->loc = *loc;
-    return ExprValue{.type = *n->type, .scalar = n, .leaves = {}, .leaf_paths = {}};
+    return ExprValue{.type = type, .scalar = n, .leaves = {}, .leaf_paths = {}};
 }
 
+// The one identifier resolver: name -> Symbol through the scope chain (innermost declaration
+// wins, IEEE 1800-2023 23.9), then the value follows from Symbol.kind:
+//   Param / Localparam / Genvar / EnumMember / LoopVar  constant from the scope's ParameterContext
+//   Net / Var / Port / Flop / SubroutineLocal  current value (a Flop reads its .q leaf)
 ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,
                                          ResolutionContext& ctx) {
-    if (auto paramIt = ctx.params.values.find(baseName); paramIt != ctx.params.values.end()) {
-        return exprValueFromConstantParam(baseName, paramIt->second, loc, ctx.graph);
+    if (!ctx.symbols) throw CompilerError("exprValueFromIdentifier: no symbol table in this context", loc);
+    const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName, loc);
+    if (!sym) {
+        throw CompilerError("Undeclared or untyped signal: '" + baseName + "'", loc);
     }
 
-    const auto* declaredType = lookupDeclaredType(baseName, ctx);
+    switch (sym->kind) {
+        case SymKind::Param:
+        case SymKind::Localparam:
+        case SymKind::Genvar:
+        case SymKind::EnumMember:
+        case SymKind::LoopVar: {
+            // A package constant (imported or referenced inside its package) is read from the
+            // package, not from this scope's ParameterContext.
+            if (const Scope& declaring = ctx.symbols->scope(sym->scope);
+                declaring.kind == ScopeKind::Package) {
+                const PackageEntry& entry = ctx.pkgRegistry.at(declaring.package);
+                if (auto c = entry.constants.find(sym->name); c != entry.constants.end()) {
+                    return exprValueFromConstantParam(sym->name, c->second, loc, ctx.graph);
+                }
+                if (auto m = entry.enumMembers.find(sym->name); m != entry.enumMembers.end()) {
+                    return exprValueFromConstantParam(sym->name, m->second, loc, ctx.graph);
+                }
+                throw CompilerError("Package '" + declaring.package + "' has no value for '" +
+                                    sym->name + "'", loc);
+            }
+            auto it = ctx.params.values.find(baseName);
+            if (it == ctx.params.values.end()) {
+                throw CompilerError("Constant '" + baseName + "' has no value in this scope", loc);
+            }
+            return exprValueFromConstantParam(baseName, it->second, loc, ctx.graph);
+        }
+        case SymKind::Net:
+        case SymKind::Var:
+        case SymKind::Port:
+        case SymKind::Flop:
+        case SymKind::SubroutineLocal:
+            break;
+        case SymKind::Typedef:
+            throw CompilerError("'" + baseName + "' is a type name, not a value", loc);
+        case SymKind::Function:
+            throw CompilerError("'" + baseName + "' is a function, not a value", loc);
+    }
+
+    const Type* declaredType = sym->typed ? &sym->type : nullptr;
     if (declaredType && (declaredType->isStruct() || !declaredType->unpacked_dims.empty())) {
+        std::vector<AggregateLeafBinding> plan;
+        collectAggregateLeafPlan(*declaredType, baseName, {}, plan);
+        std::vector<AggregatePath> paths;
+        paths.reserve(plan.size());
+        for (const auto& leaf : plan) paths.push_back(leaf.path);
         return ExprValue{
             .type = *declaredType,
             .scalar = nullptr,
-            .leaves = lookupAggregateLeaves(ctx, baseName, *declaredType),
-            .leaf_paths = lookupAggregateLeafPaths(ctx, baseName, *declaredType),
+            .leaves = readAggregateLeaves(ctx, *sym, baseName, *declaredType, plan, loc),
+            .leaf_paths = std::move(paths),
+            .leaf_types = aggregateLeafTypes(*declaredType),
         };
     }
 
-    if (!ctx.is_sequential) {
-        if (auto it = ctx.combDrivers.find(baseName); it != ctx.combDrivers.end()) {
-            Type type = declaredType ? *declaredType :
-                it->second->type.value_or(Type::makeInteger(0, false));
-            return ExprValue{.type = type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
+    // A function/task local, formal or return variable only has a value once assigned.
+    if (sym->kind == SymKind::SubroutineLocal) {
+        DFGNode* current = readCurrent(ctx, TargetKey{sym->id, "", TargetRole::Value});
+        if (!current) {
+            throw CompilerError("Function local '" + baseName + "' is read before it is assigned", loc);
         }
-    }
-    if (auto it = ctx.local_nodes.find(baseName); it != ctx.local_nodes.end()) {
-        if (!it->second || !it->second->hasType()) {
-            throw CompilerError("Untyped local node: " + baseName, loc);
+        if (!declaredType) {
+            throw CompilerError("Function local '" + baseName + "' has no declared type", loc);
         }
-        return ExprValue{.type = *it->second->type, .scalar = it->second, .leaves = {}, .leaf_paths = {}};
+        return ExprValue{.type = *declaredType, .scalar = current, .leaves = {}, .leaf_paths = {}};
     }
 
-    DFGNode* node = resolveIdentifier(baseName, ctx, false, ctx.flopNames);
-    if (!node) {
-        auto eit = ctx.enumMemberValues.find(baseName);
-        if (eit != ctx.enumMemberValues.end()) {
-            auto* n = ctx.graph.constant(eit->second.first);
-            n->type = eit->second.second;
-            if (loc) n->loc = *loc;
-            return ExprValue{.type = *n->type, .scalar = n, .leaves = {}, .leaf_paths = {}};
+    // An earlier write of the same combinational block wins over the storage node.
+    if (!ctx.is_sequential && sym->kind != SymKind::Flop) {
+        if (DFGNode* current = readCurrent(ctx, TargetKey{sym->id, "", TargetRole::Value})) {
+            if (!declaredType) {
+                throw CompilerError("Symbol '" + baseName + "' has no declared type", loc);
+            }
+            return ExprValue{.type = *declaredType, .scalar = current, .leaves = {}, .leaf_paths = {}};
         }
     }
-    if (!node || !node->hasType()) {
-        throw CompilerError("Undeclared or untyped signal: '" + baseName + "'", loc);
+    DFGNode* node = scalarStorageNode(ctx, *sym, baseName, loc);
+    if (!declaredType) {
+        throw CompilerError("Symbol '" + baseName + "' has no declared type", loc);
     }
-    return ExprValue{.type = *node->type, .scalar = node, .leaves = {}, .leaf_paths = {}};
+    return ExprValue{.type = *declaredType, .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
 
-static ExprValue selectStaticUnpacked(const ExprValue& value, int64_t idx) {
-    if (value.type.unpacked_dims.empty()) {
-        throw CompilerError("Static unpacked index on non-array expression");
+static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
+    if (!value.type.hasElementLeaves()) {
+        throw CompilerError("Static element index on non-array expression");
     }
-    const auto& dim = value.type.unpacked_dims.front();
+    const Dimension dim = value.type.outerDim();
     size_t pos = linearUnpackedIndex({dim}, {idx});
-    Type childType = dropFirstUnpackedDim(value.type);
+    Type childType = value.type.elementType();
     size_t groupSize = aggregateValueLeafCount(childType);
     size_t start = pos * groupSize;
     if (start + groupSize > value.leaves.size()) {
@@ -419,42 +469,82 @@ static ExprValue selectStaticUnpacked(const ExprValue& value, int64_t idx) {
         .leaves = std::vector<DFGNode*>(value.leaves.begin() + start,
                                         value.leaves.begin() + start + groupSize),
         .leaf_paths = std::move(childPaths),
+        .leaf_types = std::vector<Type>(value.leaf_types.begin() + start,
+                                        value.leaf_types.begin() + start + groupSize),
     };
 }
 
-static DFGNode* zeroScalarForType(DFG& graph, const Type& type) {
-    auto* zero = graph.constant(0);
-    zero->type = type;
-    return zero;
+// Keys of a dynamic read on a self-determined selector (IEEE 1800-2023 §11.5.1). The index of
+// each key is a source index (not an offset); only indices the selector type can represent get
+// a key, and the key is the index's raw bit pattern at the selector width.
+struct DynamicReadSelector {
+    DFGNode* node;
+    int width;
+    bool isSigned;
+
+    bool representable(int64_t idx) const {
+        if (isSigned) {
+            if (width >= 64) return true;
+            const int64_t half = int64_t{1} << (width - 1);
+            return idx >= -half && idx < half;
+        }
+        if (width >= 63) return idx >= 0;
+        return idx >= 0 && idx < (int64_t{1} << width);
+    }
+    DFGMuxKey key(int64_t idx) const {
+        return DFGMuxKey::exact(BitVectorValue::fromI64(idx, 64, true).resized(width, true));
+    }
+};
+
+static DynamicReadSelector dynamicReadSelector(const ExprValue& selector,
+                                               const std::optional<SourceLoc>& loc) {
+    if (!selector.scalar || selector.type.width <= 0 || !selector.type.unpacked_dims.empty()) {
+        throw CompilerError("Dynamic select index must be a scalar integral expression", loc);
+    }
+    return {selector.scalar, selector.type.width, selector.type.isSigned()};
 }
 
-static ExprValue selectDynamicUnpacked(const ExprValue& value,
-                                       DFGNode* selectorExprNode,
+// MUX(sel, X, {key(idx) -> data}) over `reads` (one entry per representable in-range index).
+// Arms with the same data node share one arm. No reads: the X node itself (M1). Keys covering
+// every selector value: no default (B1). Dynamic reads have no key budget.
+static DFGNode* buildDynamicReadMux(ResolutionContext& ctx, const DynamicReadSelector& sel,
+                                    const std::vector<std::pair<int64_t, DFGNode*>>& reads,
+                                    const Type& resultType,
+                                    const std::optional<SourceLoc>& loc) {
+    DFG& graph = ctx.graph;
+    auto makeX = [&] { return ctx.sharedX(graph, resultType.width); };
+    if (reads.empty()) return makeX();
+    std::vector<DFGMuxArm> arms;
+    std::unordered_map<DFGNode*, size_t> armForData;
+    for (const auto& [idx, data] : reads) {
+        auto [it, inserted] = armForData.try_emplace(data, arms.size());
+        if (inserted) arms.push_back({{}, DFGOutput(data)});
+        arms[it->second].keys.push_back(sel.key(idx));
+    }
+    const bool covered = sel.width < 63 && reads.size() == (uint64_t{1} << sel.width);
+    if (covered && arms.size() == 1) return arms.front().data.node;
+    std::optional<DFGOutput> fallback;
+    if (!covered) fallback = DFGOutput(makeX());
+    auto* mux = graph.mux(sel.node, std::move(arms), fallback, "", loc);
+    mux->type = dfgWidthType(resultType);
+    if (loc) mux->loc = *loc;
+    return mux;
+}
+
+static ExprValue selectDynamicElement(const ExprValue& value,
+                                       const ExprValue& selector,
                                        ResolutionContext& ctx,
                                        const std::optional<SourceLoc>& loc) {
-    if (value.type.unpacked_dims.empty()) {
-        throw CompilerError("Dynamic unpacked index on non-array expression", loc);
+    if (!value.type.hasElementLeaves()) {
+        throw CompilerError("Dynamic element index on non-array expression", loc);
     }
 
-    const auto& dim = value.type.unpacked_dims.front();
+    const Dimension dim = value.type.outerDim();
     int64_t lo = std::min<int64_t>(dim.left, dim.right);
     int64_t hi = std::max<int64_t>(dim.left, dim.right);
-    int64_t N = hi - lo + 1;
-    Type childType = dropFirstUnpackedDim(value.type);
+    Type childType = value.type.elementType();
     size_t groupSize = aggregateValueLeafCount(childType);
-
-    DFGNode* adjustedSel = selectorExprNode;
-    if (lo != 0) {
-        adjustedSel = ctx.graph.sub(selectorExprNode, ctx.graph.constant(lo));
-        if (loc) adjustedSel->loc = *loc;
-    }
-
-    int S = 0;
-    while ((1LL << S) < N) ++S;
-    int64_t totalCodes = 1LL << S;
-    DFGNode* truncSel = ctx.graph.slice(
-        adjustedSel, ctx.graph.constant(S - 1), ctx.graph.constant(0));
-    if (loc) truncSel->loc = *loc;
+    const DynamicReadSelector sel = dynamicReadSelector(selector, loc);
 
     std::vector<AggregateLeafBinding> childPlan;
     collectAggregateLeafPlan(childType, "", {}, childPlan);
@@ -462,26 +552,14 @@ static ExprValue selectDynamicUnpacked(const ExprValue& value,
     std::vector<DFGNode*> resultLeaves;
     resultLeaves.reserve(groupSize);
     for (size_t leafOffset = 0; leafOffset < groupSize; ++leafOffset) {
-        std::vector<int64_t> armValues;
-        std::vector<DFGNode*> armData;
-        armValues.reserve(static_cast<size_t>(totalCodes));
-        armData.reserve(static_cast<size_t>(totalCodes));
-        Type scalarType = childPlan.at(leafOffset).leaf_type;
-        DFGNode* zeroNode = zeroScalarForType(ctx.graph, scalarType);
-        for (int64_t v = 0; v < totalCodes; ++v) {
-            armValues.push_back(v);
-            if (v < N) {
-                int64_t idx = lo + v;
-                size_t pos = linearUnpackedIndex({dim}, {idx});
-                armData.push_back(value.leaves[pos * groupSize + leafOffset]);
-            } else {
-                armData.push_back(zeroNode);
-            }
+        std::vector<std::pair<int64_t, DFGNode*>> reads;
+        for (int64_t idx = lo; idx <= hi; ++idx) {
+            if (!sel.representable(idx)) continue;
+            size_t pos = linearUnpackedIndex({dim}, {idx});
+            reads.emplace_back(idx, value.leaves[pos * groupSize + leafOffset]);
         }
-        auto* mux = ctx.graph.mux(truncSel, armValues, armData);
-        mux->type = scalarType;
-        if (loc) mux->loc = *loc;
-        resultLeaves.push_back(mux);
+        resultLeaves.push_back(
+            buildDynamicReadMux(ctx, sel, reads, childPlan.at(leafOffset).leaf_type, loc));
     }
 
     if (childType.unpacked_dims.empty() && !childType.isStruct()) {
@@ -494,68 +572,50 @@ static ExprValue selectDynamicUnpacked(const ExprValue& value,
         if (!path.empty()) path.erase(path.begin());
         childPaths.push_back(std::move(path));
     }
-    return ExprValue{.type = childType, .scalar = nullptr, .leaves = std::move(resultLeaves), .leaf_paths = std::move(childPaths)};
+    std::vector<Type> childLeafTypes;
+    childLeafTypes.reserve(groupSize);
+    for (const auto& leaf : childPlan) childLeafTypes.push_back(leaf.leaf_type);
+    return ExprValue{.type = childType, .scalar = nullptr, .leaves = std::move(resultLeaves),
+                     .leaf_paths = std::move(childPaths), .leaf_types = std::move(childLeafTypes)};
 }
 
-static ExprValue selectDynamicPackedSingleBit(const ExprValue& value,
-                                              DFGNode* selectorExprNode,
+// Dynamic packed element/bit select: one exact key per valid index indexLo..indexHi that the
+// selector can represent (key = the index's raw bits); any other selector value yields X.
+static ExprValue selectDynamicPackedElement(const ExprValue& value,
+                                              const SelectStep& step,
+                                              const ExprValue& selector,
                                               ResolutionContext& ctx,
                                               const std::optional<SourceLoc>& loc) {
-    if (!value.scalar || value.type.packed_dims.empty()) {
+    if (!value.scalar) {
         throw CompilerError("Dynamic packed index on non-packed scalar expression", loc);
     }
 
-    const auto& dim = value.type.packed_dims.front();
-    int64_t elemWidth = packedSuffixWidth(value.type, 1);
-    if (elemWidth != 1) {
-        throw CompilerError(
-            "Dynamic packed indexing is only supported when selecting a single bit",
-            loc);
-    }
-    if (!selectorExprNode->hasType()) {
-        throw CompilerError("Dynamic packed bit-select requires a typed selector", loc);
-    }
-
-    int selectorWidth = selectorExprNode->type->width;
-    if (selectorWidth <= 0 || selectorWidth >= 63) {
+    // The selector is self-determined (IEEE 1800-2023 §11.6.1): its width and sign are the
+    // IEEE type of the index expression.
+    const Type selType = selector.type;
+    const int selectorWidth = selType.width;
+    if (selectorWidth <= 0 || selectorWidth > 64) {
         throw CompilerError(
             std::format("Dynamic packed bit-select selector width {} is unsupported", selectorWidth),
             loc);
     }
-
-    Type narrowed = value.type;
-    narrowed.width = 1;
-    narrowed.packed_dims.erase(narrowed.packed_dims.begin());
-
-    int64_t totalCodes = int64_t{1} << selectorWidth;
-    std::vector<int64_t> armValues;
-    std::vector<DFGNode*> armData;
-    armValues.reserve(static_cast<size_t>(totalCodes));
-    armData.reserve(static_cast<size_t>(totalCodes));
-
-    auto* xNode = ctx.graph.x(narrowed);
-    if (loc) xNode->loc = *loc;
-
-    int64_t lo = std::min<int64_t>(dim.left, dim.right);
-    int64_t hi = std::max<int64_t>(dim.left, dim.right);
-    for (int64_t selectorValue = 0; selectorValue < totalCodes; ++selectorValue) {
-        armValues.push_back(selectorValue);
-        if (selectorValue < lo || selectorValue > hi) {
-            armData.push_back(xNode);
-            continue;
-        }
-
-        int64_t offset = packedIndexOffsetFromLsb(dim, selectorValue);
-        auto* bit = ctx.graph.slice(value.scalar, ctx.graph.constant(offset), ctx.graph.constant(offset));
-        bit->type = narrowed;
-        if (loc) bit->loc = *loc;
-        armData.push_back(bit);
+    if (selType.isEnum() || selType.isStruct() || !selType.unpacked_dims.empty()) {
+        throw CompilerError("Dynamic packed bit-select selector must be an integer expression", loc);
     }
+    const DynamicReadSelector sel = dynamicReadSelector(selector, loc);
+    const Type& narrowed = step.after;
 
-    auto* mux = ctx.graph.mux(selectorExprNode, armValues, armData);
-    mux->type = narrowed;
-    if (loc) mux->loc = *loc;
-    return ExprValue{.type = narrowed, .scalar = mux, .leaves = {}, .leaf_paths = {}};
+    std::vector<std::pair<int64_t, DFGNode*>> reads;
+    for (int64_t idx = step.indexLo; idx <= step.indexHi; ++idx) {
+        if (!sel.representable(idx)) continue;
+        const int64_t low = dynamicElementOffset(step, idx) * step.stride;
+        auto* bit = ctx.graph.slice(value.scalar, ctx.graph.constant(low + step.stride - 1), ctx.graph.constant(low));
+        bit->type = dfgWidthType(narrowed);
+        if (loc) bit->loc = *loc;
+        reads.emplace_back(idx, bit);
+    }
+    DFGNode* result = buildDynamicReadMux(ctx, sel, reads, narrowed, loc);
+    return ExprValue{.type = narrowed, .scalar = result, .leaves = {}, .leaf_paths = {}};
 }
 
 static ExprValue selectStructField(const ExprValue& value,
@@ -585,11 +645,13 @@ static ExprValue selectStructField(const ExprValue& value,
     };
     std::vector<DFGNode*> leaves;
     std::vector<AggregatePath> paths;
+    std::vector<Type> leafTypes;
     for (size_t i = 0; i < value.leaves.size(); ++i) {
         if (i >= value.leaf_paths.size() || value.leaf_paths[i].empty()) continue;
         const auto& head = value.leaf_paths[i].front();
         if (head.kind == elem.kind && head.field_name == elem.field_name) {
             leaves.push_back(value.leaves[i]);
+            leafTypes.push_back(value.leaf_types.at(i));
             AggregatePath tail = value.leaf_paths[i];
             tail.erase(tail.begin());
             paths.push_back(std::move(tail));
@@ -602,9 +664,56 @@ static ExprValue selectStructField(const ExprValue& value,
     }
     Type outType = *fieldType;
     if (!outType.unpacked_dims.empty() || outType.isStruct()) {
-        return ExprValue{.type = outType, .scalar = nullptr, .leaves = std::move(leaves), .leaf_paths = std::move(paths)};
+        return ExprValue{.type = outType, .scalar = nullptr, .leaves = std::move(leaves),
+                         .leaf_paths = std::move(paths), .leaf_types = std::move(leafTypes)};
     }
     return ExprValue{.type = outType, .scalar = leaves.front(), .leaves = {}, .leaf_paths = {}};
+}
+
+// Lowers one dynamic indexed part-select ([i +: w] / [i -: w]) over `value`: one exact key per
+// start index the selector can represent whose window intersects the dimension. A partly
+// out-of-range window keeps its in-range bits; the rest read X (IEEE 1800-2023 §11.5.1).
+static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep& step,
+                                        ResolutionContext& ctx,
+                                        const std::optional<SourceLoc>& loc) {
+    const int64_t count = step.count;
+    const int64_t elems = step.elems;
+    const DynamicReadSelector sel = dynamicReadSelector(buildScalarExprValue(step.index, ctx), loc);
+    const Type flat = step.after;
+
+    auto xBits = [&](int64_t bits) {
+        return ctx.sharedX(ctx.graph, static_cast<int>(bits));
+    };
+    std::vector<std::pair<int64_t, DFGNode*>> reads;
+    // lowElem: element offset (from the LSB end) of the window's low element.
+    for (int64_t lowElem = -(count - 1); lowElem <= elems - 1; ++lowElem) {
+        const int64_t startOffset = step.offsetGrows ? lowElem : lowElem + count - 1;
+        const int64_t idx = step.indexDescending ? step.indexBase + startOffset
+                                                 : step.indexBase - startOffset;
+        if (!sel.representable(idx)) continue;
+        const int64_t highElem = lowElem + count - 1;
+        const int64_t inLo = std::max<int64_t>(lowElem, 0);
+        const int64_t inHi = std::min<int64_t>(highElem, elems - 1);
+        auto* slice = ctx.graph.slice(value.scalar,
+                                      ctx.graph.constant((inHi + 1) * step.stride - 1),
+                                      ctx.graph.constant(inLo * step.stride));
+        slice->loc = loc;
+        DFGNode* data = slice;
+        if (inLo == lowElem && inHi == highElem) {
+            slice->type = dfgWidthType(flat);
+        } else {
+            slice->type = Type::makeInteger(static_cast<int>((inHi - inLo + 1) * step.stride), false);
+            std::vector<DFGNode*> parts;
+            if (inHi < highElem) parts.push_back(xBits((highElem - inHi) * step.stride));
+            parts.push_back(slice);
+            if (inLo > lowElem) parts.push_back(xBits((inLo - lowElem) * step.stride));
+            data = ctx.graph.concat(parts);
+            data->type = dfgWidthType(flat);
+            data->loc = loc;
+        }
+        reads.emplace_back(idx, data);
+    }
+    return buildDynamicReadMux(ctx, sel, reads, flat, loc);
 }
 
 static ExprValue applySelector(const ExprValue& input,
@@ -612,172 +721,64 @@ static ExprValue applySelector(const ExprValue& input,
                                ResolutionContext& ctx,
                                const std::optional<SourceLoc>& loc) {
     ExprValue value = input;
-    if (selector.kind == SyntaxKind::BitSelect) {
+    if (selector.kind == SyntaxKind::BitSelect && value.type.hasElementLeaves()) {
         const auto& bitSelect = selector.as<BitSelectSyntax>();
-        if (!value.type.unpacked_dims.empty()) {
-            try {
-                int64_t idx = evaluateConstantExpr(bitSelect.expr, ctx.params);
-                return selectStaticUnpacked(value, idx);
-            } catch (const std::runtime_error&) {
-                auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
-                return selectDynamicUnpacked(value, selectorExprNode, ctx, loc);
-            }
+        std::optional<int64_t> constIdx;
+        try {
+            constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, ctx.constScope());
+        } catch (const NotConstant&) {
+            // Not a constant index: dynamic select below.
         }
-
+        if (constIdx) {
+            // A constant index that is out of range throws here.
+            return selectStaticElement(value, *constIdx);
+        }
+        const ExprValue selectorValue = buildScalarExprValue(bitSelect.expr, ctx);
+        return selectDynamicElement(value, selectorValue, ctx, loc);
+    }
+    if (selector.kind == SyntaxKind::BitSelect) {
         if (!value.scalar) {
             throw CompilerError("Packed bit-select on aggregate-valued expression", loc);
         }
-        try {
-            int64_t idx = evaluateConstantExpr(bitSelect.expr, ctx.params);
-            if (!value.type.packed_dims.empty()) {
-                const auto& dim = value.type.packed_dims.front();
-                int64_t elemWidth = packedSuffixWidth(value.type, 1);
-                int64_t offset = packedIndexOffsetFromLsb(dim, idx) * elemWidth;
-                auto* lowNode = ctx.graph.constant(offset);
-                auto* highNode = ctx.graph.constant(offset + elemWidth - 1);
-                auto* sliceNode = ctx.graph.slice(value.scalar, highNode, lowNode);
-                sliceNode->loc = loc;
-                Type narrowed = value.type;
-                narrowed.width = static_cast<int>(elemWidth);
-                narrowed.packed_dims.erase(narrowed.packed_dims.begin());
-                sliceNode->type = narrowed;
-                return ExprValue{.type = narrowed, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
-            }
-        } catch (const std::runtime_error&) {
-            if (!value.type.packed_dims.empty()) {
-                auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
-                return selectDynamicPackedSingleBit(value, selectorExprNode, ctx, loc);
-            }
-            throw CompilerError("Dynamic bit-select on packed vector is not yet supported", loc);
-        }
-    } else if (selector.kind == SyntaxKind::SimpleRangeSelect) {
-        if (!value.scalar || !value.type.unpacked_dims.empty() || value.type.isStruct()) {
-            throw CompilerError("Range-select on unpacked array is not supported", loc);
-        }
-        const auto& rangeSelect = selector.as<RangeSelectSyntax>();
-        int64_t left = evaluateConstantExpr(rangeSelect.left, ctx.params, ctx.sm, *rangeSelect.left,
-                                            &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-        int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params, ctx.sm, *rangeSelect.right,
-                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-        if (!value.type.packed_dims.empty() && value.type.packed_dims.front().right != 0) {
-            const auto& dim = value.type.packed_dims.front();
-            left = packedIndexOffsetFromLsb(dim, left);
-            right = packedIndexOffsetFromLsb(dim, right);
-        }
-        auto* leftNode = ctx.graph.constant(left);
-        auto* rightNode = ctx.graph.constant(right);
-        auto* sliceNode = ctx.graph.slice(value.scalar, leftNode, rightNode);
-        sliceNode->loc = loc;
-        Type sliceType = Type::makeInteger(
-            static_cast<int>(std::llabs(left - right) + 1),
-            value.type.isSigned());
-        sliceNode->type = sliceType;
-        return ExprValue{.type = sliceType, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
-    } else if (selector.kind == SyntaxKind::AscendingRangeSelect ||
+    } else if (selector.kind == SyntaxKind::SimpleRangeSelect ||
+               selector.kind == SyntaxKind::AscendingRangeSelect ||
                selector.kind == SyntaxKind::DescendingRangeSelect) {
+        if (value.type.isStruct() && !value.type.packed_dims.empty() &&
+            value.type.unpacked_dims.empty()) {
+            throw CompilerError(
+                "Range-select on a packed array of structs is not supported", loc);
+        }
         if (!value.scalar || !value.type.unpacked_dims.empty() || value.type.isStruct()) {
             throw CompilerError("Range-select on unpacked array is not supported", loc);
         }
-        const auto& rangeSelect = selector.as<RangeSelectSyntax>();
-        auto* baseNode = buildExprDFG(rangeSelect.left, ctx);
-        int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params, ctx.sm, *rangeSelect.right,
-                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-        DFGNode* sliceNode = nullptr;
-        bool isAscending = selector.kind == SyntaxKind::AscendingRangeSelect;
-        try {
-            int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params, ctx.sm, *rangeSelect.left,
-                                                &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-            if (!value.type.packed_dims.empty() && value.type.packed_dims.front().right != 0) {
-                const auto& dim = value.type.packed_dims.front();
-                base = packedIndexOffsetFromLsb(dim, base);
-            }
-            int64_t high = isAscending ? base + width - 1 : base;
-            int64_t low = isAscending ? base : base - width + 1;
-            sliceNode = ctx.graph.slice(value.scalar, ctx.graph.constant(high), ctx.graph.constant(low));
-            sliceNode->loc = loc;
-        } catch (const std::runtime_error&) {
-            int64_t sourceWidth = value.type.width;
-            int selBits = 0;
-            while ((1LL << selBits) < sourceWidth) ++selBits;
-            if (selBits == 0) selBits = 1;
-
-            DFGNode* adjustedBase = baseNode;
-            if (!value.type.packed_dims.empty() && value.type.packed_dims.front().right != 0) {
-                const auto& dim = value.type.packed_dims.front();
-                if (dim.left >= dim.right) {
-                    adjustedBase = ctx.graph.sub(baseNode, ctx.graph.constant(dim.right));
-                } else {
-                    adjustedBase = ctx.graph.sub(ctx.graph.constant(dim.right), baseNode);
-                }
-                adjustedBase->loc = loc;
-            }
-            auto* truncSel = ctx.graph.slice(adjustedBase, ctx.graph.constant(selBits - 1), ctx.graph.constant(0));
-            truncSel->loc = loc;
-
-            std::vector<int64_t> armValues;
-            std::vector<DFGNode*> armData;
-            DFGNode* zeroNode = ctx.graph.constant(0);
-            zeroNode->type = Type::makeInteger(static_cast<int>(width), value.type.isSigned());
-
-            for (int64_t v = 0; v < (1LL << selBits); ++v) {
-                armValues.push_back(v);
-                bool inRange = isAscending ? (v <= sourceWidth - width)
-                                           : (v >= width - 1 && v < sourceWidth);
-                if (inRange) {
-                    int64_t high = isAscending ? v + width - 1 : v;
-                    int64_t low = isAscending ? v : v - width + 1;
-                    auto* slice = ctx.graph.slice(value.scalar, ctx.graph.constant(high), ctx.graph.constant(low));
-                    slice->loc = loc;
-                    slice->type = Type::makeInteger(static_cast<int>(width), value.type.isSigned());
-                    armData.push_back(slice);
-                } else {
-                    armData.push_back(zeroNode);
-                }
-            }
-
-            sliceNode = ctx.graph.mux(truncSel, armValues, armData);
-            sliceNode->loc = loc;
-        }
-        Type sliceType = Type::makeInteger(static_cast<int>(width), value.type.isSigned());
-        sliceNode->type = sliceType;
-        return ExprValue{.type = sliceType, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
+    } else {
+        throw CompilerError("Unsupported selector kind: " + std::string(toString(selector.kind)), loc);
     }
 
-    throw CompilerError("Unsupported selector kind: " + std::string(toString(selector.kind)), loc);
+    // Offsets and result types come only from the SelectPath.
+    const SelectPath path = resolveSelectPath(value.type, {&selector}, ctx, loc);
+    const SelectStep& step = path.steps.front();
+    if (step.kind == SelectStep::Kind::Static) {
+        auto* sliceNode = ctx.graph.slice(value.scalar,
+                                          ctx.graph.constant(step.lowOffset + step.width - 1),
+                                          ctx.graph.constant(step.lowOffset));
+        sliceNode->loc = loc;
+        sliceNode->type = dfgWidthType(step.after);
+        return ExprValue{.type = step.after, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
+    }
+    if (step.op == SelectOp::Element) {
+        const ExprValue selector = buildScalarExprValue(step.index, ctx);
+        return selectDynamicPackedElement(value, step, selector, ctx, loc);
+    }
+    DFGNode* node = lowerDynamicIndexedPart(value, step, ctx, loc);
+    node->type = dfgWidthType(step.after);
+    return ExprValue{.type = step.after, .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
 
 static std::string frontendTypeName(const Type& type) {
     if (type.isEnum()) return type.enumInfo().type_name;
     if (type.isStruct()) return type.structInfo().type_name;
     return "integer";
-}
-
-static void validateNamedTypeCastWidth(const ExprValue& sourceValue,
-                                       const Type& targetType,
-                                       const std::optional<SourceLoc>& loc) {
-    if (!sourceValue.scalar || !sourceValue.scalar->hasType()) return;
-    if (sourceValue.scalar->kind() == DFGOp::CONST) return;
-    if (sourceValue.type.width > 0 && sourceValue.type.width != targetType.width) {
-        throw CompilerError(std::format(
-            "Type error: cast width mismatch: source is {} bits, target '{}' is {} bits",
-            sourceValue.type.width, frontendTypeName(targetType), targetType.width), loc);
-    }
-}
-
-static void validateEnumEquality(const ExprValue& lhs,
-                                 const ExprValue& rhs,
-                                 const std::optional<SourceLoc>& loc) {
-    bool lhsEnum = lhs.type.isEnum();
-    bool rhsEnum = rhs.type.isEnum();
-    if (lhsEnum || rhsEnum) {
-        if (!lhsEnum || !rhsEnum ||
-            lhs.type.enumInfo().type_name != rhs.type.enumInfo().type_name) {
-            throw CompilerError(std::format(
-                "Type error: cannot compare '{}' and '{}' with ==",
-                lhsEnum ? lhs.type.enumInfo().type_name : "integer",
-                rhsEnum ? rhs.type.enumInfo().type_name : "integer"), loc);
-        }
-    }
 }
 
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
@@ -794,11 +795,8 @@ static Type mergeFrontendDataTypes(const ExprValue& lhs,
             }
             return lhs.type;
         }
-        return Type::makeInteger(std::max(lhs.type.width, rhs.type.width),
-                                 lhs.type.isSigned() && rhs.type.isSigned());
     }
-    return Type::makeInteger(std::max(lhs.type.width, rhs.type.width),
-                             lhs.type.isSigned() && rhs.type.isSigned());
+    return ieee::selfArithmetic("?:", lhs.type, rhs.type, loc);
 }
 
 bool typeContainsStructValue(const Type& type) {
@@ -810,10 +808,10 @@ bool typeContainsStructValue(const Type& type) {
 }
 
 bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs) {
-    if (!lhs.unpacked_dims.empty() || !rhs.unpacked_dims.empty()) {
-        if (lhs.unpacked_dims.empty() || rhs.unpacked_dims.empty()) return false;
-        if (lhs.unpacked_dims.front() != rhs.unpacked_dims.front()) return false;
-        return sameAggregateStructTypedefShape(dropFirstUnpackedDim(lhs), dropFirstUnpackedDim(rhs));
+    if (lhs.hasElementLeaves() || rhs.hasElementLeaves()) {
+        if (!lhs.hasElementLeaves() || !rhs.hasElementLeaves()) return false;
+        if (lhs.outerDim() != rhs.outerDim()) return false;
+        return sameAggregateStructTypedefShape(lhs.elementType(), rhs.elementType());
     }
     if (lhs.isStruct() || rhs.isStruct()) {
         if (!lhs.isStruct() || !rhs.isStruct()) return false;
@@ -856,17 +854,34 @@ DFGNode* buildBooleanConditionNode(const ExpressionSyntax* expr,
     return value.scalar;
 }
 
-static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
-                                           ResolutionContext& ctx) {
-    auto loc = resolveSourceLoc(cond, ctx.sm);
+// The condition of `c ? a : b`, built self-determined (§11.4.11).
+static DFGNode* buildConditionalPredicate(const ConditionalExpressionSyntax& cond,
+                                          ResolutionContext& ctx,
+                                          const std::optional<SourceLoc>& loc) {
     if (cond.predicate->conditions.size() != 1) {
         throw CompilerError("Only single condition supported in ternary expression", loc);
     }
     if (cond.predicate->conditions[0]->matchesClause) {
         throw CompilerError("matches clause not supported in ternary expression", loc);
     }
+    return buildBooleanConditionNode(cond.predicate->conditions[0]->expr, ctx, loc);
+}
 
-    DFGNode* condNode = buildBooleanConditionNode(cond.predicate->conditions[0]->expr, ctx, loc);
+// A ?: arm at the merged result width: IEEE 1800-2023 11.4.11 gives the arms the result type,
+// so a narrower arm is extended by the RESULT sign (an unsigned result zero-extends). The DFG MUX
+// requires arms of the result width.
+static DFGNode* muxArmAtMergedWidth(ExprValue arm, const Type& merged,
+                                    ResolutionContext& ctx,
+                                    const std::optional<SourceLoc>& loc) {
+    if (arm.type.width == merged.width) return arm.scalar;
+    return convertScalarWidth(std::move(arm), merged.width, merged.isSigned(), ctx, loc,
+                              merged.isSigned()).scalar;
+}
+
+static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
+                                           ResolutionContext& ctx) {
+    auto loc = resolveSourceLoc(cond, ctx.sm);
+    DFGNode* condNode = buildConditionalPredicate(cond, ctx, loc);
     ExprValue trueValue = buildExprValue(cond.left, ctx);
     ExprValue falseValue = buildExprValue(cond.right, ctx);
 
@@ -881,11 +896,11 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
             throw CompilerError("Array-valued expression used where scalar expression is required", loc);
         }
         Type mergedType = mergeFrontendDataTypes(trueValue, falseValue, loc);
-        auto* node = ctx.graph.mux(condNode, trueValue.scalar, falseValue.scalar);
+        auto* node = ctx.graph.mux(condNode,
+                                   muxArmAtMergedWidth(trueValue, mergedType, ctx, loc),
+                                   muxArmAtMergedWidth(falseValue, mergedType, ctx, loc));
         node->loc = loc;
-        if (trueValue.type.isEnum() || falseValue.type.isEnum()) {
-            node->type = mergedType;
-        }
+        node->type = dfgWidthType(mergedType);
         return ExprValue{.type = mergedType, .scalar = node, .leaves = {}, .leaf_paths = {}};
     }
 
@@ -898,30 +913,23 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
     }
 
     std::vector<DFGNode*> leaves;
+    std::vector<Type> leafTypes;
     leaves.reserve(trueValue.leaves.size());
     for (size_t i = 0; i < trueValue.leaves.size(); ++i) {
         if (!aggregatePathEqual(trueValue.leaf_paths[i], falseValue.leaf_paths[i])) {
             throw CompilerError("whole-struct conditional leaf path mismatch", loc);
         }
-        auto* mux = ctx.graph.mux(condNode, trueValue.leaves[i], falseValue.leaves[i]);
+        ExprValue lhsLeaf{.type = trueValue.leaf_types.at(i), .scalar = trueValue.leaves[i],
+                          .leaves = {}, .leaf_paths = {}};
+        ExprValue rhsLeaf{.type = falseValue.leaf_types.at(i), .scalar = falseValue.leaves[i],
+                          .leaves = {}, .leaf_paths = {}};
+        const Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
+        auto* mux = ctx.graph.mux(condNode,
+                                  muxArmAtMergedWidth(lhsLeaf, mergedType, ctx, loc),
+                                  muxArmAtMergedWidth(rhsLeaf, mergedType, ctx, loc));
         mux->loc = loc;
-        if (trueValue.leaves[i] && falseValue.leaves[i] &&
-            trueValue.leaves[i]->hasType() && falseValue.leaves[i]->hasType()) {
-            ExprValue lhsLeaf{
-                .type = *trueValue.leaves[i]->type,
-                .scalar = trueValue.leaves[i],
-                .leaves = {},
-                .leaf_paths = {},
-            };
-            ExprValue rhsLeaf{
-                .type = *falseValue.leaves[i]->type,
-                .scalar = falseValue.leaves[i],
-                .leaves = {},
-                .leaf_paths = {},
-            };
-            Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
-            if (mergedType.isEnum()) mux->type = mergedType;
-        }
+        mux->type = dfgWidthType(mergedType);
+        leafTypes.push_back(mergedType);
         leaves.push_back(mux);
     }
     return ExprValue{
@@ -929,6 +937,7 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
         .scalar = nullptr,
         .leaves = std::move(leaves),
         .leaf_paths = trueValue.leaf_paths,
+        .leaf_types = std::move(leafTypes),
     };
 }
 
@@ -963,30 +972,23 @@ ExprValue buildConditionalExprValueForTarget(
     }
 
     std::vector<DFGNode*> leaves;
+    std::vector<Type> leafTypes;
     leaves.reserve(trueValue.leaves.size());
     for (size_t i = 0; i < trueValue.leaves.size(); ++i) {
         if (!aggregatePathEqual(trueValue.leaf_paths[i], falseValue.leaf_paths[i])) {
             throw CompilerError("whole-struct conditional leaf path mismatch", loc);
         }
-        auto* mux = ctx.graph.mux(condNode, trueValue.leaves[i], falseValue.leaves[i]);
+        ExprValue lhsLeaf{.type = trueValue.leaf_types.at(i), .scalar = trueValue.leaves[i],
+                          .leaves = {}, .leaf_paths = {}};
+        ExprValue rhsLeaf{.type = falseValue.leaf_types.at(i), .scalar = falseValue.leaves[i],
+                          .leaves = {}, .leaf_paths = {}};
+        const Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
+        auto* mux = ctx.graph.mux(condNode,
+                                  muxArmAtMergedWidth(lhsLeaf, mergedType, ctx, loc),
+                                  muxArmAtMergedWidth(rhsLeaf, mergedType, ctx, loc));
         mux->loc = loc;
-        if (trueValue.leaves[i] && falseValue.leaves[i] &&
-            trueValue.leaves[i]->hasType() && falseValue.leaves[i]->hasType()) {
-            ExprValue lhsLeaf{
-                .type = *trueValue.leaves[i]->type,
-                .scalar = trueValue.leaves[i],
-                .leaves = {},
-                .leaf_paths = {},
-            };
-            ExprValue rhsLeaf{
-                .type = *falseValue.leaves[i]->type,
-                .scalar = falseValue.leaves[i],
-                .leaves = {},
-                .leaf_paths = {},
-            };
-            Type mergedType = mergeFrontendDataTypes(lhsLeaf, rhsLeaf, loc);
-            mux->type = mergedType;
-        }
+        mux->type = dfgWidthType(mergedType);
+        leafTypes.push_back(mergedType);
         leaves.push_back(mux);
     }
 
@@ -995,7 +997,61 @@ ExprValue buildConditionalExprValueForTarget(
         .scalar = nullptr,
         .leaves = std::move(leaves),
         .leaf_paths = trueValue.leaf_paths,
+        .leaf_types = std::move(leafTypes),
     };
+}
+
+// IEEE 1800-2023 §6.24.1: `T'(x)` of an integral type converts as an assignment would: the
+// value is truncated to T's width, or extended by the operand's sign (sign-extended when the
+// operand is signed, else zero-extended). The result is a node of `width` bits typed
+// Integer(width, sign); extension uses existing ops only (zero: CONCAT(CONST 0, x);
+// sign: SLICE repeating the MSB index). `extendSigned` overrides the extension sign (default:
+// the value's own sign).
+ExprValue convertScalarWidth(ExprValue value,
+                                    int width,
+                                    bool resultSigned,
+                                    ResolutionContext& ctx,
+                                    const std::optional<SourceLoc>& loc,
+                                    std::optional<bool> extendSigned) {
+    const int sourceWidth = value.type.width;
+    if (sourceWidth <= 0) {
+        throw CompilerError("Cast operand has no width", loc);
+    }
+    if (sourceWidth == width) return value;
+    DFGNode* node = nullptr;
+    if (sourceWidth > width) {
+        node = ctx.graph.slice(value.scalar, width - 1, 0);
+    } else if (extendSigned.value_or(value.type.integralSigned())) {
+        std::vector<int64_t> indices;
+        indices.reserve(static_cast<size_t>(width));
+        for (int i = 0; i < sourceWidth; ++i) indices.push_back(i);
+        for (int i = sourceWidth; i < width; ++i) indices.push_back(sourceWidth - 1);
+        node = ctx.graph.slice(value.scalar, std::move(indices));
+    } else {
+        auto* pad = ctx.graph.constant(0);
+        pad->type = Type::makeInteger(width - sourceWidth, false);
+        if (loc) pad->loc = *loc;
+        node = ctx.graph.concat(std::vector<DFGNode*>{pad, value.scalar});
+    }
+    node->type = dfgWidthType(width);
+    if (loc) node->loc = *loc;
+    value.scalar = node;
+    value.type = Type::makeInteger(width, resultSigned);
+    return value;
+}
+
+// Retypes CONST `node`, typed `from`, to `to` as a conversion: its value, read at `from` with
+// its integral sign (an enum's base sign, IEEE 1800-2023 6.19.3), is truncated or extended to
+// `to`'s width (the node type is width-only). The node keeps its name.
+static void retypeConst(DFGNode* node, const Type& from, const Type& to) {
+    const bool fromSigned = from.integralSigned();
+    const BitVectorValue value = node->constValue()
+                                     .resized(from.width, fromSigned)
+                                     .resized(to.width, fromSigned);
+    const std::string name = node->name;
+    node->rewriteToConst(value);
+    node->name = name;
+    node->type = dfgWidthType(to);
 }
 
 static ExprValue retagConstOrReturnValue(ExprValue value,
@@ -1005,27 +1061,19 @@ static ExprValue retagConstOrReturnValue(ExprValue value,
     if (!value.scalar) {
         throw CompilerError("Named-type cast requires a scalar expression", loc);
     }
-    if (value.scalar->kind() == DFGOp::CONST) {
-        value.scalar->type = targetType;
-    } else if (value.scalar->hasType() &&
-               value.scalar->type->width == targetType.width &&
-               value.scalar->type->kind != targetType.kind) {
-        auto* highNode = ctx.graph.constant(targetType.width - 1);
-        auto* lowNode = ctx.graph.constant(0);
-        if (loc) {
-            highNode->loc = *loc;
-            lowNode->loc = *loc;
-        }
-        auto* retagged = ctx.graph.slice(value.scalar, highNode, lowNode);
-        retagged->type = targetType;
-        if (loc) retagged->loc = *loc;
-        value.scalar = retagged;
+    if (value.scalar->kind() == DFGOp::CONST && value.type.width >= targetType.width) {
+        // A constant at least as wide as the target is retyped in place; the payload is
+        // truncated to the target width so no stale high bits remain.
+        retypeConst(value.scalar, value.type, targetType);
+    } else {
+        value = convertScalarWidth(std::move(value), targetType.width, targetType.isSigned(),
+                                   ctx, loc);
     }
     value.type = targetType;
     return value;
 }
 
-static void rejectFrontendEnum(const ExprValue& value,
+void rejectFrontendEnum(const ExprValue& value,
                                const char* opName,
                                const std::optional<SourceLoc>& loc) {
     if (value.type.isEnum()) {
@@ -1033,6 +1081,710 @@ static void rejectFrontendEnum(const ExprValue& value,
             "Type error: enum type '{}' cannot be used with operator {}",
             value.type.enumInfo().type_name, opName), loc);
     }
+}
+
+static const ExpressionSyntax* stripParens(const ExpressionSyntax* expr) {
+    while (expr->kind == SyntaxKind::ParenthesizedExpression) {
+        expr = expr->as<ParenthesizedExpressionSyntax>().expression;
+    }
+    return expr;
+}
+
+// A context-determined chain is an operator whose context-determined operands the DFG can build
+// at one context width (operand roles: ieee::operatorForm). The DFG has no DIV/MOD/POW nodes, so
+// `/ % **` are not chain operators: a constant one is a folded chain leaf (isFoldedLeafKind),
+// evaluated by the constant evaluator at the chain's context.
+static bool isContextChainKind(SyntaxKind kind) {
+    const auto form = ieee::operatorForm(kind);
+    if (!form) return false;
+    switch (*form) {
+        case ieee::OperatorForm::Arithmetic:
+            return kind != SyntaxKind::DivideExpression && kind != SyntaxKind::ModExpression;
+        case ieee::OperatorForm::Unary:
+        case ieee::OperatorForm::Shift:
+        case ieee::OperatorForm::Conditional:
+            return true;
+        case ieee::OperatorForm::Power:
+        case ieee::OperatorForm::Compare:
+        case ieee::OperatorForm::Logical:
+        case ieee::OperatorForm::Concat:
+            return false;
+    }
+    return false;
+}
+
+static bool isFoldedLeafKind(SyntaxKind kind) {
+    return kind == SyntaxKind::DivideExpression || kind == SyntaxKind::ModExpression ||
+           kind == SyntaxKind::PowerExpression;
+}
+
+// A conditional whose arms (through parentheses and nested conditionals) include an arithmetic,
+// bitwise or shift operator, or a constant `/ % **`: its arms share one context width (§11.6.1). A conditional of plain
+// leaves keeps the leaf path (also used for enum and whole-struct arms).
+bool conditionalHasChainArm(const ConditionalExpressionSyntax& cond) {
+    auto armHasChain = [](const ExpressionSyntax* arm) {
+        arm = stripParens(arm);
+        if (arm->kind == SyntaxKind::ConditionalExpression) {
+            return conditionalHasChainArm(arm->as<ConditionalExpressionSyntax>());
+        }
+        return arm->kind != SyntaxKind::UnaryPlusExpression &&
+               (isContextChainKind(arm->kind) || isFoldedLeafKind(arm->kind));
+    };
+    return armHasChain(cond.left) || armHasChain(cond.right);
+}
+
+bool isContextChainRoot(const ExpressionSyntax* expr) {
+    const SyntaxKind kind = stripParens(expr)->kind;
+    return isContextChainKind(kind) || isFoldedLeafKind(kind);
+}
+
+ExprValue convertOperandToContext(ExprValue value,
+                                  int width,
+                                  bool chainSigned,
+                                  ResolutionContext& ctx,
+                                  const std::optional<SourceLoc>& loc) {
+    if (value.scalar && !value.fill_literal) {
+        const Type wanted = Type::makeInteger(width, chainSigned);
+        if (value.type.kind == wanted.kind && value.type.width == width &&
+            value.type.isSigned() == chainSigned) {
+            return value;  // already the context type: never retype a shared node
+        }
+    }
+    if (value.scalar && value.scalar->kind() == DFGOp::CONST) {
+        // A fresh CONST at the context width (the original may be shared with other readers).
+        // A fill literal fills the width; any other constant is truncated, or extended by the
+        // chain sign.
+        const BitVectorValue own = value.scalar->constValue();
+        const BitVectorValue wanted = value.fill_literal
+            ? (own.isZero() ? BitVectorValue::zero(width, chainSigned)
+                            : BitVectorValue::ones(width, chainSigned))
+            : own.resized(width, chainSigned);
+        auto* fresh = ctx.graph.constant(wanted);
+        fresh->type = dfgWidthType(width);
+        if (loc) fresh->loc = *loc;
+        value.scalar = fresh;
+        value.type = Type::makeInteger(width, chainSigned);
+        value.fill_literal = false;
+        return value;
+    }
+    value.fill_literal = false;
+    return convertScalarWidth(std::move(value), width, chainSigned, ctx, loc, chainSigned);
+}
+
+namespace {
+
+// State of one context-determined chain (IEEE 1800-2023 §11.6.1, §11.8.2). Leaves and
+// conditions are built once, in source order, at their self width; the chain sign is known only
+// after every leaf is built, so the chain's own ops are emitted afterwards.
+struct ContextChain {
+    ResolutionContext& ctx;
+    int width;
+    struct Leaf {
+        ExprValue value;                       // literal and folded leaves: type only, no node
+        std::optional<BitVectorValue> literal; // literal leaves: the parsed value
+        // A constant `/ % **` (the DFG has no such ops): value.type is its self type; its value
+        // is evaluated at the chain's (width, sign) when emitted (evaluateConstantAt).
+        bool folded = false;
+    };
+    std::unordered_map<const ExpressionSyntax*, Leaf> leaves;
+    std::unordered_map<const ExpressionSyntax*, DFGNode*> conditions;
+    std::unordered_map<const ExpressionSyntax*, DFGNode*> shiftCounts;  // self-determined
+    bool chainSigned = false;
+    bool hasRightShift = false;
+    // The leaves' combined self type (ieee::selfArithmetic over every leaf): its width is the
+    // chain's self-determined width (§11.6.1, the widest leaf), its sign signed iff every leaf is
+    // (§11.8.1). Null before the first leaf.
+    std::optional<Type> self;
+
+    int maxWidth() const { return self ? self->width : 0; }
+    bool allSigned() const { return !self || self->isSigned(); }
+
+    // `leafSelf`: the leaf's flat self type (a fill literal: 1 unsigned bit, §5.7.1).
+    void addLeaf(const ExpressionSyntax* expr, Leaf leaf, const Type& leafSelf) {
+        self = self ? ieee::selfArithmetic("context-determined operand", *self, leafSelf,
+                                           resolveSourceLoc(*expr, ctx.sm))
+                    : leafSelf;
+        leaves.emplace(expr, std::move(leaf));
+    }
+};
+
+const char* chainOpName(SyntaxKind kind) {
+    switch (kind) {
+        case SyntaxKind::AddExpression: return "ADD";
+        case SyntaxKind::SubtractExpression: return "SUB";
+        case SyntaxKind::MultiplyExpression: return "MUL";
+        case SyntaxKind::UnaryMinusExpression: return "UNARY_NEGATE";
+        case SyntaxKind::UnaryBitwiseNotExpression: return "BITWISE_NOT";
+        case SyntaxKind::LogicalShiftLeftExpression:
+        case SyntaxKind::ArithmeticShiftLeftExpression: return "SHL";
+        case SyntaxKind::LogicalShiftRightExpression: return "SHR";
+        case SyntaxKind::ArithmeticShiftRightExpression: return "ASR";
+        case SyntaxKind::BinaryAndExpression: return "BITWISE_AND";
+        case SyntaxKind::BinaryOrExpression: return "BITWISE_OR";
+        case SyntaxKind::BinaryXorExpression: return "BITWISE_XOR";
+        case SyntaxKind::BinaryXnorExpression: return "BITWISE_XNOR";
+        default: return nullptr;
+    }
+}
+
+// `parentOp`: the operator a leaf is the direct operand of (enum operands are rejected, as in
+// the self-determined builders); a conditional arm inherits its parent's; null for a transparent unary plus.
+void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, const char* parentOp) {
+    expr = stripParens(expr);
+    auto& ctx = chain.ctx;
+    if (isContextChainKind(expr->kind)) {
+        switch (*ieee::operatorForm(expr->kind)) {
+            case ieee::OperatorForm::Arithmetic: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                const char* op = chainOpName(expr->kind);
+                collectContextChain(binary.left, chain, op);
+                collectContextChain(binary.right, chain, op);
+                return;
+            }
+            case ieee::OperatorForm::Shift: {
+                // The left operand is part of the chain; the count is self-determined, never
+                // converted and does not take part in the chain sign (§11.4.10).
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                if (expr->kind == SyntaxKind::LogicalShiftRightExpression ||
+                    expr->kind == SyntaxKind::ArithmeticShiftRightExpression) {
+                    chain.hasRightShift = true;
+                }
+                collectContextChain(binary.left, chain, chainOpName(expr->kind));
+                chain.shiftCounts[expr] = buildExprDFG(binary.right, ctx);
+                return;
+            }
+            case ieee::OperatorForm::Unary:
+                // Unary plus has no op name: it is transparent (null parentOp).
+                collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain,
+                                    chainOpName(expr->kind));
+                return;
+            case ieee::OperatorForm::Conditional: {
+                const auto& cond = expr->as<ConditionalExpressionSyntax>();
+                const auto loc = resolveSourceLoc(cond, ctx.sm);
+                chain.conditions[expr] = buildConditionalPredicate(cond, ctx, loc);
+                collectContextChain(cond.left, chain, parentOp);
+                collectContextChain(cond.right, chain, parentOp);
+                return;
+            }
+            default:
+                throw CompilerError("[BUG] context chain kind without a chain operand form",
+                                    resolveSourceLoc(*expr, ctx.sm));
+        }
+    }
+    switch (expr->kind) {
+        case SyntaxKind::IntegerLiteralExpression:
+        case SyntaxKind::IntegerVectorExpression: {
+            // Literals are parsed, not built: the one CONST is created at W in emit.
+            const ConstantValue lit = parseIntegerLiteral(*expr, &ctx.sm);
+            ExprValue value;
+            value.type = lit.type();
+            const Type leafSelf = Type::makeInteger(value.type.width, value.type.isSigned());
+            chain.addLeaf(expr, ContextChain::Leaf{std::move(value), lit.toBitVectorValue()},
+                          leafSelf);
+            return;
+        }
+        case SyntaxKind::UnbasedUnsizedLiteralExpression: {
+            // '0 / '1 fill the context width; like the self-determined build, a 32-bit unsigned.
+            const auto text = expr->as<LiteralExpressionSyntax>().literal.rawText();
+            const char ch = text.empty() ? '0' : text[1];
+            ExprValue value;
+            value.type = Type::makeInteger(32, false);
+            value.fill_literal = true;
+            chain.addLeaf(
+                expr,
+                ContextChain::Leaf{std::move(value),
+                                   BitVectorValue::fromI64(ch == '1' ? -1 : 0, 32, false)},
+                Type::makeInteger(1, false));
+            return;
+        }
+        case SyntaxKind::DivideExpression:
+        case SyntaxKind::ModExpression:
+        case SyntaxKind::PowerExpression: {
+            // Constant only: a leaf typed by its self type, valued at the chain's context.
+            Type self;
+            try {
+                self = constantSelfType(expr, ctx.params, &ctx.pkgRegistry, ctx.constScope(),
+                                        &ctx.sm);
+            } catch (const NotConstant&) {
+                const char* op = expr->kind == SyntaxKind::DivideExpression ? "DIV"
+                                 : expr->kind == SyntaxKind::ModExpression  ? "MOD"
+                                                                            : "POWER";
+                throw CompilerError(std::format("{} operation requires constant operands", op),
+                                    resolveSourceLoc(*expr, ctx.sm));
+            }
+            ExprValue value;
+            value.type = self;
+            chain.addLeaf(expr, ContextChain::Leaf{std::move(value), std::nullopt, true}, self);
+            return;
+        }
+        default: {
+            ExprValue leaf = buildScalarExprValue(expr, ctx);
+            if (parentOp) rejectFrontendEnum(leaf, parentOp, resolveSourceLoc(*expr, ctx.sm));
+            const Type leafSelf = Type::makeInteger(leaf.type.width, leaf.type.integralSigned());
+            chain.addLeaf(expr, ContextChain::Leaf{std::move(leaf), std::nullopt}, leafSelf);
+            return;
+        }
+    }
+}
+
+// A folded leaf's value at the chain's (width, sign). Its operands are context-determined, so they
+// are evaluated at the full context width (max of the chain width and its widest leaf: a quotient
+// depends on the high operand bits), then truncated to the chain width.
+BitVectorValue foldedLeafValue(const ExpressionSyntax* expr, const ContextChain& chain) {
+    auto& ctx = chain.ctx;
+    return evaluateConstantAt(expr, std::max(chain.width, chain.maxWidth()), chain.chainSigned,
+                              ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm)
+        .resized(chain.width, chain.chainSigned);
+}
+
+DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
+    expr = stripParens(expr);
+    auto& ctx = chain.ctx;
+    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+    const Type opType = Type::makeInteger(chain.width, chain.chainSigned);
+    auto finish = [&](DFGNode* node) {
+        node->type = dfgWidthType(opType);
+        node->loc = loc;
+        return node;
+    };
+    if (isContextChainKind(expr->kind)) {
+        switch (*ieee::operatorForm(expr->kind)) {
+            case ieee::OperatorForm::Arithmetic: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                DFGNode* lhs = emitContextChain(binary.left, chain);
+                DFGNode* rhs = emitContextChain(binary.right, chain);
+                switch (expr->kind) {
+                    case SyntaxKind::AddExpression: return finish(ctx.graph.add(lhs, rhs));
+                    case SyntaxKind::SubtractExpression: return finish(ctx.graph.sub(lhs, rhs));
+                    case SyntaxKind::MultiplyExpression: return finish(ctx.graph.mul(lhs, rhs));
+                    case SyntaxKind::BinaryAndExpression: return finish(ctx.graph.bitwiseAnd(lhs, rhs));
+                    case SyntaxKind::BinaryOrExpression: return finish(ctx.graph.bitwiseOr(lhs, rhs));
+                    case SyntaxKind::BinaryXorExpression: return finish(ctx.graph.bitwiseXor(lhs, rhs));
+                    case SyntaxKind::BinaryXnorExpression: return finish(ctx.graph.bitwiseXnor(lhs, rhs));
+                    default: break;
+                }
+                break;
+            }
+            case ieee::OperatorForm::Shift: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                DFGNode* lhs = emitContextChain(binary.left, chain);
+                DFGNode* count = chain.shiftCounts.at(expr);
+                switch (expr->kind) {
+                    case SyntaxKind::LogicalShiftLeftExpression:
+                    case SyntaxKind::ArithmeticShiftLeftExpression:
+                        return finish(ctx.graph.shl(lhs, count));
+                    case SyntaxKind::LogicalShiftRightExpression:
+                        return finish(ctx.graph.shr(lhs, count));
+                    default:
+                        // `>>>` is arithmetic only in a signed chain (§11.4.10).
+                        return finish(chain.chainSigned ? ctx.graph.asr(lhs, count)
+                                                        : ctx.graph.shr(lhs, count));
+                }
+            }
+            case ieee::OperatorForm::Unary: {
+                DFGNode* operand =
+                    emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain);
+                switch (expr->kind) {
+                    case SyntaxKind::UnaryMinusExpression:
+                        return finish(ctx.graph.unaryNegate(operand));
+                    case SyntaxKind::UnaryBitwiseNotExpression:
+                        return finish(ctx.graph.bitwiseNot(operand));
+                    default:
+                        return operand;  // unary plus
+                }
+            }
+            case ieee::OperatorForm::Conditional: {
+                const auto& cond = expr->as<ConditionalExpressionSyntax>();
+                auto lit = chain.leaves.find(stripParens(cond.left));
+                auto rit = chain.leaves.find(stripParens(cond.right));
+                if (lit != chain.leaves.end() && rit != chain.leaves.end()) {
+                    // Arms of mismatched enum types are an error, as in the self-determined build.
+                    (void)mergeFrontendDataTypes(lit->second.value, rit->second.value, loc);
+                }
+                DFGNode* t = emitContextChain(cond.left, chain);
+                DFGNode* f = emitContextChain(cond.right, chain);
+                return finish(ctx.graph.mux(chain.conditions.at(expr), t, f));
+            }
+            default:
+                break;
+        }
+        throw CompilerError("[BUG] context chain kind without a chain operand form", loc);
+    }
+    switch (expr->kind) {
+        default: {
+            auto it = chain.leaves.find(expr);
+            if (it == chain.leaves.end()) {
+                throw CompilerError("[BUG] context chain leaf was not built", loc);
+            }
+            if (it->second.folded) {
+                auto* node = ctx.graph.constant(foldedLeafValue(expr, chain));
+                node->type = dfgWidthType(opType);
+                node->loc = loc;
+                return node;
+            }
+            if (it->second.literal) {
+                const BitVectorValue& own = *it->second.literal;
+                const BitVectorValue wanted = it->second.value.fill_literal
+                    ? (own.isZero() ? BitVectorValue::zero(chain.width, chain.chainSigned)
+                                    : BitVectorValue::ones(chain.width, chain.chainSigned))
+                    : own.resized(chain.width, chain.chainSigned);
+                auto* node = ctx.graph.constant(wanted);
+                node->type = dfgWidthType(opType);
+                node->loc = loc;
+                return node;
+            }
+            return convertOperandToContext(it->second.value, chain.width, chain.chainSigned, ctx,
+                                           loc).scalar;
+        }
+    }
+}
+
+// Builds `expr` as one chain. `contextWidth` is the width of the context; without one the chain is
+// self-determined: its width is the widest leaf (`selfChainType`: collect phase only, which equals
+// the IEEE self type of the root) and its sign is signed iff every leaf is.
+static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> contextWidth,
+                            ResolutionContext& ctx, bool operandsSigned) {
+    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+    ContextChain chain{.ctx = ctx, .width = 0};
+    collectContextChain(expr, chain, nullptr);
+    chain.chainSigned = operandsSigned && chain.allSigned();
+    const int resultWidth = contextWidth ? *contextWidth : chain.maxWidth();
+    if (resultWidth <= 0) {
+        throw CompilerError("context-determined expression has no width", loc);
+    }
+    // +-*&|^~ and left shifts are exact at the context width (their low bits depend only on low
+    // operand bits). A right shift needs the operand bits above it, so a chain with one is
+    // evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
+    chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
+    DFGNode* root = emitContextChain(expr, chain);
+    const Type result = Type::makeInteger(resultWidth, chain.chainSigned);
+    if (!root->hasType() || root->type->width != result.width) {
+        // A right-shift chain is truncated to the context width (a passthrough leaf is already
+        // W wide; node types are width-only, so a sign difference needs no node).
+        auto* truncated = ctx.graph.slice(root, result.width - 1, 0);
+        truncated->type = dfgWidthType(result);
+        if (root->loc) truncated->loc = root->loc;
+        root = truncated;
+    }
+    return ExprValue{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
+}
+
+}  // namespace
+
+// ---- shared context over several roots (IEEE 1800-2023 §11.6.1, §11.8.1) ----
+
+struct SharedContextState {
+    ResolutionContext& ctx;
+    struct Root {
+        const ExpressionSyntax* expr = nullptr;  // null for a typed root
+        std::unique_ptr<ContextChain> chain;
+        int typedWidth = 0;
+        bool typedSigned = false;
+        DFGNode* emitted = nullptr;
+    };
+    std::vector<Root> roots;
+    std::optional<Type> type;
+};
+
+SharedContext::SharedContext(ResolutionContext& ctx)
+    : state_(new SharedContextState{.ctx = ctx, .roots = {}, .type = std::nullopt}) {}
+SharedContext::~SharedContext() = default;
+
+size_t SharedContext::add(const ExpressionSyntax* root) {
+    auto& st = *state_;
+    if (st.type) {
+        throw CompilerError("[BUG] SharedContext::add after type()",
+                            resolveSourceLoc(*root, st.ctx.sm));
+    }
+    SharedContextState::Root r;
+    r.expr = root;
+    r.chain.reset(new ContextChain{.ctx = st.ctx, .width = 0});
+    collectContextChain(root, *r.chain, nullptr);
+    st.roots.push_back(std::move(r));
+    return st.roots.size() - 1;
+}
+
+size_t SharedContext::addTyped(int width, bool isSigned) {
+    auto& st = *state_;
+    if (st.type) throw CompilerError("[BUG] SharedContext::addTyped after type()", std::nullopt);
+    SharedContextState::Root r;
+    r.typedWidth = width;
+    r.typedSigned = isSigned;
+    st.roots.push_back(std::move(r));
+    return st.roots.size() - 1;
+}
+
+// The self type of a constant name or concatenation read without building a node, or nullopt.
+static std::optional<Type> constantItemSelfType(const ExpressionSyntax* expr,
+                                                ResolutionContext& ctx) {
+    expr = stripParens(expr);
+    const auto isScalar = [](const Type& t) { return !t.isStruct() && t.unpacked_dims.empty(); };
+    switch (expr->kind) {
+        case SyntaxKind::ConcatenationExpression:
+            return ieee::selfConcat(
+                constantExprWidth(expr, &ctx.sm, &ctx.params, ctx.constScope(), &ctx.pkgRegistry),
+                resolveSourceLoc(*expr, ctx.sm));
+        case SyntaxKind::IdentifierName: {
+            if (!ctx.symbols) return std::nullopt;
+            const std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
+            const Symbol* sym =
+                ctx.symbols->lookup(ctx.current_scope, name, resolveSourceLoc(*expr, ctx.sm));
+            if (!sym) return std::nullopt;
+            switch (sym->kind) {
+                case SymKind::Param:
+                case SymKind::Localparam:
+                case SymKind::Genvar:
+                case SymKind::EnumMember:
+                case SymKind::LoopVar: break;
+                default: return std::nullopt;
+            }
+            if (const Scope& declaring = ctx.symbols->scope(sym->scope);
+                declaring.kind == ScopeKind::Package) {
+                const PackageEntry& entry = ctx.pkgRegistry.at(declaring.package);
+                if (auto c = entry.constants.find(sym->name); c != entry.constants.end()) {
+                    return isScalar(c->second.type()) ? std::optional<Type>(c->second.type())
+                                                      : std::nullopt;
+                }
+                if (auto m = entry.enumMembers.find(sym->name); m != entry.enumMembers.end()) {
+                    return m->second.type();
+                }
+                return std::nullopt;
+            }
+            auto it = ctx.params.values.find(name);
+            if (it == ctx.params.values.end() || !isScalar(it->second.type())) return std::nullopt;
+            return it->second.type();
+        }
+        case SyntaxKind::ScopedName: {
+            const auto& scoped = expr->as<ScopedNameSyntax>();
+            if (scoped.separator.rawText() != "::" ||
+                scoped.left->kind != SyntaxKind::IdentifierName ||
+                scoped.right->kind != SyntaxKind::IdentifierName) {
+                return std::nullopt;
+            }
+            const std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
+            const std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+            auto pkgIt = ctx.pkgRegistry.find(pkgName);
+            if (pkgIt == ctx.pkgRegistry.end()) return std::nullopt;
+            if (auto m = pkgIt->second.enumMembers.find(itemName);
+                m != pkgIt->second.enumMembers.end()) {
+                return m->second.type();
+            }
+            if (auto c = pkgIt->second.constants.find(itemName);
+                c != pkgIt->second.constants.end() && isScalar(c->second.type())) {
+                return c->second.type();
+            }
+            return std::nullopt;
+        }
+        default: return std::nullopt;
+    }
+}
+
+size_t SharedContext::addConstant(const ExpressionSyntax* root) {
+    const auto* e = stripParens(root);
+    if (e->kind != SyntaxKind::IntegerLiteralExpression &&
+        e->kind != SyntaxKind::IntegerVectorExpression &&
+        e->kind != SyntaxKind::UnbasedUnsizedLiteralExpression) {
+        if (auto t = constantItemSelfType(e, state_->ctx)) {
+            return addTyped(t->width, t->integralSigned());
+        }
+    }
+    return add(root);
+}
+
+int SharedContext::selfWidth(size_t i) const {
+    const auto& r = state_->roots.at(i);
+    return r.chain ? r.chain->maxWidth() : r.typedWidth;
+}
+
+bool SharedContext::selfSigned(size_t i) const {
+    const auto& r = state_->roots.at(i);
+    return r.chain ? r.chain->allSigned() : r.typedSigned;
+}
+
+const Type& SharedContext::type() {
+    auto& st = *state_;
+    if (st.type) return *st.type;
+    if (st.roots.empty()) throw CompilerError("[BUG] SharedContext has no roots", std::nullopt);
+    const auto rootLoc = [&](size_t i) -> std::optional<SourceLoc> {
+        const auto* e = st.roots[i].expr;
+        return e ? std::optional<SourceLoc>(resolveSourceLoc(*e, st.ctx.sm)) : std::nullopt;
+    };
+    const auto rootSelf = [&](size_t i) { return Type::makeInteger(selfWidth(i), selfSigned(i)); };
+    Type shared = rootSelf(0);
+    for (size_t i = 1; i < st.roots.size(); ++i) {
+        shared = ieee::compareContext("shared context", shared, rootSelf(i), rootLoc(i));
+    }
+    if (shared.width <= 0) {
+        throw CompilerError("context-determined expression has no width", rootLoc(0));
+    }
+    for (auto& r : st.roots) {
+        if (!r.chain) continue;
+        r.chain->chainSigned = shared.isSigned();
+        r.chain->width = r.chain->hasRightShift ? std::max(shared.width, r.chain->maxWidth())
+                                                : shared.width;
+    }
+    st.type = shared;
+    return *st.type;
+}
+
+static const ContextChain::Leaf* rootLeaf(const SharedContextState::Root& r) {
+    if (!r.chain || !r.expr) return nullptr;
+    auto it = r.chain->leaves.find(stripParens(r.expr));
+    return it == r.chain->leaves.end() ? nullptr : &it->second;
+}
+
+bool SharedContext::isFill(size_t i) const {
+    const auto* leaf = rootLeaf(state_->roots.at(i));
+    return leaf && leaf->value.fill_literal;
+}
+
+const ExprValue* SharedContext::bareLeaf(size_t i) const {
+    const auto* leaf = rootLeaf(state_->roots.at(i));
+    if (!leaf || leaf->literal || leaf->value.fill_literal || !leaf->value.scalar) return nullptr;
+    return &leaf->value;
+}
+
+std::optional<BitVectorValue> SharedContext::constantValue(size_t i) {
+    const Type& W = type();
+    const auto* leaf = rootLeaf(state_->roots.at(i));
+    if (!leaf) return std::nullopt;
+    if (leaf->value.fill_literal) {
+        const bool zero = leaf->literal->isZero();
+        return zero ? BitVectorValue::zero(W.width, W.isSigned())
+                    : BitVectorValue::ones(W.width, W.isSigned());
+    }
+    if (leaf->literal) return leaf->literal->resized(W.width, W.isSigned());
+    if (leaf->folded) return foldedLeafValue(stripParens(state_->roots.at(i).expr), *state_->roots.at(i).chain);
+    if (leaf->value.scalar && leaf->value.scalar->kind() == DFGOp::CONST) {
+        return leaf->value.scalar->constValue().resized(W.width, W.isSigned());
+    }
+    return std::nullopt;
+}
+
+DFGNode* SharedContext::emit(size_t i) {
+    type();
+    auto& r = state_->roots.at(i);
+    if (!r.chain) throw CompilerError("[BUG] SharedContext::emit of a typed root", std::nullopt);
+    if (!r.emitted) r.emitted = emitContextChain(r.expr, *r.chain);
+    return r.emitted;
+}
+
+enum class CompareKind { Eq, Ne, Lt, Le, Gt, Ge };
+
+static const char* compareSymbol(CompareKind kind) {
+    switch (kind) {
+        case CompareKind::Eq: return "==";
+        case CompareKind::Ne: return "!=";
+        case CompareKind::Lt: return "<";
+        case CompareKind::Le: return "<=";
+        case CompareKind::Gt: return ">";
+        default: return ">=";
+    }
+}
+
+// One comparison between roots `li` and `ri` of `sc`, evaluated in the shared context (W, S): both
+// operands are converted to W by S (§11.8.2) and compared as S says. Enum operands compare by
+// value, as their base integral type (§6.19.3); two different enum types are rejected.
+// A leaf compared with a constant that fits the leaf's own width is compared at that width: the
+// extension by S is order-preserving, so the result is the same with no extension node. A
+// constant that does not fit never equals the leaf (== is 0, != is 1).
+static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, size_t ri,
+                               ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
+    const Type W = sc.type();
+    const ExprValue* lleaf = sc.bareLeaf(li);
+    const ExprValue* rleaf = sc.bareLeaf(ri);
+    const bool lEnum = lleaf && lleaf->type.isEnum();
+    const bool rEnum = rleaf && rleaf->type.isEnum();
+    if (lEnum && rEnum && lleaf->type.enumInfo().type_name != rleaf->type.enumInfo().type_name) {
+        throw CompilerError(std::format("Type error: cannot compare '{}' and '{}' with {}",
+                                        lleaf->type.enumInfo().type_name,
+                                        rleaf->type.enumInfo().type_name, compareSymbol(kind)),
+                            loc);
+    }
+    const bool enumInvolved = lEnum || rEnum;
+    const bool equality = kind == CompareKind::Eq || kind == CompareKind::Ne;
+    const Type one = ieee::selfOneBit();
+
+    auto freshConst = [&](const BitVectorValue& value, int width, bool isSigned) {
+        auto* node = ctx.graph.constant(value.resized(width, isSigned));
+        node->type = dfgWidthType(width);
+        if (loc) node->loc = *loc;
+        return node;
+    };
+    auto finish = [&](DFGNode* eqOrRel) -> DFGNode* {
+        if (!eqOrRel->hasType() || enumInvolved) eqOrRel->type = dfgWidthType(one);
+        if (loc) eqOrRel->loc = *loc;
+        if (kind == CompareKind::Ne) {
+            return lowerLogicalNot(
+                ExprValue{.type = one, .scalar = eqOrRel, .leaves = {}, .leaf_paths = {}}, ctx,
+                loc);
+        }
+        return eqOrRel;
+    };
+    auto build = [&](DFGNode* a, DFGNode* b) -> DFGNode* {
+        switch (kind) {
+            case CompareKind::Eq:
+            case CompareKind::Ne: return finish(ctx.graph.eq(a, b));
+            // The relational op itself carries the chain sign S (§11.8.1); operand node types
+            // are not consulted by the compare.
+            case CompareKind::Lt: return finish(W.isSigned() ? ctx.graph.slt(a, b) : ctx.graph.lt(a, b));
+            case CompareKind::Le: return finish(W.isSigned() ? ctx.graph.sle(a, b) : ctx.graph.le(a, b));
+            case CompareKind::Gt: return finish(W.isSigned() ? ctx.graph.sgt(a, b) : ctx.graph.gt(a, b));
+            default: return finish(W.isSigned() ? ctx.graph.sge(a, b) : ctx.graph.ge(a, b));
+        }
+    };
+
+    // Leaf (non-constant, narrower than W) against a constant.
+    const auto lc = sc.constantValue(li);
+    const auto rc = sc.constantValue(ri);
+    auto leafAgainstConstant = [&](const ExprValue* leaf, const BitVectorValue& constant,
+                                   bool leafIsLeft) -> DFGNode* {
+        const int wx = leaf->type.width;
+        if (wx >= W.width) return nullptr;
+        if (!equality && leaf->type.isEnum()) return nullptr;  // the narrow compare would be unsigned
+        const bool fits =
+            constant.resized(wx, W.isSigned()).resized(W.width, W.isSigned()).eq(constant);
+        if (!fits) {
+            if (!equality) return nullptr;
+            auto* folded = ctx.graph.constant(kind == CompareKind::Ne ? 1 : 0);
+            folded->type = dfgWidthType(one);
+            if (loc) folded->loc = *loc;
+            return folded;
+        }
+        DFGNode* narrow = freshConst(constant, wx, W.isSigned());
+        return leafIsLeft ? build(leaf->scalar, narrow) : build(narrow, leaf->scalar);
+    };
+    if (lleaf && rc && !lc) {
+        if (auto* node = leafAgainstConstant(lleaf, *rc, true)) return node;
+    } else if (rleaf && lc && !rc) {
+        if (auto* node = leafAgainstConstant(rleaf, *lc, false)) return node;
+    }
+
+    DFGNode* a = sc.emit(li);
+    DFGNode* b = sc.emit(ri);
+    return build(a, b);
+}
+
+ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
+                               ResolutionContext& ctx, bool operandsSigned) {
+    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+    if (W.width <= 0 || W.isStruct() || !W.unpacked_dims.empty()) {
+        throw CompilerError("[BUG] buildScalarInContext needs a scalar integral context type",
+                            loc);
+    }
+    if (!isContextChainRoot(expr)) {
+        throw CompilerError("[BUG] buildScalarInContext on an expression that is not a "
+                            "context-determined chain", loc);
+    }
+    return buildChain(expr, W.width, ctx, operandsSigned);
+}
+
+ExprValue buildSelfDeterminedChain(const ExpressionSyntax* expr, ResolutionContext& ctx) {
+    if (!isContextChainRoot(expr)) {
+        throw CompilerError("[BUG] buildSelfDeterminedChain on an expression that is not a "
+                            "context-determined chain", resolveSourceLoc(*expr, ctx.sm));
+    }
+    return buildChain(expr, std::nullopt, ctx, true);
 }
 
 ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
@@ -1051,32 +1803,55 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
 
     if (expr->kind() == DFGOp::CONST) {
         if (targetType && targetType->isEnum()) {
-            if (!expr->hasType() || !expr->type->isEnum() ||
-                expr->type->enumInfo().type_name != targetType->enumInfo().type_name) {
+            if (!value.type.isEnum() ||
+                value.type.enumInfo().type_name != targetType->enumInfo().type_name) {
                 throw CompilerError(std::format(
                     "Type error: cannot assign integer to enum type '{}' without cast",
                     targetType->enumInfo().type_name), loc);
             }
         }
-        expr->type = targetType ? *targetType : Type::makeInteger(targetWidth, targetSigned);
-        value.type = *expr->type;
+        // The value is resized by the constant's OWN sign (§10.7); retyping in place reads the
+        // raw bits at the new width (zero-extended). When the two agree the node is retyped
+        // as before; otherwise a fresh CONST carries the correct value (the original may be
+        // shared with other readers, so it is left untouched).
+        const Type newType = targetType ? *targetType : Type::makeInteger(targetWidth, targetSigned);
+        const bool ownSigned = value.type.integralSigned();
+        // Read at the value's visible width: the stored payload may carry stale high bits.
+        const BitVectorValue own = value.type.width > 0
+            ? expr->constValue().resized(value.type.width, false)
+            : expr->constValue();
+        const BitVectorValue inPlace = own.resized(targetWidth, false);
+        // A fill literal ('0/'1) fills the target at its full width (its width is
+        // context-determined). Identified by the syntax-set flag, never by the stored bits (a
+        // cast can leave stale high bits).
+        const BitVectorValue wanted = value.fill_literal
+            ? (own.isZero() ? BitVectorValue::zero(targetWidth, false)
+                            : BitVectorValue::ones(targetWidth, false))
+            : own.resized(targetWidth, ownSigned);
+        if (wanted.toHexString() == inPlace.toHexString()) {
+            expr->type = dfgWidthType(newType);
+            value.type = newType;
+            return value;
+        }
+        auto* fresh = ctx.graph.constant(wanted);
+        fresh->type = dfgWidthType(newType);
+        fresh->loc = expr->loc;
+        value.scalar = fresh;
+        value.type = newType;
         return value;
     }
 
     if (!expr->hasType()) {
-        if (targetType) {
-            expr->type = *targetType;
-            value.type = *targetType;
-        }
-        return value;
+        throw CompilerError(std::format("[BUG] untyped {} expression reached an assignment",
+                                        to_string(expr->kind())), loc);
     }
-    if (targetType && expr->type->kind == targetType->kind &&
-        expr->type->width == targetWidth && expr->type->isSigned() == targetSigned) {
+    if (targetType && value.type.kind == targetType->kind &&
+        value.type.width == targetWidth && value.type.isSigned() == targetSigned) {
         value.type = *targetType;
         return value;
     }
 
-    if (expr->type->width > targetWidth) {
+    if (value.type.width > targetWidth) {
         auto* highNode = ctx.graph.constant(targetWidth - 1);
         auto* lowNode = ctx.graph.constant(0);
         if (loc) {
@@ -1084,22 +1859,21 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
             lowNode->loc = *loc;
         }
         auto* truncated = ctx.graph.slice(expr, highNode, lowNode);
-        truncated->type = Type::makeInteger(targetWidth, targetSigned);
+        truncated->type = dfgWidthType(targetWidth);
         if (loc) truncated->loc = *loc;
         expr = truncated;
         value.scalar = expr;
-        value.type = *expr->type;
+        value.type = Type::makeInteger(targetWidth, targetSigned);
     }
 
     if (targetType && targetType->isEnum()) {
-        if (!expr->hasType() || expr->type->width != targetWidth) {
-            int sourceWidth = expr->hasType() ? expr->type->width : value.type.width;
+        if (value.type.width != targetWidth) {
             throw CompilerError(std::format(
                 "Type error: cast width mismatch: source is {} bits, target '{}' is {} bits",
-                sourceWidth, targetType->enumInfo().type_name, targetWidth), loc);
+                value.type.width, targetType->enumInfo().type_name, targetWidth), loc);
         }
-        if (!expr->type->isEnum() ||
-            expr->type->enumInfo().type_name != targetType->enumInfo().type_name) {
+        if (!value.type.isEnum() ||
+            value.type.enumInfo().type_name != targetType->enumInfo().type_name) {
             throw CompilerError(std::format(
                 "Type error: cannot assign integer to enum type '{}' without cast",
                 targetType->enumInfo().type_name), loc);
@@ -1108,63 +1882,39 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         return value;
     }
 
-    if (targetType && expr->type->kind != targetType->kind &&
-        expr->type->width == targetWidth && expr->type->isSigned() == targetSigned) {
-        auto* highNode = ctx.graph.constant(targetWidth - 1);
-        auto* lowNode = ctx.graph.constant(0);
-        if (loc) {
-            highNode->loc = *loc;
-            lowNode->loc = *loc;
+    if (targetType && value.type.width > 0 && value.type.width < targetWidth) {
+        // A narrower typed scalar is extended by its OWN sign (§10.7), not the target's.
+        if (value.type.width != expr->type->width) {
+            throw CompilerError(std::format(
+                "[BUG] assignment operand type is {} bits but its node is {} bits",
+                value.type.width, expr->type->width), loc);
         }
-        auto* retagged = ctx.graph.slice(expr, highNode, lowNode);
-        retagged->type = *targetType;
-        if (loc) retagged->loc = *loc;
-        value.scalar = retagged;
+        value = convertScalarWidth(std::move(value), targetWidth, value.type.isSigned(), ctx, loc,
+                                   value.type.integralSigned());
         value.type = *targetType;
         return value;
     }
 
-    if (expr->type->width == targetWidth && expr->type->isSigned() == targetSigned) {
-        value.type = *expr->type;
+    if (targetType && value.type.width == targetWidth) {
+        // Only the IEEE kind/sign differs: node types are width-only, so the node is reused.
+        value.type = *targetType;
         return value;
     }
 
     return value;
 }
 
-DFGNode* coerceAssignmentExprToWidth(ResolutionContext& ctx,
-                                            DFGNode* expr,
-                                            const std::optional<Type>& targetType,
-                                            const std::optional<SourceLoc>& loc) {
-    Type exprType = expr && expr->hasType() ? *expr->type : Type{};
-    ExprValue coerced = coerceAssignmentExprToWidth(
-        ctx, ExprValue{.type = exprType, .scalar = expr, .leaves = {}, .leaf_paths = {}}, targetType, loc);
-    return coerced.scalar;
-}
-
-DFGNode* tryBuildConstantExprNode(const ExpressionSyntax* expr, ResolutionContext& ctx) {
-    try {
-        auto value = evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-        auto* node = ctx.graph.constant(value);
-        node->loc = resolveSourceLoc(*expr, ctx.sm);
-        return node;
-    } catch (const std::runtime_error&) {
-        return nullptr;
-    }
-}
-
 static ExprValue constantValueToExprValue(const ConstantValue& value,
                                           ResolutionContext& ctx,
                                           const SourceLoc& loc,
                                           std::string_view name) {
-    auto scalar = value.asInt64();
-    if (!scalar) {
+    if (!value.isBits() && !(value.isAggregate() && value.type().isPackedStruct())) {
         throw CompilerError(
             "Aggregate constant field is not scalar: " + std::string(name),
             loc);
     }
-    auto* node = ctx.graph.constant(*scalar);
-    node->type = value.type();
+    auto* node = constantNodeOfValue(ctx, value);
+    node->type = dfgWidthType(value.type());
     node->loc = loc;
     return ExprValue{.type = value.type(), .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
@@ -1186,12 +1936,44 @@ ExprValue buildExprValue(
         auto loc = resolveSourceLoc(*expr, ctx.sm);
         auto& castExpr = expr->as<CastExpressionSyntax>();
         CastTargetResolution castTarget = resolveCastTarget(
-            *castExpr.left, ctx.params, &ctx.pkgRegistry, &ctx.namedTypeRegistry, &ctx.sm);
+            *castExpr.left, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
         Type castType = castTarget.type;
-        ExprValue inner = buildScalarExprValue(castExpr.right->expression, ctx);
+        // A chain operand is evaluated at the cast width (§6.24.1 casts convert as an assignment
+        // would; §11.6.1), so `9'(a8 + b8)` keeps the carry and `9'(~a8)` sets bit 8.
+        ExprValue inner =
+            (castType.width > 0 && castType.unpacked_dims.empty() &&
+             isContextChainRoot(castExpr.right->expression))
+                ? buildScalarInContext(
+                      castExpr.right->expression,
+                      castType.isStruct() ? Type::makeInteger(castType.width, false) : castType,
+                      ctx)
+                : buildScalarExprValue(castExpr.right->expression, ctx);
+        if (inner.fill_literal && inner.scalar && castType.width > 0 &&
+            castType.unpacked_dims.empty()) {
+            // A fill literal fills the cast width (§6.24.1: a cast converts as an assignment
+            // would).
+            const int fillWidth = castType.width;
+            auto* fill = ctx.graph.constant(inner.scalar->constValue().isZero()
+                                                ? BitVectorValue::zero(fillWidth, false)
+                                                : BitVectorValue::ones(fillWidth, false));
+            fill->type = Type::makeInteger(fillWidth, false);
+            fill->loc = loc;
+            inner = scalarValue(*fill->type, fill);
+        }
+        inner.fill_literal = false;
         if (castTarget.kind == CastTargetResolution::Kind::NamedType) {
-            validateNamedTypeCastWidth(inner, castType, loc);
+            // No width-equality rule: the conversion truncates or extends (§6.24.1), for enum
+            // and packed struct targets alike; an enum target takes any value (static cast).
             if (castType.isStruct() && castType.unpacked_dims.empty()) {
+                if (!inner.scalar) {
+                    throw CompilerError("Named-type cast requires a scalar expression", loc);
+                }
+                // An unsigned constant narrower than the struct is widened by
+                // buildAggregateLeavesFromScalar (a wider CONST), so no extension node is built.
+                if (!(inner.scalar->kind() == DFGOp::CONST && !inner.type.isSigned() &&
+                      inner.type.width < castType.width)) {
+                    inner = convertScalarWidth(std::move(inner), castType.width, false, ctx, loc);
+                }
                 return buildAggregateLeavesFromScalar(inner, castType, ctx, loc);
             }
             return retagConstOrReturnValue(inner, castType, ctx, loc);
@@ -1201,173 +1983,42 @@ ExprValue buildExprValue(
             throw CompilerError("Width cast requires a scalar expression", loc);
         }
 
-        // Compute the bit-width of a DFG node when it may not be typed yet.
-        // Returns 0 if width cannot be determined without running type_propagation.
-        static const auto computeKnownWidth = [](auto& self, const DFGNode* node) -> int {
-            if (node->hasType()) return node->type->width;
-            if (node->kind() == DFGOp::CONCAT) {
-                int total = 0;
-                for (const auto& part : node->concatParts()) {
-                    int w = self(self, part.node);
-                    if (w <= 0) return 0;
-                    total += w;
-                }
-                return total;
-            }
-            if (node->kind() == DFGOp::ADD || node->kind() == DFGOp::SUB ||
-                node->kind() == DFGOp::MUL ||
-                node->kind() == DFGOp::BITWISE_AND ||
-                node->kind() == DFGOp::BITWISE_OR ||
-                node->kind() == DFGOp::BITWISE_XOR ||
-                node->kind() == DFGOp::BITWISE_XNOR) {
-                auto inputs = node->binaryInputs();
-                int lw = self(self, inputs.lhs.node);
-                int rw = self(self, inputs.rhs.node);
-                if (lw <= 0 || rw <= 0) return 0;
-                return std::max(lw, rw);
-            }
-            if (node->kind() == DFGOp::SHL || node->kind() == DFGOp::SHR ||
-                node->kind() == DFGOp::ASR) {
-                return self(self, node->binaryInputs().lhs.node);
-            }
-            if (node->kind() == DFGOp::BITWISE_NOT ||
-                node->kind() == DFGOp::UNARY_NEGATE) {
-                return self(self, node->unaryInputs().operand.node);
-            }
-            if (node->kind() == DFGOp::EQ || node->kind() == DFGOp::LT ||
-                node->kind() == DFGOp::LE || node->kind() == DFGOp::GT ||
-                node->kind() == DFGOp::GE ||
-                node->kind() == DFGOp::REDUCTION_AND ||
-                node->kind() == DFGOp::REDUCTION_NAND ||
-                node->kind() == DFGOp::REDUCTION_OR ||
-                node->kind() == DFGOp::REDUCTION_NOR ||
-                node->kind() == DFGOp::REDUCTION_XOR ||
-                node->kind() == DFGOp::REDUCTION_XNOR) {
-                return 1;
-            }
-            if (node->kind() == DFGOp::MUX) {
-                int width = 0;
-                for (size_t i = 0; i < node->muxArmCount(); ++i) {
-                    int armWidth = self(self, node->muxArmData(i).node);
-                    if (armWidth <= 0) return 0;
-                    width = std::max(width, armWidth);
-                }
-                return width;
-            }
-            if (node->kind() == DFGOp::SIGNAL) {
-                auto drv = node->driver();
-                if (drv) return self(self, drv->node);
-            }
-            return 0;
-        };
-
-        int sourceWidth = computeKnownWidth(computeKnownWidth, inner.scalar);
-        if (sourceWidth <= 0) sourceWidth = inner.type.width;
+        const int sourceWidth = inner.type.width;
         if (inner.scalar->kind() == DFGOp::CONST) {
-            inner.scalar->type = castType;
+            retypeConst(inner.scalar, inner.type, castType);
         } else if (sourceWidth > castType.width) {
             auto* highNode = ctx.graph.constant(castType.width - 1);
             auto* lowNode = ctx.graph.constant(0);
             highNode->loc = loc;
             lowNode->loc = loc;
             auto* truncated = ctx.graph.slice(inner.scalar, highNode, lowNode);
-            truncated->type = castType;
+            truncated->type = dfgWidthType(castType);
             truncated->loc = loc;
             inner.scalar = truncated;
         } else {
-            auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
-            cast->type = castType;
-            if (inner.scalar->loc) cast->loc = inner.scalar->loc;
-            ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
-            inner.scalar = cast;
+            // Equal width: the node is reused (node types are width-only). A narrower operand is
+            // extended by its own sign (§6.24.1).
+            if (sourceWidth != castType.width) {
+                inner = convertScalarWidth(std::move(inner), castType.width,
+                                           inner.type.isSigned(), ctx, loc,
+                                           inner.type.integralSigned());
+            }
         }
-        inner.type = castType;
+        // §6.24.1: N'(x) keeps the operand's sign. The node above stays unsigned, as it
+        // always was (constant_eval.cpp types the width cast unsigned); T2.2 reconciles.
+        inner.type = ieee::selfSizeCast(castType.width, inner.type);
         return inner;
     }
-
-    // Compute the bit-width of a DFG node when it may not be typed yet.
-    // Returns 0 if width cannot be determined without running type_propagation.
-    static const auto computeKnownWidth = [](auto& self, const DFGNode* node) -> int {
-        if (node->hasType()) return node->type->width;
-        if (node->kind() == DFGOp::CONCAT) {
-            int total = 0;
-            for (const auto& part : node->concatParts()) {
-                int w = self(self, part.node);
-                if (w <= 0) return 0;
-                total += w;
-            }
-            return total;
-        }
-        if (node->kind() == DFGOp::ADD || node->kind() == DFGOp::SUB ||
-            node->kind() == DFGOp::MUL ||
-            node->kind() == DFGOp::BITWISE_AND ||
-            node->kind() == DFGOp::BITWISE_OR ||
-            node->kind() == DFGOp::BITWISE_XOR ||
-            node->kind() == DFGOp::BITWISE_XNOR) {
-            auto inputs = node->binaryInputs();
-            int lw = self(self, inputs.lhs.node);
-            int rw = self(self, inputs.rhs.node);
-            if (lw <= 0 || rw <= 0) return 0;
-            return std::max(lw, rw);
-        }
-        if (node->kind() == DFGOp::SHL || node->kind() == DFGOp::SHR ||
-            node->kind() == DFGOp::ASR) {
-            return self(self, node->binaryInputs().lhs.node);
-        }
-        if (node->kind() == DFGOp::BITWISE_NOT ||
-            node->kind() == DFGOp::UNARY_NEGATE) {
-            return self(self, node->unaryInputs().operand.node);
-        }
-        if (node->kind() == DFGOp::EQ || node->kind() == DFGOp::LT ||
-            node->kind() == DFGOp::LE || node->kind() == DFGOp::GT ||
-            node->kind() == DFGOp::GE ||
-            node->kind() == DFGOp::REDUCTION_AND ||
-            node->kind() == DFGOp::REDUCTION_NAND ||
-            node->kind() == DFGOp::REDUCTION_OR ||
-            node->kind() == DFGOp::REDUCTION_NOR ||
-            node->kind() == DFGOp::REDUCTION_XOR ||
-            node->kind() == DFGOp::REDUCTION_XNOR) {
-            return 1;
-        }
-        if (node->kind() == DFGOp::MUX) {
-            int width = 0;
-            for (size_t i = 0; i < node->muxArmCount(); ++i) {
-                int armWidth = self(self, node->muxArmData(i).node);
-                if (armWidth <= 0) return 0;
-                width = std::max(width, armWidth);
-            }
-            return width;
-        }
-        if (node->kind() == DFGOp::SIGNAL) {
-            auto drv = node->driver();
-            if (drv) return self(self, drv->node);
-        }
-        return 0;
-    };
 
     if (expr->kind == SyntaxKind::SignedCastExpression) {
         auto& castExpr = expr->as<SignedCastExpressionSyntax>();
         bool makeSigned = castExpr.signing.valueText() == "signed";
         ExprValue inner = buildScalarExprValue(castExpr.inner->expression, ctx);
-        int knownWidth = computeKnownWidth(computeKnownWidth, inner.scalar);
-        int castWidth = knownWidth > 0 ? knownWidth : inner.type.width;
-        Type newType = Type::makeInteger(castWidth, makeSigned,
+        inner.fill_literal = false;
+        Type newType = Type::makeInteger(inner.type.width, makeSigned,
                                         inner.type.packed_dims, inner.type.unpacked_dims);
         if (inner.scalar->kind() == DFGOp::CONST) {
-            inner.scalar->type = newType;
-        } else if (knownWidth > 0) {
-            // Create a placeholder SIGNAL carrying the signedness override so
-            // the simulator can sign- or zero-extend this node correctly when
-            // widening for arithmetic. Only possible when width is known now;
-            // for arith-op outputs (typed by type_propagation) the consuming
-            // context's own type handles the extension.
-            Type castType = Type::makeInteger(knownWidth, makeSigned,
-                                             inner.type.packed_dims, inner.type.unpacked_dims);
-            auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
-            cast->type = castType;
-            if (inner.scalar->loc) cast->loc = inner.scalar->loc;
-            ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
-            inner.scalar = cast;
+            retypeConst(inner.scalar, inner.type, newType);
         }
         inner.type = newType;
         return inner;
@@ -1382,20 +2033,10 @@ ExprValue buildExprValue(
                 bool makeSigned = (sysName == "$signed");
                 const auto* arg = singleOrderedSystemFunctionArg(invocation, sysName);
                 ExprValue inner = buildScalarExprValue(arg, ctx);
-                int knownWidth = computeKnownWidth(computeKnownWidth, inner.scalar);
-                int castWidth = knownWidth > 0 ? knownWidth : inner.type.width;
-                Type newType = Type::makeInteger(castWidth, makeSigned,
+                Type newType = Type::makeInteger(inner.type.width, makeSigned,
                                                 inner.type.packed_dims, inner.type.unpacked_dims);
                 if (inner.scalar->kind() == DFGOp::CONST) {
-                    inner.scalar->type = newType;
-                } else if (knownWidth > 0) {
-                    Type castType = Type::makeInteger(knownWidth, makeSigned,
-                                                     inner.type.packed_dims, inner.type.unpacked_dims);
-                    auto* cast = ctx.graph.placeholderSignal(inner.scalar->instance_path);
-                    cast->type = castType;
-                    if (inner.scalar->loc) cast->loc = inner.scalar->loc;
-                    ctx.graph.connectDriver(cast, DFGOutput{inner.scalar, 0});
-                    inner.scalar = cast;
+                    retypeConst(inner.scalar, inner.type, newType);
                 }
                 inner.type = newType;
                 return inner;
@@ -1404,7 +2045,9 @@ ExprValue buildExprValue(
     }
 
     if (expr->kind == SyntaxKind::ConditionalExpression) {
-        return buildConditionalExprValue(expr->as<ConditionalExpressionSyntax>(), ctx);
+        const auto& cond = expr->as<ConditionalExpressionSyntax>();
+        if (conditionalHasChainArm(cond)) return buildSelfDeterminedChain(expr, ctx);
+        return buildConditionalExprValue(cond, ctx);
     }
 
     if (expr->kind == SyntaxKind::AssignmentPatternExpression) {
@@ -1413,7 +2056,7 @@ ExprValue buildExprValue(
         if (!patternExpr.type) {
             throw CompilerError("Struct literal requires assignment context or explicit typedef prefix", loc);
         }
-        Type targetType = resolveType(*patternExpr.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+        Type targetType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry);
         if (!targetType.isStruct() || !targetType.unpacked_dims.empty()) {
             throw CompilerError("Only struct literals are supported for explicit typed assignment patterns", loc);
         }
@@ -1437,7 +2080,7 @@ ExprValue buildExprValue(
             }
             value = applySelector(value, *elemSelect->selector, ctx, resolveSourceLoc(*expr, ctx.sm));
         }
-        if (!value.type.unpacked_dims.empty() && value.leaves.empty()) {
+        if (value.type.hasElementLeaves() && value.leaves.empty()) {
             throw CompilerError("Array expression has no leaf binding", resolveSourceLoc(*expr, ctx.sm));
         }
         return value;
@@ -1593,8 +2236,17 @@ ExprValue buildExprValue(
                 scoped.right->kind == SyntaxKind::IdentifierName) {
                 std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
                 std::string fieldName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+                // A constant of this scope (not shadowed by a signal, not a package constant:
+                // those resolve through exprValueFromIdentifier below).
+                const Symbol* baseSym =
+                    ctx.symbols->lookup(ctx.current_scope, baseName, resolveSourceLoc(*expr, ctx.sm));
+                const bool scopeConstant = baseSym &&
+                    ctx.symbols->scope(baseSym->scope).kind != ScopeKind::Package &&
+                    (baseSym->kind == SymKind::Param || baseSym->kind == SymKind::Localparam ||
+                     baseSym->kind == SymKind::Genvar || baseSym->kind == SymKind::EnumMember ||
+                     baseSym->kind == SymKind::LoopVar);
                 auto valueIt = ctx.params.values.find(baseName);
-                if (valueIt != ctx.params.values.end()) {
+                if (scopeConstant && valueIt != ctx.params.values.end()) {
                     return constantValueToExprValue(
                         valueIt->second.field(fieldName),
                         ctx,
@@ -1626,11 +2278,11 @@ ExprValue buildExprValue(
         }
     }
 
-    auto* scalar = buildExprScalarImpl(expr, ctx);
-    if (!scalar || !scalar->hasType()) {
-        return ExprValue{.type = Type{}, .scalar = scalar, .leaves = {}, .leaf_paths = {}};
+    ExprValue value = buildExprScalarImpl(expr, ctx);
+    if (ieee::checkEnabled() && value.scalar) {
+        ieee::recordExpr(toString(expr->kind), *value.scalar, value.type);
     }
-    return ExprValue{.type = *scalar->type, .scalar = scalar, .leaves = {}, .leaf_paths = {}};
+    return value;
 }
 
 DFGNode* buildExprDFG(
@@ -1655,9 +2307,10 @@ ExprValue buildScalarExprValue(
         auto* node = value.leaves.size() == 1
             ? value.leaves[0]
             : ctx.graph.concat(value.leaves);
-        node->type = Type::makeInteger(value.type.width, false);
+        node->type = dfgWidthType(value.type.width);
         node->loc = resolveSourceLoc(*expr, ctx.sm);
-        return ExprValue{.type = *node->type, .scalar = node, .leaves = {}, .leaf_paths = {}};
+        return ExprValue{.type = Type::makeInteger(value.type.width, false), .scalar = node,
+                         .leaves = {}, .leaf_paths = {}};
     }
     if (value.type.isStruct()) {
         throw CompilerError("Array-valued expression used where scalar expression is required",
@@ -1674,7 +2327,7 @@ static ExprValue buildStructLiteralExprValue(const AssignmentPatternExpressionSy
                                              const Type& structType,
                                              ResolutionContext& ctx,
                                              const std::optional<SourceLoc>& loc) {
-    if (!structType.isStruct() || !structType.unpacked_dims.empty()) {
+    if (!structType.isSingleStruct()) {
         throw CompilerError("Struct literal target type is invalid", loc);
     }
 
@@ -1785,6 +2438,7 @@ static ExprValue buildStructLiteralExprValue(const AssignmentPatternExpressionSy
         .scalar = nullptr,
         .leaves = std::move(leaves),
         .leaf_paths = std::move(leafPaths),
+        .leaf_types = aggregateLeafTypes(structType),
     };
 }
 
@@ -1799,13 +2453,32 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         throw CompilerError("struct/vector assignment is not supported", loc);
     }
 
-    // For CONST sources, validateNamedTypeCastWidth skips the width check, so the
-    // CONST may be narrower than the target struct. Zero-extend to struct width so
-    // all field SLICEs are in-bounds (matches SV zero-extension semantics for casts).
+    // The source may be narrower than the target struct (a constant, or a value coerced by an
+    // assignment-pattern context). Zero-extend to struct width so all field SLICEs are
+    // in-bounds (matches SV zero-extension semantics).
     DFGNode* sourceScalar = scalarValue.scalar;
     if (sourceScalar->kind() == DFGOp::CONST &&
         scalarValue.type.width > 0 && scalarValue.type.width < targetType.width) {
+        if (scalarValue.type.isSigned()) {
+            throw CompilerError(
+                "[BUG] sign extension of a narrower signed constant into a packed struct", loc);
+        }
         auto* wider = ctx.graph.constant(sourceScalar->constValue());
+        wider->type = Type::makeInteger(targetType.width, false);
+        wider->loc = loc;
+        sourceScalar = wider;
+    } else if (sourceScalar->kind() != DFGOp::CONST &&
+               scalarValue.type.width > 0 && scalarValue.type.width < targetType.width) {
+        // Non-constant narrower value: zero-extend so field SLICEs are in-bounds.
+        if (scalarValue.type.isSigned()) {
+            throw CompilerError(
+                "Sign extension of a narrower signed value into a packed struct is not supported",
+                loc);
+        }
+        auto* pad = ctx.graph.constant(0);
+        pad->type = Type::makeInteger(targetType.width - scalarValue.type.width, false);
+        pad->loc = loc;
+        auto* wider = ctx.graph.concat(std::vector<DFGNode*>{pad, sourceScalar});
         wider->type = Type::makeInteger(targetType.width, false);
         wider->loc = loc;
         sourceScalar = wider;
@@ -1829,7 +2502,7 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         auto* loNode = ctx.graph.constant(lo);
         auto* hiNode = ctx.graph.constant(hi);
         auto* sliceNode = ctx.graph.slice(sourceScalar, hiNode, loNode);
-        sliceNode->type = plan[i].leaf_type;
+        sliceNode->type = dfgWidthType(plan[i].leaf_type);
         sliceNode->loc = loc;
         leaves.push_back(sliceNode);
     }
@@ -1845,6 +2518,7 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         .scalar = nullptr,
         .leaves = std::move(leaves),
         .leaf_paths = std::move(leafPaths),
+        .leaf_types = aggregateLeafTypes(targetType),
     };
 }
 
@@ -1858,7 +2532,9 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             return buildAssignmentPatternExprValueForTarget(
                 expr->as<AssignmentPatternExpressionSyntax>(), targetType, ctx, loc);
         }
-        if (targetType.isStruct() && expr->kind == SyntaxKind::ConditionalExpression) {
+        if (targetType.isStruct() && expr->kind == SyntaxKind::ConditionalExpression &&
+            !(targetType.isPackedStruct() && targetType.unpacked_dims.empty() &&
+              conditionalHasChainArm(expr->as<ConditionalExpressionSyntax>()))) {
             return buildConditionalExprValueForTarget(
                 expr->as<ConditionalExpressionSyntax>(),
                 targetType,
@@ -1866,11 +2542,33 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
                 loc,
                 allowAggregateScalarBroadcast);
         }
+        if (targetType.isPackedStruct() && targetType.unpacked_dims.empty() &&
+            isContextChainRoot(expr)) {
+            // An arithmetic / bitwise chain is an integral value: evaluated at the struct's
+            // width as an unsigned vector (§11.6.1), as the cast path does.
+            ExprValue inContext = buildScalarInContext(
+                expr, Type::makeInteger(targetType.width, false), ctx);
+            ExprValue coerced = coerceAssignmentExprToWidth(
+                ctx, std::move(inContext), Type::makeInteger(targetType.width, false), loc);
+            return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
+        }
         ExprValue value = buildExprValue(expr, ctx);
         if (!sameAggregateStructTypedefShape(value.type, targetType)) {
             bool rhsStructAggregate = typeContainsStructValue(value.type);
             if (rhsStructAggregate) {
                 throw CompilerError("whole-struct assignment requires matching typedef names", loc);
+            }
+            if (targetType.isPackedStruct() && targetType.unpacked_dims.empty() &&
+                (allowAggregateScalarBroadcast || !targetType.packed_dims.empty()) &&
+                value.scalar && value.leaves.empty() && !value.type.isAggregate()) {
+                // Packed aggregate (packed struct or packed array of structs):
+                // an integral value is the whole member value, coerced to its
+                // width, never broadcast per leaf. The flag marks an assignment
+                // pattern item context; a plain scalar assigned to a packed
+                // struct (e.g. a port connection) is still rejected below.
+                ExprValue coerced = coerceAssignmentExprToWidth(
+                    ctx, std::move(value), Type::makeInteger(targetType.width, false), loc);
+                return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
             }
             if (allowAggregateScalarBroadcast && targetType.isStruct() && targetType.unpacked_dims.empty()) {
                 return buildBroadcastValueFromScalar(value, targetType, ctx, loc);
@@ -1888,6 +2586,13 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
         expr->kind == SyntaxKind::AssignmentPatternExpression) {
         return buildAssignmentPatternExprValueForTarget(
             expr->as<AssignmentPatternExpressionSyntax>(), targetType, ctx, loc);
+    }
+
+    // The chain is evaluated at the target width (§11.6.1); an enum target takes the self-
+    // determined path (its assignment rules are checked by coerce).
+    if (targetType.width > 0 && !targetType.isEnum() && isContextChainRoot(expr)) {
+        ExprValue inContext = buildScalarInContext(expr, targetType, ctx);
+        return coerceAssignmentExprToWidth(ctx, std::move(inContext), targetType, loc);
     }
 
     ExprValue scalar = buildScalarExprValue(expr, ctx);
@@ -1948,7 +2653,7 @@ static ExprValue buildPackedArrayPatternExprValue(
                 continue;
             }
             int64_t idx = evaluateConstantExpr(item->key, ctx.params, ctx.sm, *item->key,
-                                               &ctx.pkgRegistry);
+                                               &ctx.pkgRegistry, ctx.constScope());
             if (keyedExprs.contains(idx)) {
                 throw CompilerError(
                     std::format("Assignment pattern has multiple keys for index {}", idx), loc);
@@ -1977,7 +2682,7 @@ static ExprValue buildPackedArrayPatternExprValue(
     }
 
     DFGNode* result = (numElements == 1) ? elementNodes[0] : ctx.graph.concat(elementNodes);
-    result->type = targetType;
+    result->type = dfgWidthType(targetType);
 
     return ExprValue{.type = targetType, .scalar = result, .leaves = {}, .leaf_paths = {}};
 }
@@ -1988,13 +2693,13 @@ ExprValue buildAssignmentPatternExprValueForTarget(
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc) {
     if (patternExpr.type) {
-        Type explicitType = resolveType(*patternExpr.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry);
+        Type explicitType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry);
         if (!sameAggregateStructTypedefShape(explicitType, targetType)) {
             throw CompilerError("whole-struct assignment requires matching typedef names", loc);
         }
     }
 
-    if (targetType.isStruct() && targetType.unpacked_dims.empty()) {
+    if (targetType.isSingleStruct()) {
         return buildStructLiteralExprValue(patternExpr, targetType, ctx, loc);
     }
 
@@ -2002,15 +2707,21 @@ ExprValue buildAssignmentPatternExprValueForTarget(
         return buildPackedArrayPatternExprValue(patternExpr, targetType, ctx, loc);
     }
 
-    if (!targetType.unpacked_dims.empty()) {
-        // Unpacked array target: one pattern item per outer element (ordered),
-        // or a single '{default: <expr>} replicated across the dimension.
-        // Each element is built recursively so struct and nested-array
-        // elements work.
-        Type elementType = targetType;
-        const auto dim = elementType.unpacked_dims.front();
-        elementType.unpacked_dims.erase(elementType.unpacked_dims.begin());
+    if (targetType.hasElementLeaves()) {
+        // Unpacked array or packed array of structs: one pattern item per
+        // outer element (ordered, first item = first/MSB element), or a single
+        // '{default: <expr>} replicated across the dimension. Each element is
+        // built recursively so struct and nested-array elements work.
+        const Dimension dim = targetType.outerDim();
+        const Type elementType = targetType.elementType();
         const size_t count = static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
+
+        // An item targeting a packed element (packed struct) is that element's
+        // whole value; buildValueForTargetType applies that rule.
+        auto buildElement = [&](const ExpressionSyntax* item) -> ExprValue {
+            return buildValueForTargetType(item, elementType, ctx, loc,
+                                           elementType.isPackedStruct());
+        };
 
         std::vector<ExprValue> elements;
         if (patternExpr.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
@@ -2023,8 +2734,7 @@ ExprValue buildAssignmentPatternExprValueForTarget(
             }
             elements.reserve(count);
             for (const auto* item : pattern.items) {
-                elements.push_back(
-                    buildValueForTargetType(item, elementType, ctx, loc, false));
+                elements.push_back(buildElement(item));
             }
         } else if (patternExpr.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
             const auto& pattern = patternExpr.pattern->as<StructuredAssignmentPatternSyntax>();
@@ -2035,20 +2745,33 @@ ExprValue buildAssignmentPatternExprValueForTarget(
                     "assignment patterns with struct elements",
                     loc);
             }
-            ExprValue element = elementType.isAggregate()
+            // '{default: <expr>} descends only into unpacked aggregates; a
+            // packed element (integral, packed struct, packed array of
+            // structs) takes the default expression as its whole value.
+            const bool descend = !elementType.unpacked_dims.empty() ||
+                (elementType.isStruct() && !elementType.isPackedStruct());
+            // An item that is itself a pattern is already the pattern for the
+            // next level; a non-pattern default is re-applied one level down.
+            const ExpressionSyntax* defaultItem = pattern.items[0]->expr;
+            const bool itemIsPattern = defaultItem->kind == SyntaxKind::AssignmentPatternExpression;
+            ExprValue element = (descend && !itemIsPattern)
                 ? buildValueForTargetType(&patternExpr, elementType, ctx, loc, false)
-                : buildValueForTargetType(pattern.items[0]->expr, elementType, ctx, loc, false);
+                : buildElement(defaultItem);
             elements.assign(count, element);
         } else {
             throw CompilerError("Replicated assignment patterns are not yet supported", loc);
         }
 
         std::vector<DFGNode*> leaves;
+        std::vector<Type> leafTypes;
         for (const auto& element : elements) {
             if (!element.leaves.empty()) {
                 leaves.insert(leaves.end(), element.leaves.begin(), element.leaves.end());
+                leafTypes.insert(leafTypes.end(), element.leaf_types.begin(),
+                                 element.leaf_types.end());
             } else if (element.scalar) {
                 leaves.push_back(element.scalar);
+                leafTypes.push_back(element.type);
             } else {
                 throw CompilerError("Assignment pattern element has no value", loc);
             }
@@ -2058,6 +2781,7 @@ ExprValue buildAssignmentPatternExprValueForTarget(
             .scalar = nullptr,
             .leaves = std::move(leaves),
             .leaf_paths = {},
+            .leaf_types = std::move(leafTypes),
         };
     }
 
@@ -2082,7 +2806,7 @@ bool expressionNeedsAssignmentPatternContext(const ExpressionSyntax* expr) {
     }
 }
 
-DFGNode* buildExprScalarImpl(
+ExprValue buildExprScalarImpl(
         const ExpressionSyntax* expr,
         ResolutionContext& ctx
 ) {
@@ -2091,13 +2815,13 @@ DFGNode* buildExprScalarImpl(
     }
 
     switch (expr->kind) {
-        case SyntaxKind::IntegerLiteralExpression: {
-            auto& literal = expr->as<LiteralExpressionSyntax>();
-            auto text = literal.literal.rawText();
-            int64_t value = std::stoll(std::string(text));
-            auto* node = ctx.graph.constant(value);
+        case SyntaxKind::IntegerLiteralExpression:
+        case SyntaxKind::IntegerVectorExpression: {
+            const ConstantValue lit = parseIntegerLiteral(*expr, &ctx.sm);
+            auto* node = ctx.graph.constant(lit.toBitVectorValue());
+            node->type = dfgWidthType(lit.type());
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(lit.type(), node);
         }
 
         case SyntaxKind::UnbasedUnsizedLiteralExpression: {
@@ -2109,77 +2833,10 @@ DFGNode* buildExprScalarImpl(
             int64_t value = (ch == '1') ? -1 : 0;
             auto* node = ctx.graph.constant(value);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
-        }
-
-        case SyntaxKind::IntegerVectorExpression: {
-            auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
-            const auto lit = parseIntegerVectorExpression(vecExpr);
-            auto* node = ctx.graph.constant(lit.value);
-            node->type = Type::makeInteger(lit.width, lit.is_signed);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
-        }
-
-        case SyntaxKind::IdentifierName: {
-            auto& name = expr->as<IdentifierNameSyntax>();
-            std::string baseName(name.identifier.valueText());
-            // In combinational blocks, if this target was already assigned,
-            // use the current driver (not the bound DFG node) to avoid cycles.
-            if (!ctx.is_sequential) {
-                auto it = ctx.combDrivers.find(baseName);
-                if (it != ctx.combDrivers.end()) {
-                    return it->second;
-                }
-            }
-            // Check generate-scope local nodes/flops first.
-            {
-                auto it = ctx.local_nodes.find(baseName);
-                if (it != ctx.local_nodes.end()) return it->second;
-            }
-            // Check if baseName is a genvar/enum-member: in params but not in the DFG
-            if (lookupNamedNodeInModule(ctx, baseName) == nullptr) {
-                // Check enum members/localparams first (for properly-typed CONST nodes)
-                auto eit = ctx.enumMemberValues.find(baseName);
-                if (eit != ctx.enumMemberValues.end()) {
-                    auto* n = ctx.graph.constant(eit->second.first);
-                    n->type = eit->second.second;
-                    n->loc = resolveSourceLoc(*expr, ctx.sm);
-                    return n;
-                }
-                auto paramIt = ctx.params.values.find(baseName);
-                if (paramIt != ctx.params.values.end()) {
-                    auto exprLoc = resolveSourceLoc(*expr, ctx.sm);
-                    ExprValue value = exprValueFromConstantParam(
-                        baseName, paramIt->second, exprLoc, ctx.graph);
-                    if (value.type.isPackedStruct() && !value.leaves.empty()) {
-                        auto* n = value.leaves.size() == 1
-                            ? value.leaves[0]
-                            : ctx.graph.concat(value.leaves);
-                        n->type = Type::makeInteger(value.type.width, false);
-                        n->loc = exprLoc;
-                        return n;
-                    }
-                    if (value.type.isStruct() || !value.type.unpacked_dims.empty()) {
-                        throw CompilerError(
-                            "Array-valued expression used where scalar expression is required",
-                            exprLoc);
-                    }
-                    if (!value.scalar) {
-                        throw CompilerError(
-                            "Expression did not produce a scalar DFG node",
-                            exprLoc);
-                    }
-                    return value.scalar;
-                }
-            }
-            const auto node = resolveIdentifier(
-                    baseName,
-                    ctx,
-                    true,
-                    ctx.flopNames
-            );
-            return node;
+            // Context sizing is Step T3a; the fill literal is a 32-bit unsigned.
+            ExprValue fill = scalarValue(Type::makeInteger(32, false), node);
+            fill.fill_literal = true;
+            return fill;
         }
 
         case SyntaxKind::ScopedName: {
@@ -2193,7 +2850,7 @@ DFGNode* buildExprScalarImpl(
                 treatAsFieldAccess = lookupDeclaredType(baseName, ctx) != nullptr;
             }
             if (treatAsFieldAccess) {
-                return buildScalarExprValue(expr, ctx).scalar;
+                return buildScalarExprValue(expr, ctx);
             }
             // Package-qualified reference: pkg::MEMBER
             std::string pkgName  = std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
@@ -2206,765 +2863,231 @@ DFGNode* buildExprScalarImpl(
             if (mit == pkgIt->second.enumMembers.end() && cit == pkgIt->second.constants.end())
                 throw CompilerError("Unknown package member: " + pkgName + "::" + itemName, resolveSourceLoc(*expr, ctx.sm));
             if (mit == pkgIt->second.enumMembers.end()) {
-                auto* n = ctx.graph.constant(cit->second.requireInt64(
-                    "DFG package constant " + pkgName + "::" + itemName));
-                n->type = cit->second.type();
+                if (!cit->second.isBits() &&
+                    !(cit->second.isAggregate() && cit->second.type().isPackedStruct())) {
+                    throw CompilerError("Package constant " + pkgName + "::" + itemName +
+                                            " is not a bit-vector constant",
+                                        resolveSourceLoc(*expr, ctx.sm));
+                }
+                auto* n = constantNodeOfValue(ctx, cit->second);
+                n->type = dfgWidthType(cit->second.type());
                 n->loc  = resolveSourceLoc(*expr, ctx.sm);
-                return n;
+                return scalarValue(cit->second.type(), n);
             }
-            auto* n = ctx.graph.constant(mit->second.first);
-            n->type = mit->second.second;
+            auto* n = ctx.graph.constant(mit->second.toBitVectorValue());
+            n->type = dfgWidthType(mit->second.type());
             n->loc  = resolveSourceLoc(*expr, ctx.sm);
-            return n;
-        }
-
-        case SyntaxKind::IdentifierSelectName: {
-            auto& name = expr->as<IdentifierSelectNameSyntax>();
-            std::string baseName(name.identifier.valueText());
-            if (ctx.params.values.contains(baseName)) {
-                return buildScalarExprValue(expr, ctx).scalar;
-            }
-            DFGNode* node = nullptr;
-            if (!ctx.is_sequential) {
-                auto it = ctx.combDrivers.find(baseName);
-                if (it != ctx.combDrivers.end()) {
-                    node = it->second;
-                }
-            }
-            if (!node) {
-                // Check generate-scope local nodes first.
-                auto localIt = ctx.local_nodes.find(baseName);
-                if (localIt != ctx.local_nodes.end()) {
-                    node = localIt->second;
-                } else {
-                    node = resolveIdentifier(
-                            baseName,
-                            ctx,
-                            true,
-                            ctx.flopNames
-                    );
-                }
-            }
-            const auto selectors = &name.selectors;
-            auto indexedSignalNode = node;
-            std::optional<Type> currentSelectedType;
-            if (const auto* declaredType = lookupDeclaredType(baseName, ctx)) {
-                currentSelectedType = *declaredType;
-            } else if (node && node->hasType()) {
-                currentSelectedType = *node->type;
-            }
-
-            if (selectors){
-                for (const auto& elemSelect: *selectors){
-                    if (!elemSelect->selector){
-                        throw CompilerError(
-                            "Empty selector not allowed.",
-                            resolveSourceLoc(*expr, ctx.sm));
-                    }
-                    if (elemSelect->selector->kind == SyntaxKind::BitSelect){
-                        const auto& bitSelect = elemSelect->selector->as<BitSelectSyntax>();
-                        try {
-                            int64_t idx = evaluateConstantExpr(bitSelect.expr, ctx.params);
-                            if (currentSelectedType && !currentSelectedType->unpacked_dims.empty()) {
-                                std::string elemKey = baseName + "[" + std::to_string(idx) + "]";
-                                if (auto elemIt = ctx.local_nodes.find(elemKey);
-                                        elemIt != ctx.local_nodes.end()) {
-                                    indexedSignalNode = elemIt->second;
-                                    if (indexedSignalNode->hasType()) {
-                                        currentSelectedType = *indexedSignalNode->type;
-                                    } else {
-                                        Type narrowed = *currentSelectedType;
-                                        narrowed.unpacked_dims.erase(narrowed.unpacked_dims.begin());
-                                        indexedSignalNode->type = narrowed;
-                                        currentSelectedType = narrowed;
-                                    }
-                                    baseName = elemKey;
-                                    continue;
-                                }
-                                if (auto* elemNode = lookupNamedNodeInModule(ctx, elemKey)) {
-                                    indexedSignalNode = elemNode;
-                                    if (indexedSignalNode->hasType()) {
-                                        currentSelectedType = *indexedSignalNode->type;
-                                    } else {
-                                        Type narrowed = *currentSelectedType;
-                                        narrowed.unpacked_dims.erase(narrowed.unpacked_dims.begin());
-                                        indexedSignalNode->type = narrowed;
-                                        currentSelectedType = narrowed;
-                                    }
-                                    baseName = elemKey;
-                                    continue;
-                                }
-                                throw CompilerError(
-                                    "Internal error: unpacked array leaf not found for " + elemKey,
-                                    resolveSourceLoc(*expr, ctx.sm));
-                            }
-
-                            if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
-                                int64_t offset = packedIndexOffsetFromLsb(dim, idx) * elemWidth;
-                                auto* lowNode = ctx.graph.constant(offset);
-                                auto* highNode = ctx.graph.constant(offset + elemWidth - 1);
-                                indexedSignalNode = ctx.graph.slice(indexedSignalNode, highNode, lowNode);
-                                indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-
-                                Type narrowed = *currentSelectedType;
-                                narrowed.width = static_cast<int>(elemWidth);
-                                narrowed.packed_dims.erase(narrowed.packed_dims.begin());
-                                indexedSignalNode->type = narrowed;
-                                currentSelectedType = narrowed;
-                                continue;
-                            }
-                        } catch (const std::runtime_error&) {
-                            // not constant — emit MUX for unpacked array or single-bit packed selects
-                        }
-                        auto* selectorExprNode = buildExprDFG(bitSelect.expr, ctx);
-                        if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                            ExprValue baseValue{
-                                .type = *currentSelectedType,
-                                .scalar = indexedSignalNode,
-                                .leaves = {},
-                                .leaf_paths = {},
-                            };
-                            ExprValue selected = selectDynamicPackedSingleBit(
-                                baseValue,
-                                selectorExprNode,
-                                ctx,
-                                resolveSourceLoc(*expr, ctx.sm));
-                            indexedSignalNode = selected.scalar;
-                            currentSelectedType = selected.type;
-                            continue;
-                        }
-                        if (!currentSelectedType || currentSelectedType->unpacked_dims.empty()) {
-                            throw CompilerError(
-                                "Dynamic bit-select on packed vector is not yet supported",
-                                resolveSourceLoc(*expr, ctx.sm));
-                        }
-                        // Dynamic unpacked array indexing → MUX.
-                        // Per IEEE 1800-2023 §11.5.2, out-of-bounds access returns x (4-state)
-                        // or 0 (2-state). We return 0 to match Verilator's 2-state behavior.
-                        // TODO: Return don't-care once the IR supports it — using 0 pessimizes
-                        //       synthesis results for designs with out-of-bounds-free guarantees.
-                        const auto& dim = currentSelectedType->unpacked_dims.front();
-                        int64_t lo = std::min((int64_t)dim.left, (int64_t)dim.right);
-                        int64_t hi = std::max((int64_t)dim.left, (int64_t)dim.right);
-                        int64_t N  = hi - lo + 1;
-
-                        if (N == 1) {
-                            // Degenerate single-element array: no MUX needed.
-                            Type narrowed = *currentSelectedType;
-                            narrowed.unpacked_dims.erase(narrowed.unpacked_dims.begin());
-                            std::string elemKey = baseName + "[" + std::to_string(lo) + "]";
-                            if (auto* elemNode = lookupLeafNode(ctx, elemKey)) {
-                                indexedSignalNode = elemNode;
-                                indexedSignalNode->type = narrowed;
-                            } else {
-                                throw CompilerError(
-                                    "Internal error: unpacked array leaf not found for " + elemKey,
-                                    resolveSourceLoc(*expr, ctx.sm));
-                            }
-                        } else {
-                            // Selector width S = ceil(log2(N)).
-                            int S = 0;
-                            while ((1LL << S) < N) ++S;
-                            int64_t totalCodes = 1LL << S;
-
-                            // Adjust selector: adjusted = raw - lo (arm 0 → index lo, etc.).
-                            // Skip subtraction for the common lo == 0 case.
-                            DFGNode* adjustedSel = selectorExprNode;
-                            if (lo != 0) {
-                                adjustedSel = ctx.graph.sub(
-                                    selectorExprNode, ctx.graph.constant(lo));
-                                adjustedSel->loc = resolveSourceLoc(*expr, ctx.sm);
-                            }
-                            // Truncate to S bits so the selector covers exactly [0, 2^S - 1].
-                            DFGNode* truncSel = ctx.graph.slice(
-                                adjustedSel,
-                                ctx.graph.constant(S - 1),
-                                ctx.graph.constant(0));
-                            truncSel->loc = resolveSourceLoc(*expr, ctx.sm);
-
-                            std::vector<int64_t> armValues;
-                            std::vector<DFGNode*> armData;
-                            Type armType = *currentSelectedType;
-                            armType.unpacked_dims.erase(armType.unpacked_dims.begin());
-                            DFGNode* zeroNode = zeroScalarForType(ctx.graph, armType);
-
-                            for (int64_t v = 0; v < totalCodes; v++) {
-                                armValues.push_back(v);
-                                if (v < N) {
-                                    int64_t idx = lo + v;
-                                    std::string elemKey = baseName + "[" + std::to_string(idx) + "]";
-                                    auto* arm = lookupLeafNode(ctx, elemKey);
-                                    if (!arm) {
-                                        throw CompilerError(
-                                            "Internal error: unpacked array leaf not found for " + elemKey,
-                                            resolveSourceLoc(*expr, ctx.sm));
-                                    }
-                                    armData.push_back(arm);
-                                } else {
-                                    // Out-of-bounds → 0 (see TODO above)
-                                    armData.push_back(zeroNode);
-                                }
-                            }
-
-                            indexedSignalNode = ctx.graph.mux(truncSel, armValues, armData);
-                            indexedSignalNode->type = armType;
-                        }
-                        indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        Type narrowed = *currentSelectedType;
-                        narrowed.unpacked_dims.erase(narrowed.unpacked_dims.begin());
-                        indexedSignalNode->type = narrowed;
-                        currentSelectedType = narrowed;
-                    } else if (elemSelect->selector->kind == SyntaxKind::SimpleRangeSelect){
-                        if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty() ||
-                                currentSelectedType->isStruct()) {
-                            throw CompilerError(
-                                "Range-select requires a packed source with known type",
-                                resolveSourceLoc(*expr, ctx.sm));
-                        }
-                        const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                        int64_t left = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                            ctx.sm, *rangeSelect.left,
-                                                            &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                             ctx.sm, *rangeSelect.right,
-                                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        if (!currentSelectedType->packed_dims.empty() &&
-                                currentSelectedType->packed_dims.front().right != 0) {
-                            const auto& dim = currentSelectedType->packed_dims.front();
-                            left = packedIndexOffsetFromLsb(dim, left);
-                            right = packedIndexOffsetFromLsb(dim, right);
-                        }
-                        auto* leftNode = ctx.graph.constant(left);
-                        auto* rightNode = ctx.graph.constant(right);
-                        indexedSignalNode = ctx.graph.slice(indexedSignalNode, leftNode, rightNode);
-                        indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        Type narrowed = Type::makeInteger(
-                            static_cast<int>(std::llabs(left - right) + 1),
-                            currentSelectedType->isSigned());
-                        indexedSignalNode->type = narrowed;
-                        currentSelectedType = narrowed;
-                    } else if (elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect) {
-                        // [base +: width] → [base+width-1 : base]
-                        // Per SV spec, width must be constant; base may be dynamic.
-                        const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                        auto* baseNode  = buildExprDFG(rangeSelect.left,  ctx);
-                        int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                             ctx.sm, *rangeSelect.right,
-                                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        try {
-                            int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                                ctx.sm, *rangeSelect.left,
-                                                                &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                            if (currentSelectedType && !currentSelectedType->packed_dims.empty() &&
-                                    currentSelectedType->packed_dims.front().right != 0) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                base = packedIndexOffsetFromLsb(dim, base);
-                            }
-                            auto* high = ctx.graph.constant(base + width - 1);
-                            auto* low  = ctx.graph.constant(base);
-                            indexedSignalNode = ctx.graph.slice(indexedSignalNode, high, low);
-                            indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        } catch (const std::runtime_error&) {
-                            if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty()) {
-                                throw CompilerError(
-                                    "Indexed part-select [base +: width] requires a packed source",
-                                    resolveSourceLoc(*expr, ctx.sm));
-                            }
-
-                            int64_t sourceWidth = currentSelectedType->width;
-                            int64_t maxLow = sourceWidth - width;
-                            int selBits = 0;
-                            while ((1LL << selBits) < sourceWidth) ++selBits;
-                            if (selBits == 0) selBits = 1;
-
-                            DFGNode* adjustedBase = baseNode;
-                            if (!currentSelectedType->packed_dims.empty() &&
-                                    currentSelectedType->packed_dims.front().right != 0) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                if (dim.left >= dim.right) {
-                                    adjustedBase = ctx.graph.sub(baseNode, ctx.graph.constant(dim.right));
-                                } else {
-                                    adjustedBase = ctx.graph.sub(ctx.graph.constant(dim.right), baseNode);
-                                }
-                                adjustedBase->loc = resolveSourceLoc(*expr, ctx.sm);
-                            }
-                            auto* truncSel = ctx.graph.slice(
-                                adjustedBase,
-                                ctx.graph.constant(selBits - 1),
-                                ctx.graph.constant(0));
-                            truncSel->loc = resolveSourceLoc(*expr, ctx.sm);
-
-                            std::vector<int64_t> armValues;
-                            std::vector<DFGNode*> armData;
-                            DFGNode* zeroNode = ctx.graph.constant(0);
-                            zeroNode->type = Type::makeInteger(
-                                static_cast<int>(width), currentSelectedType->isSigned());
-
-                            for (int64_t v = 0; v < (1LL << selBits); ++v) {
-                                armValues.push_back(v);
-                                if (v <= maxLow) {
-                                    auto* high = ctx.graph.constant(v + width - 1);
-                                    auto* low  = ctx.graph.constant(v);
-                                    auto* slice = ctx.graph.slice(indexedSignalNode, high, low);
-                                    slice->loc = resolveSourceLoc(*expr, ctx.sm);
-                                    slice->type = Type::makeInteger(
-                                        static_cast<int>(width), currentSelectedType->isSigned());
-                                    armData.push_back(slice);
-                                } else {
-                                    armData.push_back(zeroNode);
-                                }
-                            }
-
-                            indexedSignalNode = ctx.graph.mux(truncSel, armValues, armData);
-                            indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        }
-                        currentSelectedType = Type::makeInteger(
-                            static_cast<int>(width),
-                            currentSelectedType ? currentSelectedType->isSigned() : false);
-                        indexedSignalNode->type = *currentSelectedType;
-                    } else if (elemSelect->selector->kind == SyntaxKind::DescendingRangeSelect) {
-                        // [base -: width] → [base : base-width+1]
-                        const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                        auto* baseNode  = buildExprDFG(rangeSelect.left,  ctx);
-                        int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                             ctx.sm, *rangeSelect.right,
-                                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                        try {
-                            int64_t base = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                                ctx.sm, *rangeSelect.left,
-                                                                &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                            if (currentSelectedType && !currentSelectedType->packed_dims.empty() &&
-                                    currentSelectedType->packed_dims.front().right != 0) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                base = packedIndexOffsetFromLsb(dim, base);
-                            }
-                            auto* high = ctx.graph.constant(base);
-                            auto* low  = ctx.graph.constant(base - width + 1);
-                            indexedSignalNode = ctx.graph.slice(indexedSignalNode, high, low);
-                            indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        } catch (const std::runtime_error&) {
-                            if (!currentSelectedType || !currentSelectedType->unpacked_dims.empty()) {
-                                throw CompilerError(
-                                    "Indexed part-select [base -: width] requires a packed source",
-                                    resolveSourceLoc(*expr, ctx.sm));
-                            }
-
-                            int64_t sourceWidth = currentSelectedType->width;
-                            int selBits = 0;
-                            while ((1LL << selBits) < sourceWidth) ++selBits;
-                            if (selBits == 0) selBits = 1;
-
-                            DFGNode* adjustedBase = baseNode;
-                            if (!currentSelectedType->packed_dims.empty() &&
-                                    currentSelectedType->packed_dims.front().right != 0) {
-                                const auto& dim = currentSelectedType->packed_dims.front();
-                                if (dim.left >= dim.right) {
-                                    adjustedBase = ctx.graph.sub(baseNode, ctx.graph.constant(dim.right));
-                                } else {
-                                    adjustedBase = ctx.graph.sub(ctx.graph.constant(dim.right), baseNode);
-                                }
-                                adjustedBase->loc = resolveSourceLoc(*expr, ctx.sm);
-                            }
-                            auto* truncSel = ctx.graph.slice(
-                                adjustedBase,
-                                ctx.graph.constant(selBits - 1),
-                                ctx.graph.constant(0));
-                            truncSel->loc = resolveSourceLoc(*expr, ctx.sm);
-
-                            std::vector<int64_t> armValues;
-                            std::vector<DFGNode*> armData;
-                            DFGNode* zeroNode = ctx.graph.constant(0);
-                            zeroNode->type = Type::makeInteger(
-                                static_cast<int>(width), currentSelectedType->isSigned());
-
-                            for (int64_t v = 0; v < (1LL << selBits); ++v) {
-                                armValues.push_back(v);
-                                if (v >= width - 1 && v < sourceWidth) {
-                                    auto* high = ctx.graph.constant(v);
-                                    auto* low  = ctx.graph.constant(v - width + 1);
-                                    auto* slice = ctx.graph.slice(indexedSignalNode, high, low);
-                                    slice->loc = resolveSourceLoc(*expr, ctx.sm);
-                                    slice->type = Type::makeInteger(
-                                        static_cast<int>(width), currentSelectedType->isSigned());
-                                    armData.push_back(slice);
-                                } else {
-                                    armData.push_back(zeroNode);
-                                }
-                            }
-
-                            indexedSignalNode = ctx.graph.mux(truncSel, armValues, armData);
-                            indexedSignalNode->loc = resolveSourceLoc(*expr, ctx.sm);
-                        }
-                        currentSelectedType = Type::makeInteger(
-                            static_cast<int>(width),
-                            currentSelectedType ? currentSelectedType->isSigned() : false);
-                        indexedSignalNode->type = *currentSelectedType;
-                    } else {
-                        throw CompilerError(
-                            "Only BitSelect and RangeSelect supported, got: " +
-                            std::string(toString(elemSelect->selector->kind)),
-                            resolveSourceLoc(*expr, ctx.sm));
-                    }
-                }
-            }
-
-            return indexedSignalNode;
+            return scalarValue(mit->second.type(), n);
         }
 
         case SyntaxKind::ParenthesizedExpression: {
             auto& paren = expr->as<ParenthesizedExpressionSyntax>();
-            return buildExprDFG(paren.expression, ctx);
+            return buildScalarExprValue(paren.expression, ctx);
         }
 
         case SyntaxKind::ConcatenationExpression: {
             auto& concat = expr->as<ConcatenationExpressionSyntax>();
             std::vector<DFGNode*> parts;
+            int64_t totalWidth = 0;
             for (const auto* elemExpr : concat.expressions) {
-                parts.push_back(buildExprDFG(elemExpr, ctx));
+                // IEEE 1800-2023 11.4.12.1: a zero-multiplier replication has size zero and is
+                // ignored inside a concatenation. Skip it without building its operand
+                // (operands are pure in the DFG).
+                if (isZeroReplication(elemExpr, ctx)) continue;
+                ExprValue part = buildScalarExprValue(elemExpr, ctx);
+                totalWidth += part.type.width;
+                parts.push_back(part.scalar);
             }
+            if (parts.empty())
+                throw CompilerError("Concatenation has no positive-size operands (all operands are zero replications)",
+                                    resolveSourceLoc(*expr, ctx.sm));
             auto* node = ctx.graph.concat(parts);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfConcat(totalWidth, resolveSourceLoc(*expr, ctx.sm)), node);
         }
 
         case SyntaxKind::MultipleConcatenationExpression: {
             // {N{expr}} — repeat expr N times, concatenated MSB-first
             auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
             int64_t N = evaluateConstantExpr(multiConcat.expression, ctx.params, ctx.sm, *expr,
-                                             &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-            std::vector<DFGNode*> parts;
-            parts.reserve(static_cast<size_t>(N) * multiConcat.concatenation->expressions.size());
-            for (int64_t i = 0; i < N; i++) {
-                for (const auto* elemExpr : multiConcat.concatenation->expressions) {
-                    parts.push_back(buildExprDFG(elemExpr, ctx));
-                }
+                                             &ctx.pkgRegistry, ctx.constScope());
+            if (N < 0)
+                throw CompilerError("Negative multiple concatenation count", resolveSourceLoc(*expr, ctx.sm));
+            if (N == 0)
+                throw CompilerError("Zero replication is only legal inside a concatenation with a positive-size operand",
+                                    resolveSourceLoc(*expr, ctx.sm));
+            // Build each operand once and reuse the node N times (DAG fan-out).
+            std::vector<DFGNode*> operand;
+            int64_t operandWidth = 0;
+            for (const auto* elemExpr : multiConcat.concatenation->expressions) {
+                if (isZeroReplication(elemExpr, ctx)) continue;
+                ExprValue part = buildScalarExprValue(elemExpr, ctx);
+                operandWidth += part.type.width;
+                operand.push_back(part.scalar);
             }
-            if (parts.empty())
-                throw CompilerError("Empty multiple concatenation", resolveSourceLoc(*expr, ctx.sm));
-            if (parts.size() == 1) return parts[0];
+            if (operand.empty())
+                throw CompilerError("Replicated concatenation has no positive-size operands",
+                                    resolveSourceLoc(*expr, ctx.sm));
+            std::vector<DFGNode*> parts;
+            parts.reserve(static_cast<size_t>(N) * operand.size());
+            for (int64_t i = 0; i < N; i++) {
+                parts.insert(parts.end(), operand.begin(), operand.end());
+            }
+            const Type replType =
+                ieee::selfConcat(N * operandWidth, resolveSourceLoc(*expr, ctx.sm));
+            if (parts.size() == 1) return sharedScalarValue(replType, parts[0]);
             auto* node = ctx.graph.concat(parts);
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(replType, node);
         }
 
         // Unary operations
         case SyntaxKind::UnaryPlusExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            return buildExprDFG(unary.operand, ctx);
-        }
-
-        case SyntaxKind::UnaryMinusExpression: {
-            auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            auto operand = buildScalarExprValue(unary.operand, ctx);
-            rejectFrontendEnum(operand, "UNARY_NEGATE", resolveSourceLoc(*expr, ctx.sm));
-            auto* node = ctx.graph.unaryNegate(operand.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            auto loc = resolveSourceLoc(*expr, ctx.sm);
+            ExprValue operand = buildScalarExprValue(unary.operand, ctx);
+            // IEEE types `+e` as the operand's base integral type (an enum operand included);
+            // the node is the operand's own.
+            const Type type = ieee::selfUnary("+", operand.type, loc);
+            return sharedScalarValue(type, operand.scalar);
         }
 
         case SyntaxKind::UnaryBitwiseAndExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionAnd(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseNandExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionNand(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseOrExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionOr(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseNorExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionNor(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseXorExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionXor(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryBitwiseXnorExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionXnor(buildExprDFG(unary.operand, ctx));
             node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(), node);
         }
 
         case SyntaxKind::UnaryLogicalNotExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            return lowerLogicalNot(buildExprDFG(unary.operand, ctx), ctx, loc);
-        }
-
-        case SyntaxKind::UnaryBitwiseNotExpression: {
-            auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            auto operand = buildScalarExprValue(unary.operand, ctx);
-            rejectFrontendEnum(operand, "BITWISE_NOT", resolveSourceLoc(*expr, ctx.sm));
-            auto* node = ctx.graph.bitwiseNot(operand.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
+            return scalarValue(ieee::selfOneBit(),
+                               lowerLogicalNot(buildScalarExprValue(unary.operand, ctx), ctx, loc));
         }
 
         // Binary operations
-        case SyntaxKind::AddExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "ADD", loc);
-            rejectFrontendEnum(rhs, "ADD", loc);
-            auto* node = ctx.graph.add(lhs.scalar, rhs.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
-        }
-
-        case SyntaxKind::SubtractExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "SUB", loc);
-            rejectFrontendEnum(rhs, "SUB", loc);
-            auto* node = ctx.graph.sub(lhs.scalar, rhs.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
-        }
-
-        case SyntaxKind::MultiplyExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "MUL", loc);
-            rejectFrontendEnum(rhs, "MUL", loc);
-            auto* node = ctx.graph.mul(lhs.scalar, rhs.scalar);
-            node->loc = resolveSourceLoc(*expr, ctx.sm);
-            return node;
-        }
-
-        case SyntaxKind::DivideExpression: {
-            if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                return node;
-            }
-            throw CompilerError("DIV operation requires constant operands",
-                                resolveSourceLoc(*expr, ctx.sm));
-        }
-
-        case SyntaxKind::ModExpression: {
-            if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                return node;
-            }
-            throw CompilerError("MOD operation requires constant operands",
-                                resolveSourceLoc(*expr, ctx.sm));
-        }
-
-        case SyntaxKind::EqualityExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            validateEnumEquality(lhs, rhs, loc);
-            auto* node = ctx.graph.eq(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            if (lhs.type.isEnum() || rhs.type.isEnum()) {
-                node->type = Type::makeInteger(1, false);
-            }
-            return node;
-        }
-
-        case SyntaxKind::InequalityExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            validateEnumEquality(lhs, rhs, loc);
-            auto* eqNode = ctx.graph.eq(lhs.scalar, rhs.scalar);
-            eqNode->loc = loc;
-            if (lhs.type.isEnum() || rhs.type.isEnum()) {
-                eqNode->type = Type::makeInteger(1, false);
-            }
-            return lowerLogicalNot(eqNode, ctx, loc);
-        }
-
-        case SyntaxKind::LessThanExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "LT", loc);
-            rejectFrontendEnum(rhs, "LT", loc);
-            auto* node = ctx.graph.lt(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::LessThanEqualExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "LE", loc);
-            rejectFrontendEnum(rhs, "LE", loc);
-            auto* node = ctx.graph.le(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::GreaterThanExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "GT", loc);
-            rejectFrontendEnum(rhs, "GT", loc);
-            auto* node = ctx.graph.gt(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::GreaterThanEqualExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "GE", loc);
-            rejectFrontendEnum(rhs, "GE", loc);
-            auto* node = ctx.graph.ge(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return node;
-        }
-
+        // Context-determined chains are sized as a whole at their own (self-determined) width.
+        case SyntaxKind::AddExpression:
+        case SyntaxKind::SubtractExpression:
+        case SyntaxKind::MultiplyExpression:
+        case SyntaxKind::UnaryMinusExpression:
+        case SyntaxKind::UnaryBitwiseNotExpression:
+        case SyntaxKind::BinaryAndExpression:
+        case SyntaxKind::BinaryOrExpression:
+        case SyntaxKind::BinaryXorExpression:
+        case SyntaxKind::BinaryXnorExpression:
         case SyntaxKind::LogicalShiftLeftExpression:
-        case SyntaxKind::ArithmeticShiftLeftExpression: {
+        case SyntaxKind::ArithmeticShiftLeftExpression:
+        case SyntaxKind::LogicalShiftRightExpression:
+        case SyntaxKind::ArithmeticShiftRightExpression:
+            return buildSelfDeterminedChain(expr, ctx);
+
+        case SyntaxKind::DivideExpression:
+            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
+            // located error).
+            return buildSelfDeterminedChain(expr, ctx);
+
+        case SyntaxKind::ModExpression:
+            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
+            // located error).
+            return buildSelfDeterminedChain(expr, ctx);
+
+        case SyntaxKind::EqualityExpression:
+        case SyntaxKind::InequalityExpression:
+        case SyntaxKind::LessThanExpression:
+        case SyntaxKind::LessThanEqualExpression:
+        case SyntaxKind::GreaterThanExpression:
+        case SyntaxKind::GreaterThanEqualExpression: {
+            // Both operands are one shared context (IEEE 1800-2023 §11.8.1), not each its own.
             auto& binary = expr->as<BinaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            rejectFrontendEnum(lhs, "SHL", loc);
-            auto* node = ctx.graph.shl(lhs.scalar, buildExprDFG(binary.right, ctx));
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::LogicalShiftRightExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            rejectFrontendEnum(lhs, "SHR", loc);
-            auto* node = ctx.graph.shr(lhs.scalar, buildExprDFG(binary.right, ctx));
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::ArithmeticShiftRightExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            rejectFrontendEnum(lhs, "ASR", loc);
-            auto* node = ctx.graph.asr(lhs.scalar, buildExprDFG(binary.right, ctx));
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::PowerExpression: {
-            if (auto* node = tryBuildConstantExprNode(expr, ctx)) {
-                return node;
+            CompareKind kind = CompareKind::Eq;
+            switch (expr->kind) {
+                case SyntaxKind::InequalityExpression: kind = CompareKind::Ne; break;
+                case SyntaxKind::LessThanExpression: kind = CompareKind::Lt; break;
+                case SyntaxKind::LessThanEqualExpression: kind = CompareKind::Le; break;
+                case SyntaxKind::GreaterThanExpression: kind = CompareKind::Gt; break;
+                case SyntaxKind::GreaterThanEqualExpression: kind = CompareKind::Ge; break;
+                default: break;
             }
-            throw CompilerError("POWER operation requires constant operands",
-                                resolveSourceLoc(*expr, ctx.sm));
+            SharedContext sc(ctx);
+            const size_t li = sc.add(binary.left);
+            const size_t ri = sc.add(binary.right);
+            return scalarValue(ieee::selfOneBit(), emitComparison(sc, kind, li, ri, ctx, loc));
         }
+
+        case SyntaxKind::PowerExpression:
+            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
+            // located error).
+            return buildSelfDeterminedChain(expr, ctx);
 
         case SyntaxKind::LogicalAndExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            return lowerLogicalBinary(DFGOp::BITWISE_AND,
-                                      buildExprDFG(binary.left, ctx),
-                                      buildExprDFG(binary.right, ctx),
-                                      ctx,
-                                      loc);
+            return scalarValue(ieee::selfOneBit(),
+                               lowerLogicalBinary(DFGOp::BITWISE_AND,
+                                                  buildScalarExprValue(binary.left, ctx),
+                                                  buildScalarExprValue(binary.right, ctx),
+                                                  ctx,
+                                                  loc));
         }
 
         case SyntaxKind::LogicalOrExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            return lowerLogicalBinary(DFGOp::BITWISE_OR,
-                                      buildExprDFG(binary.left, ctx),
-                                      buildExprDFG(binary.right, ctx),
-                                      ctx,
-                                      loc);
-        }
-
-        case SyntaxKind::BinaryAndExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "BITWISE_AND", loc);
-            rejectFrontendEnum(rhs, "BITWISE_AND", loc);
-            auto* node = ctx.graph.bitwiseAnd(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::BinaryOrExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "BITWISE_OR", loc);
-            rejectFrontendEnum(rhs, "BITWISE_OR", loc);
-            auto* node = ctx.graph.bitwiseOr(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::BinaryXorExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "BITWISE_XOR", loc);
-            rejectFrontendEnum(rhs, "BITWISE_XOR", loc);
-            auto* node = ctx.graph.bitwiseXor(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return node;
-        }
-
-        case SyntaxKind::BinaryXnorExpression: {
-            auto& binary = expr->as<BinaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            auto lhs = buildScalarExprValue(binary.left, ctx);
-            auto rhs = buildScalarExprValue(binary.right, ctx);
-            rejectFrontendEnum(lhs, "BITWISE_XNOR", loc);
-            rejectFrontendEnum(rhs, "BITWISE_XNOR", loc);
-            auto* node = ctx.graph.bitwiseXnor(lhs.scalar, rhs.scalar);
-            node->loc = loc;
-            return node;
+            return scalarValue(ieee::selfOneBit(),
+                               lowerLogicalBinary(DFGOp::BITWISE_OR,
+                                                  buildScalarExprValue(binary.left, ctx),
+                                                  buildScalarExprValue(binary.right, ctx),
+                                                  ctx,
+                                                  loc));
         }
 
         case SyntaxKind::InsideExpression: {
+            // The expression and every value / range bound are one shared context (§11.8.1).
             auto& inside = expr->as<InsideExpressionSyntax>();
             auto loc = resolveSourceLoc(*expr, ctx.sm);
-            DFGNode* lhs = buildExprDFG(inside.expr, ctx);
-            DFGNode* result = nullptr;
-
+            SharedContext sc(ctx);
+            const size_t li = sc.add(inside.expr);
+            struct InsideItem { bool range; size_t a; size_t b; };
+            std::vector<InsideItem> items;
             for (const auto* rangeExpr : inside.ranges->valueRanges) {
-                DFGNode* match;
                 if (rangeExpr->kind == SyntaxKind::ValueRangeExpression) {
                     auto& vr = rangeExpr->as<ValueRangeExpressionSyntax>();
                     if (vr.op.kind != slang::parsing::TokenKind::Colon) {
@@ -2972,22 +3095,28 @@ DFGNode* buildExprScalarImpl(
                             "inside: only [lo:hi] ranges are supported, not +/- forms",
                             loc);
                     }
-                    DFGNode* lo = buildExprDFG(vr.left, ctx);
-                    DFGNode* hi = buildExprDFG(vr.right, ctx);
-                    auto* geq = ctx.graph.ge(lhs, lo);
-                    geq->type = Type::makeInteger(1, false);
-                    auto* leq = ctx.graph.le(lhs, hi);
-                    leq->type = Type::makeInteger(1, false);
-                    match = ctx.graph.bitwiseAnd(geq, leq);
-                    match->type = Type::makeInteger(1, false);
+                    const size_t lo = sc.add(vr.left);
+                    const size_t hi = sc.add(vr.right);
+                    items.push_back({true, lo, hi});
                 } else {
-                    DFGNode* val = buildExprDFG(rangeExpr, ctx);
-                    match = ctx.graph.eq(lhs, val);
-                    match->type = Type::makeInteger(1, false);
+                    items.push_back({false, sc.add(rangeExpr), 0});
                 }
+            }
+            sc.type();
+            DFGNode* result = nullptr;
+            for (const auto& item : items) {
+                DFGNode* match;
+                if (item.range) {
+                    auto* geq = emitComparison(sc, CompareKind::Ge, li, item.a, ctx, loc);
+                    auto* leq = emitComparison(sc, CompareKind::Le, li, item.b, ctx, loc);
+                    match = ctx.graph.bitwiseAnd(geq, leq);
+                } else {
+                    match = emitComparison(sc, CompareKind::Eq, li, item.a, ctx, loc);
+                }
+                match->type = Type::makeInteger(1, false);
                 match->loc = loc;
                 result = result ? ctx.graph.bitwiseOr(result, match) : match;
-                if (result->type) result->type = Type::makeInteger(1, false);
+                result->type = Type::makeInteger(1, false);
             }
 
             if (!result) {
@@ -2996,15 +3125,15 @@ DFGNode* buildExprScalarImpl(
             }
             result->type = Type::makeInteger(1, false);
             result->loc = loc;
-            return result;
+            return scalarValue(ieee::selfOneBit(), result);
         }
 
         case SyntaxKind::ConditionalExpression: {
-            return buildScalarExprValue(expr, ctx).scalar;
+            return buildScalarExprValue(expr, ctx);
         }
 
         case SyntaxKind::CastExpression: {
-            return buildScalarExprValue(expr, ctx).scalar;
+            return buildScalarExprValue(expr, ctx);
         }
 
         case SyntaxKind::InvocationExpression: {
@@ -3016,21 +3145,37 @@ DFGNode* buildExprScalarImpl(
                     const auto* argument = singleOrderedSystemFunctionArg(invocation, "$bits");
                     int64_t width = 0;
                     if (auto staticWidth = staticBitsWidth(
-                            argument, ctx.params, &ctx.pkgRegistry, &ctx.namedTypeRegistry)) {
+                            argument, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm)) {
                         width = *staticWidth;
                     } else {
                         width = bitstreamWidth(buildExprValue(argument, ctx).type);
                     }
                     auto* node = ctx.graph.constant(width);
-                    node->type = Type::makeInteger(32, true);
+                    node->type = dfgWidthType(32);
                     node->loc = resolveSourceLoc(*expr, ctx.sm);
-                    return node;
+                    return scalarValue(Type::makeInteger(32, true), node);
                 }
                 if (sysName == "$signed" || sysName == "$unsigned") {
-                    return buildExprValue(expr, ctx).scalar;
+                    return buildExprValue(expr, ctx);
                 }
             }
-            return inlineSubroutineCall(expr->as<InvocationExpressionSyntax>(), ctx);
+            const auto callLoc = resolveSourceLoc(*expr, ctx.sm);
+            std::optional<Type> declaredReturn;
+            SubroutineResult call =
+                inlineSubroutineCall(expr->as<InvocationExpressionSyntax>(), ctx, &declaredReturn);
+            // A struct return is an aggregate value (leaves + leaf types), like a struct variable.
+            if (call.aggregate) return std::move(*call.aggregate);
+            DFGNode* result = call.scalar;
+            if (!result) {
+                throw CompilerError("Expression did not produce a scalar DFG node", callLoc);
+            }
+            if (!declaredReturn) {
+                throw CompilerError("function call used as a value has no return type", callLoc);
+            }
+            // Enum and struct returns are used as plain integers by operators.
+            const Type callType = (declaredReturn->isEnum() || declaredReturn->isStruct())
+                ? ieee::selfFlattened(*declaredReturn, callLoc) : *declaredReturn;
+            return sharedScalarValue(callType, result);
         }
 
         default:
@@ -3047,12 +3192,22 @@ ExprValue buildBroadcastValueFromScalar(
     const Type& targetType,
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc) {
-    if (targetType.isStruct() && targetType.unpacked_dims.empty()) {
+    if (targetType.isSingleStruct()) {
         std::vector<DFGNode*> leaves;
         const auto& fields = targetType.structInfo().fields;
         for (const auto& field : fields) {
-            ExprValue fieldValue = buildBroadcastValueFromScalar(
-                scalarValue, *field.type, ctx, loc);
+            // A packed member (packed struct / packed array of structs) takes
+            // the scalar as its whole value; only unpacked structs are descended.
+            ExprValue fieldValue;
+            if (field.type->isPackedStruct() && field.type->unpacked_dims.empty() &&
+                scalarValue.scalar && scalarValue.leaves.empty()) {
+                ExprValue scalarCopy = scalarValue;
+                ExprValue coerced = coerceAssignmentExprToWidth(
+                    ctx, std::move(scalarCopy), Type::makeInteger(field.type->width, false), loc);
+                fieldValue = buildAggregateLeavesFromScalar(coerced, *field.type, ctx, loc);
+            } else {
+                fieldValue = buildBroadcastValueFromScalar(scalarValue, *field.type, ctx, loc);
+            }
             if (field.type->isStruct() || !field.type->unpacked_dims.empty()) {
                 if (fieldValue.leaves.empty()) {
                     throw CompilerError("Struct literal field expression did not produce aggregate leaves", loc);
@@ -3082,6 +3237,7 @@ ExprValue buildBroadcastValueFromScalar(
             .scalar = nullptr,
             .leaves = std::move(leaves),
             .leaf_paths = std::move(leafPaths),
+            .leaf_types = aggregateLeafTypes(targetType),
         };
     }
 

@@ -1,0 +1,13 @@
+module_name: shadow_param_by_genlocal
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a_i
+    - b_i
+    - y_arst_o
+    - y_o

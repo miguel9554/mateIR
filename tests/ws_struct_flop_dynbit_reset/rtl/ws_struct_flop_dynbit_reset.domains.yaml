@@ -1,0 +1,14 @@
+module_name: ws_struct_flop_dynbit_reset
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - w
+    - k
+    - sel
+    - s
+    - o_q

@@ -1,0 +1,8 @@
+module_name: ext_reg
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - d_i
+    - q_o

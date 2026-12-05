@@ -1,0 +1,16 @@
+module_name: constant_fold_semantics
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - x
+    - a
+    - flags_out
+    - cat_out
+    - shift_out
+    - mul_out
+    - wide_out

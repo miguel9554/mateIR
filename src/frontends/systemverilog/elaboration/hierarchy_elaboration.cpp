@@ -1,3 +1,4 @@
+#include <sstream>
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
@@ -25,7 +26,7 @@ using namespace slang::syntax;
 namespace mate {
 
 ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterContext& ctx,
-                             const NamedTypeRegistry& namedTypeRegistry,
+                             const ConstScope& scope,
                              const PackageRegistry* pkgRegistry,
                              const slang::SourceManager* sm) {
     ModuleNode resolved;
@@ -34,15 +35,17 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
     resolved.type = resolveType(
         *signal.type.syntax,
         ctx,
-        namedTypeRegistry,
+        scope,
         pkgRegistry,
         sm);
 
-    if (signal.dimensions.syntax) resolved.type.unpacked_dims = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, &namedTypeRegistry);
-
-    // For some reason getting 1 dimension of [0:0]
-    if(resolved.type.unpacked_dims.size() == 1 && resolved.type.unpacked_dims[0].left == 0 && resolved.type.unpacked_dims[0].right == 0){
-        resolved.type.unpacked_dims = {};
+    if (signal.dimensions.syntax) {
+        auto unpacked = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, scope);
+        // ResolveDimensions returns [{0,0}] for empty dims; clear it for scalars
+        if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0) {
+            unpacked.clear();
+        }
+        resolved.type = composeType(std::move(resolved.type), {}, unpacked);
     }
 
     return resolved;
@@ -84,7 +87,7 @@ static DFGNode* createAggregateLeafNode(DFG& graph,
             node = graph.signal("", name);
             break;
     }
-    node->type = type;
+    node->type = dfgWidthType(type);
     return node;
 }
 
@@ -114,6 +117,19 @@ void prePopulateOutput(DFG& graph, ModuleNode& sig) {
     prePopulateAggregateModuleNode(graph, sig, AggregateLeafNodeKind::Output);
 }
 
+// Pre-populate the ports of an external module. Direction is reversed relative
+// to a normal module: mate drives the external module's inputs, so an input
+// port leaf is an OUTPUT sink; mate reads its outputs, so an output port leaf
+// is a producer-less INPUT source. This is the same shape as a flop's .d/.q,
+// which is what lets these nodes survive dfg_inline as boundary nodes.
+void prePopulateExternalInput(DFG& graph, ModuleNode& sig) {
+    prePopulateAggregateModuleNode(graph, sig, AggregateLeafNodeKind::Output);
+}
+
+void prePopulateExternalOutput(DFG& graph, ModuleNode& sig) {
+    prePopulateAggregateModuleNode(graph, sig, AggregateLeafNodeKind::Input);
+}
+
 // Pre-populate internal signal with all bit indices.
 // Only called for plain (non-flop) signals; .d/.q nodes are handled by
 // prePopulateFlopNodes below.
@@ -122,7 +138,7 @@ void prePopulateModuleNode(DFG& graph, ModuleNode& sig) {
     if (typeContainsStruct(sig.type)) {
         for (auto& leaf : sig.binding.aggregate_leaves) {
             auto* zero = graph.constant(0);
-            zero->type = leaf.leaf_type;
+            zero->type = dfgWidthType(leaf.leaf_type);
             graph.connectDriver(leaf.leaf, zero);
         }
     }
@@ -140,65 +156,115 @@ void prePopulateFlopNodes(DFG& graph, FlopInfo& flop) {
     collectAggregateLeafPlan(type, name, {}, flop.binding.aggregate_leaves);
     for (auto& leaf : flop.binding.aggregate_leaves) {
         auto* dElem = graph.createGraphOutput("", leaf.name + ".d");
-        dElem->type = leaf.leaf_type;
+        dElem->type = dfgWidthType(leaf.leaf_type);
         flop.binding.d_leaves.push_back(dElem);
 
         auto* qElem = graph.createGraphInput("", leaf.name + ".q");
-        qElem->type = leaf.leaf_type;
+        qElem->type = dfgWidthType(leaf.leaf_type);
         flop.binding.q_leaves.push_back(qElem);
+    }
+}
+
+// A #(...) override value (IEEE 1800-2023 23.10): evaluated in the parent's scope at its own
+// self-determined type; resolveParameter converts it to the child's declared type. A name keeps
+// the constant's full value (aggregate, enum...). A bare '0 / '1 keeps its legacy 64-bit fill
+// (0 / -1) until it takes the declared type as context (T3a.4d).
+static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
+                                           const ParameterContext& evalCtx,
+                                           const PackageRegistry& pkgRegistry,
+                                           const slang::SourceManager& sm,
+                                           const ConstScope& scope) {
+    const ExpressionSyntax* stripped = expr;
+    while (stripped->kind == SyntaxKind::ParenthesizedExpression) {
+        stripped = stripped->as<ParenthesizedExpressionSyntax>().expression;
+    }
+    if (stripped->kind == SyntaxKind::IdentifierName) {
+        std::string name(stripped->as<IdentifierNameSyntax>().identifier.valueText());
+        return lookupConstantValue(name, evalCtx, pkgRegistry, scope, sm, *stripped);
+    }
+    if (stripped->kind == SyntaxKind::ScopedName) {
+        const auto& scoped = stripped->as<ScopedNameSyntax>();
+        if (scoped.left->kind == SyntaxKind::IdentifierName &&
+            scoped.right->kind == SyntaxKind::IdentifierName) {
+            std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
+            std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+            auto pkgIt = pkgRegistry.find(pkgName);
+            if (pkgIt == pkgRegistry.end()) {
+                throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*stripped, sm));
+            }
+            auto constantIt = pkgIt->second.constants.find(itemName);
+            if (constantIt == pkgIt->second.constants.end()) {
+                throw CompilerError(
+                    "Unknown package constant: " + pkgName + "::" + itemName,
+                    resolveSourceLoc(*stripped, sm));
+            }
+            return constantIt->second;
+        }
+    }
+    if (stripped->kind == SyntaxKind::UnbasedUnsizedLiteralExpression) {
+        return integerConstant(evaluateConstantExpr(expr, evalCtx, &pkgRegistry, scope, &sm));
+    }
+    try {
+        ConstantValue value = evaluateConstant(expr, std::nullopt, evalCtx, &pkgRegistry, scope, &sm);
+        // The evaluator takes a cast to an enum type as its base integer; an `E'(x)` override
+        // is of that enum type (IEEE 1800-2023 6.19.3).
+        if (stripped->kind == SyntaxKind::CastExpression) {
+            const auto target = resolveCastTarget(
+                *stripped->as<CastExpressionSyntax>().left, evalCtx, &pkgRegistry, scope, &sm);
+            if (target.kind == CastTargetResolution::Kind::NamedType && target.type.isEnum()) {
+                return ConstantValue::resizedBits(value, target.type);
+            }
+        }
+        return value;
+    } catch (const NotConstant& error) {
+        if (error.loc) throw;
+        throw NotConstant(error.what(), resolveSourceLoc(*expr, sm));
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(*expr, sm));
     }
 }
 
 ParameterContext parseParameterValueAssignment(
         const ParameterValueAssignmentSyntax& paramAssign,
+        const UnresolvedModule& child,
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const NamedTypeRegistry* namedTypeRegistry) {
+        const ConstScope& scope,
+        ParamOverrideSites& sites) {
     ParameterContext result;
     for (const auto* param : paramAssign.parameters) {
         if (param->kind == SyntaxKind::OrderedParamAssignment) {
             throw CompilerError(
-                "Ordered parameter assignments not yet supported in instantiation");
+                "Ordered parameter assignments not yet supported in instantiation",
+                resolveSourceLoc(*param, sm));
         } else if (param->kind == SyntaxKind::NamedParamAssignment) {
             const auto& named = param->as<NamedParamAssignmentSyntax>();
             std::string paramName(named.name.valueText());
+            const SourceLoc loc = resolveSourceLoc(*param, sm);
+            const auto declares = [&](const UnresolvedParam& p) { return p.name == paramName; };
+            if (!std::any_of(child.parameters.begin(), child.parameters.end(), declares)) {
+                const bool isLocal =
+                    std::any_of(child.localparams.begin(), child.localparams.end(), declares);
+                throw CompilerError(
+                    "Module '" + child.name + "' has no parameter '" + paramName + "'" +
+                        (isLocal ? " to override: it is a localparam, which cannot be overridden"
+                                 : ""),
+                    loc);
+            }
             if (!named.expr) {
                 throw CompilerError(
-                    "Named parameter '" + paramName + "' has no value");
+                    "Named parameter '" + paramName + "' has no value", loc);
             }
-            if (named.expr->kind == SyntaxKind::IdentifierName) {
-                std::string name(named.expr->as<IdentifierNameSyntax>().identifier.valueText());
-                auto it = evalCtx.values.find(name);
-                if (it == evalCtx.values.end()) {
-                    throw CompilerError(
-                        "Parameter '" + name + "' not found in context",
-                        resolveSourceLoc(*named.expr, sm));
-                }
-                result.values[paramName] = it->second;
-            } else if (named.expr->kind == SyntaxKind::ScopedName) {
-                const auto& scoped = named.expr->as<ScopedNameSyntax>();
-                std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-                std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                auto pkgIt = pkgRegistry.find(pkgName);
-                if (pkgIt == pkgRegistry.end()) {
-                    throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*named.expr, sm));
-                }
-                auto constantIt = pkgIt->second.constants.find(itemName);
-                if (constantIt == pkgIt->second.constants.end()) {
-                    throw CompilerError(
-                        "Unknown package constant: " + pkgName + "::" + itemName,
-                        resolveSourceLoc(*named.expr, sm));
-                }
-                result.values[paramName] = constantIt->second;
-            } else {
-                result.values[paramName] =
-                    integerConstant(evaluateConstantExpr(named.expr, evalCtx, &pkgRegistry, namedTypeRegistry, &sm));
-            }
+            result.values[paramName] =
+                evaluateParamOverride(named.expr, evalCtx, pkgRegistry, sm, scope);
+            sites.emplace(paramName, resolveSourceLoc(*named.expr, sm));
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +
-                std::string(toString(param->kind)));
+                std::string(toString(param->kind)),
+                resolveSourceLoc(*param, sm));
         }
     }
     return result;
@@ -218,7 +284,7 @@ static DFGNode* getOrCreateOutputPlaceholder(DFG& graph,
         }
     }
     auto* placeholder = graph.placeholderSignal("");
-    placeholder->type = leafType;
+    placeholder->type = dfgWidthType(leafType);
     binding.output_bindings.push_back(ModuleInstanceOutputBinding{
         .port_name = portName,
         .leaf_name = leafName,
@@ -246,23 +312,80 @@ static void bindInputPortLeaves(ModuleInstanceBinding& binding,
     }
 }
 
+// Collects the selectors of an output-port connection target (`v[7:4]`, `s.f[3:0]`,
+// `v3[2:1][1]`) in source order. Members and bases are resolved by the assignment path.
+static void collectPortTargetSelectors(const ExpressionSyntax& expr,
+                                       std::vector<const SelectorSyntax*>& out,
+                                       const SourceLoc& loc) {
+    switch (expr.kind) {
+        case SyntaxKind::IdentifierName:
+            return;
+        case SyntaxKind::IdentifierSelectName:
+            for (const auto* sel : expr.as<IdentifierSelectNameSyntax>().selectors)
+                out.push_back(sel->selector);
+            return;
+        case SyntaxKind::ElementSelectExpression: {
+            const auto& selectExpr = expr.as<ElementSelectExpressionSyntax>();
+            collectPortTargetSelectors(*selectExpr.left, out, loc);
+            out.push_back(selectExpr.select->selector);
+            return;
+        }
+        case SyntaxKind::MemberAccessExpression:
+            collectPortTargetSelectors(*expr.as<MemberAccessExpressionSyntax>().left, out, loc);
+            return;
+        case SyntaxKind::ScopedName: {
+            const auto& scoped = expr.as<ScopedNameSyntax>();
+            collectPortTargetSelectors(scoped.left->as<ExpressionSyntax>(), out, loc);
+            if (scoped.right->kind == SyntaxKind::IdentifierSelectName)
+                for (const auto* sel : scoped.right->as<IdentifierSelectNameSyntax>().selectors)
+                    out.push_back(sel->selector);
+            return;
+        }
+        default:
+            throw CompilerError(
+                "Unsupported output port connection target: " + std::string(toString(expr.kind)),
+                loc);
+    }
+}
+
+static void requireConstantPortSelector(const SelectorSyntax& sel, const std::string& portName,
+                                        ResolutionContext& ctx, const SourceLoc& loc) {
+    auto requireConst = [&](const ExpressionSyntax* e) {
+        try {
+            evaluateConstantExpr(e, ctx.params, ctx.sm, sel, &ctx.pkgRegistry, ctx.constScope());
+        } catch (const NotConstant& e) {
+            throw CompilerError(
+                "Output port connection '" + portName +
+                "' requires constant select indices: " + e.what(), loc);
+        }
+    };
+    if (sel.kind == SyntaxKind::BitSelect) {
+        requireConst(sel.as<BitSelectSyntax>().expr);
+    } else if (sel.kind == SyntaxKind::SimpleRangeSelect ||
+               sel.kind == SyntaxKind::AscendingRangeSelect ||
+               sel.kind == SyntaxKind::DescendingRangeSelect) {
+        const auto& range = sel.as<RangeSelectSyntax>();
+        requireConst(range.left);
+        requireConst(range.right);
+    } else {
+        throw CompilerError("Unsupported select kind on output port connection: " +
+                            std::string(toString(sel.kind)), loc);
+    }
+}
+
 static void connectOutputPortLeaves(DFG& graph,
                                     ModuleInstanceBinding& binding,
                                     const ModuleNode& outputPort,
                                     const std::string& parentBaseName,
+                                    const Type& parentType,
                                     ResolutionContext& ctx,
                                     const std::optional<SourceLoc>& loc) {
-    const Type* parentType = lookupDeclaredType(parentBaseName, ctx);
-    if (!parentType) {
-        throw CompilerError(
-            "Cannot find signal '" + parentBaseName + "' for output port connection", loc);
-    }
-    if (!sameAggregateStructTypedefShape(*parentType, outputPort.type)) {
+    if (!sameAggregateStructTypedefShape(parentType, outputPort.type)) {
         throw CompilerError("whole-struct assignment requires matching typedef names", loc);
     }
 
     std::vector<AggregateLeafBinding> parentPlan;
-    collectAggregateLeafPlan(*parentType, parentBaseName, {}, parentPlan);
+    collectAggregateLeafPlan(parentType, parentBaseName, {}, parentPlan);
     if (parentPlan.size() != outputPort.binding.aggregate_leaves.size()) {
         throw CompilerError("Output port connection leaf count mismatch", loc);
     }
@@ -305,19 +428,26 @@ ParameterContext resolveInterfaceParams(
         const UnresolvedInterface& iface,
         const std::string& useSiteName,
         const std::map<std::string, ConstantValue>& overrides,
-        const PackageRegistry& pkgRegistry) {
+        const PackageRegistry& pkgRegistry,
+        const slang::SourceManager& sm) {
     ParameterContext ifaceCtx;
+    // The interface's own scope: its parameters, declared as their values are known.
+    SymbolTable table;
+    const ScopeId ifaceScope = table.addScope(InvalidScope, ScopeKind::Module, "");
+    const ConstScope scope{&table, ifaceScope};
+    // Typed as a module's parameters are: overrides converted to the declared type, untyped ones
+    // typed by their value (resolveParameter).
+    ParameterContext overrideCtx;
+    for (const auto& [name, value] : overrides) overrideCtx.values[name] = value;
     for (const auto& p : iface.parameters) {
-        if (auto it = overrides.find(p.name); it != overrides.end()) {
-            ifaceCtx.values[p.name] = it->second;
-        } else if (p.defaultValue) {
-            ifaceCtx.values[p.name] = integerConstant(
-                evaluateConstantExpr(p.defaultValue, ifaceCtx, &pkgRegistry));
-        } else {
+        if (!overrides.contains(p.name) && !p.defaultValue) {
             throw CompilerError(
                 "Interface '" + iface.name + "': parameter '" + p.name +
                 "' has no value at '" + useSiteName + "' and no default");
         }
+        const Param resolved =
+            resolveParameter(p, overrideCtx, ifaceCtx, false, scope, &pkgRegistry, &sm);
+        table.declare(ifaceScope, p.name, SymKind::Param, resolved.type, ParamRef{p.name});
     }
     return ifaceCtx;
 }
@@ -331,7 +461,7 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const NamedTypeRegistry& namedTypeRegistry) {
+        const ConstScope& scope) {
     std::map<std::string, ConstantValue> overrides;
     if (!paramAssign) return overrides;
     size_t position = 0;
@@ -350,9 +480,8 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
                     resolveSourceLoc(*param, sm));
             }
             const auto& ordered = param->as<OrderedParamAssignmentSyntax>();
-            overrides[iface.parameters[position].name] = integerConstant(
-                evaluateConstantExpr(ordered.expr, evalCtx, &pkgRegistry,
-                                     &namedTypeRegistry, &sm));
+            overrides[iface.parameters[position].name] =
+                evaluateParamOverride(ordered.expr, evalCtx, pkgRegistry, sm, scope);
             ++position;
         } else if (param->kind == SyntaxKind::NamedParamAssignment) {
             sawNamed = true;
@@ -370,9 +499,7 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
                     "Named parameter '" + pname + "' has no value",
                     resolveSourceLoc(*param, sm));
             }
-            overrides[pname] = integerConstant(
-                evaluateConstantExpr(named.expr, evalCtx, &pkgRegistry,
-                                     &namedTypeRegistry, &sm));
+            overrides[pname] = evaluateParamOverride(named.expr, evalCtx, pkgRegistry, sm, scope);
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +
@@ -528,7 +655,12 @@ static void resolveInterfacePortConnection(
                 }
             }
             if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
-                connectOutputPortLeaves(graph, binding, *outputPort, parentName, ctx, loc);
+                const Type* parentType = lookupDeclaredType(parentName, ctx);
+                if (!parentType) {
+                    throw CompilerError(
+                        "Cannot find signal '" + parentName + "' for output port connection", loc);
+                }
+                connectOutputPortLeaves(graph, binding, *outputPort, parentName, *parentType, ctx, loc);
             } else {
                 auto* placeholder = getOrCreateOutputPlaceholder(
                     graph, binding, childNodeName, childNodeName, {}, outputPort->type);
@@ -549,6 +681,113 @@ static void resolveInterfacePortConnection(
     // Interface's own input ports are read-only for every connected module.
     for (const auto& port : info.idef->input_ports) wireMember(port.name, false);
     for (const auto& sig : info.idef->signal_decls) wireMember(sig.name, childDrives.at(sig.name));
+}
+
+// Scalar (non-aggregate) input port connection, shared by `.x(expr)`, `.x` and `.*`.
+// IEEE 1800-2023 23.3.3: an explicit actual is assigned to the port, so it is sized in the port's
+// type context and converted to it. 23.3.2.3 / 23.3.2.4: an implicit `.x` / `.*` connection
+// (expr == nullptr, `implicitDriver` is the same-named signal) requires equivalent types, so a
+// width mismatch is an error rather than a conversion.
+static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* implicitDriver,
+                                       const ModuleNode& port, const std::string& portName,
+                                       const std::optional<SourceLoc>& loc,
+                                       ResolutionContext& ctx) {
+    if (!expr) {
+        if (!implicitDriver)
+            throw CompilerError("[BUG] implicit input connection '" + portName + "' has no driver", loc);
+        if (implicitDriver->hasType() && implicitDriver->type->width != port.type.width)
+            throw CompilerError(
+                "Implicit port connection of input port '" + portName + "' (width " +
+                std::to_string(port.type.width) + ") to a signal of width " +
+                std::to_string(implicitDriver->type->width) +
+                ": implicit .name / .* connections require equivalent types (IEEE 1800-2023 "
+                "23.3.2.3); use an explicit connection", loc);
+        return implicitDriver;
+    }
+    ExprValue value;
+    if (port.type.isEnum()) {
+        // An enum port accepts an integral actual as before (no enum assignment check here);
+        // width and sign still follow the port.
+        const Type portInt = Type::makeInteger(port.type.width, port.type.integralSigned());
+        value = isContextChainRoot(expr) ? buildScalarInContext(expr, portInt, ctx)
+                                         : buildScalarExprValue(expr, ctx);
+        const bool valueSigned = value.type.isSigned();
+        value = convertScalarWidth(std::move(value), port.type.width, valueSigned, ctx, loc);
+    } else {
+        value = buildValueForTargetType(expr, port.type, ctx, loc);
+    }
+    if (!value.scalar || value.scalar->type->width != port.type.width)
+        throw CompilerError(
+            "Input port '" + portName + "' connection could not be converted to the "
+            "port width " + std::to_string(port.type.width), loc);
+    return value.scalar;
+}
+
+// Scalar (non-aggregate) output port driving the parent net `netName`, shared by `.x(net)`, `.x`
+// and `.*`. IEEE 1800-2023 23.3.3: the port is the source of an assignment to the net, so the value
+// is truncated to the net's width or extended by the PORT's sign; a packed-struct net is driven
+// through its field leaves. An implicit connection requires equal widths (23.3.2.3).
+static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
+                                     const ModuleNode& outputPort, const std::string& netName,
+                                     bool implicit, const std::optional<SourceLoc>& loc,
+                                     ResolutionContext& ctx) {
+    const std::string& portName = outputPort.name;
+    auto* placeholder = getOrCreateOutputPlaceholder(
+        graph, binding, portName, portName, {}, outputPort.type);
+    placeholder->loc = loc;
+    const std::string origin =
+        std::format("module-output:{}:{}", binding.instance_name, portName);
+
+    const Type* parentType = lookupDeclaredType(netName, ctx);
+    std::optional<Type> netType;  // the net viewed as one integral vector
+    if (parentType && parentType->isPackedStruct())
+        netType = Type::makeInteger(parentType->width, false);
+    else if (parentType && !parentType->isStruct() && parentType->unpacked_dims.empty() &&
+             parentType->width > 0)
+        netType = *parentType;
+
+    auto notDrivable = [&]() {
+        return CompilerError(
+            "Output port '" + portName + "' is connected to '" + netName +
+            "', which is not a drivable net or variable in the parent (for example, a parent "
+            "input port)", loc);
+    };
+
+    DFGNode* driven = placeholder;
+    if (netType) {
+        if (implicit && netType->width != outputPort.type.width)
+            throw CompilerError(
+                "Implicit port connection of output port '" + portName + "' (width " +
+                std::to_string(outputPort.type.width) + ") to signal '" + netName + "' of width " +
+                std::to_string(netType->width) +
+                ": implicit .name / .* connections require equivalent types (IEEE 1800-2023 "
+                "23.3.2.3); use an explicit connection", loc);
+        driven = coerceAssignmentExprToWidth(
+            ctx, ExprValue{.type = outputPort.type, .scalar = placeholder,
+                           .leaves = {}, .leaf_paths = {}},
+            *netType, loc).scalar;
+    }
+
+    if (parentType && parentType->isPackedStruct()) {
+        // Reinterpret the scalar port output into the struct's field signals via SLICE nodes,
+        // mirroring buildAggregateLeavesFromScalar on the input side.
+        ExprValue aggrValue = buildAggregateLeavesFromScalar(
+            ExprValue{.type = *netType, .scalar = driven, .leaves = {}, .leaf_paths = {}},
+            *parentType, ctx, loc);
+        std::vector<AggregateLeafBinding> plan;
+        collectAggregateLeafPlan(*parentType, netName, {}, plan);
+        for (size_t i = 0; i < plan.size(); ++i) {
+            recordFullWrite(ctx, plan[i].name, loc, origin);
+            auto* target = lookupTargetNode(ctx, plan[i].name);
+            if (!target) throw notDrivable();
+            graph.connectDriver(target, DFGOutput(aggrValue.leaves[i]));
+        }
+    } else {
+        recordFullWrite(ctx, netName, loc, origin);
+        auto* target = lookupTargetNode(ctx, netName);
+        if (!target) throw notDrivable();
+        graph.connectDriver(target, DFGOutput(driven));
+    }
 }
 
 void resolveNamedPortConnection(
@@ -591,7 +830,8 @@ void resolveNamedPortConnection(
                 .port_name = portName,
                 .leaf_name = portName,
                 .path = {},
-                .driver = DFGOutput(driver),
+                .driver = DFGOutput(buildScalarInputDriver(
+                    nullptr, driver, *port, portName, resolveSourceLoc(named, ctx.sm), ctx)),
             });
             if (ctx.domain_facts) {
                 auto& facts = ctx.domain_facts->getOrCreate(ctx.occurrence);
@@ -617,7 +857,10 @@ void resolveNamedPortConnection(
                 expr, port->type, ctx, resolveSourceLoc(*expr, ctx.sm));
             bindInputPortLeaves(binding, *port, value, resolveSourceLoc(*expr, ctx.sm));
         } else {
-            auto* driver = buildExprDFG(expr, ctx);
+            // The parent driver has exactly the port's width (dfg_inline substitutes it for the
+            // child INPUT).
+            DFGNode* driver = buildScalarInputDriver(
+                expr, nullptr, *port, portName, resolveSourceLoc(*expr, ctx.sm), ctx);
             binding.inputs.push_back(ModuleInstanceInputBinding{
                 .port_name = portName,
                 .leaf_name = portName,
@@ -652,15 +895,15 @@ void resolveNamedPortConnection(
             if (!outputPort) throw CompilerError("Output port '" + portName + "' not found");
             auto loc = resolveSourceLoc(named, ctx.sm);
             if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
-                connectOutputPortLeaves(graph, binding, *outputPort, portName, ctx, loc);
+                const Type* parentType = lookupDeclaredType(portName, ctx);
+                if (!parentType) {
+                    throw CompilerError(
+                        "Cannot find signal '" + portName + "' for output port connection", loc);
+                }
+                connectOutputPortLeaves(graph, binding, *outputPort, portName, *parentType, ctx, loc);
                 return;
             }
-            auto* placeholder = getOrCreateOutputPlaceholder(
-                graph, binding, portName, portName, {}, outputPort->type);
-            recordFullWrite(ctx, portName, loc,
-                std::format("module-output:{}:{}", binding.instance_name, portName));
-            if (auto* target = lookupTargetNode(ctx, portName))
-                graph.connectDriver(target, DFGOutput(placeholder));
+            connectScalarOutputToNet(graph, binding, *outputPort, portName, true, loc, ctx);
             return;
         }
         auto* expr = extractPortExpr(*named.expr);
@@ -670,103 +913,102 @@ void resolveNamedPortConnection(
         if ((outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) &&
             expr->kind == SyntaxKind::IdentifierName) {
             connectName = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
-            connectOutputPortLeaves(graph, binding, *outputPort, connectName, ctx, resolveSourceLoc(*expr, ctx.sm));
+            auto eloc = resolveSourceLoc(*expr, ctx.sm);
+            const Type* parentType = lookupDeclaredType(connectName, ctx);
+            if (!parentType) {
+                throw CompilerError(
+                    "Cannot find signal '" + connectName + "' for output port connection", eloc);
+            }
+            connectOutputPortLeaves(graph, binding, *outputPort, connectName, *parentType, ctx, eloc);
             return;
         } else if (expr->kind == SyntaxKind::IdentifierName) {
             connectName = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
             auto eloc = resolveSourceLoc(*expr, ctx.sm);
+            connectScalarOutputToNet(graph, binding, *outputPort, connectName, false, eloc, ctx);
+            return;
+        } else if (expr->kind == SyntaxKind::IdentifierSelectName ||
+                   expr->kind == SyntaxKind::ElementSelectExpression ||
+                   expr->kind == SyntaxKind::MemberAccessExpression ||
+                   expr->kind == SyntaxKind::ScopedName) {
+            auto eloc = resolveSourceLoc(*expr, ctx.sm);
+            // A port connection is a continuous assignment of the port to the target
+            // (IEEE 1800-2023 23.3.3): selects must be constant.
+            std::vector<const SelectorSyntax*> selectors;
+            collectPortTargetSelectors(*expr, selectors, eloc);
+            for (const SelectorSyntax* sel : selectors)
+                requireConstantPortSelector(*sel, portName, ctx, eloc);
+
+            // Selecting an element of a parent that has element leaves (packed array of
+            // structs, unpacked array): if the element is a struct or itself has element
+            // leaves, connect all of its leaves.
+            if (expr->kind == SyntaxKind::IdentifierSelectName) {
+                auto& isel = expr->as<IdentifierSelectNameSyntax>();
+                std::string baseName(isel.identifier.valueText());
+                bool allBitSelects = true;
+                for (const auto* sel : isel.selectors)
+                    allBitSelects = allBitSelects && sel->selector &&
+                                    sel->selector->kind == SyntaxKind::BitSelect;
+                const Type* declared = lookupDeclaredType(baseName, ctx);
+                if (allBitSelects && declared && declared->hasElementLeaves()) {
+                    Type elem = *declared;
+                    std::string elemBase = baseName;
+                    bool ok = true;
+                    for (const SelectorSyntax* sel : selectors) {
+                        const auto& bitExpr = sel->as<BitSelectSyntax>().expr;
+                        const int64_t i = evaluateConstantExpr(
+                            bitExpr, ctx.params, ctx.sm, *sel, &ctx.pkgRegistry, ctx.constScope());
+                        if (!elem.hasElementLeaves()) { ok = false; break; }
+                        const Dimension& dim = elem.outerDim();
+                        const int64_t lo = std::min(dim.left, dim.right);
+                        const int64_t hi = std::max(dim.left, dim.right);
+                        if (i < lo || i > hi)
+                            throw CompilerError(
+                                "Select index " + std::to_string(i) + " on '" + baseName +
+                                "' is out of bounds [" + std::to_string(dim.left) + ":" +
+                                std::to_string(dim.right) + "]", eloc);
+                        elem = elem.elementType();
+                        elemBase += "[" + std::to_string(i) + "]";
+                    }
+                    if (ok && (elem.isSingleStruct() || elem.hasElementLeaves())) {
+                        if (!outputPort->type.isStruct() && outputPort->type.unpacked_dims.empty() &&
+                                !elem.isPackedStruct())
+                            throw CompilerError(
+                                "Output port '" + portName + "' is not an aggregate but '" +
+                                elemBase + "' is", eloc);
+                        connectOutputPortLeaves(graph, binding, *outputPort, elemBase, elem, ctx, eloc);
+                        return;
+                    }
+                }
+            }
+
+            // Any other target is driven exactly like the left side of an assignment: the
+            // placeholder is the value, and member / unpacked / packed selects resolve
+            // through the assignment path (SelectPath for packed offsets).
+            if (ctx.in_procedural_block)
+                throw CompilerError(
+                    "Output port connection '" + portName +
+                    "' elaborated inside a procedural block", eloc);
             auto* placeholder = getOrCreateOutputPlaceholder(
                 graph, binding, portName, portName, {}, outputPort->type);
             placeholder->loc = eloc;
-
-            // When the parent variable is a packed struct but the port is a plain
-            // logic vector, reinterpret the scalar port output into individual struct
-            // field signals via SLICE nodes — mirroring buildAggregateLeavesFromScalar
-            // on the input side. Without this, field signals remain at their CONST 0
-            // defaults because lookupTargetNode on the aggregate name finds nothing.
-            const Type* parentType = lookupDeclaredType(connectName, ctx);
-            if (parentType && parentType->isPackedStruct()) {
-                ExprValue aggrValue = buildAggregateLeavesFromScalar(
-                    ExprValue{.type = outputPort->type, .scalar = placeholder,
-                              .leaves = {}, .leaf_paths = {}},
-                    *parentType, ctx, eloc);
-                std::vector<AggregateLeafBinding> plan;
-                collectAggregateLeafPlan(*parentType, connectName, {}, plan);
-                for (size_t i = 0; i < plan.size(); ++i) {
-                    recordFullWrite(ctx, plan[i].name, eloc,
-                                   std::format("module-output:{}:{}", binding.instance_name, portName));
-                    if (auto* target = lookupTargetNode(ctx, plan[i].name)) {
-                        graph.connectDriver(target, DFGOutput(aggrValue.leaves[i]));
-                    }
-                }
-            } else {
-                recordFullWrite(ctx, connectName, eloc,
-                                std::format("module-output:{}:{}", binding.instance_name, portName));
-                if (auto* target = lookupTargetNode(ctx, connectName)) {
-                    graph.connectDriver(target, DFGOutput(placeholder));
-                }
-            }
-            return;
-        } else if (expr->kind == SyntaxKind::IdentifierSelectName) {
-            auto& isel = expr->as<IdentifierSelectNameSyntax>();
-            std::string baseName(isel.identifier.valueText());
-            if (isel.selectors.size() != 1 || !isel.selectors[0]->selector ||
-                    isel.selectors[0]->selector->kind != SyntaxKind::BitSelect)
-                throw CompilerError(
-                    "Only single-dimension bit-select supported for output port connections",
-                    resolveSourceLoc(*expr, ctx.sm));
-            int64_t idx = evaluateConstantExpr(
-                isel.selectors[0]->selector->as<BitSelectSyntax>().expr,
-                ctx.params, ctx.sm, *isel.selectors[0]);
-            std::string elemName = baseName + "[" + std::to_string(idx) + "]";
-            // Qualify if the element lives in the current generate scope
-            if (ctx.local_nodes.count(elemName) && !ctx.instance_path.empty())
-                connectName = ctx.instance_path + "." + elemName;
-            else
-                connectName = elemName;
-
-            // If the element node exists (unpacked array element), use the normal path.
-            // Otherwise, fall through to the canonical partial-write path for packed bit-selects.
-            if (lookupTargetNode(ctx, connectName)) {
-                auto* placeholder = getOrCreateOutputPlaceholder(
-                    graph, binding, portName, portName, {}, outputPort->type);
-                recordFullWrite(
-                    ctx, connectName, resolveSourceLoc(*expr, ctx.sm),
-                    std::format("module-output:{}:{}", binding.instance_name, portName));
-                graph.connectDriver(lookupTargetNode(ctx, connectName), DFGOutput(placeholder));
-                return;
-            }
-
-            // Packed bit-select on an output port or internal node: drive through canonical
-            // partial-write state.
-            {
-                std::string packedTargetName = baseName;
-                if (!ctx.instance_path.empty() && ctx.local_nodes.count(baseName)) {
-                    packedTargetName = ctx.instance_path + "." + baseName;
-                }
-                if (!lookupTargetNode(ctx, packedTargetName))
-                    throw CompilerError(
-                        "Cannot find signal '" + baseName +
-                        "' for bit-select output port connection",
-                        resolveSourceLoc(*expr, ctx.sm));
-
-                auto oldOrigin = ctx.current_write_origin;
-                ctx.current_write_origin = std::format(
-                    "module-output:{}:{}", binding.instance_name, portName);
-                try {
-                    auto* outBit = getOrCreateOutputPlaceholder(
-                        graph, binding, portName, portName, {}, outputPort->type);
-                    outBit->loc = resolveSourceLoc(*expr, ctx.sm);
-                    writePartialTargetSlice(
-                        ctx, packedTargetName, idx, idx,
-                        outBit,
-                        resolveSourceLoc(*expr, ctx.sm));
-                } catch (...) {
-                    ctx.current_write_origin = oldOrigin;
-                    throw;
-                }
+            const std::string oldOrigin = ctx.current_write_origin;
+            ctx.current_write_origin = std::format(
+                "module-output:{}:{}", binding.instance_name, portName);
+            // A stale is_sequential from an earlier always block must not make this a flop write.
+            const bool oldSequential = ctx.is_sequential;
+            ctx.is_sequential = false;
+            try {
+                resolveAssignToTarget(
+                    expr, ExprValue{.type = outputPort->type, .scalar = placeholder,
+                                    .leaves = {}, .leaf_paths = {}},
+                    eloc, ctx);
+            } catch (...) {
                 ctx.current_write_origin = oldOrigin;
+                ctx.is_sequential = oldSequential;
+                throw;
             }
+            ctx.current_write_origin = oldOrigin;
+            ctx.is_sequential = oldSequential;
             return;
         } else {
             throw CompilerError(
@@ -782,22 +1024,38 @@ void resolveNamedPortConnection(
 void resolveWildcardPortConnection(
         DFG& graph, ModuleInstanceBinding& binding,
         Module& resolvedSub,
+        const std::set<std::string>& explicitPorts,
         ResolutionContext& ctx) {
+    // IEEE 1800-2023 23.3.2.4: `.*` connects each port to the same-named signal in
+    // the instantiating scope; ports connected explicitly in the same instance
+    // keep their explicit connection. Mate has no input port defaults, so an input
+    // without a same-named signal is an error.
     forEachInputNode(resolvedSub, [&](const ModuleNode& inp) {
         const std::string& name = inp.name;
+        if (explicitPorts.contains(name)) return;
         if (inp.type.isStruct() || !inp.type.unpacked_dims.empty()) {
-            try {
-                ExprValue value = exprValueFromIdentifier(name, binding.loc, ctx);
-                bindInputPortLeaves(binding, inp, value, binding.loc);
-            } catch (const CompilerError&) {}
+            if (!lookupDeclaredType(name, ctx)) {
+                throw CompilerError(
+                    "Implicit port connection '.*': input port '" + name + "' of '" +
+                    resolvedSub.name + "' has no same-named signal in the instantiating scope",
+                    binding.loc);
+            }
+            ExprValue value = exprValueFromIdentifier(name, binding.loc, ctx);
+            bindInputPortLeaves(binding, inp, value, binding.loc);
         } else {
             auto* driver = lookupNamedNodeInModule(ctx, name);
-            if (!driver) return;
+            if (!driver) {
+                throw CompilerError(
+                    "Implicit port connection '.*': input port '" + name + "' of '" +
+                    resolvedSub.name + "' has no same-named signal in the instantiating scope",
+                    binding.loc);
+            }
             binding.inputs.push_back(ModuleInstanceInputBinding{
                 .port_name = name,
                 .leaf_name = name,
                 .path = {},
-                .driver = DFGOutput(driver),
+                .driver = DFGOutput(buildScalarInputDriver(
+                    nullptr, driver, inp, name, binding.loc, ctx)),
             });
             if (ctx.domain_facts) {
                 auto& facts = ctx.domain_facts->getOrCreate(ctx.occurrence);
@@ -815,17 +1073,23 @@ void resolveWildcardPortConnection(
     });
     forEachOutputNode(resolvedSub, [&](const ModuleNode& out) {
         const std::string& name = out.name;
+        if (explicitPorts.contains(name)) return;
         if (out.type.isStruct() || !out.type.unpacked_dims.empty()) {
-            connectOutputPortLeaves(graph, binding, out, name, ctx, binding.loc);
+            const Type* parentType = lookupDeclaredType(name, ctx);
+            if (!parentType) {
+                throw CompilerError(
+                    "Cannot find signal '" + name + "' for output port connection", binding.loc);
+            }
+            connectOutputPortLeaves(graph, binding, out, name, *parentType, ctx, binding.loc);
             return;
         }
-        auto* placeholder = getOrCreateOutputPlaceholder(graph, binding, name, name, {}, out.type);
-        recordFullWrite(
-            ctx, name, binding.loc,
-            std::format("module-output:{}:{}", binding.instance_name, name));
-        if (auto* target = lookupTargetNode(ctx, name)) {
-            graph.connectDriver(target, DFGOutput(placeholder));
+        if (!lookupDeclaredType(name, ctx) && !lookupTargetNode(ctx, name)) {
+            throw CompilerError(
+                "Implicit port connection '.*': output port '" + name + "' of '" +
+                resolvedSub.name + "' has no same-named signal in the instantiating scope",
+                binding.loc);
         }
+        connectScalarOutputToNet(graph, binding, out, name, true, binding.loc, ctx);
     });
 }
 
@@ -836,6 +1100,7 @@ void resolvePortConnection(
         const std::set<std::string>& subInputNames,
         const std::set<std::string>& subOutputNames,
         const SubIfacePortMap& subIfacePorts,
+        const std::set<std::string>& explicitPorts,
         ResolutionContext& ctx) {
     switch (conn->kind) {
         case SyntaxKind::NamedPortConnection:
@@ -852,7 +1117,7 @@ void resolvePortConnection(
                     "interface ports",
                     resolveSourceLoc(*conn, ctx.sm));
             }
-            resolveWildcardPortConnection(graph, binding, resolvedSub, ctx);
+            resolveWildcardPortConnection(graph, binding, resolvedSub, explicitPorts, ctx);
             break;
         default:
             throw CompilerError(
@@ -866,8 +1131,20 @@ void instantiateSubmoduleInstance(
         const HierarchicalInstanceSyntax& instanceSyntax,
         const std::string& effectiveInstanceName,
         const ParameterContext& instCtx,
+        const ParamOverrideSites& instSites,
         const InstancePath& childOccurrencePath,
         ResolutionContext& ctx) {
+    // The submodule's port dimensions evaluate its parameter overrides (`instCtx`) in the
+    // submodule's own header scope: its parameters and header imports over the compilation
+    // unit's imports, never over the instantiating module's scope.
+    const ScopeId unitScope = ctx.symbols->addScope(InvalidScope, ScopeKind::CompilationUnit, "");
+    applyImports(ctx.globalImports, ctx.pkgRegistry, *ctx.symbols, unitScope);
+    const ScopeId overrideScope = ctx.symbols->addScope(unitScope, ScopeKind::Block, "");
+    applyImports(unresolvedSubmodule.headerImports, ctx.pkgRegistry, *ctx.symbols, overrideScope);
+    for (const auto& [name, value] : instCtx.values) {
+        ctx.symbols->declare(overrideScope, name, SymKind::Param, value.type(), ParamRef{name});
+    }
+    const ConstScope overrideConst{ctx.symbols, overrideScope};
     SubIfacePortMap subIfacePorts;
     for (const auto& ip : unresolvedSubmodule.interfacePorts) {
         auto it = ctx.interfaceLookup->find(ip.interface_name);
@@ -882,7 +1159,7 @@ void instantiateSubmoduleInstance(
             .modport_name = ip.modport_name,
             .dimensions = ip.dimensions.syntax && !ip.dimensions.syntax->empty()
                 ? ResolveDimensions(*ip.dimensions.syntax, instCtx, &ctx.pkgRegistry,
-                                    &ctx.sm, &ctx.namedTypeRegistry)
+                                    &ctx.sm, overrideConst)
                 : std::vector<Dimension>{},
         });
     }
@@ -931,7 +1208,7 @@ void instantiateSubmoduleInstance(
                                      ctx.pkgRegistry, ctx.globalImports,
                                      childOccurrencePath,
                                      ctx.domain_facts, ctx.lang_meta,
-                                     ctx.allow_flop_initial_values);
+                                     ctx.allow_flop_initial_values, &instSites);
 
     std::set<std::string> subInputNames, subOutputNames;
     forEachInputNode(resolvedSub, [&](const ModuleNode& inp) { subInputNames.insert(inp.name); });
@@ -955,10 +1232,37 @@ void instantiateSubmoduleInstance(
         .loc = resolveSourceLoc(instanceSyntax, ctx.sm),
     };
 
+    std::set<std::string> explicitPorts;
+    for (const auto* conn : instanceSyntax.connections) {
+        if (conn->kind == SyntaxKind::NamedPortConnection)
+            explicitPorts.insert(std::string(conn->as<NamedPortConnectionSyntax>().name.valueText()));
+    }
     for (const auto* conn : instanceSyntax.connections) {
         resolvePortConnection(conn, ctx.graph, binding,
                               resolvedSub, subInputNames, subOutputNames,
-                              subIfacePorts, ctx);
+                              subIfacePorts, explicitPorts, ctx);
+    }
+
+    // An external module's ports are the model boundary, so every one of them
+    // must be wired. An unconnected input port would otherwise leave its sink
+    // undriven and surface much later as a cryptic validateStrictLiveDFG
+    // failure; an unconnected output port would create a boundary source that
+    // nothing reads.
+    if (resolvedSub.external) {
+        std::set<std::string> connectedInputs, connectedOutputs;
+        for (const auto& in : binding.inputs) connectedInputs.insert(in.port_name);
+        for (const auto& out : binding.output_bindings) connectedOutputs.insert(out.port_name);
+        forEachNamedValueNode(resolvedSub, [&](const ModuleNode& port) {
+            const bool connected = isInputNode(port) ? connectedInputs.contains(port.name)
+                                                     : connectedOutputs.contains(port.name);
+            if (!connected) {
+                throw CompilerError(std::format(
+                    "External module '{}' instance '{}': port '{}' is not connected; "
+                    "every port of an external module must be wired",
+                    resolvedSub.name, effectiveInstanceName, port.name),
+                    binding.loc);
+            }
+        });
     }
 
     resolvedSub.instance_name = effectiveInstanceName;

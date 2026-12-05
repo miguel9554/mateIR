@@ -1,12 +1,13 @@
 module_name: struct_literal_typed_prefix_expr
 async_domain:
 - sel
-
+- out_x
+- out_y
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs: []

@@ -2,6 +2,7 @@
 
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
+#include "util/source_loc.h"
 
 #include <iosfwd>
 #include <iostream>
@@ -18,11 +19,14 @@ namespace mate {
 struct ImportSpec {
     std::string package_name;
     std::optional<std::string> item;  // nullopt = wildcard (:*)
+    std::optional<SourceLoc> loc;     // the import item, for located import errors
 };
 
 struct UnresolvedTypedef {
     std::string name;
     const slang::syntax::DataTypeSyntax* syntax = nullptr;
+    // Unpacked dimensions on the typedef (`typedef T name [N];`); null if absent.
+    const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>* dimensions = nullptr;
 };
 
 // ============================================================================
@@ -62,6 +66,10 @@ struct UnresolvedSignal {
     // Only supported on signals that resolve to flops; validated during
     // elaboration once flop-ness is known.
     const slang::syntax::ExpressionSyntax* initializer = nullptr;
+    // Net declaration assignment (e.g. `wire [3:0] x = a ^ b;`). Equivalent
+    // to a continuous assign to the net; kept separate from `initializer`,
+    // which is a one-time variable initial value.
+    const slang::syntax::ExpressionSyntax* netInitializer = nullptr;
 
     void print(std::ostream& os) const;
 };
@@ -130,6 +138,10 @@ struct UnresolvedInterfacePort {
 
 struct UnresolvedModule {
     std::string name;
+    // Declared external by a `<module>.external.yaml` sidecar: only the header
+    // (parameters and ports) is extracted, the body is never visited, and the
+    // module is never elaborated.
+    bool is_external = false;
     std::vector<UnresolvedTypes::Param> parameters;
     std::vector<UnresolvedTypes::Param> localparams;
     std::vector<UnresolvedTypes::Signal> inputs;

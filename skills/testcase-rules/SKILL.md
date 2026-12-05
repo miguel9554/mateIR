@@ -30,7 +30,7 @@ When a testcase intentionally uses `unique`-qualified `case`, enforce the `uniqu
 
 ## Async reset driving rule
 
-Verilator does not fire the async-reset sensitivity until it observes a proper unasserted→asserted edge. If the reset starts asserted at time 0 (no prior transition), Verilator never triggers the always_ff and the flop stays at its Verilator-initial value (0) instead of the reset value — causing a mismatch against the custom-sim, which evaluates correctly from time 0.
+Verilator does not fire the async-reset sensitivity until it observes a proper unasserted→asserted edge. If the reset starts asserted at time 0 (no prior transition), Verilator never triggers the always_ff and the flop stays at its Verilator-initial value (0) instead of the reset value — causing a mismatch against the DPI model, which evaluates correctly from time 0.
 
 Always drive async resets with an explicit unasserted→asserted transition:
 ```

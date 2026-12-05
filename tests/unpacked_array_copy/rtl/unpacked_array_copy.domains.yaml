@@ -4,7 +4,12 @@ resets:
     polarity: negative
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - stim
     - sel
+    - dst_elem_const
+    - dst_flat
+    - src_flat
+    - dst_elem_var

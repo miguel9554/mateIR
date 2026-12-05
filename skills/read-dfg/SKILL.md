@@ -1,17 +1,17 @@
 ---
 name: read-dfg
-description: Inspect DFG .json or .dot debug artifacts produced by the compiler. Use this when debugging signal drivers, dependencies, fanout, op behavior, pass-to-pass changes, dead code, or node identity questions. Prefer tools/dfg_inspect.py and correlate with runtime tracing when structure alone is not enough.
+description: Inspect DFG .json or .dot debug artifacts produced by the compiler. Use this when debugging signal drivers, dependencies, fanout, op behavior, pass-to-pass changes, dead code, or node identity questions. Prefer tools/dfg_inspect.py and correlate with waveforms when structure alone is not enough.
 ---
 
 Use `tools/dfg_inspect.py` for JSON and `dot -Tsvg` for DOT.
 
 Common locations:
 - `tests/<name>/work/static/debug_output/<top>/`
-- `tests/<name>/work/custom-sim/debug_output/<top>/`
+- `tests/<name>/work/verilator/debug_output/<top>/`
 
 Key idea:
 - Use DFG JSON for static structure and lowering state.
-- Use `trace-dfg-runtime` when you need to know what happened at simulation time.
+- Use the DPI trace VCD (`read-vcd`) when you need to know what happened at simulation time.
 
 Useful commands:
 - `python3 tools/dfg_inspect.py <file> node <id-or-name> [--details]`
@@ -37,7 +37,7 @@ When debugging:
 4. Use `neighborhood` when the issue is local and you want one compact view.
 5. Use `nodes --op OP` or `nodes --at FILE:LINE` when you know the operation kind or source location but not the exact name.
 6. Use `diff` on adjacent passes first. Add `--node` or `--cone` once the suspect area is known.
-7. If the static graph looks correct but the runtime value is wrong, switch to `trace-dfg-runtime`.
+7. If the static graph looks correct but the runtime value is wrong, compare waveforms with `read-vcd`.
 
 Notes:
 - Newer DFG JSON carries richer type data, named inputs, `instance_path`, `full_name`, and stable `debug_id` values. Prefer those when present.

@@ -1,0 +1,15 @@
+module_name: case_wide_selector_72
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - hi
+    - lo
+    - d
+    - y_q
+    - v_q
+    - w_q

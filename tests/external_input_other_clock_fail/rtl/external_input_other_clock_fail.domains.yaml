@@ -1,0 +1,17 @@
+module_name: external_input_other_clock_fail
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - d
+  clk2:
+    source: clk2
+    polarity: posedge
+    inputs_outputs:
+    - b
+  gclk:
+    source: u1.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - q

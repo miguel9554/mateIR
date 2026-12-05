@@ -1,0 +1,23 @@
+module_name: function_actual_conversion
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - u4
+    - v4
+    - s4
+    - u16
+    - k
+    - bit_o
+    - case_o
+    - sext_o
+    - trunc_o
+    - arith_o
+    - struct_o
+    - sret_o

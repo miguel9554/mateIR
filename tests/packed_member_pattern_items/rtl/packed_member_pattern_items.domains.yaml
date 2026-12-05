@@ -1,0 +1,29 @@
+module_name: packed_member_pattern_items
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - n_named_q
+    - n_pos_q
+    - n_def_q
+    - n_dyn_q
+    - ud_def_q
+    - ud_dyn_q
+    - ud2_def_q
+    - ud2_dyn_q
+    - w_def_q
+    - w_named_q
+    - w_dyn_q
+    - lp_named_q
+    - lp_pos_q
+    - lp_def_q
+    - lp_ud_q
+    - lp_ud2_q
+    - lp_w_q

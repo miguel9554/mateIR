@@ -2,6 +2,8 @@
 
 #include "frontends/systemverilog/unresolved.h"
 #include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
 // Forward declaration
@@ -18,8 +20,11 @@ struct ExtractedIR {
     std::vector<ImportSpec> globalImports;  // compilation-unit scope
 };
 
-// Build IR from a slang syntax tree
-ExtractedIR buildIR(const slang::syntax::SyntaxTree& tree);
+// Build IR from a slang syntax tree. Modules named in `externalModules` are
+// extracted header-only: their bodies are never visited, so members that mate
+// cannot lower (initial blocks, DPI imports, associative arrays) are allowed.
+ExtractedIR buildIR(const slang::syntax::SyntaxTree& tree,
+                    const std::set<std::string>& externalModules = {});
 
 // Externally-referenceable qualified type name for a port declared with a
 // named type (e.g. "bus_pkg::bus_t"): either written package-scoped in

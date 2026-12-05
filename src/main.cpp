@@ -1,4 +1,3 @@
-#include "simulator_consumer.h"
 #include "consumers/static_analysis/static_analysis.h"
 #include "dpi_codegen/dpi_codegen.h"
 #include "dpi_codegen/dpi_lib_link.h"
@@ -31,12 +30,9 @@ void printUsage(const char* progName) {
               << "  --emit-inferred-synchronizers <dir>\n"
               << "                            Write inferred CDC synchronizer YAMLs to dir (infer mode only)\n"
               << "  --analyze                 Run static analysis consumer on mateir\n"
-              << "  --simulate                Run cycle-based simulation consumer\n"
               << "  --dpi-lib                 Generate DPI glue/native model and compile them into\n"
               << "                            a single static library any SV simulator can link\n"
-              << "  --inputs-dir <dir>        Directory containing input stimuli files\n"
-              << "  --output-dir <dir>        Directory for simulation output, or for --dpi-lib\n"
-              << "                            generated .cpp/.sv output\n"
+              << "  --output-dir <dir>        Directory for --dpi-lib generated .cpp/.sv output\n"
               << "  --module-name <name>      SV module name for --dpi-lib generated wrapper\n"
               << "  --function-prefix <name>  C function name prefix for --dpi-lib generated glue\n"
               << "  --dpi-no-observables      Build a compute-only --dpi-lib model: drop the per-node\n"
@@ -52,38 +48,46 @@ void printUsage(const char* progName) {
               << "                            --dpi-lib output (e.g. sanitizer flags)\n"
               << "  --cxx <path>              C++ compiler for --dpi-lib (default: c++)\n"
               << "  --ar <path>               Archiver for --dpi-lib (default: ar)\n"
-              << "  --flops-initial <mode>    Flop init: random (default), zeros, ones\n"
-              << "  --flops-seed <n>          Seed for random flop initialization\n"
               << "  --strict-flop-init        ASIC-strict mode: reject declaration initializers\n"
               << "                            on flops (e.g. `logic q = 1'b0;`)\n"
-              << "  --flops-ignore-initial-values\n"
-              << "                            Ignore stored flop declaration initial values in\n"
-              << "                            simulation; use the --flops-initial policy instead\n"
               << "  --debug-nodes <n1,n2,...> Comma-separated node names for debug DOTs\n"
               << "  --debug-node-deps <...>   Comma-separated node names to dump direct DFG inputs\n"
               << "  --debug-node-paths <...>  Comma-separated SOURCE=TARGET queries to dump one dependency chain\n"
               << "  --dump-passes             Dump per-pass DFG .dot/.json and final DFG dump\n"
+              << "  --check-dfg-types=<mode>  DFG node-type checks after every pass: off, log (compare with\n"
+              << "                            the forward type rule, dfg_type_check.log) or check (throw on\n"
+              << "                            a non-width-only node type). Default: check in dev builds\n"
+              << "                            (not release)\n"
               << "  --params <K=V,K=V,...>    Comma-separated top parameter overrides\n";
 }
 
+// Splits at commas outside braces and parentheses, so `P={a,b}` stays one entry.
 std::vector<std::string> splitComma(const std::string& s) {
     std::vector<std::string> result;
-    std::istringstream iss(s);
     std::string token;
-    while (std::getline(iss, token, ',')) {
-        if (!token.empty()) result.push_back(token);
+    int depth = 0;
+    for (char ch : s) {
+        if (ch == '{' || ch == '(') ++depth;
+        else if ((ch == '}' || ch == ')') && depth > 0) --depth;
+        if (ch == ',' && depth == 0) {
+            if (!token.empty()) result.push_back(token);
+            token.clear();
+        } else {
+            token += ch;
+        }
     }
+    if (!token.empty()) result.push_back(token);
     return result;
 }
 
-void parseParams(const std::string& paramsStr, std::map<std::string, int64_t>& out) {
+void parseParams(const std::string& paramsStr, std::map<std::string, std::string>& out) {
     if (paramsStr.empty()) return;
     for (const auto& kv : splitComma(paramsStr)) {
         auto eq = kv.find('=');
         if (eq == std::string::npos) {
             throw CompilerError("--params entry '" + kv + "' must be KEY=VALUE");
         }
-        out[kv.substr(0, eq)] = std::stoll(kv.substr(eq + 1));
+        out[kv.substr(0, eq)] = kv.substr(eq + 1);
     }
 }
 
@@ -135,21 +139,18 @@ std::unique_ptr<Frontend> makeFrontend(const std::string& frontendName) {
 } // namespace
 
 int main(int argc, char** argv) {
-    bool simulateMode = false;
     bool analyzeMode = false;
     bool dpiLibMode = false;
     bool dpiObservables = true;
     bool dumpPasses = false;
     std::string frontendName = "systemverilog";
     std::string topModule;
-    std::string inputsDir;
     std::string outputDir;
-    std::string flopsInitialStr;
-    std::string flopsSeedStr;
     std::string debugNodesStr;
     std::string debugNodeDepsStr;
     std::string debugNodePathsStr;
     std::string paramsStr;
+    std::string checkDfgTypesStr;
     std::string emitInferredDomainsPath;
     std::string emitInferredSynchronizersDir;
     std::string moduleName;
@@ -165,12 +166,9 @@ int main(int argc, char** argv) {
     TopDomainMode topDomainMode = TopDomainMode::Yaml;
     bool inferSynchronizers = false;
     bool strictFlopInit = false;
-    bool flopsIgnoreInitialValues = false;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--simulate") == 0) {
-            simulateMode = true;
-        } else if (std::strcmp(argv[i], "--analyze") == 0) {
+        if (std::strcmp(argv[i], "--analyze") == 0) {
             analyzeMode = true;
         } else if (std::strcmp(argv[i], "--dpi-lib") == 0) {
             dpiLibMode = true;
@@ -180,18 +178,15 @@ int main(int argc, char** argv) {
             topDomainMode = TopDomainMode::Infer;
         } else if (std::strcmp(argv[i], "--infer-synchronizers") == 0) {
             inferSynchronizers = true;
+        } else if (std::strncmp(argv[i], "--check-dfg-types=", 18) == 0) {
+            checkDfgTypesStr = argv[i] + 18;
         } else if (std::strcmp(argv[i], "--dump-passes") == 0) {
             dumpPasses = true;
         } else if (std::strcmp(argv[i], "--strict-flop-init") == 0) {
             strictFlopInit = true;
-        } else if (std::strcmp(argv[i], "--flops-ignore-initial-values") == 0) {
-            flopsIgnoreInitialValues = true;
         } else if (std::strcmp(argv[i], "--frontend") == 0 ||
                    std::strcmp(argv[i], "--top") == 0 ||
-                   std::strcmp(argv[i], "--inputs-dir") == 0 ||
                    std::strcmp(argv[i], "--output-dir") == 0 ||
-                   std::strcmp(argv[i], "--flops-initial") == 0 ||
-                   std::strcmp(argv[i], "--flops-seed") == 0 ||
                    std::strcmp(argv[i], "--debug-nodes") == 0 ||
                    std::strcmp(argv[i], "--debug-node-deps") == 0 ||
                    std::strcmp(argv[i], "--debug-node-paths") == 0 ||
@@ -215,10 +210,7 @@ int main(int argc, char** argv) {
             std::string value = argv[++i];
             if (opt == "--frontend") frontendName = value;
             else if (opt == "--top") topModule = value;
-            else if (opt == "--inputs-dir") inputsDir = value;
             else if (opt == "--output-dir") outputDir = value;
-            else if (opt == "--flops-initial") flopsInitialStr = value;
-            else if (opt == "--flops-seed") flopsSeedStr = value;
             else if (opt == "--debug-nodes") debugNodesStr = value;
             else if (opt == "--debug-node-deps") debugNodeDepsStr = value;
             else if (opt == "--debug-node-paths") debugNodePathsStr = value;
@@ -261,13 +253,7 @@ int main(int argc, char** argv) {
         if (sourceFiles.size() > 1 && topModule.empty()) {
             throw CompilerError("Multiple source files require --top <module>");
         }
-        if (simulateMode) {
-            if (topModule.empty()) throw CompilerError("--simulate requires --top <module>");
-            if (inputsDir.empty()) throw CompilerError("--simulate requires --inputs-dir <dir>");
-            if (outputDir.empty()) throw CompilerError("--simulate requires --output-dir <dir>");
-        }
         if (dpiLibMode) {
-            if (simulateMode) throw CompilerError("--dpi-lib cannot be combined with --simulate");
             if (topModule.empty()) throw CompilerError("--dpi-lib requires --top <module>");
             if (outputDir.empty()) throw CompilerError("--dpi-lib requires --output-dir <dir>");
             if (moduleName.empty()) throw CompilerError("--dpi-lib requires --module-name <name>");
@@ -314,6 +300,16 @@ int main(int argc, char** argv) {
         }
         frontendOptions.debug_dfg_nodes = parseDebugNodes(debugNodesStr);
         frontendOptions.dump_passes = dumpPasses;
+        if (checkDfgTypesStr == "log") {
+            frontendOptions.check_dfg_types = DfgTypeCheckMode::Log;
+        } else if (checkDfgTypesStr == "check") {
+            frontendOptions.check_dfg_types = DfgTypeCheckMode::Check;
+        } else if (checkDfgTypesStr == "off") {
+            frontendOptions.check_dfg_types = DfgTypeCheckMode::Off;
+        } else if (!checkDfgTypesStr.empty()) {
+            throw CompilerError("--check-dfg-types must be 'off', 'log' or 'check', got '" +
+                                checkDfgTypesStr + "'");
+        }
         frontendOptions.allow_flop_initial_values = !strictFlopInit;
         parseParams(paramsStr, frontendOptions.parameters);
 
@@ -338,32 +334,6 @@ int main(int argc, char** argv) {
                                            parseDebugNodes(debugNodeDepsStr),
                                            parseDebugNodePaths(debugNodePathsStr));
             analyzer.consume(mateir);
-        }
-
-        if (simulateMode) {
-            SimConfig simConfig;
-            simConfig.source_files = sourceFiles;
-            simConfig.top_module = topModule;
-            simConfig.inputs_dir = inputsDir;
-            simConfig.output_dir = outputDir;
-            simConfig.parameters = frontendOptions.parameters;
-            if (!flopsInitialStr.empty()) {
-                if (flopsInitialStr == "random") simConfig.flops_initial = FlopsInitial::Random;
-                else if (flopsInitialStr == "zeros") simConfig.flops_initial = FlopsInitial::AllZeros;
-                else if (flopsInitialStr == "ones") simConfig.flops_initial = FlopsInitial::AllOnes;
-                else throw CompilerError("--flops-initial must be random, zeros, or ones");
-            }
-            if (!flopsSeedStr.empty()) {
-                simConfig.flops_initial_seed = std::stoull(flopsSeedStr);
-            }
-            simConfig.flops_use_initial_values = !flopsIgnoreInitialValues;
-
-            std::cout << "========================================\n";
-            std::cout << "Running simulation...\n";
-            std::cout << "========================================\n";
-            RtlRuntimeModel runtimeModel(std::move(mateir));
-            SimulatorConsumer simulator(std::move(simConfig));
-            simulator.consume(runtimeModel);
         }
 
         if (dpiLibMode) {

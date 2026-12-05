@@ -1,11 +1,29 @@
 module_name: taxi_module_scope_initializer_fail
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
-      - d
+    - d
+    - all_ones_q
+    - all_zero_q
+    - byte_q
+    - case_q_o
+    - extra_q_o
+    - lane_q_o
+    - mem2_q
+    - mem3_q
+    - mem_q
+    - pipe_q
+    - pkt2_q
+    - pkt_arr_q
+    - pkt_q
+    - q
+    - upkt_q
+    - valid_q
+    - wide2_q
+    - wide_arr_q
+    - wide_q

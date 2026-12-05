@@ -55,6 +55,7 @@ std::string synchronizerHint(const Module& module, const FlopInfo& flop) {
 }
 
 void validateCdcForModule(
+        const MateIR& ir,
         const Module& module,
         const InstancePath& path,
         FrontendDomainFacts& facts,
@@ -94,7 +95,8 @@ void validateCdcForModule(
         if (std::holds_alternative<StaticSignal>(*dDomain.sync_type)) continue;
 
         if (const auto* sync = std::get_if<SyncSignal>(&*dDomain.sync_type)) {
-            if (sync->clock_domain == flop.clock_domain) continue;
+            // Same clock, or a derived clock and its root (synchronous): no crossing.
+            if (clocksSynchronous(ir.clocks, sync->clock_domain, flop.clock_domain)) continue;
             if (infer_synchronizers) {
                 inferSynchronizer("samples Sync input from a different clock domain");
                 continue;
@@ -121,7 +123,7 @@ void validateCdcForModule(
 
     for (const auto& sub : module.hierarchyInstantiation)
         validateCdcForModule(
-            sub, childPath(path, sub.instance_name), facts, analysis, infer_synchronizers);
+            ir, sub, childPath(path, sub.instance_name), facts, analysis, infer_synchronizers);
 }
 
 } // anonymous namespace
@@ -141,8 +143,7 @@ void checkCdcAndCrossModuleConnections(
         const SyncDomainAnalysis& analysis,
         bool infer_synchronizers) {
     (void)topDFG;
-    (void)ir;
-    validateCdcForModule(top, {}, domainFacts, analysis, infer_synchronizers);
+    validateCdcForModule(ir, top, {}, domainFacts, analysis, infer_synchronizers);
 }
 
 } // namespace mate

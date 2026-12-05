@@ -1,0 +1,16 @@
+module_name: param_override_typed_ok
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - u
+    - member_o
+    - cast_o
+    - struct_o
+    - pass_o

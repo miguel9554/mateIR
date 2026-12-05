@@ -15,8 +15,15 @@ static bool isConst(const DFGNode* n) {
     return n->kind() == DFGOp::CONST;
 }
 
-static int64_t getConst(const DFGNode* n) {
-    return n->constValue();
+// The CONST's raw bits are 0 / 1 (DFG values carry no sign). Works at any width.
+static bool constIsZero(const DFGNode* n) {
+    return n->constValue().isZero();
+}
+
+static bool constIsOne(const DFGNode* n) {
+    const BitVectorValue v = n->constValue();
+    if (v.width() < 1 || !v.getBit(0)) return false;
+    return v.width() == 1 || v.slice(v.width() - 1, 1).isZero();
 }
 
 // ---------------------------------------------------------------------------
@@ -42,7 +49,9 @@ static std::vector<DFGNode*> buildPostOrder(
     graph.forEachGraphOutput([&](const auto&, DFGNode* node) {
         postOrderVisit(node, visited, order);
     });
-    for (auto* node : extraRoots) {
+    // extraRoots is address-ordered; visit in creation order so traversal
+    // (and hence the order new nodes are created in) is reproducible.
+    for (auto* node : graph.sortedByCreationOrder(extraRoots)) {
         postOrderVisit(node, visited, order);
     }
     // Only traverse the live graph reachable from graph outputs and explicit roots.
@@ -62,13 +71,12 @@ static bool tryNormalize(DFG& graph, DFGNode* node) {
         auto* rhs = binary.rhs.node;
 
         if (isConst(rhs) && lhs->hasType() && lhs->type->width == 1) {
-            int64_t val = getConst(rhs);
-            if (val == 0) {
+            if (constIsZero(rhs)) {
                 // EQ(x, 0) -> BITWISE_NOT(x)
                 node->rewriteToUnary(DFGOp::BITWISE_NOT, DFGOutput(lhs));
                 return true;
             }
-            if (val == 1) {
+            if (constIsOne(rhs)) {
                 // EQ(x, 1) -> x
                 graph.redirectConsumers(node, lhs);
                 return true;
@@ -76,13 +84,12 @@ static bool tryNormalize(DFG& graph, DFGNode* node) {
         }
 
         if (isConst(lhs) && rhs->hasType() && rhs->type->width == 1) {
-            int64_t val = getConst(lhs);
-            if (val == 0) {
+            if (constIsZero(lhs)) {
                 // EQ(0, x) -> BITWISE_NOT(x)
                 node->rewriteToUnary(DFGOp::BITWISE_NOT, DFGOutput(rhs));
                 return true;
             }
-            if (val == 1) {
+            if (constIsOne(lhs)) {
                 // EQ(1, x) -> x
                 graph.redirectConsumers(node, rhs);
                 return true;
@@ -106,13 +113,18 @@ static bool tryNormalize(DFG& graph, DFGNode* node) {
         }
         auto* sel = node->muxSelector().node;
         if (sel->kind() == DFGOp::BITWISE_NOT) {
-            // Swap binary 1/0 arms, use inner operand as selector.
-            // swapMuxArmData keeps mux_values fixed so selector codes stay
-            // in place — only the data edges move.
+            // Swap the data selected by 1 and by 0, use inner operand as
+            // selector. swapMuxData keeps the keys in place; only the data
+            // edges move. A slot is an arm index, or muxArmCount() for the
+            // default.
+            auto slotFor = [&](uint64_t value) {
+                const int arm = node->muxSelectIndex(BitVectorValue::fromU64(value, 1, false));
+                return arm >= 0 ? static_cast<size_t>(arm) : node->muxArmCount();
+            };
+            const size_t one = slotFor(1);
+            const size_t zero = slotFor(0);
             node->setMuxSelector(DFGOutput(sel->unaryInputs().operand.node));
-            node->swapMuxArmData(
-                static_cast<size_t>(node->muxArmIndexForValue(1)),
-                static_cast<size_t>(node->muxArmIndexForValue(0)));
+            node->swapMuxData(one, zero);
             return true;
         }
     }

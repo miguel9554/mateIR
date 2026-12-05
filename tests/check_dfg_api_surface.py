@@ -17,6 +17,12 @@ BANNED_IN_SRC = [
     r"\bgetSignalNode\s*\(",
     r"\bhasSignal\s*\(",
     r"\bconnectSignal\s*\(",
+    # Step SM: the exhaustive value-table MUX API is gone (keys live in the arms).
+    r"\bmuxValues\s*\(",
+    r"\bmuxArmValue\s*\(",
+    r"\bmuxArmIndexForValue\s*\(",
+    r"\bswapMuxArmData\s*\(",
+    r"\bdenseMux\s*\(",
 ]
 
 BANNED_DFG_API_DECLS = [

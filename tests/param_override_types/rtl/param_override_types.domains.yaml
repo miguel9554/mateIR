@@ -1,0 +1,27 @@
+module_name: param_override_types
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - u
+    - s8_o
+    - u8_o
+    - u8sum_o
+    - qbits_o
+    - qy_o
+    - qc_o
+    - rbits_o
+    - ry_o
+    - rneg_o
+    - zbits_o
+    - zgt_o
+    - ubits_o
+    - uc_o
+    - vbits_o
+    - vy_o

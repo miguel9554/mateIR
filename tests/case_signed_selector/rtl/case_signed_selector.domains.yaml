@@ -1,0 +1,13 @@
+module_name: case_signed_selector
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - s4
+    - d
+    - y_q
+    - w_q

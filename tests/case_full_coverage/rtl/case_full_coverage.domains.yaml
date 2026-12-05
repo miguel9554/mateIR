@@ -1,0 +1,18 @@
+module_name: case_full_coverage
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - sel2
+    - sel3
+    - a
+    - b
+    - c
+    - d
+    - y_q
+    - z_q
+    - w_q

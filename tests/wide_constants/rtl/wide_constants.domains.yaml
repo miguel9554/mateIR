@@ -1,0 +1,18 @@
+module_name: wide_constants
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - key_q
+    - folded_q
+    - cat_q
+    - neg_q
+    - arm_q
+    - eq_q

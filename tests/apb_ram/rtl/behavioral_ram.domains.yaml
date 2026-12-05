@@ -1,0 +1,14 @@
+# Timing half of behavioral_ram's interface. mate never elaborates the body, so
+# nothing here is derivable from the design: the write port is sampled on clk,
+# and rdata -- though combinational off the storage array inside -- is only
+# meaningful to a reader sampling it on the same clk.
+module_name: behavioral_ram
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - we
+    - addr
+    - wdata
+    - rdata

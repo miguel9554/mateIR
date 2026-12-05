@@ -1,0 +1,16 @@
+module_name: apb_ram
+resets:
+  PRESETn:
+    polarity: negative
+clock_domains:
+  PCLK:
+    source: PCLK
+    polarity: posedge
+    inputs_outputs:
+    - PSEL
+    - PENABLE
+    - PWRITE
+    - PADDR
+    - PWDATA
+    - PRDATA
+    - PREADY

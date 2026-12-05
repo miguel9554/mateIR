@@ -2,7 +2,10 @@
 
 #include "util/source_loc.h"
 
+#include <algorithm>
 #include <format>
+#include <functional>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -30,6 +33,16 @@ std::string dfgInstancePath(const InstancePath& path) {
 std::string pathString(const InstancePath& path) {
     std::string out = dfgInstancePath(path);
     return out.empty() ? "<top>" : out;
+}
+
+std::string clockLabel(const MateIR& ir, ClockId id) {
+    return id.value < ir.clocks.size() ? ir.clocks[id.value].display_name
+                                       : std::format("<clock {}>", id.value);
+}
+
+std::string resetLabel(const MateIR& ir, ResetId id) {
+    return id.value < ir.resets.size() ? ir.resets[id.value].display_name
+                                       : std::format("<reset {}>", id.value);
 }
 
 const ModuleDomainFacts& requireFacts(
@@ -223,7 +236,13 @@ std::optional<SyncType> topPortSyncType(
     if (!facts.top_inputs) return std::nullopt;
 
     for (const auto& [domainName, clock] : facts.top_inputs->clocks) {
-        if (clock.input_port == port_node.name) {
+        // The port the clock arrives on, or any port it is driven out of: both
+        // carry the clock itself.
+        const bool carriesClock =
+            clock.input_port == port_node.name ||
+            std::find(clock.outputed_at.begin(), clock.outputed_at.end(), port_node.name) !=
+                clock.outputed_at.end();
+        if (carriesClock) {
             return ClockSignal{
                 requireResolvedTopClock(ir, facts, domainName, port_node.name),
             };
@@ -277,6 +296,12 @@ SyncType expectedPortSyncType(
     }
 
     const LocalPortDomainFact& portFact = it->second;
+    if (portFact.unsupported_clock_source) {
+        throw CompilerError(std::format(
+            "domains_propagate_and_check: port '{}' in module '{}' at {}: {} "
+            "(clock domains without an input-port source are not yet supported)",
+            port_node.name, module.name, pathString(path), *portFact.unsupported_clock_source));
+    }
     switch (portFact.cls) {
         case LocalPortClass::Clock:
             return ClockSignal{
@@ -306,20 +331,43 @@ SyncType expectedPortSyncType(
     return AsyncSignal{};
 }
 
-SyncType mergeSyncTypes(const std::vector<SyncType>& inputs) {
+// Ops that only move a value: a clock reaching one of these is being wired, not
+// operated on. The DFG groups them as identity ops. Every other op consumes its
+// inputs as data, which for a clock or reset is an error, not a demotion.
+bool isIdentityOp(DFGOp op) {
+    return op == DFGOp::INPUT || op == DFGOp::OUTPUT || op == DFGOp::SIGNAL ||
+           op == DFGOp::CONST || op == DFGOp::X;
+}
+
+// Combines the sync types feeding a node. Different clocks make the result
+// async, EXCEPT clocks that are synchronous (same root, see
+// clocksSynchronous): their value is sync to that root, so a derived clock and
+// its root combine without a synchronizer.
+SyncType mergeSyncTypes(const MateIR& ir, const std::vector<SyncType>& inputs) {
     std::optional<ClockId> clock;
     ResetDomains resets;
     bool sawSync = false;
     bool sawStatic = false;
+    bool sawAsync = false;
+    std::set<ClockId> clockSignals;
 
     for (const SyncType& input : inputs) {
         if (std::holds_alternative<StaticSignal>(input)) {
             sawStatic = true;
             continue;
         }
-        if (std::holds_alternative<AsyncSignal>(input) ||
-                std::holds_alternative<ClockSignal>(input) ||
-                std::holds_alternative<ResetSignal>(input)) {
+        if (std::holds_alternative<AsyncSignal>(input)) {
+            sawAsync = true;
+            continue;
+        }
+        if (const auto* clockSignal = std::get_if<ClockSignal>(&input)) {
+            clockSignals.insert(clockSignal->clock_domain);
+            continue;
+        }
+        // A reset is legitimately sampled as data -- that is what a reset
+        // synchronizer does -- and Async is the answer that makes the CDC check
+        // demand a declared synchronizer for it. Only clocks are special here.
+        if (std::holds_alternative<ResetSignal>(input)) {
             return AsyncSignal{};
         }
 
@@ -328,12 +376,27 @@ SyncType mergeSyncTypes(const std::vector<SyncType>& inputs) {
         if (!clock) {
             clock = sync->clock_domain;
         } else if (*clock != sync->clock_domain) {
-            return AsyncSignal{};
+            if (!clocksSynchronous(ir.clocks, *clock, sync->clock_domain))
+                return AsyncSignal{};
+            clock = rootClock(ir.clocks, *clock);
         }
         for (ResetId resetId : sync->reset_domains.ids)
             resets.insert(resetId);
         sawSync = true;
     }
+
+    // A clock carried through wiring keeps its identity: connecting a clock is
+    // not using it as data. Nodes that would actually operate on it are rejected
+    // by the caller, so anything reaching here is a pass-through.
+    if (!clockSignals.empty()) {
+        if (clockSignals.size() == 1 && !sawSync && !sawAsync)
+            return ClockSignal{.clock_domain = *clockSignals.begin()};
+        return AsyncSignal{};
+    }
+
+    // An asynchronous input poisons the result: a value derived from something
+    // with no clock relationship is itself asynchronous, whatever else fed it.
+    if (sawAsync) return AsyncSignal{};
 
     if (!sawSync || !clock) {
         return sawStatic ? SyncType{StaticSignal{}} : SyncType{AsyncSignal{}};
@@ -342,6 +405,7 @@ SyncType mergeSyncTypes(const std::vector<SyncType>& inputs) {
 }
 
 void setNodeSync(
+        const MateIR& ir,
         std::map<const DFGNode*, SyncType>& nodeSync,
         const DFGNode* node,
         const SyncType& syncType) {
@@ -352,7 +416,7 @@ void setNodeSync(
     } else if (it->second == syncType) {
         return;
     } else {
-        it->second = mergeSyncTypes({it->second, syncType});
+        it->second = mergeSyncTypes(ir, {it->second, syncType});
     }
 }
 
@@ -380,14 +444,55 @@ void seedDeclaredInputSyncTypes(
         input.sync_type = expectedPortSyncType(module, path, ir, facts, moduleFacts, input);
         validateSyncTypeIds(ir, input.sync_type, module, path, input.name);
         for (auto* leaf : moduleNodeLeaves(input))
-            setNodeSync(nodeSync, leaf, input.sync_type);
+            setNodeSync(ir, nodeSync, leaf, input.sync_type);
     });
 
     for (auto& sub : module.hierarchyInstantiation)
         seedDeclaredInputSyncTypes(sub, childPath(path, sub.instance_name), ir, facts, nodeSync);
 }
 
+// Seed the producer-less boundary sources of external modules -- their output
+// port leaves -- from the module's declared interface timing.
+//
+// Nothing about a black box's internals is observable, so an output's domain is
+// taken from its <module>.domains.yaml, which is mandatory for exactly this
+// reason. In particular the design cannot be asked: a clock wired to the
+// instance says NOTHING about which domain its ports carry, since mate cannot
+// see whether the module samples a given port on that clock.
+//
+// The seed is required: a producer-less source that reaches
+// propagateNodeSyncTypes with no entry is silently typed StaticSignal, i.e.
+// treated as a compile-time constant, and every CDC check over it then passes
+// vacuously.
+void seedExternalSourceSyncTypes(
+        Module& module,
+        const InstancePath& path,
+        const MateIR& ir,
+        const FrontendDomainFacts& facts,
+        std::map<const DFGNode*, SyncType>& nodeSync) {
+    if (module.external) {
+        const ModuleDomainFacts& moduleFacts = requireFacts(module, path, facts);
+        forEachOutputNode(module, [&](ModuleNode& out) {
+            // Read from the module's mandatory sidecar, in both modes.
+            SyncType declared = expectedPortSyncType(module, path, ir, facts, moduleFacts, out);
+            validateSyncTypeIds(ir, declared, module, path, out.name);
+            out.sync_type = declared;
+            for (auto* leaf : moduleNodeLeaves(out)) {
+                // Assign, do not merge: this is the authoritative domain for a
+                // boundary source and must win over any StaticSignal a
+                // propagation round would otherwise leave here.
+                nodeSync[leaf] = declared;
+            }
+        });
+    }
+
+    for (auto& sub : module.hierarchyInstantiation)
+        seedExternalSourceSyncTypes(sub, childPath(path, sub.instance_name), ir, facts, nodeSync);
+}
+
+
 void seedFlopSyncTypes(
+        const MateIR& ir,
         const Module& module,
         std::map<const DFGNode*, SyncType>& nodeSync) {
     for (const auto& flop : module.flops) {
@@ -396,13 +501,14 @@ void seedFlopSyncTypes(
             .reset_domains = flop.reset_domains,
         };
         for (auto* leaf : flopQLeaves(flop))
-            setNodeSync(nodeSync, leaf, syncType);
+            setNodeSync(ir, nodeSync, leaf, syncType);
     }
     for (const auto& sub : module.hierarchyInstantiation)
-        seedFlopSyncTypes(sub, nodeSync);
+        seedFlopSyncTypes(ir, sub, nodeSync);
 }
 
 std::map<const DFGNode*, SyncType> propagateNodeSyncTypes(
+        const MateIR& ir,
         const DFG& dfg,
         std::map<const DFGNode*, SyncType> nodeSync) {
     bool changed;
@@ -427,7 +533,23 @@ std::map<const DFGNode*, SyncType> propagateNodeSyncTypes(
 
             if (missingInput) continue;
             if (!hasNonConstInput && nodeSync.contains(node)) continue;
-            SyncType computed = hasNonConstInput ? mergeSyncTypes(inputs) : StaticSignal{};
+
+            // Operating on a clock is not a domain to be inferred, it is a
+            // design error: report it rather than quietly calling the result
+            // asynchronous, which would let every CDC check over it pass.
+            if (!isIdentityOp(node->kind())) {
+                for (const SyncType& input : inputs) {
+                    if (const auto* clock = std::get_if<ClockSignal>(&input)) {
+                        throw CompilerError(std::format(
+                            "domains_propagate_and_check: {} operates on clock domain '{}' as "
+                            "data; a clock may be connected but not used in an expression",
+                            to_string(node->kind()), clockLabel(ir, clock->clock_domain)),
+                            node);
+                    }
+                }
+            }
+
+            SyncType computed = hasNonConstInput ? mergeSyncTypes(ir, inputs) : StaticSignal{};
 
             auto it = nodeSync.find(node);
             if (it == nodeSync.end() || it->second != computed) {
@@ -441,6 +563,7 @@ std::map<const DFGNode*, SyncType> propagateNodeSyncTypes(
 }
 
 SyncType syncTypeForLeaves(
+        const MateIR& ir,
         const std::vector<DFGNode*>& leaves,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
     std::vector<SyncType> leafSyncTypes;
@@ -448,7 +571,7 @@ SyncType syncTypeForLeaves(
         auto syncType = nodeSyncType(nodeSync, leaf);
         if (syncType) leafSyncTypes.push_back(*syncType);
     }
-    return mergeSyncTypes(leafSyncTypes);
+    return mergeSyncTypes(ir, leafSyncTypes);
 }
 
 bool hasNonConstFanin(const DFGNode* node, std::set<const DFGNode*>& visited) {
@@ -475,6 +598,7 @@ bool hasNonConstFanin(const std::vector<DFGNode*>& leaves) {
 }
 
 std::optional<SyncType> computeSyncTypeFromFanin(
+        const MateIR& ir,
         const DFGNode* node,
         const std::map<const DFGNode*, SyncType>& nodeSync,
         std::map<const DFGNode*, std::optional<SyncType>>& memo) {
@@ -486,7 +610,7 @@ std::optional<SyncType> computeSyncTypeFromFanin(
     DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
         if (input.node->kind() == DFGOp::CONST) return;
         hasInput = true;
-        auto inputSync = computeSyncTypeFromFanin(input.node, nodeSync, memo);
+        auto inputSync = computeSyncTypeFromFanin(ir, input.node, nodeSync, memo);
         if (inputSync) inputs.push_back(*inputSync);
     });
 
@@ -502,26 +626,28 @@ std::optional<SyncType> computeSyncTypeFromFanin(
     } else if (inputs.empty()) {
         result = std::nullopt;
     } else {
-        result = mergeSyncTypes(inputs);
+        result = mergeSyncTypes(ir, inputs);
     }
     memo[node] = result;
     return result;
 }
 
 std::optional<SyncType> computeSyncTypeFromFanin(
+        const MateIR& ir,
         const std::vector<DFGNode*>& leaves,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
     std::map<const DFGNode*, std::optional<SyncType>> memo;
     std::vector<SyncType> leafSyncTypes;
     for (const auto* leaf : leaves) {
-        auto syncType = computeSyncTypeFromFanin(leaf, nodeSync, memo);
+        auto syncType = computeSyncTypeFromFanin(ir, leaf, nodeSync, memo);
         if (syncType) leafSyncTypes.push_back(*syncType);
     }
     if (leafSyncTypes.empty()) return std::nullopt;
-    return mergeSyncTypes(leafSyncTypes);
+    return mergeSyncTypes(ir, leafSyncTypes);
 }
 
 FlopDInputDomain flopDInputDomainForLeaves(
+        const MateIR& ir,
         const std::vector<DFGNode*>& leaves,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
     if (!hasNonConstFanin(leaves)) {
@@ -530,7 +656,7 @@ FlopDInputDomain flopDInputDomainForLeaves(
         };
     }
 
-    auto syncType = computeSyncTypeFromFanin(leaves, nodeSync);
+    auto syncType = computeSyncTypeFromFanin(ir, leaves, nodeSync);
     if (syncType) {
         return FlopDInputDomain{
             .sync_type = *syncType,
@@ -542,9 +668,40 @@ FlopDInputDomain flopDInputDomainForLeaves(
 }
 
 SyncType syncTypeForModuleNodeLeaves(
+        const MateIR& ir,
         const ModuleNode& module_node,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
-    return syncTypeForLeaves(moduleNodeLeaves(module_node), nodeSync);
+    auto leaves = moduleNodeLeaves(module_node);
+    // Leaves that are all folded constants carry no timing: static, not the
+    // async that merging an empty set would give (same rule as flop D inputs).
+    if (!hasNonConstFanin(leaves)) return StaticSignal{};
+    return syncTypeForLeaves(ir, leaves, nodeSync);
+}
+
+// Whether two sync types make the same timing claim. Only the domain identity
+// is compared: a declared SyncSignal carries no reset domains (the YAML does
+// not name them), those are derived from the design, so full equality would
+// report a difference that is not one.
+bool sameTimingClaim(const SyncType& a, const SyncType& b) {
+    if (a.index() != b.index()) return false;
+    if (const auto* sync = std::get_if<SyncSignal>(&a))
+        return sync->clock_domain == std::get<SyncSignal>(b).clock_domain;
+    if (const auto* clock = std::get_if<ClockSignal>(&a))
+        return clock->clock_domain == std::get<ClockSignal>(b).clock_domain;
+    if (const auto* reset = std::get_if<ResetSignal>(&a))
+        return reset->reset_domain == std::get<ResetSignal>(b).reset_domain;
+    return true;  // Async and Static name no domain.
+}
+
+std::string syncTypeDescription(const MateIR& ir, const SyncType& sync_type) {
+    if (const auto* sync = std::get_if<SyncSignal>(&sync_type))
+        return std::format("sync to clock domain '{}'", clockLabel(ir, sync->clock_domain));
+    if (const auto* clock = std::get_if<ClockSignal>(&sync_type))
+        return std::format("clock domain '{}'", clockLabel(ir, clock->clock_domain));
+    if (const auto* reset = std::get_if<ResetSignal>(&sync_type))
+        return std::format("reset domain '{}'", resetLabel(ir, reset->reset_domain));
+    if (std::holds_alternative<StaticSignal>(sync_type)) return "static";
+    return "async";
 }
 
 void assignModuleNodeSyncTypes(
@@ -552,7 +709,8 @@ void assignModuleNodeSyncTypes(
         const InstancePath& path,
         const MateIR& ir,
         const FrontendDomainFacts& facts,
-        const std::map<const DFGNode*, SyncType>& nodeSync) {
+        const std::map<const DFGNode*, SyncType>& nodeSync,
+        const ModuleDomainFacts* parentFacts = nullptr) {
     const ModuleDomainFacts& moduleFacts = requireFacts(module, path, facts);
 
     auto assignInput = [&](ModuleNode& input) {
@@ -566,21 +724,78 @@ void assignModuleNodeSyncTypes(
         if (useDeclared) {
             input.sync_type = expectedPortSyncType(module, path, ir, facts, moduleFacts, input);
         } else {
-            input.sync_type = syncTypeForModuleNodeLeaves(input, nodeSync);
+            input.sync_type = syncTypeForModuleNodeLeaves(ir, input, nodeSync);
+            if (module.external) {
+                // An external data input is a boundary sink, like a top-level
+                // output: the design must give it exactly the domain the
+                // module's sidecar declares for it. A constant driver has no
+                // timing, so it cannot violate any declared domain.
+                SyncType expected = expectedPortSyncType(
+                    module, path, ir, facts, moduleFacts, input);
+                if (!std::holds_alternative<StaticSignal>(input.sync_type) &&
+                        !sameTimingClaim(input.sync_type, expected)) {
+                    std::string where;
+                    if (parentFacts) {
+                        for (const auto& conn : parentFacts->child_input_connections) {
+                            if (conn.child_instance_path == path && conn.child_port == input.name &&
+                                    conn.loc) {
+                                where = std::format(" (connection at {})", conn.loc->str());
+                                break;
+                            }
+                        }
+                    }
+                    std::string declared = syncTypeDescription(ir, expected);
+                    if (const auto* exp = std::get_if<SyncSignal>(&expected)) {
+                        auto portIt = moduleFacts.ports.find(input.name);
+                        if (portIt != moduleFacts.ports.end() &&
+                                portIt->second.local_domain_name) {
+                            declared = std::format(
+                                "sync to clock domain '{}' (resolved to top clock '{}')",
+                                *portIt->second.local_domain_name,
+                                clockLabel(ir, exp->clock_domain));
+                        }
+                    }
+                    throw CompilerError(std::format(
+                        "domains_propagate_and_check: input port '{}' of external instance '{}' "
+                        "(module '{}', sidecar '{}.domains.yaml') is declared {}, "
+                        "but the design drives it {}{}",
+                        input.name, pathString(path), module.name, module.name,
+                        declared,
+                        syncTypeDescription(ir, input.sync_type), where));
+                }
+            }
         }
         validateSyncTypeIds(ir, input.sync_type, module, path, input.name);
     };
 
     auto assignDrivenModuleNode = [&](ModuleNode& module_node) {
-        SyncType propagated = syncTypeForModuleNodeLeaves(module_node, nodeSync);
+        SyncType propagated = syncTypeForModuleNodeLeaves(ir, module_node, nodeSync);
         if (moduleFacts.ports.contains(module_node.name)) {
             SyncType expected = expectedPortSyncType(
                 module, path, ir, facts, moduleFacts, module_node);
-            if (std::holds_alternative<AsyncSignal>(propagated) &&
-                    !std::holds_alternative<AsyncSignal>(expected)) {
+            if (path.elems.empty()) {
+                // Top output: the YAML is the complete interface spec, and the
+                // design must give the port exactly the declared domain. A
+                // constant driver has no timing, so it cannot violate any
+                // declared domain.
+                if (!std::holds_alternative<StaticSignal>(propagated) &&
+                        !sameTimingClaim(propagated, expected)) {
+                    throw CompilerError(std::format(
+                        "domains_propagate_and_check: output port '{}' of module '{}' is declared {} "
+                        "in the domains YAML, but the design drives it {}",
+                        module_node.name, module.name,
+                        syncTypeDescription(ir, expected),
+                        syncTypeDescription(ir, propagated)));
+                }
+                module_node.sync_type = std::move(propagated);
+            } else if (module.external) {
+                // External outputs are seeded from the sidecar declaration.
                 module_node.sync_type = std::move(expected);
             } else {
-                module_node.sync_type = std::move(propagated);
+                throw CompilerError(std::format(
+                    "domains_propagate_and_check: internal error: declared domain facts on "
+                    "driven port '{}' of non-top, non-external instance '{}' (module '{}')",
+                    module_node.name, pathString(path), module.name));
             }
         } else {
             module_node.sync_type = std::move(propagated);
@@ -592,18 +807,20 @@ void assignModuleNodeSyncTypes(
     forEachDrivenNode(module, assignDrivenModuleNode);
 
     for (auto& sub : module.hierarchyInstantiation)
-        assignModuleNodeSyncTypes(sub, childPath(path, sub.instance_name), ir, facts, nodeSync);
+        assignModuleNodeSyncTypes(
+            sub, childPath(path, sub.instance_name), ir, facts, nodeSync, &moduleFacts);
 }
 
 void collectFlopDSyncTypes(
+        const MateIR& ir,
         const Module& module,
         const std::map<const DFGNode*, SyncType>& nodeSync,
         std::map<const FlopInfo*, FlopDInputDomain>& flopDSync) {
     for (const auto& flop : module.flops)
-        flopDSync[&flop] = flopDInputDomainForLeaves(flopDLeaves(flop), nodeSync);
+        flopDSync[&flop] = flopDInputDomainForLeaves(ir, flopDLeaves(flop), nodeSync);
 
     for (const auto& sub : module.hierarchyInstantiation)
-        collectFlopDSyncTypes(sub, nodeSync, flopDSync);
+        collectFlopDSyncTypes(ir, sub, nodeSync, flopDSync);
 }
 
 } // anonymous namespace
@@ -616,11 +833,15 @@ SyncDomainAnalysis propagateSyncDomains(
     if (!module.dfg) return analysis;
 
     seedDeclaredInputSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
-    seedFlopSyncTypes(module, analysis.node_sync);
-    analysis.node_sync = propagateNodeSyncTypes(*module.dfg, std::move(analysis.node_sync));
+    seedFlopSyncTypes(ir, module, analysis.node_sync);
+    // External boundary sources come from their declared interface timing, so
+    // this needs no propagation round and no fixpoint.
+    seedExternalSourceSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
+
+    analysis.node_sync = propagateNodeSyncTypes(ir, *module.dfg, std::move(analysis.node_sync));
 
     assignModuleNodeSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
-    collectFlopDSyncTypes(module, analysis.node_sync, analysis.flop_d_domains);
+    collectFlopDSyncTypes(ir, module, analysis.node_sync, analysis.flop_d_domains);
     return analysis;
 }
 

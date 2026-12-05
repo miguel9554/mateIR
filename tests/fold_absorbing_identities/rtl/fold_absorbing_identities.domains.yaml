@@ -1,0 +1,26 @@
+module_name: fold_absorbing_identities
+
+resets:
+  rst_n:
+    polarity: negative
+
+async_domain: [as]
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a8
+    - a40
+    - and1_k
+    - and8_k
+    - and40_k
+    - or8_k
+    - or40_k
+    - mul40_k
+    - land_k
+    - lor_k
+    - mix_q
+    - q40
+    - q_r

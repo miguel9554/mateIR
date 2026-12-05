@@ -3,8 +3,10 @@
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
+#include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/elaboration/generate_elaboration.h"
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
+#include "frontends/systemverilog/elaboration/select_path.h"
 #include "frontends/systemverilog/elaboration/type_resolve.h"
 
 #include "mateir/lang_metadata.h"
@@ -25,6 +27,7 @@
 #include <cstdlib>
 #include <format>
 #include <functional>
+#include <tuple>
 #include <iostream>
 #include <limits>
 #include <source_location>
@@ -47,7 +50,7 @@ static ModuleNode resolveInterfaceMemberNode(
         const UnresolvedSignal& sig,
         const std::vector<Dimension>& interfaceDims,
         const ParameterContext& ifaceCtx,
-        const NamedTypeRegistry& namedTypeRegistry,
+        const ConstScope& scope,
         const PackageRegistry* pkgRegistry,
         const slang::SourceManager* sourceManager) {
     UnresolvedSignal qualified{
@@ -56,7 +59,7 @@ static ModuleNode resolveInterfaceMemberNode(
         .dimensions = sig.dimensions,
     };
     ModuleNode node = resolveModuleNode(
-        qualified, ifaceCtx, namedTypeRegistry, pkgRegistry, sourceManager);
+        qualified, ifaceCtx, scope, pkgRegistry, sourceManager);
     if (!interfaceDims.empty()) {
         node.type.unpacked_dims.insert(
             node.type.unpacked_dims.begin(), interfaceDims.begin(), interfaceDims.end());
@@ -67,6 +70,15 @@ static ModuleNode resolveInterfaceMemberNode(
 // ============================================================================
 // Resolution functions
 // ============================================================================
+
+// Unpacked dimensions carried by a typedef (`typedef T name [N];`).
+static std::vector<Dimension> typedefUnpackedDims(
+        const UnresolvedTypedef& td, const ParameterContext& ctx,
+        const PackageRegistry& pkgRegistry, const slang::SourceManager& sm,
+        const ConstScope& scope) {
+    if (!td.dimensions || td.dimensions->empty()) return {};
+    return ResolveDimensions(*td.dimensions, ctx, &pkgRegistry, &sm, scope);
+}
 
 // Forward declaration (defined after the anonymous namespace)
 Module resolveModule(const UnresolvedModule& unresolved,
@@ -79,7 +91,8 @@ Module resolveModule(const UnresolvedModule& unresolved,
                                     const InstancePath& occurrencePath,
                                     FrontendDomainFacts* domainFacts,
                                     LangMetadata* langMeta,
-                                    bool allowFlopInitialValues);
+                                    bool allowFlopInitialValues,
+                                    const ParamOverrideSites* overrideSites);
 
 // (anonymous namespace removed: split across elaboration TUs)
 
@@ -92,11 +105,85 @@ InstancePath appendInstancePath(InstancePath path, const std::string& instanceNa
     return path;
 }
 
-std::string canonicalTargetKey(const ResolutionContext& ctx, const std::string& targetName) {
-    if (ctx.generate_scope_names.contains(targetName) && !ctx.instance_path.empty()) {
-        return ctx.instance_path + "." + targetName;
+// Resolves an elaborated write-target name to its TargetKey through the symbol table, the
+// identity of the target's write state. nullopt: the name is not a declared symbol or leaf.
+static std::optional<TargetKey> resolveTargetKey(const ResolutionContext& ctx,
+                                                 const std::string& targetName) {
+    if (!ctx.symbols) throw CompilerError("resolveTargetKey: no symbol table in this context");
+    return ctx.symbols->resolveTarget(ctx.current_scope, targetName);
+}
+
+// Like resolveTargetKey; a target that is not a declared symbol is an error.
+static TargetKey writeKey(const ResolutionContext& ctx,
+                          const std::string& targetName,
+                          const std::optional<SourceLoc>& loc) {
+    const auto key = resolveTargetKey(ctx, targetName);
+    if (!key) throw CompilerError("Cannot assign to undeclared: " + targetName, loc);
+    // A flop's next state is written through its ".d" leaf, inside its sequential block.
+    if (key->role == TargetRole::Value && ctx.symbols->symbol(key->sym).kind == SymKind::Flop) {
+        throw CompilerError("flop '" + targetName + "' is written outside its sequential block", loc);
     }
-    return targetName;
+    return *key;
+}
+
+// The target's name as the Module / DFG name its leaf: "<symbol><leaf>", ".d" for a flop next state.
+static std::string targetLabel(const ResolutionContext& ctx, const TargetKey& key) {
+    return ctx.symbols->leafName(key);
+}
+
+// True when the target is the next-state (".d") leaf of a flop, as a role, not a name suffix.
+static bool isFlopDKey(const TargetKey& key) { return key.role == TargetRole::FlopD; }
+
+// A function / task formal, return variable or body local: it has no Module node.
+static bool isLocalKey(const ResolutionContext& ctx, const TargetKey& key) {
+    return ctx.symbols->symbol(key.sym).kind == SymKind::SubroutineLocal;
+}
+
+// DECLARED type of a write target's leaf; nullptr when the path is not a declared leaf.
+static const Type* lookupKeyType(const ResolutionContext& ctx, const TargetKey& key) {
+    return ctx.symbols->targetType(key);
+}
+
+static WriteState* findWriteState(ResolutionContext& ctx, const TargetKey& key) {
+    auto it = ctx.write_env->targets.find(key);
+    return it == ctx.write_env->targets.end() ? nullptr : &it->second;
+}
+
+// True when the target has live run state.
+static bool hasRuns(ResolutionContext& ctx, const TargetKey& key) {
+    const WriteState* state = findWriteState(ctx, key);
+    return state && !state->runs.slices.empty();
+}
+
+// The node a target's driver connects to, resolved through the declaring symbol's Module handle
+// (never by name from the current scope: a name can mean another symbol there). nullptr when the
+// target has no node (subroutine locals, constants).
+static DFGNode* targetNode(const ResolutionContext& ctx, const TargetKey& key) {
+    const Symbol& sym = ctx.symbols->symbol(key.sym);
+    if (const auto* ref = std::get_if<ModuleNodeRef>(&sym.target)) {
+        if (key.role != TargetRole::Value) return nullptr;
+        if (auto leaf = findModuleDrivenLeaf(*ctx.thisModule, ref->name + key.leaf)) return leaf->node;
+        return nullptr;
+    }
+    if (const auto* fi = std::get_if<FlopIndex>(&sym.target)) {
+        if (key.role == TargetRole::Value) return nullptr;  // a flop is written through its .d leaf
+        const FlopInfo& flop = ctx.thisModule->flops.at(fi->index);
+        const bool wantD = key.role == TargetRole::FlopD;
+        const std::string leafName = flop.name + key.leaf + (wantD ? ".d" : ".q");
+        for (const auto& leaf : wantD ? flopDLeafRefs(flop) : flopQLeafRefs(flop)) {
+            if (leaf.leaf_name == leafName) return leaf.node;
+        }
+        return nullptr;
+    }
+    if (std::holds_alternative<std::monostate>(sym.target) && sym.kind != SymKind::SubroutineLocal &&
+            key.role == TargetRole::Value) {
+        // A variable of an unnamed generate scope at module level: no Module node, only the
+        // scope's local node.
+        if (auto it = ctx.local_nodes.find(targetLabel(ctx, key)); it != ctx.local_nodes.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
 }
 
 static void recordFlopTriggerFact(ResolutionContext& ctx,
@@ -104,6 +191,55 @@ static void recordFlopTriggerFact(ResolutionContext& ctx,
                                   std::optional<SourceLoc> assignmentLoc) {
     if (!ctx.domain_facts) return;
     auto& facts = ctx.domain_facts->getOrCreate(ctx.occurrence);
+    auto prev = facts.flop_triggers.find(flopKey);
+    if (prev != facts.flop_triggers.end()) {
+        using Trig = std::pair<std::string, int>;
+        auto asSet = [](const std::vector<EventTriggerFact>& v) {
+            std::set<Trig> out;
+            for (const auto& t : v) out.emplace(t.local_signal_name, static_cast<int>(t.edge));
+            return out;
+        };
+        auto describe = [](const std::set<Trig>& s) {
+            if (s.empty()) return std::string("none");
+            std::string out;
+            for (const auto& [name, e] : s) {
+                if (!out.empty()) out += ", ";
+                out += std::format("{} '{}'", e == POSEDGE ? "posedge" : "negedge", name);
+            }
+            return out;
+        };
+        const auto prevSet = asSet(prev->second.triggers);
+        const auto curSet = asSet(ctx.triggers);
+        if (prevSet != curSet) {
+            // Order-independent: triggers shared by both blocks are the clock; what
+            // each block has beyond them is its reset set.
+            std::set<Trig> prevOnly, curOnly;
+            bool shared = false;
+            for (const auto& t : prevSet) {
+                if (curSet.contains(t)) shared = true; else prevOnly.insert(t);
+            }
+            for (const auto& t : curSet) {
+                if (!prevSet.contains(t)) curOnly.insert(t);
+            }
+            if (!shared) {
+                throw CompilerError(
+                    std::format("Flop '{}' is written from blocks with different clocks "
+                                "(block at {} uses {}, block at {} uses {})",
+                                flopKey, formatLocOrUnknown(prev->second.assignment_loc),
+                                describe(prevSet), formatLocOrUnknown(assignmentLoc),
+                                describe(curSet)),
+                    assignmentLoc);
+            }
+            throw CompilerError(
+                std::format("Flop '{}' is written from blocks with different reset behavior "
+                            "(block at {} has reset {}, block at {} has reset {}); "
+                            "partial resets are not supported",
+                            flopKey, formatLocOrUnknown(prev->second.assignment_loc),
+                            describe(prevOnly), formatLocOrUnknown(assignmentLoc),
+                            describe(curOnly)),
+                assignmentLoc);
+        }
+    }
     facts.flop_triggers[flopKey] = FlopTriggerFact{
         .flop_name = flopKey,
         .triggers = ctx.triggers,
@@ -122,20 +258,24 @@ static void recordFlopTriggerFact(ResolutionContext& ctx,
     throw CompilerError(msg, currentLoc);
 }
 
-void recordFullWrite(ResolutionContext& ctx,
-                     const std::string& targetName,
-                     const std::optional<SourceLoc>& writeLoc,
-                     const std::string& origin) {
-    auto& state = ctx.write_states[canonicalTargetKey(ctx, targetName)];
+static void recordFullWriteKey(ResolutionContext& ctx,
+                               const TargetKey& key,
+                               const std::optional<SourceLoc>& writeLoc,
+                               const std::string& origin) {
+    auto& state = ctx.write_env->targets[key];
+    const std::string targetName = targetLabel(ctx, key);
 
     if (state.full_origin && *state.full_origin != origin) {
         throwWriteConflict(targetName, "Multiple drivers", writeLoc, state.full_loc);
     }
-    if (auto it = ctx.partial_drivers.find(targetName); it != ctx.partial_drivers.end()) {
-        for (const auto& slice : it->second.slices) {
-            if (slice.origin && *slice.origin != origin) {
-                throwWriteConflict(targetName, "Multiple drivers", writeLoc, slice.loc);
-            }
+    for (const auto& slice : state.committed_slices) {
+        if (slice.origin && *slice.origin != origin) {
+            throwWriteConflict(targetName, "Multiple drivers", writeLoc, slice.loc);
+        }
+    }
+    for (const auto& slice : state.runs.slices) {
+        if (slice.origin && *slice.origin != origin) {
+            throwWriteConflict(targetName, "Multiple drivers", writeLoc, slice.loc);
         }
     }
 
@@ -143,6 +283,18 @@ void recordFullWrite(ResolutionContext& ctx,
         state.full_origin = origin;
         state.full_loc = writeLoc;
     }
+    // A whole write inside a sequential block writes every bit of the flop;
+    // clamped to the flop width when the block's slices are combined.
+    if (ctx.is_sequential && ctx.in_procedural_block && isFlopDKey(key)) {
+        state.block_written.push_back({0, std::numeric_limits<int64_t>::max(), writeLoc});
+    }
+}
+
+void recordFullWrite(ResolutionContext& ctx,
+                     const std::string& targetName,
+                     const std::optional<SourceLoc>& writeLoc,
+                     const std::string& origin) {
+    recordFullWriteKey(ctx, writeKey(ctx, targetName, writeLoc), writeLoc, origin);
 }
 
 
@@ -154,63 +306,48 @@ static void declareLocalAggregateValue(ResolutionContext& ctx,
                                        const Type& type);
 
 
-static const Type& lookupTargetTypeOrThrow(const std::string& targetName,
+static const Type& lookupTargetTypeOrThrow(const TargetKey& key,
                                            ResolutionContext& ctx,
                                            const std::optional<SourceLoc>& loc);
+static void writeWholeTarget(ResolutionContext& ctx,
+                             const TargetKey& key,
+                             DFGNode* expr,
+                             const std::optional<SourceLoc>& loc);
 
-static CasezItemPattern evaluateCasezPattern(
+// A casez item literal with `?`/`z`/`x` digits as a wildcard pattern; nullopt for any other
+// item (a constant case item).
+static std::optional<CasezItemPattern> evaluateCasezPattern(
     const ExpressionSyntax* expr,
-    ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc)
 {
-    if (expr->kind == SyntaxKind::IntegerVectorExpression) {
-        const auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
-        std::string sizeText(vecExpr.size.rawText());
-        std::string baseText(vecExpr.base.rawText());
-        std::string valueText(vecExpr.value.rawText());
-        valueText.erase(std::remove(valueText.begin(), valueText.end(), '_'), valueText.end());
+    if (expr->kind != SyntaxKind::IntegerVectorExpression) return std::nullopt;
+    const auto& vecExpr = expr->as<IntegerVectorExpressionSyntax>();
+    std::string sizeText(vecExpr.size.rawText());
+    std::string baseText(vecExpr.base.rawText());
+    std::string valueText(vecExpr.value.rawText());
+    valueText.erase(std::remove(valueText.begin(), valueText.end(), '_'), valueText.end());
 
-        int base = 10;
-        if (baseText.find('h') != std::string::npos || baseText.find('H') != std::string::npos)
-            base = 16;
-        else if (baseText.find('b') != std::string::npos || baseText.find('B') != std::string::npos)
-            base = 2;
-        else if (baseText.find('o') != std::string::npos || baseText.find('O') != std::string::npos)
-            base = 8;
-        else if (baseText.find('d') != std::string::npos || baseText.find('D') != std::string::npos)
-            base = 10;
+    const int base = literalBaseRadix(baseText, loc);
 
-        bool hasNonNumeric = false;
-        for (char c : valueText) {
-            if (c == '?' || c == 'z' || c == 'Z' || c == 'x' || c == 'X') {
-                hasNonNumeric = true;
-                break;
-            }
+    bool hasNonNumeric = false;
+    for (char c : valueText) {
+        if (c == '?' || c == 'z' || c == 'Z' || c == 'x' || c == 'X') {
+            hasNonNumeric = true;
+            break;
         }
-
-        std::optional<int> explicitWidth;
-        if (!sizeText.empty()) explicitWidth = std::stoi(sizeText);
-
-        if (hasNonNumeric)
-            return parseCasezItemPattern(valueText, base, explicitWidth, loc);
-
-        int64_t v = evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr,
-                                         &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-        return {v, 0, explicitWidth.value_or(0)};
     }
+    if (!hasNonNumeric) return std::nullopt;
 
-    int64_t v = evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr,
-                                     &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-    return {v, 0, 0};
+    std::optional<int> explicitWidth;
+    if (!sizeText.empty()) explicitWidth = parseLiteralSize(sizeText, loc);
+    return parseCasezItemPattern(valueText, base, explicitWidth, loc);
 }
 
-using DriverMap = std::unordered_map<std::string, DFGNode*>;
-
-// A branch arm's effect on targets, relative to the shared baseline:
-// whole-target writes and partial-slice state accumulated in that arm.
+// A branch arm's effect on targets, relative to the shared baseline: the run state of every
+// target the arm changed.
 struct BranchDelta {
-    DriverMap drivers;
     PartialDriverMap partials;
+    WrittenRanges written;  // the bit ranges the arm assigned (nested arms included)
 };
 
 struct ConditionalBranch {
@@ -218,9 +355,38 @@ struct ConditionalBranch {
     BranchDelta delta;
 };
 
+// One constant case-item value: its root in the case's shared context and the value the constant
+// evaluator gave it, at the item's own self-determined type (converted to the context later).
+// A casez pattern with wildcard bits is an unsigned literal of its own width: `wildcard` holds
+// its `?`/`z` bits (value is 0 there); nullopt for every other item.
+struct CaseItemValue {
+    size_t root;
+    BitVectorValue value;
+    std::optional<BitVectorValue> wildcard;
+    int fillFrom = 0;  // > 0: bits [fillFrom, context width) are wildcards too (unsized `'b?...`)
+};
+
 struct CaseBranch {
-    std::vector<int64_t> selectorValues;
+    std::vector<DFGMuxKey> keys;  // disjoint across and within branches (first match resolved)
     BranchDelta delta;
+    std::vector<CaseItemValue> items;  // variable selector: converted to keys later
+};
+
+// The value of a case target when no key matches the selector.
+enum class CaseNoMatch {
+    None,         // the keys cover every selector value (no MUX default)
+    DefaultItem,  // the `default` item's state
+    X,            // unique case without a `default` item
+    Retained,     // plain / priority case without a `default` item
+};
+
+// The arms of a case MUX besides the branches': X (unique overlap / multi-hot) and the
+// `default` item or the retained value (unique/unique0 case (1'b1) with no bit set).
+struct CaseMuxPlan {
+    std::vector<DFGMuxKey> xKeys;
+    std::vector<DFGMuxKey> defaultItemKeys;
+    std::vector<DFGMuxKey> retainedKeys;  // unique0 case (1'b1) with no bit set and no `default`
+    CaseNoMatch noMatch = CaseNoMatch::Retained;
 };
 
 enum class CaseExpressionKind {
@@ -228,20 +394,14 @@ enum class CaseExpressionKind {
     Variable,
 };
 
-// Branch baseline: value state only (block environment + partial state +
-// comb read-cache). The shared DFG is not touched while a block elaborates,
-// so snapshot/restore are plain map copies.
+// Branch baseline: value state only (the runs, with their current values). The shared DFG is not
+// touched while a block elaborates, so snapshot/restore are plain map copies. Ownership and
+// conflict tracking (full_origin, committed slices, block_written) is not part of it: it is
+// the union over all arms.
 struct DriverSnapshot {
-    std::map<std::string, DFGNode*> blockDrivers;
     PartialDriverMap partialDrivers;
-    std::map<std::string, DFGNode*> combDrivers;
+    WrittenRanges written;  // the arm written ranges when the snapshot was taken
 };
-
-static std::optional<DFGOutput> maybeDriver(const DFGNode* node) {
-    if (!node) return std::nullopt;
-    if (node->kind() != DFGOp::OUTPUT && node->kind() != DFGOp::SIGNAL) return std::nullopt;
-    return node->driver();
-}
 
 DFGNode* lookupNamedNodeInModule(const ResolutionContext& ctx,
                                         const std::string& name) {
@@ -267,10 +427,19 @@ static DFGNode* lookupDrivenNodeInModule(const ResolutionContext& ctx,
     return nullptr;
 }
 
-static DriverSnapshot snapshotDrivers(const ResolutionContext& ctx) {
-    return {ctx.block_drivers, ctx.partial_drivers, ctx.combDrivers};
+static PartialDriverMap snapshotRuns(const ResolutionContext& ctx) {
+    PartialDriverMap runs;
+    for (const auto& [key, state] : ctx.write_env->targets) {
+        if (!state.runs.slices.empty()) runs.emplace(key, state.runs);
+    }
+    return runs;
 }
 
+static DriverSnapshot snapshotDrivers(const ResolutionContext& ctx) {
+    return {snapshotRuns(ctx), ctx.write_env->arm_written};
+}
+
+// By name from the current scope: hierarchy connections name their targets as written.
 DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name) {
     if (auto localIt = ctx.local_nodes.find(name); localIt != ctx.local_nodes.end()) {
         return localIt->second;
@@ -278,45 +447,141 @@ DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name) {
     return lookupDrivenNodeInModule(ctx, name);
 }
 
-void connectDriver(ResolutionContext& ctx, const std::string& name, DFGNode* driver) {
-    if (ctx.subroutine_locals.count(name)) {
-        ctx.combDrivers[name] = driver;
-        return;
+// Drives a write target's node. A subroutine local has none: it is never committed.
+static void connectTarget(ResolutionContext& ctx, const TargetKey& key, DFGNode* driver) {
+    if (isLocalKey(ctx, key)) {
+        throw CompilerError("[BUG] subroutine local '" + targetLabel(ctx, key) +
+                            "' has no node to drive");
     }
-    if (ctx.in_procedural_block) {
-        ctx.block_drivers[name] = driver;
-        return;
+    DFGNode* node = targetNode(ctx, key);
+    if (!node) {
+        throw CompilerError("Cannot assign to undeclared: " + targetLabel(ctx, key));
     }
-    if (auto localIt = ctx.local_nodes.find(name); localIt != ctx.local_nodes.end()) {
-        ctx.graph.connectDriver(localIt->second, driver);
-        return;
-    }
-    if (auto* target = lookupDrivenNodeInModule(ctx, name)) {
-        ctx.graph.connectDriver(target, driver);
-    }
+    ctx.graph.connectDriver(node, driver);
 }
 
-// Current driver for a target as seen at this point of the block: the block
-// environment first, then whatever is already committed on the bound node.
-static DFGNode* envDriver(ResolutionContext& ctx, const std::string& name) {
-    if (ctx.in_procedural_block) {
-        if (auto it = ctx.block_drivers.find(name); it != ctx.block_drivers.end()) {
-            return it->second;
-        }
-    }
-    if (auto* node = lookupTargetNode(ctx, name)) {
-        if (auto driver = maybeDriver(node)) return driver->node;
+// A flop next-state target ("x.d") written inside a sequential procedural block.
+// Each such block computes next-state only from its own writes over the q
+// baseline; other blocks' committed drivers on the shared .d node are not
+// part of its view (see combineSequentialFlopWrites).
+static bool isSequentialFlopWrite(const ResolutionContext& ctx, const TargetKey& key) {
+    return ctx.is_sequential && ctx.in_procedural_block && isFlopDKey(key);
+}
+
+static DFGNode* materializeTarget(ResolutionContext& ctx,
+                                  const TargetKey& key,
+                                  PartialTargetState& state,
+                                  const std::optional<SourceLoc>& loc);
+
+// Current value of a target as seen at this point: the runs written so far (uncovered bits
+// held). nullptr when the target has none.
+static DFGNode* envDriver(ResolutionContext& ctx, const TargetKey& key) {
+    if (auto* state = findWriteState(ctx, key); state && !state->runs.slices.empty()) {
+        return materializeTarget(ctx, key, state->runs, std::nullopt);
     }
     return nullptr;
 }
 
-// Commit the block environment to the shared DFG once, at block end.
+static void sortSlices(PartialTargetState& state);
+static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
+                                       const PartialSliceDriver& slice,
+                                       int64_t subLow,
+                                       int64_t subHigh,
+                                       const std::optional<SourceLoc>& loc);
+static DFGNode* lookupSequentialQNode(ResolutionContext& ctx, const TargetKey& key);
+static std::string qLeafNameForError(const ResolutionContext& ctx, const TargetKey& key);
+
+// Targets in label order (deterministic node creation), each with its label.
+static std::vector<std::pair<std::string, TargetKey>> sortedTargets(
+        const ResolutionContext& ctx, std::vector<TargetKey> keys) {
+    std::vector<std::pair<std::string, TargetKey>> out;
+    out.reserve(keys.size());
+    for (auto& key : keys) out.emplace_back(targetLabel(ctx, key), std::move(key));
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first < b.first : a.second < b.second;
+    });
+    return out;
+}
+
+// Commit the block's targets to the shared DFG once, at block end: every target with a run
+// stamped by this block gets one driver (the materialized runs). A target that this block wrote
+// as a whole needs no state afterwards (full_origin carries the conflict check), which keeps the
+// per-module run state small.
 static void commitBlockDrivers(ResolutionContext& ctx) {
     ctx.in_procedural_block = false;
-    for (const auto& [name, driver] : ctx.block_drivers) {
-        if (driver) connectDriver(ctx, name, driver);
+    std::vector<TargetKey> keys;
+    for (const auto& [key, state] : ctx.write_env->targets) {
+        for (const auto& run : state.runs.slices) {
+            if (run.origin && *run.origin == ctx.current_write_origin) {
+                keys.push_back(key);
+                break;
+            }
+        }
     }
-    ctx.block_drivers.clear();
+    for (const auto& [name, key] : sortedTargets(ctx, std::move(keys))) {
+        if (isFlopDKey(key)) {
+            throw CompilerError("[BUG] flop next-state target '" + name +
+                                "' reached the block commit without being combined");
+        }
+        auto& ws = ctx.write_env->targets.at(key);
+        auto& state = ws.runs;
+        DFGNode* driver = materializeTarget(ctx, key, state, state.slices.front().loc);
+        if (driver) connectTarget(ctx, key, driver);
+        const bool singleFullRun = state.slices.size() == 1 && state.slices.front().low == 0 &&
+                                   state.slices.front().high == state.type.width - 1;
+        if (singleFullRun && ws.full_origin == ctx.current_write_origin) {
+            state.slices.clear();
+        }
+    }
+}
+
+// At the end of a sequential block, fold the bits this block actually wrote into the flop's
+// per-origin written-slice list, then drive the flop's next state: every block's written slices,
+// q.q (a hold, made when materializing) for the rest. The block's run state is dropped, so the
+// next block starts again from the q baseline.
+static void combineSequentialFlopWrites(ResolutionContext& ctx) {
+    std::vector<TargetKey> keys;
+    for (const auto& [key, ws] : ctx.write_env->targets) {
+        if (!isFlopDKey(key) || ws.runs.slices.empty() || ws.block_written.empty()) continue;
+        keys.push_back(key);
+    }
+    for (const auto& [name, key] : sortedTargets(ctx, std::move(keys))) {
+        auto& ws = ctx.write_env->targets.at(key);
+        PartialTargetState state = ws.runs;
+
+        auto written = ws.block_written;
+        ws.block_written.clear();
+        std::sort(written.begin(), written.end(),
+                  [](const auto& a, const auto& b) { return a.low < b.low; });
+        std::vector<WrittenRange> merged;
+        for (const auto& range : written) {
+            if (!merged.empty() && range.low - 1 <= merged.back().high) {
+                merged.back().high = std::max(merged.back().high, range.high);
+            } else {
+                merged.push_back(range);
+            }
+        }
+
+        for (const auto& slice : state.slices) {
+            for (const auto& range : merged) {
+                int64_t lo = std::max(slice.low, range.low);
+                int64_t hi = std::min(slice.high, range.high);
+                if (lo > hi) continue;
+                ws.committed_slices.push_back({lo, hi, buildRelativeSliceExpr(ctx, slice, lo, hi, range.loc),
+                                               ctx.current_write_origin, range.loc});
+            }
+        }
+
+        PartialTargetState out;
+        out.type = state.type;
+        out.slices = ws.committed_slices;
+        DFGNode* driver = materializeTarget(ctx, key, out, merged.front().loc);
+        if (!driver) throw CompilerError("[BUG] sequential target '" + name + "' has no written bits", merged.front().loc);
+        connectTarget(ctx, key, driver);
+        ws.runs.slices.clear();
+    }
+    // Whole-only writes record {0, INT64_MAX}; drop them so no block state outlives the block.
+    for (auto& [key, ws] : ctx.write_env->targets) ws.block_written.clear();
 }
 
 static void sortSlices(PartialTargetState& state) {
@@ -385,9 +650,15 @@ static void validatePartialTargetFullyDriven(const std::string& targetName,
     }
 }
 
-static void validatePartialTargetsFullyDriven(const PartialDriverMap& partialDrivers) {
-    for (const auto& [targetName, state] : partialDrivers) {
-        validatePartialTargetFullyDriven(targetName, state);
+// Every target's live run state must cover all its bits (a partially written target that no
+// block completes is a hole). Subroutine locals die with their call and are not checked here.
+static void validatePartialTargetsFullyDriven(const ResolutionContext& ctx) {
+    std::vector<TargetKey> keys;
+    for (const auto& [key, state] : ctx.write_env->targets) {
+        if (!state.runs.slices.empty() && !isLocalKey(ctx, key)) keys.push_back(key);
+    }
+    for (const auto& [name, key] : sortedTargets(ctx, std::move(keys))) {
+        validatePartialTargetFullyDriven(name, ctx.write_env->targets.at(key).runs);
     }
 }
 
@@ -424,92 +695,112 @@ static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
         relLow->loc = *loc;
     }
     auto* idx = ctx.graph.slice(slice.expr, relHigh, relLow);
+    idx->type = dfgWidthType(static_cast<int>(subHigh - subLow + 1));
     if (loc) idx->loc = *loc;
     return idx;
 }
 
-static DFGNode* materializePartialTarget(ResolutionContext& ctx,
-                                         const std::string& targetName,
-                                         PartialTargetState& state,
-                                         const std::optional<SourceLoc>& loc) {
+// The driver of a target's runs: the bare expression of a single full-width run, else one CONCAT,
+// MSB first. Bits no run covers are held: q for a sequential flop write, else the target's own
+// node (X when it has none). nullptr when there are no runs.
+static DFGNode* materializeTarget(ResolutionContext& ctx,
+                                  const TargetKey& key,
+                                  PartialTargetState& state,
+                                  const std::optional<SourceLoc>& loc) {
     sortSlices(state);
-    std::vector<DFGNode*> parts;
-    parts.reserve(static_cast<size_t>(state.type.width));
-    DFGNode* targetNode = lookupTargetNode(ctx, targetName);
+    if (state.slices.empty()) return nullptr;
+    if (state.slices.size() == 1 && state.slices.front().low == 0 &&
+            state.slices.front().high == state.type.width - 1) {
+        return state.slices.front().expr;
+    }
 
-    auto makeRetainedSlice = [&](int64_t low, int64_t high) -> DFGNode* {
-        DFGNode* retained = nullptr;
-        if (targetNode) {
-            retained = ctx.graph.slice(targetNode, ctx.graph.constant(high), ctx.graph.constant(low));
-        } else {
-            retained = ctx.graph.x(Type::makeInteger(static_cast<int>(high - low + 1), state.type.isSigned()));
+    DFGNode* holdNode = nullptr;
+    if (isSequentialFlopWrite(ctx, key)) {
+        holdNode = lookupSequentialQNode(ctx, key);
+        if (!holdNode) {
+            throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, key), loc);
         }
-        retained->type = Type::makeInteger(static_cast<int>(high - low + 1), state.type.isSigned());
-        if (loc) retained->loc = *loc;
-        return retained;
+    } else {
+        holdNode = targetNode(ctx, key);
+    }
+
+    auto makeHold = [&](int64_t low, int64_t high) -> DFGNode* {
+        DFGNode* held = nullptr;
+        if (holdNode) {
+            held = ctx.graph.slice(holdNode, ctx.graph.constant(high), ctx.graph.constant(low));
+        } else {
+            held = ctx.graph.x(Type::makeInteger(static_cast<int>(high - low + 1), state.type.isSigned()));
+        }
+        held->type = dfgWidthType(static_cast<int>(high - low + 1));
+        if (loc) held->loc = *loc;
+        return held;
     };
 
+    std::vector<DFGNode*> parts;
+    parts.reserve(state.slices.size() * 2 + 1);
     int64_t nextHigh = state.type.width - 1;
     for (const auto& slice : state.slices) {
         if (slice.high < 0 || slice.low > nextHigh) continue;
         if (slice.high < nextHigh) {
-            parts.push_back(makeRetainedSlice(slice.high + 1, nextHigh));
+            parts.push_back(makeHold(slice.high + 1, nextHigh));
         }
         parts.push_back(slice.expr);
         nextHigh = slice.low - 1;
     }
     if (nextHigh >= 0) {
-        parts.push_back(makeRetainedSlice(0, nextHigh));
+        parts.push_back(makeHold(0, nextHigh));
     }
-    DFGNode* driver = nullptr;
-    if (!parts.empty()) {
-        driver = ctx.graph.concat(parts);
-        driver->type = state.type;
-        if (loc) driver->loc = *loc;
-        connectDriver(ctx, targetName, driver);
-    } else if (ctx.in_procedural_block) {
-        ctx.block_drivers.erase(targetName);
-    } else if (auto* node = targetNode) {
-        node->clearDriver();
-    }
+    auto* driver = ctx.graph.concat(parts);
+    driver->type = dfgWidthType(state.type);
+    if (loc) driver->loc = *loc;
     return driver;
 }
 
 static void restoreDrivers(ResolutionContext& ctx, const DriverSnapshot& snapshot) {
-    ctx.combDrivers = snapshot.combDrivers;
-    ctx.partial_drivers = snapshot.partialDrivers;
-    ctx.block_drivers = snapshot.blockDrivers;
+    // The runs return to the baseline's; every target the arm created runs for loses them.
+    for (auto& [key, state] : ctx.write_env->targets) {
+        auto it = snapshot.partialDrivers.find(key);
+        if (it == snapshot.partialDrivers.end()) {
+            state.runs.slices.clear();
+            state.runs.current = nullptr;
+        } else {
+            state.runs = it->second;
+        }
+    }
+    // A restored state starts a fresh arm: arm_written holds only what that arm assigns.
+    ctx.write_env->arm_written.clear();
 }
 
-static DriverMap modifiedDriversSince(const ResolutionContext& ctx, const DriverSnapshot& baseline) {
-    DriverMap modified;
-    if (!ctx.is_subroutine_scope) {
-        for (const auto& [name, node] : ctx.block_drivers) {
-            if (ctx.partial_drivers.contains(name)) continue;
-            if (!node) continue;
-            auto it = baseline.blockDrivers.find(name);
-            if (it == baseline.blockDrivers.end() || it->second != node) {
-                modified[name] = node;
-            }
+// After a branch merge: the enclosing arm has assigned what it had before the branch plus
+// everything any arm of the branch assigned.
+static void addWritten(WrittenRanges& into, const WrittenRanges& from) {
+    for (const auto& [name, ranges] : from) {
+        auto& dst = into[name];
+        for (const auto& range : ranges) {
+            if (dst.empty() || dst.back() != range) dst.push_back(range);
         }
     }
-    for (const auto& [name, node] : ctx.combDrivers) {
-        if (!ctx.subroutine_locals.count(name)) continue;
-        auto it = baseline.combDrivers.find(name);
-        if (it == baseline.combDrivers.end() || it->second != node) {
-            modified[name] = node;
-        }
+}
+
+// True when `scope` is the current scope or one of its enclosing scopes.
+static bool scopeIsVisible(const ResolutionContext& ctx, ScopeId scope) {
+    for (ScopeId s = ctx.current_scope; s != InvalidScope; s = ctx.symbols->scope(s).parent) {
+        if (s == scope) return true;
     }
-    return modified;
+    return false;
 }
 
 static PartialDriverMap modifiedPartialDriversSince(const ResolutionContext& ctx,
                                                     const DriverSnapshot& baseline) {
     PartialDriverMap modified;
-    for (const auto& [name, state] : ctx.partial_drivers) {
-        auto it = baseline.partialDrivers.find(name);
-        if (it == baseline.partialDrivers.end() || !partialStatesEqual(it->second, state)) {
-            modified[name] = state;
+    for (const auto& [key, ws] : ctx.write_env->targets) {
+        if (ws.runs.slices.empty()) continue;
+        // A local whose scope has already closed (declared in a nested block) can no longer be
+        // named, so it is not merged.
+        if (isLocalKey(ctx, key) && !scopeIsVisible(ctx, ctx.symbols->symbol(key.sym).scope)) continue;
+        auto it = baseline.partialDrivers.find(key);
+        if (it == baseline.partialDrivers.end() || !partialStatesEqual(it->second, ws.runs)) {
+            modified[key] = ws.runs;
         }
     }
     return modified;
@@ -520,168 +811,255 @@ static void executeConditionalBranch(const StatementSyntax& stmt, ResolutionCont
         resolveStatementInPlace(&stmt, ctx);
     } catch (const ReturnValue& r) {
         if (ctx.current_return_var.empty()) throw;
-        if (r.value) ctx.combDrivers[ctx.current_return_var] = r.value;
+        if (r.value) {
+            const TargetKey retKey = writeKey(ctx, ctx.current_return_var, std::nullopt);
+            writeWholeTarget(ctx, retKey, r.value, std::nullopt);
+        }
     }
 }
 
-// The .q leaf name a sequential read of a ".d" write target resolves to.
-static std::string qNameForTarget(const std::string& targetName) {
-    if (targetName.ends_with(".d")) {
-        return targetName.substr(0, targetName.length() - 2) + ".q";
+// The .q leaf name of the flop a ".d" write target belongs to. A target that is not a flop
+// next-state leaf has no .q leaf: throws.
+static std::string qLeafName(const ResolutionContext& ctx, const TargetKey& key) {
+    if (!isFlopDKey(key)) {
+        throw CompilerError("Sequential retention requested for '" + targetLabel(ctx, key) +
+                            "', which is not a flop next-state target");
     }
-    return targetName;
+    return ctx.symbols->leafName(ctx.symbols->withRole(key, TargetRole::FlopQ));
 }
 
-// Resolve the .q node that serves as the retained value of a sequential
-// target (checks generate-scope locals first, then module leaves).
-static DFGNode* lookupSequentialQNode(ResolutionContext& ctx, const std::string& targetName) {
-    const std::string qName = qNameForTarget(targetName);
-    if (auto localIt = ctx.local_nodes.find(qName); localIt != ctx.local_nodes.end()) {
-        return localIt->second;
-    }
-    return lookupNamedNodeInModule(ctx, qName);
+// qLeafName for error messages: never throws.
+static std::string qLeafNameForError(const ResolutionContext& ctx, const TargetKey& key) {
+    if (!isFlopDKey(key)) return "<" + targetLabel(ctx, key) + ": not a flop target>";
+    return ctx.symbols->leafName(ctx.symbols->withRole(key, TargetRole::FlopQ));
 }
 
+// Resolve the .q node that serves as the retained value of a sequential target.
+static DFGNode* lookupSequentialQNode(ResolutionContext& ctx, const TargetKey& key) {
+    qLeafName(ctx, key);  // throws unless a flop next-state target
+    return targetNode(ctx, ctx.symbols->withRole(key, TargetRole::FlopQ));
+}
+
+// The value of the bits no run covers when a branch merges: the baseline's runs hold the bits
+// they cover (the caller reads them from the baseline state); bits neither covers are the flop's
+// q for a sequential target, else undriven (nullptr).
 static DFGNode* getRetainedDriver(ResolutionContext& ctx,
-                                  const std::string& targetName,
+                                  const TargetKey& key,
                                   const DriverSnapshot& baseline,
                                   const std::optional<SourceLoc>& loc) {
-    // Subroutine locals live in combDrivers (they have no bound DFG node).
-    if (ctx.subroutine_locals.count(targetName)) {
-        if (auto it = baseline.combDrivers.find(targetName); it != baseline.combDrivers.end()) {
-            return it->second;
-        }
-    }
-    // Whole-driver retention does not apply to targets with partial state at
-    // the baseline; those are retained via getRetainedPartialState instead.
-    if (!baseline.partialDrivers.contains(targetName)) {
-        if (auto it = baseline.blockDrivers.find(targetName); it != baseline.blockDrivers.end()) {
-            if (it->second) return it->second;
-        }
-        if (!ctx.is_subroutine_scope) {
-            if (auto* node = lookupTargetNode(ctx, targetName)) {
-                if (auto driver = maybeDriver(node)) return driver->node;
-            }
-        }
-    }
+    // A local's baseline value is in the baseline's runs; only a sequential flop has a base value.
     if (!ctx.is_sequential) return nullptr;
 
-    DFGNode* qNode = lookupSequentialQNode(ctx, targetName);
+    DFGNode* qNode = lookupSequentialQNode(ctx, key);
     if (!qNode) {
-        throw CompilerError("Could not find .q signal: " + qNameForTarget(targetName), loc);
+        throw CompilerError("Could not find .q signal: " + qLeafNameForError(ctx, key), loc);
     }
     return qNode;
 }
 
-static DFGNode* buildXValueForTarget(ResolutionContext& ctx,
-                                     const std::string& targetName,
-                                     const std::optional<SourceLoc>& loc) {
-    auto* node = ctx.graph.x(lookupTargetTypeOrThrow(targetName, ctx, loc));
-    if (loc) node->loc = *loc;
-    return node;
+static const Type& lookupTargetTypeOrThrow(const TargetKey& key,
+                                           ResolutionContext& ctx,
+                                           const std::optional<SourceLoc>& loc) {
+    if (const auto* type = lookupKeyType(ctx, key)) return *type;
+    throw CompilerError("Could not find declared type for target '" + targetLabel(ctx, key) + "'", loc);
 }
 
-// Wrap a whole-target driver as canonical partial state: one full-range
-// slice. Sub-interval reads slice into it via buildRelativeSliceExpr.
-static PartialTargetState makeWholeDriverState(const Type& type, DFGNode* driver) {
-    PartialTargetState state{type, {}};
-    if (!driver || type.width <= 0) {
-        return state;
-    }
-    state.slices.push_back({0, type.width - 1, driver, std::nullopt, std::nullopt});
-    return state;
-}
-
-// Strip a trailing ".d"/".q" flop-role suffix from an elaborated target name.
-static std::string stripDQSuffix(const std::string& targetName) {
-    if (targetName.ends_with(".d") || targetName.ends_with(".q")) {
-        return targetName.substr(0, targetName.size() - 2);
-    }
-    return targetName;
-}
-
-static const Type& lookupTargetTypeOrThrow(const std::string& targetName,
-                                                   ResolutionContext& ctx,
-                                                   const std::optional<SourceLoc>& loc) {
-    if (const auto* type = lookupDeclaredType(stripDQSuffix(targetName), ctx)) return *type;
-    throw CompilerError("Could not find declared type for target '" + targetName + "'", loc);
-}
-
-static std::optional<PartialTargetState> getRetainedPartialState(
-        ResolutionContext& ctx,
-        const std::string& targetName,
+// Type of a partial-merge target, taken from partial state that a write
+// already created (baseline, an arm, or the fallback). A merged target with run state always
+// has such state.
+static const Type& partialMergeTargetType(
+        const ResolutionContext& ctx,
+        const TargetKey& targetName,
+        const std::vector<const BranchDelta*>& deltas,
+        const std::optional<PartialDriverMap>& fallbackPartialBranch,
         const DriverSnapshot& baseline,
         const std::optional<SourceLoc>& loc) {
     if (auto it = baseline.partialDrivers.find(targetName); it != baseline.partialDrivers.end()) {
-        return it->second;
+        return it->second.type;
     }
-    DFGNode* retained = getRetainedDriver(ctx, targetName, baseline, loc);
-    if (!retained) return std::nullopt;
-    return makeWholeDriverState(lookupTargetTypeOrThrow(targetName, ctx, loc), retained);
+    for (const auto* delta : deltas) {
+        if (auto it = delta->partials.find(targetName); it != delta->partials.end()) {
+            return it->second.type;
+        }
+    }
+    if (fallbackPartialBranch) {
+        if (auto it = fallbackPartialBranch->find(targetName); it != fallbackPartialBranch->end()) {
+            return it->second.type;
+        }
+    }
+    throw CompilerError("No partial state carrying a type for target '" + targetLabel(ctx, targetName) + "'", loc);
 }
 
-static std::optional<PartialTargetState> buildXPartialState(ResolutionContext& ctx,
-                                                            const std::string& targetName,
-                                                            const std::optional<SourceLoc>& loc) {
-    return makeWholeDriverState(
-        lookupTargetTypeOrThrow(targetName, ctx, loc),
-        buildXValueForTarget(ctx, targetName, loc));
-}
-
+// An overlay state of a branch arm: the runs the arm's own state differs by. nullopt = the arm
+// leaves the target as the baseline (the baseline runs, else the base value).
 static std::optional<PartialTargetState> branchPartialStateValue(
-        ResolutionContext& ctx,
-        const std::string& targetName,
-        const BranchDelta& delta,
-        const std::optional<PartialTargetState>& retained,
-        const std::optional<SourceLoc>& loc) {
+        const TargetKey& targetName,
+        const BranchDelta& delta) {
     if (auto it = delta.partials.find(targetName); it != delta.partials.end()) {
         return it->second;
     }
-    if (auto it = delta.drivers.find(targetName); it != delta.drivers.end()) {
-        return makeWholeDriverState(lookupTargetTypeOrThrow(targetName, ctx, loc), it->second);
-    }
-    return retained;
+    return std::nullopt;
 }
 
 static std::optional<PartialTargetState> fallbackPartialStateValue(
-        ResolutionContext& ctx,
-        const std::string& targetName,
-        const std::optional<DriverMap>& fallbackBranch,
-        const std::optional<PartialDriverMap>& fallbackPartialBranch,
-        const std::optional<PartialTargetState>& retained,
-        const std::optional<SourceLoc>& loc) {
+        const TargetKey& targetName,
+        const std::optional<PartialDriverMap>& fallbackPartialBranch) {
     if (fallbackPartialBranch) {
         if (auto it = fallbackPartialBranch->find(targetName); it != fallbackPartialBranch->end()) {
             return it->second;
         }
     }
-    if (fallbackBranch) {
-        if (auto it = fallbackBranch->find(targetName); it != fallbackBranch->end()) {
-            return makeWholeDriverState(lookupTargetTypeOrThrow(targetName, ctx, loc), it->second);
-        }
-    }
-    return retained;
+    return std::nullopt;
 }
 
-static DFGNode* exprForSliceInterval(ResolutionContext& ctx,
-                                     const PartialTargetState& state,
-                                     int64_t low,
-                                     int64_t high,
-                                     const std::optional<SourceLoc>& loc) {
-    for (const auto& slice : state.slices) {
-        if (slice.low <= low && slice.high >= high) {
-            return buildRelativeSliceExpr(ctx, slice, low, high, loc);
-        }
-    }
-    return nullptr;
+// Bits [low, high] of a whole-target value `base`: the value itself over the full width.
+static DFGNode* baseValueSlice(ResolutionContext& ctx, DFGNode* base, int64_t width,
+                               int64_t low, int64_t high, const std::optional<SourceLoc>& loc) {
+    if (low == 0 && high == width - 1) return base;
+    auto* held = ctx.graph.slice(base, ctx.graph.constant(high), ctx.graph.constant(low));
+    held->type = dfgWidthType(static_cast<int>(high - low + 1));
+    if (loc) held->loc = *loc;
+    return held;
 }
 
-static std::vector<std::pair<int64_t, int64_t>> computeSlicePartition(
-        const std::vector<std::optional<PartialTargetState>>& states) {
+// Appends, MSB first, the pieces that give target bits [low, high] from sources[si..] in
+// priority order, then from `base`. False (with the first uncovered range in `undriven`)
+// when some bit has no source.
+static bool collectRangeParts(ResolutionContext& ctx,
+                              const std::vector<const PartialTargetState*>& sources,
+                              size_t si,
+                              DFGNode* base,
+                              int64_t width,
+                              int64_t low,
+                              int64_t high,
+                              const std::optional<SourceLoc>& loc,
+                              std::vector<DFGNode*>& parts,
+                              std::pair<int64_t, int64_t>& undriven) {
+    if (si == sources.size()) {
+        if (!base) {
+            undriven = {high, low};
+            return false;
+        }
+        parts.push_back(baseValueSlice(ctx, base, width, low, high, loc));
+        return true;
+    }
+    const PartialTargetState* source = sources[si];
+    if (!source) return collectRangeParts(ctx, sources, si + 1, base, width, low, high, loc, parts, undriven);
+    int64_t pos = high;
+    while (pos >= low) {
+        const PartialSliceDriver* run = nullptr;
+        int64_t gapLow = low;
+        for (const auto& candidate : source->slices) {
+            if (candidate.low <= pos && pos <= candidate.high) {
+                run = &candidate;
+                break;
+            }
+            if (candidate.high < pos) gapLow = std::max(gapLow, candidate.high + 1);
+        }
+        if (run) {
+            const int64_t pieceLow = std::max(run->low, low);
+            parts.push_back(buildRelativeSliceExpr(ctx, *run, pieceLow, pos, loc));
+            pos = pieceLow - 1;
+        } else {
+            if (!collectRangeParts(ctx, sources, si + 1, base, width, gapLow, pos, loc, parts, undriven)) {
+                return false;
+            }
+            pos = gapLow - 1;
+        }
+    }
+    return true;
+}
+
+// The value of target bits [low, high]: `state`'s runs first, `retained`'s runs where it has
+// none, `base` (the whole-target value) elsewhere. nullptr when some bit has no source;
+// `undriven` then holds the first such range.
+static DFGNode* fillRange(ResolutionContext& ctx,
+                          const PartialTargetState* state,
+                          const PartialTargetState* retained,
+                          DFGNode* base,
+                          int64_t width,
+                          int64_t low,
+                          int64_t high,
+                          const std::optional<SourceLoc>& loc,
+                          std::pair<int64_t, int64_t>& undriven) {
+    std::vector<DFGNode*> parts;
+    if (!collectRangeParts(ctx, {state, retained}, 0, base, width, low, high, loc, parts, undriven)) {
+        return nullptr;
+    }
+    if (parts.size() == 1) return parts.front();
+    auto* concat = ctx.graph.concat(parts);
+    concat->type = dfgWidthType(static_cast<int>(high - low + 1));
+    if (loc) concat->loc = *loc;
+    return concat;
+}
+
+// Adds the parts of `retained`'s runs that `merged` does not cover, so a merged overlay replaces
+// the whole state without dropping the baseline.
+static void addRetainedOutside(ResolutionContext& ctx,
+                               PartialTargetState& merged,
+                               const PartialTargetState* retained,
+                               const std::optional<SourceLoc>& loc) {
+    if (!retained) return;
+    std::vector<PartialSliceDriver> overlay = merged.slices;
+    std::sort(overlay.begin(), overlay.end(),
+              [](const auto& a, const auto& b) { return a.low < b.low; });
+    for (const auto& kept : retained->slices) {
+        int64_t next = kept.low;
+        for (const auto& over : overlay) {
+            if (over.high < next || over.low > kept.high) continue;
+            if (over.low > next) {
+                merged.slices.push_back({next, over.low - 1, buildRelativeSliceExpr(ctx, kept, next, over.low - 1, loc),
+                                         kept.origin, kept.loc});
+            }
+            next = over.high + 1;
+        }
+        if (next <= kept.high) {
+            merged.slices.push_back({next, kept.high, buildRelativeSliceExpr(ctx, kept, next, kept.high, loc),
+                                     kept.origin, kept.loc});
+        }
+    }
+    sortSlices(merged);
+}
+
+// The X state of a partial case target (unique no-match, or an overlapping casez/unique key):
+// X over the bits some arm of this case assigns (`written`: the ranges the arms wrote, not their
+// run state, which also holds baseline bits). Bits no arm writes are not part of it (they keep the
+// value earlier statements gave them).
+static std::optional<PartialTargetState> buildXPartialState(
+        ResolutionContext& ctx,
+        const Type& targetType,
+        std::vector<std::pair<int64_t, int64_t>> written,
+        const std::optional<SourceLoc>& loc) {
+    if (written.empty()) return std::nullopt;
+    std::sort(written.begin(), written.end());
+    std::vector<std::pair<int64_t, int64_t>> merged;
+    for (const auto& [lo, hi] : written) {
+        if (!merged.empty() && lo <= merged.back().second + 1) {
+            merged.back().second = std::max(merged.back().second, hi);
+        } else {
+            merged.emplace_back(lo, hi);
+        }
+    }
+    PartialTargetState state{targetType, {}};
+    for (const auto& [lo, hi] : merged) {
+        const bool whole = lo == 0 && hi == targetType.width - 1;
+        auto* x = ctx.graph.x(whole ? targetType
+                                    : Type::makeInteger(static_cast<int>(hi - lo + 1), targetType.isSigned()));
+        if (loc) x->loc = *loc;
+        state.slices.push_back({lo, hi, x, std::nullopt, std::nullopt});
+    }
+    sortSlices(state);
+    return state;
+}
+
+// The elementary intervals of a target's bits, between every run boundary of `states` and
+// `retained`, that some run covers; highest first.
+static std::vector<std::pair<int64_t, int64_t>> computeRunIntervals(
+        const std::vector<const PartialTargetState*>& states) {
     std::set<int64_t> cuts;
-    for (const auto& maybeState : states) {
-        if (!maybeState) continue;
-        for (const auto& slice : maybeState->slices) {
+    for (const auto* state : states) {
+        if (!state) continue;
+        for (const auto& slice : state->slices) {
             cuts.insert(slice.low);
             cuts.insert(slice.high + 1);
         }
@@ -690,10 +1068,16 @@ static std::vector<std::pair<int64_t, int64_t>> computeSlicePartition(
     if (cuts.empty()) return intervals;
     std::vector<int64_t> sorted(cuts.begin(), cuts.end());
     for (size_t i = 0; i + 1 < sorted.size(); ++i) {
-        int64_t low = sorted[i];
-        int64_t next = sorted[i + 1];
-        if (next <= low) continue;
-        intervals.push_back({low, next - 1});
+        const int64_t low = sorted[i];
+        const int64_t high = sorted[i + 1] - 1;
+        bool covered = false;
+        for (const auto* state : states) {
+            if (!state) continue;
+            for (const auto& slice : state->slices) {
+                if (slice.low <= low && high <= slice.high) covered = true;
+            }
+        }
+        if (covered) intervals.push_back({low, high});
     }
     std::sort(intervals.begin(), intervals.end(),
               [](const auto& a, const auto& b) { return a.second > b.second; });
@@ -702,200 +1086,125 @@ static std::vector<std::pair<int64_t, int64_t>> computeSlicePartition(
 
 static std::optional<PartialTargetState> buildMergedPartialDriver(
         ResolutionContext& ctx,
-        const std::string& targetName,
+        const TargetKey& targetName,
         const std::vector<ConditionalBranch>& branches,
-        const std::optional<DriverMap>& fallbackBranch,
         const std::optional<PartialDriverMap>& fallbackPartialBranch,
         const DriverSnapshot& baseline,
         const std::optional<SourceLoc>& loc) {
-    auto retained = getRetainedPartialState(ctx, targetName, baseline, loc);
-    auto defaultState = fallbackPartialStateValue(
-        ctx, targetName, fallbackBranch, fallbackPartialBranch, retained, loc);
-
-    std::vector<std::optional<PartialTargetState>> states;
-    states.push_back(defaultState);
+    std::vector<const BranchDelta*> deltas;
+    deltas.reserve(branches.size());
+    for (const auto& branch : branches) deltas.push_back(&branch.delta);
+    const Type& targetType =
+        partialMergeTargetType(ctx, targetName, deltas, fallbackPartialBranch, baseline, loc);
+    const PartialTargetState* retained = nullptr;
+    if (auto it = baseline.partialDrivers.find(targetName); it != baseline.partialDrivers.end()) {
+        retained = &it->second;
+    }
+    DFGNode* base = getRetainedDriver(ctx, targetName, baseline, loc);
+    const auto defaultState =
+        fallbackPartialStateValue(targetName, fallbackPartialBranch);
+    std::vector<std::optional<PartialTargetState>> armStates;
+    armStates.reserve(branches.size());
     for (const auto& branch : branches) {
-        states.push_back(branchPartialStateValue(ctx, targetName, branch.delta, retained, loc));
+        armStates.push_back(branchPartialStateValue(targetName, branch.delta));
     }
 
-    auto intervals = computeSlicePartition(states);
-    if (intervals.empty()) return defaultState;
-
+    // Per elementary interval some run covers: each arm's value (its run, else the baseline run,
+    // else the base value) under that arm's condition; bits no state writes stay unwritten.
+    std::vector<const PartialTargetState*> participants{retained};
+    if (defaultState) participants.push_back(&*defaultState);
+    for (const auto& arm : armStates) {
+        if (arm) participants.push_back(&*arm);
+    }
     PartialTargetState merged;
-    if (defaultState) merged.type = defaultState->type;
-    else if (retained) merged.type = retained->type;
-    else merged.type = lookupTargetTypeOrThrow(targetName, ctx, loc);
-
-    for (const auto& [low, high] : intervals) {
-        DFGNode* result = defaultState ? exprForSliceInterval(ctx, *defaultState, low, high, loc) : nullptr;
-        for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
-            auto selectedState = branchPartialStateValue(ctx, targetName, it->delta, retained, loc);
-            DFGNode* selected = selectedState ? exprForSliceInterval(ctx, *selectedState, low, high, loc) : nullptr;
+    merged.type = targetType;
+    std::pair<int64_t, int64_t> undriven;
+    auto valueOf = [&](const std::optional<PartialTargetState>& state, int64_t low, int64_t high) {
+        return fillRange(ctx, state ? &*state : nullptr, retained, base, targetType.width, low, high,
+                         loc, undriven);
+    };
+    for (const auto& [low, high] : computeRunIntervals(participants)) {
+        DFGNode* result = valueOf(defaultState, low, high);
+        for (size_t i = branches.size(); i-- > 0;) {
+            DFGNode* selected = valueOf(armStates[i], low, high);
             if (!selected && !result) continue;
             if (!selected || !result) {
                 throw CompilerError(
-                    "Target '" + targetName + "' not assigned in all branches and has no default/fallback",
+                    "Target '" + targetLabel(ctx, targetName) + "' not assigned in all branches and has no default/fallback",
                     loc);
             }
             if (selected == result) continue;
-            auto* mux = ctx.graph.mux(it->condition, selected, result);
+            auto* mux = ctx.graph.mux(branches[i].condition, selected, result);
+            mux->type = dfgWidthType(static_cast<int>(high - low + 1));
             mux->loc = loc;
             result = mux;
         }
         if (result) merged.slices.push_back({low, high, result, std::nullopt, std::nullopt});
     }
+    if (merged.slices.empty()) return std::nullopt;
     sortSlices(merged);
     return merged;
 }
 
-static DFGNode* buildMergedDriver(ResolutionContext& ctx,
-                                  const std::string& targetName,
-                                  const std::vector<ConditionalBranch>& branches,
-                                  const std::optional<DriverMap>& fallbackBranch,
-                                  const DriverSnapshot& baseline,
-                                  const std::optional<SourceLoc>& loc) {
-    const Type* targetType = lookupDeclaredType(stripDQSuffix(targetName), ctx);
-    DFGNode* retained = getRetainedDriver(ctx, targetName, baseline, loc);
-    auto branchValue = [&](const DriverMap& modified) -> DFGNode* {
-        if (auto it = modified.find(targetName); it != modified.end()) {
-            return it->second;
-        }
-        return retained;
-    };
-
-    DFGNode* result = fallbackBranch ? branchValue(*fallbackBranch) : retained;
-    if (!result) {
-        throw CompilerError(
-            "Target '" + targetName + "' not assigned in all branches and has no default/fallback",
-            loc);
-    }
-
-    for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
-        DFGNode* selected = branchValue(it->delta.drivers);
-        if (!selected) {
-            throw CompilerError(
-                "Target '" + targetName + "' not assigned in all branches and has no default/fallback",
-                loc);
-        }
-        if (selected == result) continue;
-        auto* mux = ctx.graph.mux(it->condition, selected, result);
-        mux->loc = loc;
-        if (targetType) {
-            mux->type = *targetType;
-        }
-        result = mux;
-    }
-    return result;
-}
-
-static std::set<std::string> collectAssignedSignals(
+static std::vector<TargetKey> collectAssignedSignals(
         const std::vector<const BranchDelta*>& deltas,
-        const std::optional<DriverMap>& fallbackBranch,
         const std::optional<PartialDriverMap>& fallbackPartialBranch) {
-    std::set<std::string> assignedSignals;
+    std::set<TargetKey> assignedSignals;
     for (const auto* delta : deltas) {
-        for (const auto& [name, _] : delta->drivers) assignedSignals.insert(name);
         for (const auto& [name, _] : delta->partials) assignedSignals.insert(name);
-    }
-    if (fallbackBranch) {
-        for (const auto& [name, _] : *fallbackBranch) assignedSignals.insert(name);
     }
     if (fallbackPartialBranch) {
         for (const auto& [name, _] : *fallbackPartialBranch) assignedSignals.insert(name);
     }
-    return assignedSignals;
+    return {assignedSignals.begin(), assignedSignals.end()};
 }
 
-// A target merges through the partial (slice-interval) path if any arm,
-// the fallback, or the baseline carries partial state for it.
-static bool isPartialMergeTarget(const std::string& signalName,
-                                 const std::vector<const BranchDelta*>& deltas,
-                                 const std::optional<PartialDriverMap>& fallbackPartialBranch,
-                                 const DriverSnapshot& baseline) {
-    if (baseline.partialDrivers.contains(signalName)) return true;
-    for (const auto* delta : deltas) {
-        if (delta->partials.contains(signalName)) return true;
-    }
-    return fallbackPartialBranch && fallbackPartialBranch->contains(signalName);
-}
+static void requireRunWidth(const std::string& targetName, const PartialSliceDriver& run,
+                            const std::optional<SourceLoc>& loc);
 
-// Shared write-back for a merged partial target: stamp the merged slices
-// with this block's origin, record the state, and materialize it into the
-// block environment (refreshing the comb read-cache).
+// Shared write-back for a merged run state: stamp the merged runs with this block's origin,
+// record the state, and refresh its current value (and, outside a procedural block, the node).
+static void publishTarget(ResolutionContext& ctx, const TargetKey& key,
+                          PartialTargetState& state, const std::optional<SourceLoc>& loc);
 static void applyMergedPartialTarget(ResolutionContext& ctx,
-                                     const std::string& signalName,
+                                     const TargetKey& key,
                                      PartialTargetState merged,
                                      const std::optional<SourceLoc>& loc) {
+    const std::string signalName = targetLabel(ctx, key);
+    if (merged.slices.empty()) {
+        throw CompilerError("[BUG] merged write state of '" + signalName + "' has no runs", loc);
+    }
+    const bool local = isLocalKey(ctx, key);
     for (auto& slice : merged.slices) {
         slice.origin = ctx.current_write_origin;
         slice.loc = loc;
+        if (!local) requireRunWidth(signalName, slice, loc);
     }
-    auto& state = ctx.partial_drivers[signalName] = std::move(merged);
-    DFGNode* aggregate = materializePartialTarget(ctx, signalName, state, loc);
-    if (!ctx.is_sequential && aggregate) {
-        ctx.combDrivers[signalName] = aggregate;
-    }
-}
-
-// Shared write-back for a merged whole target.
-static void applyMergedWholeTarget(ResolutionContext& ctx,
-                                   const std::string& signalName,
-                                   DFGNode* merged) {
-    connectDriver(ctx, signalName, merged);
-    if (!ctx.is_sequential) {
-        ctx.combDrivers[signalName] = merged;
-    }
+    auto& state = (ctx.write_env->targets[key].runs = std::move(merged));
+    publishTarget(ctx, key, state, loc);
 }
 
 // Shared branch-merge walk: for every target assigned in any arm or the
 // fallback, combine the arm values with the shape-specific combiner
 // (if-chain of muxes vs. case selector table) and write the result back.
-template <typename MergePartialFn, typename MergeWholeFn>
+// Every target, subroutine locals included, merges through its runs.
+template <typename MergePartialFn>
 static void forEachMergedTarget(ResolutionContext& ctx,
                                 const std::vector<const BranchDelta*>& deltas,
-                                const std::optional<DriverMap>& fallbackBranch,
                                 const std::optional<PartialDriverMap>& fallbackPartialBranch,
-                                const DriverSnapshot& baseline,
                                 const std::optional<SourceLoc>& loc,
-                                MergePartialFn&& mergePartial,
-                                MergeWholeFn&& mergeWhole) {
-    for (const auto& signalName :
-             collectAssignedSignals(deltas, fallbackBranch, fallbackPartialBranch)) {
-        if (isPartialMergeTarget(signalName, deltas, fallbackPartialBranch, baseline)) {
-            if (auto merged = mergePartial(signalName)) {
-                applyMergedPartialTarget(ctx, signalName, std::move(*merged), loc);
-            }
-        } else {
-            applyMergedWholeTarget(ctx, signalName, mergeWhole(signalName));
+                                MergePartialFn&& mergePartial) {
+    // Targets merge in label order (deterministic node creation).
+    for (const auto& [label, signalName] : sortedTargets(
+             ctx, collectAssignedSignals(deltas, fallbackPartialBranch))) {
+        if (auto merged = mergePartial(signalName)) {
+            applyMergedPartialTarget(ctx, signalName, std::move(*merged), loc);
         }
     }
 }
 
-static int64_t selectorCodeCountOrThrow(DFGNode* selectorNode,
-                                        const std::optional<SourceLoc>& loc) {
-    Type selectorType = resolveNodeTypeNow(selectorNode);
-    int width = selectorType.width;
-    if (width <= 0 || width >= 63) {
-        throw CompilerError(
-            "Case selector width " + std::to_string(width) + " is unsupported for mux lowering",
-            loc);
-    }
-    return int64_t(1) << width;
-}
-
-
-
-
-static int64_t normalizeSelectorCode(int64_t value,
-                                     DFGNode* selectorNode,
-                                     const std::optional<SourceLoc>& loc) {
-    int64_t numValues = selectorCodeCountOrThrow(selectorNode, loc);
-    return value & (numValues - 1);
-}
-
 static void mergeIfBranches(ResolutionContext& ctx,
                             const std::vector<ConditionalBranch>& branches,
-                            const std::optional<DriverMap>& fallbackBranch,
                             const std::optional<PartialDriverMap>& fallbackPartialBranch,
                             const DriverSnapshot& baseline,
                             const std::optional<SourceLoc>& loc) {
@@ -904,151 +1213,224 @@ static void mergeIfBranches(ResolutionContext& ctx,
     for (const auto& branch : branches) deltas.push_back(&branch.delta);
 
     forEachMergedTarget(
-        ctx, deltas, fallbackBranch, fallbackPartialBranch, baseline, loc,
-        [&](const std::string& signalName) {
+        ctx, deltas, fallbackPartialBranch, loc,
+        [&](const TargetKey& signalName) {
             return buildMergedPartialDriver(
-                ctx, signalName, branches, fallbackBranch, fallbackPartialBranch, baseline, loc);
-        },
-        [&](const std::string& signalName) {
-            return buildMergedDriver(ctx, signalName, branches, fallbackBranch, baseline, loc);
+                ctx, signalName, branches, fallbackPartialBranch, baseline, loc);
         });
 }
 
+// Bits [high:low] (0-based from the LSB) of a value of `type`, in its declared numbering when it
+// is a vector with one packed dimension (bits [4:1] of `logic [8:1]` print as [5:2]).
+static std::string formatBitRange(const Type& type, int64_t high, int64_t low) {
+    if (type.packed_dims.size() == 1 && type.packed_dims.front().size() == type.width) {
+        const Dimension& dim = type.packed_dims.front();
+        const auto declared = [&](int64_t bit) {
+            return dim.left >= dim.right ? dim.right + bit : dim.right - bit;
+        };
+        high = declared(high);
+        low = declared(low);
+    }
+    return "[" + std::to_string(high) + ":" + std::to_string(low) + "]";
+}
+
+// One MUX per target over the case's arms: the X keys, the `default` item's keys and each
+// branch's keys (all disjoint, first match already resolved). The no-match value is the MUX
+// default; there is none when the keys cover every selector value. Each source state builds its
+// data once, and arms with the same data node share one key list. Zero arms, or one data value
+// and no default, build no MUX: the target takes that value.
 static void mergeCaseBranches(ResolutionContext& ctx,
                               DFGNode* selectorNode,
                               const std::vector<CaseBranch>& branches,
-                              const std::optional<DriverMap>& fallbackBranch,
+                              const CaseMuxPlan& plan,
                               const std::optional<PartialDriverMap>& fallbackPartialBranch,
+                              const std::optional<WrittenRanges>& fallbackWritten,
                               const DriverSnapshot& baseline,
-                              const std::optional<SourceLoc>& loc,
-                              const std::vector<int64_t>& xSelectorValues = {},
-                              bool uncoveredToX = false) {
+                              const std::optional<SourceLoc>& loc) {
     std::vector<const BranchDelta*> deltas;
     deltas.reserve(branches.size());
     for (const auto& branch : branches) deltas.push_back(&branch.delta);
-    int64_t numValues = selectorCodeCountOrThrow(selectorNode, loc);
 
-    auto mergePartial = [&](const std::string& signalName)
+    constexpr size_t kDefaultItemState = 0;
+    constexpr size_t kXState = 1;
+    constexpr size_t kRetainedState = 2;
+    constexpr size_t kFirstBranchState = 3;
+    const size_t stateCount = kFirstBranchState + branches.size();
+    struct ArmSource {
+        size_t state;
+        const std::vector<DFGMuxKey>* keys;
+    };
+    std::vector<ArmSource> armSources;
+    if (!plan.xKeys.empty()) armSources.push_back({kXState, &plan.xKeys});
+    if (!plan.defaultItemKeys.empty()) {
+        if (!fallbackPartialBranch) throw CompilerError("[BUG] case default-item keys without a default item", loc);
+        armSources.push_back({kDefaultItemState, &plan.defaultItemKeys});
+    }
+    if (!plan.retainedKeys.empty()) armSources.push_back({kRetainedState, &plan.retainedKeys});
+    for (size_t i = 0; i < branches.size(); ++i) {
+        if (!branches[i].keys.empty()) armSources.push_back({kFirstBranchState + i, &branches[i].keys});
+    }
+    std::optional<size_t> defaultState;
+    switch (plan.noMatch) {
+        case CaseNoMatch::None: break;
+        case CaseNoMatch::DefaultItem:
+            if (!fallbackPartialBranch) throw CompilerError("[BUG] case no-match on a missing default item", loc);
+            defaultState = kDefaultItemState;
+            break;
+        case CaseNoMatch::X: defaultState = kXState; break;
+        case CaseNoMatch::Retained: defaultState = kRetainedState; break;
+    }
+    if (armSources.empty() && !defaultState) {
+        throw CompilerError("[BUG] case MUX with no arms and no default", loc);
+    }
+    std::vector<bool> stateUsed(stateCount, false);
+    for (const auto& source : armSources) stateUsed[source.state] = true;
+    if (defaultState) stateUsed[*defaultState] = true;
+    // The one state every selector value takes, when there is only one (M1).
+    std::optional<size_t> onlyState;
+    if (armSources.empty()) onlyState = defaultState;
+    else if (!defaultState && armSources.size() == 1) onlyState = armSources.front().state;
+
+    struct Built {
+        DFGNode* node;
+        bool isMux;
+    };
+    auto build = [&](const std::vector<DFGNode*>& stateData) -> Built {
+        DFGNode* defaultData = defaultState ? stateData[*defaultState] : nullptr;
+        std::vector<DFGMuxArm> arms;
+        std::unordered_map<DFGNode*, size_t> armForData;
+        for (const auto& source : armSources) {
+            DFGNode* data = stateData[source.state];
+            // An arm selecting the default's own node is the default (node identity only).
+            if (data == defaultData) continue;
+            auto [it, inserted] = armForData.try_emplace(data, arms.size());
+            if (inserted) arms.push_back({{}, DFGOutput(data)});
+            auto& keys = arms[it->second].keys;
+            keys.insert(keys.end(), source.keys->begin(), source.keys->end());
+        }
+        if (arms.empty()) return {defaultData, false};
+        if (!defaultData && arms.size() == 1) return {arms.front().data.node, false};
+        std::optional<DFGOutput> muxDefault;
+        if (defaultData) muxDefault = DFGOutput(defaultData);
+        DFGNode* result = ctx.graph.mux(selectorNode, std::move(arms), muxDefault, "", loc);
+        result->loc = loc;
+        return {result, true};
+    };
+
+    // One MUX per target over the hull [low, high] of the runs of the participating states; each
+    // state's arm data (its value over [low, high]: its runs, else the baseline run, else the
+    // base value) is built once. A state with no runs of its own leaves the target as the baseline.
+    auto mergePartial = [&](const TargetKey& signalName)
             -> std::optional<PartialTargetState> {
-        auto retained = getRetainedPartialState(ctx, signalName, baseline, loc);
-        auto defaultValue = fallbackPartialStateValue(
-            ctx, signalName, fallbackBranch, fallbackPartialBranch, retained, loc);
-        if (!defaultValue && uncoveredToX) {
-            defaultValue = buildXPartialState(ctx, signalName, loc);
+        const Type& targetType =
+            partialMergeTargetType(ctx, signalName, deltas, fallbackPartialBranch, baseline, loc);
+        const PartialTargetState* retained = nullptr;
+        if (auto it = baseline.partialDrivers.find(signalName); it != baseline.partialDrivers.end()) {
+            retained = &it->second;
         }
-        auto xState = xSelectorValues.empty()
-            ? std::optional<PartialTargetState>{}
-            : buildXPartialState(ctx, signalName, loc);
-        std::vector<std::optional<PartialTargetState>> states(static_cast<size_t>(numValues), defaultValue);
-        std::vector<bool> assigned(static_cast<size_t>(numValues), false);
-        for (int64_t selectorValue : xSelectorValues) {
-            size_t index = static_cast<size_t>(selectorValue);
-            states[index] = xState;
-            assigned[index] = true;
+        DFGNode* base = getRetainedDriver(ctx, signalName, baseline, loc);
+        std::vector<std::optional<PartialTargetState>> states(stateCount);
+        if (stateUsed[kDefaultItemState]) {
+            states[kDefaultItemState] = fallbackPartialStateValue(signalName, fallbackPartialBranch);
         }
-        for (const auto& branch : branches) {
-            auto branchState = branchPartialStateValue(
-                ctx, signalName, branch.delta, retained, loc);
-            for (int64_t selectorValue : branch.selectorValues) {
-                size_t index = static_cast<size_t>(selectorValue);
-                if (assigned[index]) continue;
-                states[index] = branchState;
-                assigned[index] = true;
-            }
+        for (size_t i = 0; i < branches.size(); ++i) {
+            if (!stateUsed[kFirstBranchState + i]) continue;
+            states[kFirstBranchState + i] = branchPartialStateValue(signalName, branches[i].delta);
         }
-        auto intervals = computeSlicePartition(states);
-        PartialTargetState merged;
-        if (defaultValue) merged.type = defaultValue->type;
-        else if (retained) merged.type = retained->type;
-        else merged.type = lookupTargetTypeOrThrow(signalName, ctx, loc);
-
-        for (const auto& [low, high] : intervals) {
-            std::vector<int64_t> selectorValues;
-            std::vector<DFGNode*> dataValues;
-            selectorValues.reserve(static_cast<size_t>(numValues));
-            dataValues.reserve(static_cast<size_t>(numValues));
-            for (int64_t selectorValue = 0; selectorValue < numValues; ++selectorValue) {
-                const auto& state = states[static_cast<size_t>(selectorValue)];
-                DFGNode* value = state ? exprForSliceInterval(ctx, *state, low, high, loc) : nullptr;
-                if (!value) {
-                    throw CompilerError(
-                        "Target '" + signalName + "' not assigned in all case selector codes and has no default/fallback",
-                        loc);
+        if (stateUsed[kXState]) {
+            // Every branch and the `default` item, reachable or not: the bits this case writes.
+            std::vector<std::pair<int64_t, int64_t>> writers;
+            auto collect = [&](const WrittenRanges& written) {
+                if (auto it = written.find(signalName); it != written.end()) {
+                    writers.insert(writers.end(), it->second.begin(), it->second.end());
                 }
-                selectorValues.push_back(selectorValue);
-                dataValues.push_back(value);
-            }
-            DFGNode* result = ctx.graph.mux(selectorNode, selectorValues, dataValues);
-            result->loc = loc;
-            merged.slices.push_back({low, high, result, std::nullopt, std::nullopt});
+            };
+            for (const auto& branch : branches) collect(branch.delta.written);
+            if (fallbackWritten) collect(*fallbackWritten);
+            states[kXState] = buildXPartialState(ctx, targetType, std::move(writers), loc);
         }
-        sortSlices(merged);
+
+        std::pair<int64_t, int64_t> undriven;
+        auto undrivenError = [&](const std::pair<int64_t, int64_t>& range) {
+            return CompilerError("case leaves bits " + formatBitRange(targetType, range.first, range.second) +
+                                 " of '" + targetLabel(ctx, signalName) + "' undriven in some branch", loc);
+        };
+        if (onlyState && states[*onlyState]) {
+            PartialTargetState merged = *states[*onlyState];
+            merged.type = targetType;
+            addRetainedOutside(ctx, merged, retained, loc);
+            return merged;
+        }
+
+        int64_t low = std::numeric_limits<int64_t>::max();
+        int64_t high = std::numeric_limits<int64_t>::min();
+        for (size_t s = 0; s < stateCount; ++s) {
+            if (!stateUsed[s] || !states[s]) continue;
+            for (const auto& slice : states[s]->slices) {
+                low = std::min(low, slice.low);
+                high = std::max(high, slice.high);
+            }
+        }
+        if (low > high) {
+            // No participating state writes the target: it stays as the baseline, which must
+            // drive it.
+            if (!retained && !base) {
+                throw undrivenError({targetType.width - 1, 0});
+            }
+            return std::nullopt;
+        }
+
+        std::vector<DFGNode*> stateData(stateCount, nullptr);
+        // States with equal run lists (e.g. branches that leave the target alone) share one node.
+        std::map<std::vector<std::tuple<int64_t, int64_t, DFGNode*>>, DFGNode*> dataBySlices;
+        for (size_t s = 0; s < stateCount; ++s) {
+            if (!stateUsed[s]) continue;
+            std::vector<std::tuple<int64_t, int64_t, DFGNode*>> key;
+            if (states[s]) {
+                for (const auto& slice : states[s]->slices) key.emplace_back(slice.low, slice.high, slice.expr);
+            }
+            auto it = dataBySlices.find(key);
+            if (it == dataBySlices.end()) {
+                DFGNode* data = fillRange(ctx, states[s] ? &*states[s] : nullptr, retained, base,
+                                          targetType.width, low, high, loc, undriven);
+                if (!data) throw undrivenError(undriven);
+                it = dataBySlices.emplace(std::move(key), data).first;
+            }
+            stateData[s] = it->second;
+        }
+        PartialTargetState merged;
+        merged.type = targetType;
+        const Built built = build(stateData);
+        if (built.isMux) built.node->type = dfgWidthType(static_cast<int>(high - low + 1));
+        merged.slices.push_back({low, high, built.node, std::nullopt, std::nullopt});
+        addRetainedOutside(ctx, merged, retained, loc);
         return merged;
     };
 
-    auto mergeWhole = [&](const std::string& signalName) -> DFGNode* {
-        DFGNode* retained = getRetainedDriver(ctx, signalName, baseline, loc);
-        auto branchValue = [&](const DriverMap& modified) -> DFGNode* {
-            if (auto it = modified.find(signalName); it != modified.end()) {
-                return it->second;
-            }
-            return retained;
-        };
-        DFGNode* defaultValue = nullptr;
-        if (fallbackBranch) {
-            defaultValue = branchValue(*fallbackBranch);
-        } else if (uncoveredToX) {
-            defaultValue = buildXValueForTarget(ctx, signalName, loc);
-        } else {
-            defaultValue = retained;
-        }
-        DFGNode* xValue = xSelectorValues.empty() ? nullptr : buildXValueForTarget(ctx, signalName, loc);
-
-        std::vector<int64_t> selectorValues;
-        std::vector<DFGNode*> dataValues;
-        selectorValues.reserve(static_cast<size_t>(numValues));
-        dataValues.reserve(static_cast<size_t>(numValues));
-        for (int64_t selectorValue = 0; selectorValue < numValues; ++selectorValue) {
-            DFGNode* value = defaultValue;
-            if (std::find(xSelectorValues.begin(), xSelectorValues.end(), selectorValue) != xSelectorValues.end()) {
-                value = xValue;
-            } else {
-                for (const auto& branch : branches) {
-                    if (std::find(branch.selectorValues.begin(), branch.selectorValues.end(), selectorValue) !=
-                            branch.selectorValues.end()) {
-                        value = branchValue(branch.delta.drivers);
-                        break;
-                    }
-                }
-            }
-            if (!value) {
-                throw CompilerError(
-                    "Target '" + signalName + "' not assigned in all case selector codes and has no default/fallback",
-                    loc);
-            }
-            selectorValues.push_back(selectorValue);
-            dataValues.push_back(value);
-        }
-
-        DFGNode* result = ctx.graph.mux(selectorNode, selectorValues, dataValues);
-        result->loc = loc;
-        const Type* targetType = lookupDeclaredType(
-            stripDQSuffix(signalName), ctx);
-        if (targetType && targetType->isEnum()) {
-            result->type = *targetType;
-        }
-        return result;
-    };
-
-    forEachMergedTarget(ctx, deltas, fallbackBranch, fallbackPartialBranch,
-                        baseline, loc, mergePartial, mergeWhole);
+    forEachMergedTarget(ctx, deltas, fallbackPartialBranch, loc, mergePartial);
 }
 
-static std::optional<int64_t> tryEvaluateCaseConstantExpr(const ExpressionSyntax* expr,
-                                                          ResolutionContext& ctx) {
+// A constant expression's value at its self-determined type, of any width (no int64 step).
+// Errors are located at the expression.
+static BitVectorValue evaluateConstantBits(const ExpressionSyntax* expr, ResolutionContext& ctx) {
     try {
-        return evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-    } catch (const CompilerError&) {
+        return evaluateConstant(expr, std::nullopt, ctx.params, &ctx.pkgRegistry,
+                                ctx.constScope(), &ctx.sm)
+            .toBitVectorValue();
+    } catch (const NotConstant& error) {
+        if (error.loc) throw;
+        throw NotConstant(error.what(), resolveSourceLoc(*expr, ctx.sm));
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(*expr, ctx.sm));
+    }
+}
+
+static std::optional<BitVectorValue> tryEvaluateCaseConstantExpr(const ExpressionSyntax* expr,
+                                                                 ResolutionContext& ctx) {
+    try {
+        return evaluateConstantBits(expr, ctx);
+    } catch (const NotConstant&) {
         return std::nullopt;
     }
 }
@@ -1061,16 +1443,17 @@ static CaseExpressionKind classifyCaseExpr(const ExpressionSyntax* expr, Resolut
 
 static DFGNode* normalizeCaseMatchExpr(ResolutionContext& ctx,
                                        const ExpressionSyntax* expr,
-                                       int64_t selectorValue,
+                                       const BitVectorValue& selectorValue,
                                        const std::optional<SourceLoc>& loc) {
-    DFGNode* rawValue = buildExprDFG(expr, ctx);
-    Type rawType = resolveNodeTypeNow(rawValue);
-    if (rawType.width != 1 || !rawType.unpacked_dims.empty()) {
+    ExprValue raw = buildScalarExprValue(expr, ctx);
+    if (raw.type.width != 1 || !raw.type.unpacked_dims.empty()) {
         throw CompilerError("Constant-expression case items must be scalar 1-bit expressions", loc);
     }
-    DFGNode* value = lowerTruth(rawValue, ctx, loc);
-    if (selectorValue == 0) {
-        value = lowerLogicalNot(value, ctx, loc);
+    DFGNode* value = lowerTruth(raw, ctx, loc);
+    if (selectorValue.isZero()) {
+        value = lowerLogicalNot(
+            ExprValue{.type = ieee::selfOneBit(), .scalar = value, .leaves = {}, .leaf_paths = {}},
+            ctx, loc);
     }
     return value;
 }
@@ -1100,24 +1483,46 @@ static DFGNode* normalizeCaseMatchExpr(ResolutionContext& ctx,
 
 
 
-static DFGNode* currentWholeDriverForTarget(ResolutionContext& ctx,
-                                            const std::string& targetName,
-                                            const std::optional<SourceLoc>& loc) {
-    if (ctx.partial_drivers.contains(targetName)) return nullptr;
-    if (auto* driver = envDriver(ctx, targetName)) return driver;
-    if (!ctx.is_sequential) return nullptr;
+// A run drives exactly the bits it names: its expression is hi-lo+1 wide.
+static void requireRunWidth(const std::string& targetName, const PartialSliceDriver& run,
+                            const std::optional<SourceLoc>& loc) {
+    const int64_t width = run.high - run.low + 1;
+    if (!run.expr || !run.expr->hasType() || run.expr->type->width != width) {
+        throw CompilerError(
+            std::format("Write to bits [{}:{}] of '{}' needs a {}-bit value, got {}", run.high, run.low,
+                        targetName, width,
+                        run.expr && run.expr->hasType() ? std::to_string(run.expr->type->width)
+                                                        : std::string("an untyped expression")),
+            loc);
+    }
+}
 
-    if (auto* qNode = lookupSequentialQNode(ctx, targetName)) return qNode;
-    throw CompilerError("Could not find .q signal: " + qNameForTarget(targetName), loc);
+// Records bits [low, high] of a target as assigned by the arm being elaborated.
+static void recordWritten(ResolutionContext& ctx, const TargetKey& key, int64_t low, int64_t high) {
+    auto& ranges = ctx.write_env->arm_written[key];
+    if (ranges.empty() || ranges.back() != std::pair<int64_t, int64_t>{low, high}) ranges.emplace_back(low, high);
 }
 
 static void setPartialSlice(ResolutionContext& ctx,
-                            const std::string& targetName,
-                            PartialTargetState& state,
+                            const TargetKey& key,
                             int64_t low,
                             int64_t high,
                             DFGNode* expr,
                             const std::optional<SourceLoc>& loc) {
+    const std::string targetName = targetLabel(ctx, key);
+    requireRunWidth(targetName, {low, high, expr, std::nullopt, std::nullopt}, loc);
+    auto& writeState = ctx.write_env->targets[key];
+    PartialTargetState& state = writeState.runs;
+    for (const auto& committed : writeState.committed_slices) {
+        if (committed.high < low || committed.low > high) continue;
+        if (committed.origin && *committed.origin != ctx.current_write_origin) {
+            throwWriteConflict(targetName, "Overlapping partial writes", loc, committed.loc);
+        }
+    }
+    if (isSequentialFlopWrite(ctx, key)) {
+        writeState.block_written.push_back({low, high, loc});
+    }
+    recordWritten(ctx, key, low, high);
     std::vector<PartialSliceDriver> updated;
     updated.reserve(state.slices.size() + 2);
     for (const auto& slice : state.slices) {
@@ -1152,116 +1557,169 @@ static void setPartialSlice(ResolutionContext& ctx,
     sortSlices(state);
 }
 
-static PartialTargetState& ensurePartialTargetState(ResolutionContext& ctx,
-                                                    const std::string& targetName,
-                                                    const std::optional<SourceLoc>& loc) {
-    auto it = ctx.partial_drivers.find(targetName);
-    if (it != ctx.partial_drivers.end()) return it->second;
-
-    PartialTargetState state;
-    state.type = lookupTargetTypeOrThrow(targetName, ctx, loc);
-    if (DFGNode* driver = currentWholeDriverForTarget(ctx, targetName, loc)) {
-        state.slices.push_back({0, state.type.width - 1, driver, std::nullopt, std::nullopt});
+// After the runs of a target changed: refresh its current value (what readCurrent returns in
+// this block), and outside a procedural block (nothing commits there) drive the target's node
+// now. A sequential block's next state is combined and driven once, at block end.
+static void publishTarget(ResolutionContext& ctx, const TargetKey& key,
+                          PartialTargetState& state, const std::optional<SourceLoc>& loc) {
+    const std::string targetName = targetLabel(ctx, key);
+    const bool local = isLocalKey(ctx, key);
+    if (!local && ctx.in_procedural_block && ctx.is_sequential) return;
+    DFGNode* driver = materializeTarget(ctx, key, state, loc);
+    if (!driver) {
+        if (local) return;
+        throw CompilerError("[BUG] write state of '" + targetName + "' has no runs", loc);
     }
-    auto [insertedIt, _] = ctx.partial_drivers.emplace(targetName, std::move(state));
-    return insertedIt->second;
+    if (!local && !ctx.in_procedural_block) connectTarget(ctx, key, driver);
+    if (local || !ctx.is_sequential) {
+        state.current = driver;
+        state.current_origin = ctx.current_write_origin;
+    }
+}
+
+DFGNode* readCurrent(const ResolutionContext& ctx, const TargetKey& key) {
+    auto it = ctx.write_env->targets.find(key);
+    if (it == ctx.write_env->targets.end()) return nullptr;
+    const PartialTargetState& runs = it->second.runs;
+    if (!runs.current || runs.current_origin != ctx.current_write_origin) return nullptr;
+    return runs.current;
 }
 
 void writePartialTargetSlice(ResolutionContext& ctx,
                                     const std::string& targetName,
+                                    const Type& targetType,
                                     int64_t high,
                                     int64_t low,
                                     DFGNode* expr,
                                     const std::optional<SourceLoc>& loc) {
-    auto& writeState = ctx.write_states[canonicalTargetKey(ctx, targetName)];
+    const TargetKey key = writeKey(ctx, targetName, loc);
+    auto& writeState = ctx.write_env->targets[key];
     if (writeState.full_origin && *writeState.full_origin != ctx.current_write_origin) {
         throwWriteConflict(targetName, "Multiple drivers", loc, writeState.full_loc);
     }
-    auto& state = ensurePartialTargetState(ctx, targetName, loc);
+    if (writeState.runs.slices.empty()) writeState.runs.type = targetType;
     if (high < low) std::swap(high, low);
-    setPartialSlice(ctx, targetName, state, low, high, expr, loc);
-    materializePartialTarget(ctx, targetName, state, loc);
+    setPartialSlice(ctx, key, low, high, expr, loc);
+    publishTarget(ctx, key, writeState.runs, loc);
 }
 
-static void writeWholeTargetAsPartial(ResolutionContext& ctx,
-                                      const std::string& targetName,
-                                      DFGNode* expr,
-                                      const std::optional<SourceLoc>& loc) {
-    auto& state = ensurePartialTargetState(ctx, targetName, loc);
-    state.slices.clear();
-    state.slices.push_back({0, state.type.width - 1, expr, ctx.current_write_origin, loc});
-    materializePartialTarget(ctx, targetName, state, loc);
+// A whole-target write: one full-width run replaces every run of the target.
+static void writeWholeTarget(ResolutionContext& ctx,
+                             const TargetKey& key,
+                             DFGNode* expr,
+                             const std::optional<SourceLoc>& loc) {
+    const std::string targetName = targetLabel(ctx, key);
+    auto& writeState = ctx.write_env->targets[key];
+    const Type type = !writeState.runs.slices.empty() ? writeState.runs.type
+                                                      : lookupTargetTypeOrThrow(key, ctx, loc);
+    if (type.width <= 0) {
+        throw CompilerError("Whole write to '" + targetName + "', which has no bits", loc);
+    }
+    PartialTargetState& state = writeState.runs;
+    if (state.slices.empty()) state.type = type;
+    if (isLocalKey(ctx, key)) {
+        // A subroutine local has no ownership to check: the write replaces every run.
+        state.slices.clear();
+        state.slices.push_back({0, type.width - 1, expr, ctx.current_write_origin, loc});
+        recordWritten(ctx, key, 0, type.width - 1);
+    } else {
+        setPartialSlice(ctx, key, 0, type.width - 1, expr, loc);
+    }
+    publishTarget(ctx, key, state, loc);
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 // Build DFG node directly from slang expression syntax
 // For sequential blocks (is_sequential=true), flop references on RHS use .q suffix
 
-void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
+// Shared assignment lowering. `left` is the LHS syntax; when it is null,
+// `netTarget` names a whole-signal target instead (net declaration assignment,
+// `wire x = expr;`, which is a continuous assign to the plain identifier).
+// Index-compare operands must have equal widths. `idxNode` is the dynamic index; `maxConst`
+// is the largest magnitude of any literal it is compared/added with. Returns the index extended
+// (never truncated) to at least `minWidth` and to a width that holds `maxConst`. An unsigned index
+// is zero-extended; a signed one is sign-extended and kept one bit wider than `maxConst` needs, so
+// a negative value never lands inside the constants' unsigned range (it compares out of range).
+static DFGNode* indexAtCompareWidth(ResolutionContext& ctx, DFGNode* idxNode, const Type& idxType,
+                                    int64_t maxConst, int minWidth,
+                                    const std::optional<SourceLoc>& loc) {
+    int need = 1;
+    while (need < 62 && (maxConst >> need) != 0) ++need;
+    const int idxWidth = idxType.width;
+    const bool isSigned = idxType.isSigned();
+    if (isSigned) ++need;
+    const int target = std::max({idxWidth, need, minWidth});
+    if (target == idxWidth) return idxNode;
+    const int extra = target - idxWidth;
+    if (isSigned) {
+        std::vector<int64_t> indices;
+        indices.reserve(static_cast<size_t>(target));
+        for (int b = 0; b < idxWidth; ++b) indices.push_back(b);
+        for (int b = 0; b < extra; ++b) indices.push_back(idxWidth - 1);
+        auto* ext = ctx.graph.slice(idxNode, std::move(indices));
+        ext->type = dfgWidthType(target);
+        ext->loc = loc;
+        return ext;
+    }
+    auto* pad = ctx.graph.constant(BitVectorValue::fromU64(0, extra, false));
+    pad->type = Type::makeInteger(extra, false);
+    pad->loc = loc;
+    auto* ext = ctx.graph.concat(std::vector<DFGNode*>{pad, idxNode});
+    ext->type = Type::makeInteger(target, false);
+    ext->loc = loc;
+    return ext;
+}
+
+// Constant node of exactly `width` bits (two's complement when negative); throws if `value`
+// cannot be represented at that width.
+static DFGNode* constantAtWidth(ResolutionContext& ctx, int64_t value, int width,
+                                const std::optional<SourceLoc>& loc) {
+    const bool fits = value >= 0
+        ? (width >= 63 || (value >> width) == 0)
+        : (width >= 64 || value >= -(int64_t(1) << (width - 1)));
+    if (!fits) {
+        throw CompilerError(std::format("constant {} does not fit in {} bits", value, width), loc);
+    }
+    uint64_t raw = static_cast<uint64_t>(value);
+    if (width < 64) raw &= (uint64_t(1) << width) - 1;
+    auto* c = ctx.graph.constant(BitVectorValue::fromU64(raw, width, false));
+    c->type = dfgWidthType(width);
+    c->loc = loc;
+    return c;
+}
+
+static void resolveAssignImpl(const ExpressionSyntax* left,
+        const ExpressionSyntax* right,
+        const SourceLoc& assignLoc,
         ResolutionContext& ctx,
-        DFGNode* prebuiltRhs = nullptr){
-    const auto& left = assignExpr.left;
-    const auto& right = assignExpr.right;
-    const auto assignLoc = resolveSourceLoc(assignExpr, ctx.sm);
+        const ExprValue* prebuiltRhs,
+        const std::string* netTarget){
 
     // Helper: is this name a flop (module-level or generate-scope)?
     auto isFlopName = [&](const std::string& name) -> bool {
-        return ctx.flopNames.contains(name) || ctx.local_flop_names.count(name) > 0;
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, name);
+        return sym && sym->kind == SymKind::Flop;
     };
 
     // Helper: key used in frontend-private trigger facts for a flop
     auto flopTriggersKey = [&](const std::string& base) -> std::string {
-        if (ctx.local_flop_names.count(base))
-            return ctx.instance_path.empty() ? base : ctx.instance_path + "." + base;
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, base);
+        if (sym && sym->kind == SymKind::Flop) return sym->qualified;
         return base;
     };
 
-    // Helper: connect a driver to an output/internal node, checking local nodes first.
-    auto connectNode = [&](const std::string& outputName, DFGOutput driver) {
-        if (ctx.subroutine_locals.count(outputName)) return;  // local var: combDrivers only
-        auto localIt = ctx.local_nodes.find(outputName);
-        if (localIt == ctx.local_nodes.end() && !lookupTargetNode(ctx, outputName)) {
-            throw CompilerError("Cannot assign to undeclared: " + outputName,
-                                assignLoc);
+    // Helper: the target's node (resolved through its declaring symbol); it must exist.
+    auto requireTargetNode = [&](const TargetKey& key) -> DFGNode* {
+        DFGNode* node = targetNode(ctx, key);
+        if (!node) {
+            throw CompilerError("Cannot assign to undeclared: " + targetLabel(ctx, key), assignLoc);
         }
-        if (ctx.in_procedural_block) {
-            ctx.block_drivers[outputName] = driver.node;
-            return;
-        }
-        if (localIt != ctx.local_nodes.end()) {
-            ctx.graph.connectDriver(localIt->second, driver);
-            return;
-        }
-        ctx.graph.connectDriver(lookupTargetNode(ctx, outputName), driver);
+        return node;
+    };
+
+    // Helper: connect a driver to an output/internal node.
+    // Outside a procedural block only: inside one, writes are runs (writeWholeTarget).
+    auto connectNode = [&](const TargetKey& key, DFGOutput driver) {
+        ctx.graph.connectDriver(requireTargetNode(key), driver);
     };
 
     // The elaborated write name for a target: sequential blocks write the
@@ -1277,25 +1735,19 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         return base + suffix + ".d";
     };
 
-    // Single write path for a whole-target assignment: multi-driver check,
-    // connect into the block environment, refresh the comb read-cache.
-    // A whole write onto a target with live partial-slice state must replace
-    // that state (not just the aggregate driver), or later partial writes and
-    // branch merges would merge into stale slices.
+    // Single write path for a whole-target assignment: multi-driver check, then one full-width
+    // run in the target's write state (replacing every earlier run), or, outside a procedural
+    // block with no run state, a direct connect. A subroutine local is always a run.
     auto writeTarget = [&](const std::string& outputName, DFGNode* driver) {
-        if (!ctx.subroutine_locals.count(outputName))
-            recordFullWrite(ctx, outputName, assignLoc, ctx.current_write_origin);
-        if (ctx.partial_drivers.contains(outputName)) {
-            writeWholeTargetAsPartial(ctx, outputName, driver, assignLoc);
-            if (!ctx.is_sequential) {
-                if (auto* d = envDriver(ctx, outputName)) ctx.combDrivers[outputName] = d;
-            }
+        const TargetKey key = writeKey(ctx, outputName, assignLoc);
+        const bool local = isLocalKey(ctx, key);
+        if (!local) recordFullWriteKey(ctx, key, assignLoc, ctx.current_write_origin);
+        if (!local) requireTargetNode(key);
+        if (local || ctx.in_procedural_block || hasRuns(ctx, key)) {
+            writeWholeTarget(ctx, key, driver, assignLoc);
             return;
         }
-        connectNode(outputName, driver);
-        if (!ctx.is_sequential) {
-            ctx.combDrivers[outputName] = driver;
-        }
+        connectNode(key, driver);
     };
 
     auto enumerateIndices = [](const Dimension& dim) {
@@ -1310,7 +1762,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
     auto connectWholeUnpackedArray = [&](const std::string& baseName,
                                          const Type& arrayType,
-                                         const std::vector<DFGNode*>& elementDrivers) {
+                                         const std::vector<ExprValue>& elementDrivers) {
         const auto suffixes = unpackedIndexSuffixes(arrayType);
         if (suffixes.size() != elementDrivers.size()) {
             throw CompilerError("Whole-array assignment element count mismatch", assignLoc);
@@ -1321,7 +1773,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
         for (size_t i = 0; i < suffixes.size(); ++i) {
             DFGNode* elemNode = coerceAssignmentExprToWidth(ctx, elementDrivers[i],
-                                                            elementType, assignLoc);
+                                                            elementType, assignLoc).scalar;
             writeTarget(seqWriteName(baseName, suffixes[i]), elemNode);
         }
 
@@ -1330,14 +1782,16 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         }
     };
 
-    if (right->kind == SyntaxKind::AssignmentPatternExpression) {
-        if (left->kind != SyntaxKind::IdentifierName) {
+    if (right && right->kind == SyntaxKind::AssignmentPatternExpression) {
+        if (left && left->kind != SyntaxKind::IdentifierName) {
             throw CompilerError(
                 "Assignment patterns are only supported for whole-array assignments",
                 assignLoc);
         }
 
-        std::string baseName(left->as<IdentifierNameSyntax>().identifier.valueText());
+        std::string baseName = left
+            ? std::string(left->as<IdentifierNameSyntax>().identifier.valueText())
+            : *netTarget;
         const auto* declaredType = lookupDeclaredType(baseName, ctx);
         if (!declaredType || declaredType->unpacked_dims.empty() || typeContainsStructValue(*declaredType)) {
             // Struct-literal assignment patterns are handled below after full LHS normalization.
@@ -1345,18 +1799,18 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
             const auto suffixes = unpackedIndexSuffixes(*declaredType);
             const auto indices = enumerateIndices(declaredType->unpacked_dims.front());
-            std::vector<DFGNode*> elementDrivers(suffixes.size(), nullptr);
+            std::vector<ExprValue> elementDrivers(suffixes.size());
             auto& patternExpr = right->as<AssignmentPatternExpressionSyntax>();
 
             if (patternExpr.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
                 // Multi-dimensional arrays use nested ordered patterns
                 // ('{'{...}, '{...}}); recurse one dimension at a time and
                 // flatten into leaf order.
-                std::vector<DFGNode*> collected;
+                std::vector<ExprValue> collected;
                 std::function<void(const ExpressionSyntax*, const Type&)> collectLeafDrivers =
                     [&](const ExpressionSyntax* elemExpr, const Type& elemType) {
                         if (elemType.unpacked_dims.empty()) {
-                            collected.push_back(buildExprDFG(elemExpr, ctx));
+                            collected.push_back(buildScalarExprValue(elemExpr, ctx));
                             return;
                         }
                         if (elemExpr->kind != SyntaxKind::AssignmentPatternExpression) {
@@ -1401,8 +1855,8 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                         assignLoc);
                 }
                 auto& pattern = patternExpr.pattern->as<StructuredAssignmentPatternSyntax>();
-                std::map<int64_t, DFGNode*> keyedDrivers;
-                DFGNode* defaultDriver = nullptr;
+                std::map<int64_t, ExprValue> keyedDrivers;
+                std::optional<ExprValue> defaultDriver;
 
                 for (const auto* item : pattern.items) {
                     if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression ||
@@ -1412,18 +1866,18 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                             throw CompilerError("Assignment pattern has multiple default keys",
                                                 assignLoc);
                         }
-                        defaultDriver = buildExprDFG(item->expr, ctx);
+                        defaultDriver = buildScalarExprValue(item->expr, ctx);
                         continue;
                     }
 
                     int64_t idx = evaluateConstantExpr(item->key, ctx.params, ctx.sm, *item->key,
-                                                       &ctx.pkgRegistry);
+                                                       &ctx.pkgRegistry, ctx.constScope());
                     if (keyedDrivers.contains(idx)) {
                         throw CompilerError(
                             std::format("Assignment pattern has multiple keys for index {}", idx),
                             assignLoc);
                     }
-                    keyedDrivers[idx] = buildExprDFG(item->expr, ctx);
+                    keyedDrivers.insert_or_assign(idx, buildScalarExprValue(item->expr, ctx));
                 }
 
                 for (size_t i = 0; i < indices.size(); ++i) {
@@ -1431,7 +1885,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                     if (it != keyedDrivers.end()) {
                         elementDrivers[i] = it->second;
                     } else if (defaultDriver) {
-                        elementDrivers[i] = defaultDriver;
+                        elementDrivers[i] = *defaultDriver;
                     } else {
                         throw CompilerError(
                             std::format("Assignment pattern for '{}' does not cover index {}",
@@ -1453,18 +1907,44 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
     // patterns may need the LHS type, so defer them until LHS normalization below.
     const bool rhsNeedsAssignmentPatternContext =
         !prebuiltRhs && expressionNeedsAssignmentPatternContext(right);
+    // A context-determined chain (`a + b`, `~a`, `c ? a : b`, ...) is evaluated at the target
+    // width (§11.6.1), so it is also built after LHS normalization.
+    const bool rhsChainNeedsTarget =
+        !prebuiltRhs && !rhsNeedsAssignmentPatternContext && right && isContextChainRoot(right);
     ExprValue RHSvalue = prebuiltRhs
-        ? ExprValue{.type = prebuiltRhs->type ? *prebuiltRhs->type : Type{},
-                    .scalar = prebuiltRhs, .leaves = {}, .leaf_paths = {}}
-        : rhsNeedsAssignmentPatternContext
+        ? *prebuiltRhs
+        : (rhsNeedsAssignmentPatternContext || rhsChainNeedsTarget)
             ? ExprValue{.type = Type{}, .scalar = nullptr, .leaves = {}, .leaf_paths = {}}
             : buildExprValue(right, ctx);
     DFGNode* RHSexprNode = RHSvalue.scalar;
 
     // LHS concatenation: {elem_n, ..., elem_0} = RHS
     // Decompose RHS into slices and assign each to the corresponding element.
-    if (left->kind == SyntaxKind::ConcatenationExpression) {
-        if (rhsNeedsAssignmentPatternContext) {
+    if (left && left->kind == SyntaxKind::ConcatenationExpression) {
+        if (rhsChainNeedsTarget) {
+            // An LHS concatenation is an unsigned vector of the summed element widths (§11.6).
+            int concatWidth = 0;
+            for (const auto* elemExpr : left->as<ConcatenationExpressionSyntax>().expressions) {
+                if (elemExpr->kind != SyntaxKind::IdentifierName) break;  // rejected below
+                std::string elemName(elemExpr->as<IdentifierNameSyntax>().identifier.valueText());
+                std::string key = (ctx.is_sequential && isFlopName(elemName))
+                    ? elemName + ".d" : elemName;
+                DFGNode* elemNode = nullptr;
+                if (auto it = ctx.local_nodes.find(key); it != ctx.local_nodes.end()) {
+                    elemNode = it->second;
+                } else {
+                    elemNode = lookupNamedNodeInModule(ctx, key);
+                }
+                if (!elemNode || !elemNode->hasType()) { concatWidth = 0; break; }
+                concatWidth += elemNode->type->width;
+            }
+            if (concatWidth > 0) {
+                RHSvalue = buildScalarInContext(right, Type::makeInteger(concatWidth, false), ctx);
+            } else {
+                RHSvalue = buildExprValue(right, ctx);
+            }
+            RHSexprNode = RHSvalue.scalar;
+        } else if (rhsNeedsAssignmentPatternContext) {
             RHSvalue = buildExprValue(right, ctx);
             RHSexprNode = RHSvalue.scalar;
         }
@@ -1481,7 +1961,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 throw CompilerError(
                     "LHS concat elements must be plain identifiers, got: " +
                     std::string(toString(elemExpr->kind)),
-                    resolveSourceLoc(assignExpr, ctx.sm));
+                    assignLoc);
             }
             std::string name(elemExpr->as<IdentifierNameSyntax>().identifier.valueText());
 
@@ -1500,7 +1980,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             if (!node || !node->hasType()) {
                 throw CompilerError(
                     "Cannot determine width of LHS concat element: " + name,
-                    resolveSourceLoc(assignExpr, ctx.sm));
+                    assignLoc);
             }
             elements.push_back({name, node->type->width});
             totalWidth += node->type->width;
@@ -1514,11 +1994,11 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             int low  = bitOffset;
 
             auto* highConst = ctx.graph.constant(high);
-            highConst->loc = resolveSourceLoc(assignExpr, ctx.sm);
+            highConst->loc = assignLoc;
             auto* lowConst = ctx.graph.constant(low);
-            lowConst->loc = resolveSourceLoc(assignExpr, ctx.sm);
+            lowConst->loc = assignLoc;
             auto* sliceNode = ctx.graph.slice(RHSexprNode, highConst, lowConst);
-            sliceNode->loc = resolveSourceLoc(assignExpr, ctx.sm);
+            sliceNode->loc = assignLoc;
 
             writeTarget(seqWriteName(elem.baseName, ""), sliceNode);
         }
@@ -1535,6 +2015,13 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
     std::string baseName;
     std::vector<const ElementSelectSyntax*> selectors;
     std::vector<std::string> memberSuffix;
+    // memberSuffix.size() when each selector was seen, so selectors and members apply in
+    // source order (`s.f[3:0]` selects within f; `a[1].f` selects the element first).
+    std::vector<size_t> selectorMemberDepth;
+    auto addSelector = [&](const ElementSelectSyntax* selector) {
+        selectors.push_back(selector);
+        selectorMemberDepth.push_back(memberSuffix.size());
+    };
     // Interface member target: fold "bus.sig" into the base name so the write
     // goes to the lowered node "bus.sig", with direction enforcement. Returns
     // false when baseName is not an interface port/instance.
@@ -1575,14 +2062,14 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 const auto& identifier = expr->as<IdentifierSelectNameSyntax>();
                 baseName = identifier.identifier.valueText();
                 for (const auto& elemSelect : identifier.selectors) {
-                    selectors.push_back(elemSelect);
+                    addSelector(elemSelect);
                 }
                 return;
             }
             case SyntaxKind::ElementSelectExpression: {
                 const auto& selectExpr = expr->as<ElementSelectExpressionSyntax>();
                 parseLhs(selectExpr.left);
-                selectors.push_back(selectExpr.select);
+                addSelector(selectExpr.select);
                 return;
             }
             case SyntaxKind::MemberAccessExpression: {
@@ -1612,7 +2099,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                         memberSuffix.push_back(memberName);
                     }
                     for (const auto& elemSelect : name.selectors) {
-                        selectors.push_back(elemSelect);
+                        addSelector(elemSelect);
                     }
                     return;
                 }
@@ -1624,7 +2111,8 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                     assignLoc);
         }
     };
-    parseLhs(left);
+    if (left) parseLhs(left);
+    else baseName = *netTarget;
 
     if (selectors.empty()) {
         if (const auto* declaredType = lookupDeclaredType(baseName, ctx);
@@ -1636,6 +2124,9 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 RHSvalue = buildValueForTargetType(
                     right, *declaredType, ctx, assignLoc, false);
                 RHSexprNode = RHSvalue.scalar;
+            } else if (rhsChainNeedsTarget) {
+                RHSvalue = buildExprValue(right, ctx);
+                RHSexprNode = RHSvalue.scalar;
             }
             if (RHSvalue.type.unpacked_dims != declaredType->unpacked_dims ||
                     RHSvalue.leaves.size() != aggregateValueLeafCount(*declaredType)) {
@@ -1643,7 +2134,17 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             }
 
             if (!typeContainsStructValue(*declaredType)) {
-                connectWholeUnpackedArray(baseName, *declaredType, RHSvalue.leaves);
+                if (RHSvalue.leaf_types.size() != RHSvalue.leaves.size()) {
+                    throw CompilerError("[BUG] whole-array assignment RHS has no per-leaf types",
+                                        assignLoc);
+                }
+                std::vector<ExprValue> leafValues;
+                for (size_t i = 0; i < RHSvalue.leaves.size(); ++i) {
+                    leafValues.push_back(ExprValue{
+                        .type = RHSvalue.leaf_types[i],
+                        .scalar = RHSvalue.leaves[i], .leaves = {}, .leaf_paths = {}});
+                }
+                connectWholeUnpackedArray(baseName, *declaredType, leafValues);
                 return;
             }
 
@@ -1669,7 +2170,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 for (size_t j = 0; j < leavesPerElement; ++j) {
                     const size_t rhsIndex = i * leavesPerElement + j;
                     ExprValue rhsLeafValue{
-                        .type = lhsPlan[j].leaf_type,
+                        .type = RHSvalue.leaf_types.at(rhsIndex),
                         .scalar = RHSvalue.leaves[rhsIndex],
                         .leaves = {},
                         .leaf_paths = {},
@@ -1694,189 +2195,116 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
     bool hasRangeSelect = false;
     int64_t rangeHigh = 0, rangeLow = 0;
     std::optional<Type> currentSelectedType;
+    // Type of the indexed target (baseName + indexSuffix); rangeLow/rangeHigh
+    // are offsets within it. Not narrowed by packed bit/range selects.
+    std::optional<Type> indexedTargetType;
     const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx);
     if (targetDeclaredType) {
         currentSelectedType = *targetDeclaredType;
+        indexedTargetType = *targetDeclaredType;
     }
 
+    // Packed selects form one run that resolveSelectPath types and offsets; every offset,
+    // width and index map below comes from its steps. Unpacked-array and packed-struct-array
+    // element selects are routed by name suffix here.
+    std::vector<const SelectorSyntax*> packedRun;
     bool hasDynamicBitSelect = false;
-    DFGNode* dynamicBitSelectorNode = nullptr;
-    Dimension dynamicBitDim;
-    Type dynamicBitTargetType;
-
     bool hasDynamicRangeSelect = false;
-    bool dynamicRangeIsAscending = true;
-    DFGNode* dynamicRangeBaseNode = nullptr;
-    int64_t dynamicRangeWidth = 0;
-    Type dynamicRangeTargetType;
+    SelectStep dynamicStep;              // the trailing dynamic step of the run
+    DFGNode* dynamicIndexNode = nullptr;
+    Type dynamicIndexType;  // IEEE type of dynamicIndexNode
+    Type dynamicBeforeType;              // type the dynamic step selects from
+    int64_t dynamicBase = 0;             // static offset of the dynamic window inside the target
+    Type dynamicTargetType;              // indexed target the dynamic write rebuilds
 
-    if (!selectors.empty()) {
-        for (const auto* elemSelect : selectors) {
-            if (!elemSelect->selector) {
-                throw CompilerError("Empty selector not allowed.",
-                                    resolveSourceLoc(assignExpr, ctx.sm));
+    auto flushPackedRun = [&]() {
+        if (packedRun.empty()) return;
+        // currentSelectedType is the type the run starts from (unchanged while collecting).
+        const Type runBaseType = *currentSelectedType;
+        // Struct targets are stored per field leaf, so a select over the whole struct has no
+        // single value to update.
+        if (runBaseType.isStruct()) {
+            throw CompilerError(
+                "Bit/part-select write to packed struct '" + baseName + indexSuffix +
+                    "' is not supported yet; assign its fields or the whole struct",
+                assignLoc);
+        }
+        const SelectPath path = resolveSelectPath(runBaseType, packedRun, ctx, assignLoc);
+        int64_t staticLow = 0;
+        for (size_t i = 0; i < path.steps.size(); ++i) {
+            const SelectStep& step = path.steps[i];
+            if (step.kind == SelectStep::Kind::Static) {
+                staticLow += step.lowOffset;
+                continue;
             }
-            if (elemSelect->selector->kind == SyntaxKind::BitSelect) {
-                const auto& bitSelect = elemSelect->selector->as<BitSelectSyntax>();
-                const auto& selectorExpr = bitSelect.expr;
-
-                // Try to evaluate the index statically
-                try {
-                    int64_t idx = evaluateConstantExpr(selectorExpr, ctx.params);
-
-                    if (currentSelectedType && !currentSelectedType->unpacked_dims.empty()) {
-                        indexSuffix += "[" + std::to_string(idx) + "]";
-                        currentSelectedType = dropFirstUnpackedDim(*currentSelectedType);
-                    } else if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                        const auto& dim = currentSelectedType->packed_dims.front();
-                        int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
-                        int64_t offset = packedIndexOffsetFromLsb(dim, idx) * elemWidth;
-                        int64_t baseLow = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
-                        rangeLow = baseLow + offset;
-                        rangeHigh = rangeLow + elemWidth - 1;
-                        hasRangeSelect = true;
-                        Type narrowed = *currentSelectedType;
-                        narrowed.width = static_cast<int>(elemWidth);
-                        narrowed.packed_dims.erase(narrowed.packed_dims.begin());
-                        currentSelectedType = narrowed;
-                    } else {
-                        indexSuffix += "[" + std::to_string(idx) + "]";
-                        if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx)) {
-                            currentSelectedType = *indexedType;
-                        } else {
-                            currentSelectedType.reset();
-                        }
-                    }
-                } catch (const std::runtime_error&) {
-                    if (!currentSelectedType || currentSelectedType->packed_dims.empty()) {
-                        throw CompilerError(
-                            "Dynamic index on LHS not supported for: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    if (packedSuffixWidth(*currentSelectedType, 1) != 1) {
-                        throw CompilerError(
-                            "Dynamic index on LHS only supported for single-bit elements: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    hasDynamicBitSelect = true;
-                    dynamicBitSelectorNode = buildExprDFG(selectorExpr, ctx);
-                    dynamicBitDim = currentSelectedType->packed_dims.front();
-                    dynamicBitTargetType = *currentSelectedType;
-                }
-            } else if (elemSelect->selector->kind == SyntaxKind::SimpleRangeSelect) {
-                const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                try {
-                    int64_t left = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                        ctx.sm, *rangeSelect.left,
-                                                        &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    int64_t right = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                         ctx.sm, *rangeSelect.right,
-                                                         &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    if (currentSelectedType && !currentSelectedType->packed_dims.empty()) {
-                        const auto& dim = currentSelectedType->packed_dims.front();
-                        int64_t elemWidth = packedSuffixWidth(*currentSelectedType, 1);
-                        int64_t leftOffset = packedIndexOffsetFromLsb(dim, left);
-                        int64_t rightOffset = packedIndexOffsetFromLsb(dim, right);
-                        int64_t lowOffset = std::min(leftOffset, rightOffset);
-                        int64_t highOffset = std::max(leftOffset, rightOffset);
-                        int64_t baseLow = hasRangeSelect ? std::min(rangeLow, rangeHigh) : 0;
-                        rangeLow = baseLow + lowOffset * elemWidth;
-                        rangeHigh = baseLow + (highOffset + 1) * elemWidth - 1;
-                    } else {
-                        rangeHigh = left;
-                        rangeLow = right;
-                    }
-                } catch (const std::runtime_error&) {
-                    throw CompilerError(
-                        "Dynamic range on LHS not supported for: " + baseName,
-                        resolveSourceLoc(assignExpr, ctx.sm));
-                }
-                hasRangeSelect = true;
-            } else if (elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect ||
-                       elemSelect->selector->kind == SyntaxKind::DescendingRangeSelect) {
-                // base +: width → high = base + width - 1, low = base
-                // base -: width → high = base, low = base - width + 1
-                const bool isAscending =
-                    elemSelect->selector->kind == SyntaxKind::AscendingRangeSelect;
-                const auto& rangeSelect = elemSelect->selector->as<RangeSelectSyntax>();
-                try {
-                    int64_t base  = evaluateConstantExpr(rangeSelect.left, ctx.params,
-                                                         ctx.sm, *rangeSelect.left,
-                                                         &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    int64_t width = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                         ctx.sm, *rangeSelect.right,
-                                                         &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    rangeLow  = isAscending ? base : base - width + 1;
-                    rangeHigh = isAscending ? base + width - 1 : base;
-                    hasRangeSelect = true;
-                } catch (const std::runtime_error&) {
-                    // Dynamic base: lower to per-bit muxes over the previous
-                    // value. The width must still be constant.
-                    int64_t width = 0;
-                    try {
-                        width = evaluateConstantExpr(rangeSelect.right, ctx.params,
-                                                     ctx.sm, *rangeSelect.right,
-                                                     &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-                    } catch (const std::runtime_error&) {
-                        throw CompilerError(
-                            "Dynamic range on LHS requires a constant width: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    if (!currentSelectedType || currentSelectedType->isStruct() ||
-                        !currentSelectedType->unpacked_dims.empty() ||
-                        currentSelectedType->packed_dims.empty()) {
-                        throw CompilerError(
-                            "Dynamic range on LHS only supported on packed integer targets: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    if (packedSuffixWidth(*currentSelectedType, 1) != 1) {
-                        throw CompilerError(
-                            "Dynamic range on LHS only supported for single-bit elements: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    if (hasRangeSelect) {
-                        throw CompilerError(
-                            "Dynamic range on LHS after a static range select is not supported: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    if (elemSelect != selectors.back()) {
-                        throw CompilerError(
-                            "Dynamic range on LHS must be the last selector: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    if (width <= 0 || width > currentSelectedType->width) {
-                        throw CompilerError(
-                            std::format("Dynamic range on LHS has invalid width {} for {}-bit target: {}",
-                                        width, currentSelectedType->width, baseName),
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    const auto& dim = currentSelectedType->packed_dims.front();
-                    if (dim.left < dim.right) {
-                        throw CompilerError(
-                            "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
-                            resolveSourceLoc(assignExpr, ctx.sm));
-                    }
-                    hasDynamicRangeSelect = true;
-                    dynamicRangeIsAscending = isAscending;
-                    dynamicRangeWidth = width;
-                    dynamicRangeTargetType = *currentSelectedType;
-                    dynamicRangeBaseNode = buildExprDFG(rangeSelect.left, ctx);
-                    if (dim.right != 0) {
-                        dynamicRangeBaseNode = ctx.graph.sub(
-                            dynamicRangeBaseNode, ctx.graph.constant(dim.right));
-                        dynamicRangeBaseNode->loc = assignLoc;
-                    }
-                }
-            } else {
+            if (i + 1 != path.steps.size()) {
                 throw CompilerError(
-                    "Unsupported selector kind on LHS: " +
-                    std::string(toString(elemSelect->selector->kind)),
-                    resolveSourceLoc(assignExpr, ctx.sm));
+                    "A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
+            }
+            dynamicStep = step;
+            dynamicBase = staticLow;
+            dynamicBeforeType = i == 0 ? runBaseType : path.steps[i - 1].after;
+            dynamicTargetType = indexedTargetType ? *indexedTargetType : runBaseType;
+            break;
+        }
+        const SelectStep& last = path.steps.back();
+        if (last.kind == SelectStep::Kind::Static) {
+            hasRangeSelect = true;
+            rangeLow = staticLow;
+            rangeHigh = staticLow + last.width - 1;
+        } else if (dynamicStep.op == SelectOp::Element) {
+            hasDynamicBitSelect = true;
+            {
+                ExprValue indexValue = buildScalarExprValue(dynamicStep.index, ctx);
+                dynamicIndexNode = indexValue.scalar;
+                dynamicIndexType = indexValue.type;
+            }
+        } else {
+            hasDynamicRangeSelect = true;
+            if (dynamicStep.stride != 1) {
+                throw CompilerError(
+                    "Dynamic range on LHS only supported for single-bit elements: " + baseName,
+                    assignLoc);
+            }
+            if (path.steps.size() != 1) {
+                throw CompilerError(
+                    "Dynamic range on LHS after a static select is not supported: " + baseName,
+                    assignLoc);
+            }
+            if (dynamicStep.count > dynamicBeforeType.width) {
+                throw CompilerError(
+                    std::format("Dynamic range on LHS has invalid width {} for {}-bit target: {}",
+                                dynamicStep.count, dynamicBeforeType.width, baseName),
+                    assignLoc);
+            }
+            if (!dynamicStep.indexDescending) {
+                throw CompilerError(
+                    "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
+                    assignLoc);
+            }
+            {
+                ExprValue indexValue = buildScalarExprValue(dynamicStep.index, ctx);
+                dynamicIndexNode = indexValue.scalar;
+                dynamicIndexType = indexValue.type;
+            }
+            if (dynamicStep.indexBase != 0) {
+                // Subtract at (at least) 32 bits, result signed so the base may go negative.
+                DFGNode* wideIndex = indexAtCompareWidth(ctx, dynamicIndexNode, dynamicIndexType,
+                                                         std::abs(dynamicStep.indexBase), 32, assignLoc);
+                const int subWidth = wideIndex->type->width;
+                dynamicIndexNode = ctx.graph.sub(
+                    wideIndex, constantAtWidth(ctx, dynamicStep.indexBase, subWidth, assignLoc));
+                dynamicIndexNode->type = dfgWidthType(subWidth);
+                dynamicIndexType = Type::makeInteger(subWidth, true);
+                dynamicIndexNode->loc = assignLoc;
             }
         }
-    }
+        currentSelectedType = last.after;
+        packedRun.clear();
+    };
 
-    for (const auto& field : memberSuffix) {
+    auto applyMember = [&](const std::string& field) {
+        flushPackedRun();
         if (!currentSelectedType || !currentSelectedType->isStruct()) {
             throw CompilerError("Member access on non-struct LHS", assignLoc);
         }
@@ -1899,20 +2327,85 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         }
         indexSuffix += "." + field;
         currentSelectedType = *fieldType;
+        indexedTargetType = *fieldType;
+    };
+
+    size_t membersApplied = 0;
+    for (size_t selIdx = 0; selIdx < selectors.size(); ++selIdx) {
+        const auto* elemSelect = selectors[selIdx];
+        while (membersApplied < selectorMemberDepth[selIdx]) {
+            applyMember(memberSuffix[membersApplied++]);
+        }
+        if (!elemSelect->selector) {
+            throw CompilerError("Empty selector not allowed.", assignLoc);
+        }
+        const SelectorSyntax& selector = *elemSelect->selector;
+        const bool isBitSelect = selector.kind == SyntaxKind::BitSelect;
+        if (!isBitSelect && selector.kind != SyntaxKind::SimpleRangeSelect &&
+            selector.kind != SyntaxKind::AscendingRangeSelect &&
+            selector.kind != SyntaxKind::DescendingRangeSelect) {
+            throw CompilerError(
+                "Unsupported selector kind on LHS: " + std::string(toString(selector.kind)),
+                assignLoc);
+        }
+        if (packedRun.empty() && currentSelectedType && currentSelectedType->hasElementLeaves()) {
+            if (!isBitSelect) {
+                throw CompilerError(
+                    (currentSelectedType->isStruct() && currentSelectedType->unpacked_dims.empty())
+                        ? "Range-select on a packed array of structs is not supported"
+                        : "Range-select on unpacked array is not supported",
+                    assignLoc);
+            }
+            const auto& selectorExpr = selector.as<BitSelectSyntax>().expr;
+            std::optional<int64_t> staticIdx;
+            try {
+                staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope());
+            } catch (const NotConstant&) {
+            }
+            if (!staticIdx) {
+                throw CompilerError(
+                    "Dynamic index on an unpacked array element on LHS is not supported: " + baseName,
+                    assignLoc);
+            }
+            indexSuffix += "[" + std::to_string(*staticIdx) + "]";
+            currentSelectedType = currentSelectedType->elementType();
+            indexedTargetType = currentSelectedType;
+            continue;
+        }
+        if (packedRun.empty() && !currentSelectedType) {
+            // No declared type: only a constant index can still route by name suffix.
+            std::optional<int64_t> staticIdx;
+            if (isBitSelect) {
+                const auto& selectorExpr = selector.as<BitSelectSyntax>().expr;
+                try {
+                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope());
+                } catch (const NotConstant&) {
+                }
+            }
+            if (!staticIdx) {
+                throw CompilerError(
+                    "Cannot resolve the declared type for a select on LHS: " + baseName,
+                    assignLoc);
+            }
+            indexSuffix += "[" + std::to_string(*staticIdx) + "]";
+            if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx)) {
+                currentSelectedType = *indexedType;
+                indexedTargetType = *indexedType;
+            } else {
+                indexedTargetType.reset();
+            }
+            continue;
+        }
+        packedRun.push_back(&selector);
     }
+    while (membersApplied < memberSuffix.size()) {
+        applyMember(memberSuffix[membersApplied++]);
+    }
+    flushPackedRun();
 
     std::optional<Type> assignmentTargetType;
-    if (hasDynamicBitSelect) {
-        assignmentTargetType = Type::makeInteger(1, false);
-    } else if (hasDynamicRangeSelect) {
-        assignmentTargetType = Type::makeInteger(static_cast<int>(dynamicRangeWidth), false);
-    } else if (hasRangeSelect) {
-        if (currentSelectedType) {
-            assignmentTargetType = *currentSelectedType;
-            assignmentTargetType->width =
-                static_cast<int>(std::max(rangeHigh, rangeLow) - std::min(rangeHigh, rangeLow) + 1);
-        }
-    } else if (currentSelectedType) {
+    if (currentSelectedType) {
+        // After a packed select this is the SelectPath's result type.
         assignmentTargetType = *currentSelectedType;
     }
     if (rhsNeedsAssignmentPatternContext) {
@@ -1939,12 +2432,32 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             RHSexprNode = RHSvalue.scalar;
         }
     }
+    if (rhsChainNeedsTarget) {
+        if (assignmentTargetType && assignmentTargetType->width > 0 &&
+            !assignmentTargetType->isStruct() && assignmentTargetType->unpacked_dims.empty() &&
+            !assignmentTargetType->isEnum()) {
+            RHSvalue = buildScalarInContext(right, *assignmentTargetType, ctx);
+        } else if (assignmentTargetType && !hasRangeSelect && assignmentTargetType->isPackedStruct() &&
+                   assignmentTargetType->unpacked_dims.empty() &&
+                   (right->kind != SyntaxKind::ConditionalExpression ||
+                    conditionalHasChainArm(right->as<ConditionalExpressionSyntax>()))) {
+            // (a bare `c ? x : y` of leaves keeps the struct-conditional path below)
+            RHSvalue = buildValueForTargetType(right, *assignmentTargetType, ctx, assignLoc, false);
+        } else if (!assignmentTargetType) {
+            throw CompilerError("Cannot determine the assignment target type of '" + baseName +
+                                    "' for a context-determined right-hand side",
+                                assignLoc);
+        } else {
+            RHSvalue = buildExprValue(right, ctx);
+        }
+        RHSexprNode = RHSvalue.scalar;
+    }
     if (!hasRangeSelect && assignmentTargetType &&
             typeContainsStructValue(*assignmentTargetType)) {
         if (ctx.is_sequential && !isFlopName(baseName)) {
             throw CompilerError(
                 std::format("{} NOT a flop and assigned on seq. block", baseName),
-                resolveSourceLoc(assignExpr, ctx.sm));
+                assignLoc);
         }
         std::vector<AggregateLeafBinding> lhsPlan;
         std::string lhsBase = baseName + indexSuffix;
@@ -1971,15 +2484,17 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
                 cursor += lhsPlan[i].leaf_type.width;
             }
             RHSvalue.leaves.resize(lhsPlan.size());
+            RHSvalue.leaf_types.clear();
             for (size_t i = 0; i < lhsPlan.size(); ++i) {
                 int64_t lo = lsbOffsets[i];
                 int64_t hi = lo + lhsPlan[i].leaf_type.width - 1;
                 auto* loNode = ctx.graph.constant(lo);
                 auto* hiNode = ctx.graph.constant(hi);
                 auto* sliceNode = ctx.graph.slice(RHSvalue.scalar, hiNode, loNode);
-                sliceNode->type = lhsPlan[i].leaf_type;
+                sliceNode->type = dfgWidthType(lhsPlan[i].leaf_type);
                 sliceNode->loc = assignLoc;
                 RHSvalue.leaves[i] = sliceNode;
+                RHSvalue.leaf_types.push_back(lhsPlan[i].leaf_type);
             }
         }
 
@@ -1989,7 +2504,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
         for (size_t i = 0; i < lhsPlan.size(); ++i) {
             ExprValue rhsLeafValue{
-                .type = lhsPlan[i].leaf_type,
+                .type = RHSvalue.leaf_types.at(i),
                 .scalar = RHSvalue.leaves[i],
                 .leaves = {},
                 .leaf_paths = {},
@@ -2025,75 +2540,84 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
 
     if (assignmentTargetType && assignmentTargetType->width > 0) {
         RHSvalue.scalar = RHSexprNode;
+        // A struct value assigned to an integral target is read as an unsigned integral vector.
+        if (typeContainsStructValue(RHSvalue.type)) {
+            RHSvalue.type = Type::makeInteger(RHSvalue.type.width, false);
+        }
         RHSvalue = coerceAssignmentExprToWidth(ctx, RHSvalue, assignmentTargetType, assignLoc);
         RHSexprNode = RHSvalue.scalar;
     }
 
-    // Dynamic single-bit LHS select: var[dyn_idx] = rhs
-    // For each bit k in the dimension, emit MUX(dyn_idx == k, rhs, prev_bit_k),
-    // then CONCAT all per-bit results MSB-first to drive the full target.
+    // Dynamic element LHS select: var[dyn_idx] = rhs (an element is `stride` bits wide).
+    // For each valid index k, emit MUX(dyn_idx == k, rhs, prev_element_k); an out-of-range
+    // index matches no arm and writes nothing (IEEE 1800 §11.5.1). Cost is O(elems), with one
+    // constant compare per valid index regardless of the index width. The pieces are then
+    // CONCATed MSB-first to drive the full target.
     if (hasDynamicBitSelect) {
-        if (!memberSuffix.empty()) {
-            throw CompilerError(
-                "Member access after dynamic bit-select on LHS is not supported",
-                assignLoc);
-        }
-
         const std::string outputName = seqWriteName(baseName, indexSuffix);
 
-        if (!ctx.subroutine_locals.count(outputName))
-            recordFullWrite(ctx, outputName, assignLoc, ctx.current_write_origin);
-
         // Get the current driver (may come from a whole assignment or a materialized partial state).
-        DFGNode* currentDriver = envDriver(ctx, outputName);
+        const TargetKey outputKey = writeKey(ctx, outputName, assignLoc);
+        DFGNode* currentDriver = envDriver(ctx, outputKey);
         if (!currentDriver && ctx.is_sequential) {
-            currentDriver = lookupSequentialQNode(ctx, outputName);
+            currentDriver = lookupSequentialQNode(ctx, outputKey);
         }
         if (!currentDriver) {
             throw CompilerError(
                 "Dynamic bit-select on LHS: no prior driver for " + outputName, assignLoc);
         }
 
+        const Type& dynamicBitTargetType = dynamicTargetType;
+        DFGNode* dynamicBitSelectorNode = dynamicIndexNode;
         const int64_t totalWidth = dynamicBitTargetType.width;
-        const int64_t lo = std::min<int64_t>(dynamicBitDim.left, dynamicBitDim.right);
-        const int64_t hi = std::max<int64_t>(dynamicBitDim.left, dynamicBitDim.right);
-        const Type bitType = Type::makeInteger(1, false);
+        const int64_t stride = dynamicStep.stride;
 
-        // Build per-bit MUX nodes indexed by LSB offset.
-        std::vector<DFGNode*> bitDrivers(static_cast<size_t>(totalWidth));
-        for (int64_t k = lo; k <= hi; ++k) {
-            int64_t offset = packedIndexOffsetFromLsb(dynamicBitDim, k);
+        auto sliceOf = [&](DFGNode* source, int64_t low, int64_t width) {
+            auto* node = ctx.graph.slice(
+                source, ctx.graph.constant(low + width - 1), ctx.graph.constant(low));
+            node->type = Type::makeInteger(static_cast<int>(width), false);
+            node->loc = assignLoc;
+            return node;
+        };
 
-            auto* condNode = ctx.graph.eq(dynamicBitSelectorNode, ctx.graph.constant(k));
+        // Per-element MUX nodes keyed by the element's LSB offset.
+        std::map<int64_t, DFGNode*> elementDrivers;
+        DFGNode* eqIndexNode = indexAtCompareWidth(ctx, dynamicBitSelectorNode, dynamicIndexType,
+                                                   std::max<int64_t>(dynamicStep.indexHi, 0), 1, assignLoc);
+        const int eqWidth = eqIndexNode->type->width;
+        for (int64_t k = dynamicStep.indexLo; k <= dynamicStep.indexHi; ++k) {
+            const int64_t offset = dynamicBase + dynamicElementOffset(dynamicStep, k) * stride;
+
+            auto* condNode = ctx.graph.eq(eqIndexNode, constantAtWidth(ctx, k, eqWidth, assignLoc));
             condNode->type = Type::makeInteger(1, false);
             condNode->loc = assignLoc;
 
-            auto* prevBit = ctx.graph.slice(
-                currentDriver, ctx.graph.constant(offset), ctx.graph.constant(offset));
-            prevBit->type = bitType;
-            prevBit->loc = assignLoc;
-
-            auto* newBit = ctx.graph.mux(condNode, RHSexprNode, prevBit);
-            newBit->type = bitType;
-            newBit->loc = assignLoc;
-
-            bitDrivers[static_cast<size_t>(offset)] = newBit;
+            auto* newElem = ctx.graph.mux(condNode, RHSexprNode, sliceOf(currentDriver, offset, stride));
+            newElem->type = Type::makeInteger(static_cast<int>(stride), false);
+            newElem->loc = assignLoc;
+            elementDrivers[offset] = newElem;
         }
 
-        // CONCAT MSB-first to reassemble the full-width value.
+        // Bits outside the dynamic window keep their previous value.
         std::vector<DFGNode*> parts;
-        parts.reserve(static_cast<size_t>(totalWidth));
-        for (int64_t b = totalWidth - 1; b >= 0; --b) {
-            parts.push_back(bitDrivers[static_cast<size_t>(b)]);
+        int64_t next = totalWidth;  // exclusive upper bound of what is still unassembled
+        for (auto it = elementDrivers.rbegin(); it != elementDrivers.rend(); ++it) {
+            const int64_t offset = it->first;
+            if (offset + stride < next) {
+                parts.push_back(sliceOf(currentDriver, offset + stride, next - (offset + stride)));
+            }
+            parts.push_back(it->second);
+            next = offset;
         }
+        if (next > 0) parts.push_back(sliceOf(currentDriver, 0, next));
         DFGNode* result = ctx.graph.concat(parts);
-        result->type = dynamicBitTargetType;
+        result->type = dfgWidthType(dynamicBitTargetType);
         result->loc = assignLoc;
 
-        connectNode(outputName, result);
-        if (!ctx.is_sequential) {
-            ctx.combDrivers[outputName] = result;
-        } else {
+        // The result covers the whole target: commit through the single write path so live
+        // partial-slice state is replaced rather than left stale.
+        writeTarget(outputName, result);
+        if (ctx.is_sequential) {
             recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
         }
         return;
@@ -2106,25 +2630,24 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
     // otherwise it keeps the previous value. The result covers the whole
     // target, so it is committed as an ordinary whole-target write.
     if (hasDynamicRangeSelect) {
-        if (!memberSuffix.empty()) {
-            throw CompilerError(
-                "Member access after dynamic part-select on LHS is not supported",
-                assignLoc);
-        }
-
         const std::string outputName = seqWriteName(baseName, indexSuffix);
 
         // Previous value: earlier accumulation in this block, else the flop's
         // old value for sequential targets.
-        DFGNode* currentDriver = envDriver(ctx, outputName);
+        const TargetKey outputKey = writeKey(ctx, outputName, assignLoc);
+        DFGNode* currentDriver = envDriver(ctx, outputKey);
         if (!currentDriver && ctx.is_sequential) {
-            currentDriver = lookupSequentialQNode(ctx, outputName);
+            currentDriver = lookupSequentialQNode(ctx, outputKey);
         }
         if (!currentDriver) {
             throw CompilerError(
                 "Dynamic part-select on LHS: no prior value for " + outputName, assignLoc);
         }
 
+        const bool dynamicRangeIsAscending = dynamicStep.op == SelectOp::IndexedUp;
+        const int64_t dynamicRangeWidth = dynamicStep.count;
+        const Type& dynamicRangeTargetType = dynamicBeforeType;
+        DFGNode* dynamicRangeBaseNode = dynamicIndexNode;
         const int64_t totalWidth = dynamicRangeTargetType.width;
         const Type bitType = Type::makeInteger(1, false);
 
@@ -2153,10 +2676,19 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             shifted->loc = assignLoc;
         }
 
+        // Compare/add operands share one width wide enough for every literal and for
+        // base + width without wrapping.
+        const int64_t rangeMaxConst = totalWidth + dynamicRangeWidth;
+        DFGNode* rangeBase = indexAtCompareWidth(
+            ctx, dynamicRangeBaseNode, dynamicIndexType, rangeMaxConst,
+            dynamicIndexType.width < 32 ? dynamicIndexType.width + 1 : 1,
+            assignLoc);
+        const int rangeWidth = rangeBase->type->width;
         DFGNode* windowEnd = nullptr;
         if (dynamicRangeIsAscending) {
             windowEnd = ctx.graph.add(
-                dynamicRangeBaseNode, ctx.graph.constant(dynamicRangeWidth));
+                rangeBase, constantAtWidth(ctx, dynamicRangeWidth, rangeWidth, assignLoc));
+            windowEnd->type = Type::makeInteger(rangeWidth, false);
             windowEnd->loc = assignLoc;
         }
 
@@ -2165,7 +2697,7 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
         std::vector<DFGNode*> parts;
         parts.reserve(static_cast<size_t>(totalWidth));
         for (int64_t i = totalWidth - 1; i >= 0; --i) {
-            auto* idxConst = ctx.graph.constant(i);
+            auto* idxConst = constantAtWidth(ctx, i, rangeWidth, assignLoc);
 
             // Ascending window is [base, base + width);
             // descending window is (base - width, base], phrased without
@@ -2173,35 +2705,35 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
             DFGNode* condA = nullptr;
             DFGNode* condB = nullptr;
             if (dynamicRangeIsAscending) {
-                condA = ctx.graph.ge(idxConst, dynamicRangeBaseNode);
+                condA = ctx.graph.ge(idxConst, rangeBase);
                 condB = ctx.graph.lt(idxConst, windowEnd);
             } else {
-                condA = ctx.graph.ge(dynamicRangeBaseNode, idxConst);
-                condB = ctx.graph.lt(dynamicRangeBaseNode,
-                                     ctx.graph.constant(i + dynamicRangeWidth));
+                condA = ctx.graph.ge(rangeBase, idxConst);
+                condB = ctx.graph.lt(rangeBase,
+                                     constantAtWidth(ctx, i + dynamicRangeWidth, rangeWidth, assignLoc));
             }
-            condA->type = bitType;
+            condA->type = dfgWidthType(bitType);
             condA->loc = assignLoc;
-            condB->type = bitType;
+            condB->type = dfgWidthType(bitType);
             condB->loc = assignLoc;
             auto* selected = ctx.graph.binaryOp(DFGOp::BITWISE_AND, condA, condB);
-            selected->type = bitType;
+            selected->type = dfgWidthType(bitType);
             selected->loc = assignLoc;
 
             auto* newBit = ctx.graph.slice(shifted, idxConst, idxConst);
-            newBit->type = bitType;
+            newBit->type = dfgWidthType(bitType);
             newBit->loc = assignLoc;
             auto* prevBit = ctx.graph.slice(currentDriver, idxConst, idxConst);
-            prevBit->type = bitType;
+            prevBit->type = dfgWidthType(bitType);
             prevBit->loc = assignLoc;
 
             auto* bitMux = ctx.graph.mux(selected, newBit, prevBit);
-            bitMux->type = bitType;
+            bitMux->type = dfgWidthType(bitType);
             bitMux->loc = assignLoc;
             parts.push_back(bitMux);
         }
         DFGNode* result = ctx.graph.concat(parts);
-        result->type = dynamicRangeTargetType;
+        result->type = dfgWidthType(dynamicRangeTargetType);
         result->loc = assignLoc;
 
         // The result covers every bit of the target, so it is a whole-target
@@ -2220,11 +2752,12 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
     if (hasRangeSelect) {
         const std::string outputName = seqWriteName(baseName, indexSuffix);
 
-        writePartialTargetSlice(ctx, outputName, rangeHigh, rangeLow, RHSexprNode, assignLoc);
-
-        if (!ctx.is_sequential) {
-            if (auto* driver = envDriver(ctx, outputName)) ctx.combDrivers[outputName] = driver;
+        if (!indexedTargetType) {
+            throw CompilerError(
+                "Could not resolve declared type for range-select target '" +
+                baseName + indexSuffix + "'", assignLoc);
         }
+        writePartialTargetSlice(ctx, outputName, *indexedTargetType, rangeHigh, rangeLow, RHSexprNode, assignLoc);
     } else {
         // Normal (non-range) assign path
         writeTarget(seqWriteName(baseName, indexSuffix), RHSexprNode);
@@ -2234,6 +2767,39 @@ void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
     if (ctx.is_sequential) {
         recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
     }
+}
+
+void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
+        ResolutionContext& ctx,
+        const ExprValue* prebuiltRhs = nullptr){
+    resolveAssignImpl(assignExpr.left, assignExpr.right,
+                      resolveSourceLoc(assignExpr, ctx.sm), ctx, prebuiltRhs, nullptr);
+}
+
+void resolveAssignToTarget(const ExpressionSyntax* left, const ExprValue& value,
+        const SourceLoc& loc, ResolutionContext& ctx){
+    if (!left || (!value.scalar && value.leaves.empty())) throw CompilerError("Null target or value in assignment to target", loc);
+    resolveAssignImpl(left, nullptr, loc, ctx, &value, nullptr);
+}
+
+// A write origin identifies the elaborated driver: the same source text in
+// different generate iterations (distinct instance_path) is a distinct driver.
+static std::string scopedWriteOrigin(const ResolutionContext& ctx, std::string origin) {
+    if (!ctx.instance_path.empty()) origin += "@" + ctx.instance_path;
+    return origin;
+}
+
+// Net declaration assignment (`wire [3:0] x = expr;`): equivalent to
+// `assign x = expr;` (IEEE 1800-2023 6.7.1 / 10.3.1).
+static void resolveNetDeclAssign(const std::string& netName,
+        const ExpressionSyntax* rhs,
+        ResolutionContext& ctx){
+    if (!rhs) throw CompilerError("Null net declaration initializer");
+    const auto loc = resolveSourceLoc(*rhs, ctx.sm);
+    ctx.is_sequential = false;
+    ctx.current_write_origin = scopedWriteOrigin(
+        ctx, std::format("net-decl-assign:{}", loc.str()));
+    resolveAssignImpl(nullptr, rhs, loc, ctx, nullptr, &netName);
 }
 
 // Resolve a continuous assignment in-place on the shared DFG
@@ -2249,7 +2815,8 @@ void resolveAssignInPlace(
 
     ctx.is_sequential = false;
     auto assignLoc = resolveSourceLoc(*syntax, ctx.sm);
-    ctx.current_write_origin = std::format("continuous-assign:{}", assignLoc.str());
+    ctx.current_write_origin = scopedWriteOrigin(
+        ctx, std::format("continuous-assign:{}", assignLoc.str()));
 
     for (const auto* assignExpr : syntax->assignments) {
         if (assignExpr->kind != SyntaxKind::AssignmentExpression) {
@@ -2269,66 +2836,127 @@ void resolveAssignInPlace(
 // ============================================================================
 
 // Get the function name from a FunctionDeclarationSyntax
-// Look up a subroutine by name expression (IdentifierName or ScopedName).
-// Returns the declaration and sets *outFuncName to a canonical key.
-static const FunctionDeclarationSyntax* lookupSubroutine(
+// The environment a function declared in `scope` evaluates its body in.
+static SubroutineInfo::DeclScope declScopeOf(ScopeId scope, const ResolutionContext& ctx) {
+    const Scope& sc = ctx.symbols->scope(scope);
+    if (sc.kind == ScopeKind::Package) {
+        const PackageEntry& entry = ctx.pkgRegistry.at(sc.package);
+        return SubroutineInfo::DeclScope{
+            .scope = scope, .params = &entry.paramCtx};
+    }
+    if (sc.kind == ScopeKind::Module && ctx.module_decl_scope &&
+        ctx.module_decl_scope->scope == scope) {
+        return *ctx.module_decl_scope;
+    }
+    throw CompilerError("Function declared in an unsupported scope");
+}
+
+// Look up a subroutine by name expression (IdentifierName or ScopedName) through the symbol
+// table: the scope chain, its explicit imports and its wildcard imports, or `pkg::name`.
+// Returns the subroutine and sets *outFuncName to a canonical key.
+static SubroutineInfo lookupSubroutine(
         const ExpressionSyntax* nameExpr,
         ResolutionContext& ctx,
         std::string* outFuncName)
 {
+    const auto loc = resolveSourceLoc(*nameExpr, ctx.sm);
+    const Symbol* sym = nullptr;
     if (nameExpr->kind == SyntaxKind::IdentifierName) {
         std::string name(nameExpr->as<IdentifierNameSyntax>().identifier.valueText());
-        *outFuncName = name;
-        auto it = ctx.subroutineRegistry.find(name);
-        if (it != ctx.subroutineRegistry.end()) return it->second;
-        throw CompilerError("Unknown function: " + name, resolveSourceLoc(*nameExpr, ctx.sm));
+        sym = ctx.symbols->lookup(ctx.current_scope, name, loc);
+        if (!sym) throw CompilerError("Unknown function: " + name, loc);
+        if (sym->kind != SymKind::Function) {
+            throw CompilerError("'" + name + "' is not a function", loc);
+        }
     } else if (nameExpr->kind == SyntaxKind::ScopedName) {
         auto& scoped = nameExpr->as<ScopedNameSyntax>();
         std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
         std::string funcName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-        *outFuncName = pkgName + "::" + funcName;
-        auto pkgIt = ctx.pkgRegistry.find(pkgName);
-        if (pkgIt == ctx.pkgRegistry.end())
-            throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*nameExpr, ctx.sm));
-        auto fit = pkgIt->second.functions.find(funcName);
-        if (fit != pkgIt->second.functions.end()) return fit->second;
-        throw CompilerError("Unknown package function: " + pkgName + "::" + funcName,
-                            resolveSourceLoc(*nameExpr, ctx.sm));
+        const ScopeId pkgScope = ensurePackageScope(*ctx.symbols, ctx.pkgRegistry, pkgName, loc);
+        sym = ctx.symbols->findInScope(pkgScope, funcName);
+        if (!sym || sym->kind != SymKind::Function) {
+            throw CompilerError("Unknown package function: " + pkgName + "::" + funcName, loc);
+        }
+    } else {
+        throw CompilerError(
+            "Unsupported function name kind: " + std::string(toString(nameExpr->kind)), loc);
     }
-    throw CompilerError(
-        "Unsupported function name kind: " + std::string(toString(nameExpr->kind)),
-        resolveSourceLoc(*nameExpr, ctx.sm));
+    // Package functions are keyed by their package so the recursion guard never confuses
+    // two functions of the same name in different scopes.
+    const Scope& declaring = ctx.symbols->scope(sym->scope);
+    *outFuncName = declaring.kind == ScopeKind::Package ? declaring.package + "::" + sym->name
+                                                         : sym->name;
+    return SubroutineInfo{.decl = std::get<FunctionRef>(sym->target).decl,
+                          .decl_scope = declScopeOf(sym->scope, ctx)};
 }
 
 // Inline an automatic function call into the current DFG context.
 // Returns the result DFGNode* (nullptr for void functions).
-DFGNode* inlineSubroutineCall(
+// The value of aggregate local `name` (a struct formal or return variable) of `sub`: every leaf
+// must have been written, else the aggregate would carry the leaf's unwritten placeholder.
+static ExprValue readLocalAggregate(ResolutionContext& sub, const std::string& name,
+                                    const Type& type, const SourceLoc& loc,
+                                    const std::string& what) {
+    std::vector<AggregateLeafBinding> plan;
+    collectAggregateLeafPlan(type, name, {}, plan);
+    ExprValue value{.type = type, .scalar = nullptr, .leaves = {}, .leaf_paths = {}};
+    for (const auto& leaf : plan) {
+        DFGNode* node = readCurrent(sub, writeKey(sub, leaf.name, std::nullopt));
+        if (!node) {
+            throw CompilerError(what + " '" + leaf.name + "' not assigned in the function body",
+                                loc);
+        }
+        value.leaves.push_back(node);
+        value.leaf_paths.push_back(leaf.path);
+    }
+    value.leaf_types = aggregateLeafTypes(type);
+    return value;
+}
+
+SubroutineResult inlineSubroutineCall(
         const InvocationExpressionSyntax& invoc,
-        ResolutionContext& ctx)
+        ResolutionContext& ctx,
+        std::optional<Type>* declaredReturn)
 {
     // 1. Resolve function name
     std::string funcName;
-    const FunctionDeclarationSyntax* decl =
-        lookupSubroutine(invoc.left, ctx, &funcName);
+    const SubroutineInfo info = lookupSubroutine(invoc.left, ctx, &funcName);
+    const FunctionDeclarationSyntax* decl = info.decl;
 
     // 2. Recursion guard
     if (ctx.currently_inlining.count(funcName))
         throw CompilerError("Recursive functions not supported: " + funcName,
                             resolveSourceLoc(invoc, ctx.sm));
 
-    // 3. Build sub-context: copy then reset mutable state
-    ResolutionContext sub = ctx;
-    sub.combDrivers.clear();
+    // 3. Build sub-context: copy then reset mutable state. The body resolves names in the
+    // scope where the function is declared and constants in that scope's parameters; only
+    // the actuals (evaluated below with `ctx`) belong to the call site.
+    // Symbols declared from here on are the call's own (formals, return variable, body locals).
+    const SymbolId callSymbolMark = static_cast<SymbolId>(ctx.symbols->symbolCount());
+    ResolutionContext sub = ctx.child(*info.decl_scope.params);
+    sub.current_scope = info.decl_scope.scope;
+    sub.instance_path = sub.symbols->scope(info.decl_scope.scope).path;
+    sub.local_aggregate_bindings.clear();
     sub.local_nodes.clear();
-    sub.local_flop_names.clear();
-    sub.generate_scope_names.clear();
-    sub.write_states.clear();
-    sub.subroutine_locals.clear();
+    // The body's writes go to the module's shared write environment, checked against the
+    // caller's state exactly like the same statements written inline, under the caller's write
+    // origin. Its locals are write states of their own symbols, with no Module target.
     sub.triggers = {};
     sub.is_sequential = false;
     sub.is_subroutine_scope = true;
     sub.currently_inlining.insert(funcName);
-    sub.current_write_origin = "subroutine:" + funcName;
+    sub.enterScope(ScopeKind::Function, sub.instance_path);
+    sub.current_write_origin = ctx.current_write_origin;
+    // The implicit return variable has the declared return type (IEEE 1800-2023 §13.4.1; an
+    // omitted return type is implicit `logic`).
+    std::optional<Type> returnVarType;
+    {
+        const auto& returnType = *decl->prototype->returnType;
+        if (returnType.kind != SyntaxKind::VoidType) {
+            returnVarType = resolveType(returnType, sub.params, sub.constScope(), &sub.pkgRegistry);
+        }
+    }
+    if (declaredReturn) *declaredReturn = returnVarType;
 
     // 4. Bind formals to actual argument DFG nodes.
     const auto* portList = decl->prototype->portList;
@@ -2337,18 +2965,43 @@ DFGNode* inlineSubroutineCall(
     struct FormalArg {
         std::string name;
         slang::parsing::TokenKind direction;
+        Type type;
     };
     std::vector<FormalArg> formals;
 
     if (portList) {
         slang::parsing::TokenKind curDir = slang::parsing::TokenKind::InputKeyword; // default
+        std::optional<Type> previousFormalType;
         for (const auto* portBase : portList->ports) {
             if (portBase->kind != SyntaxKind::FunctionPort) continue;
             auto& port = portBase->as<FunctionPortSyntax>();
 
             // Inherit direction if not specified (token is "missing"/invalid)
-            if (port.direction.kind != slang::parsing::TokenKind::Unknown)
+            const bool explicitDirection = port.direction.kind != slang::parsing::TokenKind::Unknown;
+            if (explicitDirection)
                 curDir = port.direction.kind;
+
+            // Formal data type (IEEE 1800-2023 §13.3, §13.4): declared, else `logic` for the
+            // first formal or one with an explicit direction, else inherited from the previous
+            // formal. The formal's value is typed here; the actual is not converted to it
+            // (Step T3a).
+            const bool implicitType = !port.dataType ||
+                (port.dataType->kind == SyntaxKind::ImplicitType &&
+                 port.dataType->as<ImplicitTypeSyntax>().signing.valueText().empty() &&
+                 port.dataType->as<ImplicitTypeSyntax>().dimensions.empty());
+            Type formalType = Type::makeInteger(1, false);
+            if (!implicitType) {
+                formalType = resolveType(*port.dataType, sub.params, sub.constScope(),
+                                         &sub.pkgRegistry, &sub.sm);
+            } else if (!explicitDirection && previousFormalType) {
+                formalType = *previousFormalType;
+            }
+            auto unpacked = ResolveDimensions(port.declarator->dimensions, sub.params,
+                                              &sub.pkgRegistry, &sub.sm, sub.constScope());
+            if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
+                unpacked.clear();
+            previousFormalType = formalType;
+            formalType = composeType(std::move(formalType), {}, unpacked);
 
             std::string formalName(port.declarator->name.valueText());
             if (std::any_of(formals.begin(), formals.end(),
@@ -2356,7 +3009,7 @@ DFGNode* inlineSubroutineCall(
                 throw CompilerError("Duplicate function formal: " + formalName,
                                     resolveSourceLoc(invoc, ctx.sm));
             }
-            formals.push_back({formalName, curDir});
+            formals.push_back({formalName, curDir, std::move(formalType)});
         }
     }
 
@@ -2429,13 +3082,76 @@ DFGNode* inlineSubroutineCall(
                 resolveSourceLoc(invoc, ctx.sm));
         }
 
+        // Formals are innermost-scope names of the body; their value is the bound actual
+        // (a whole write of the formal's local state), typed by the formal's declared type.
+        if (formal.direction == slang::parsing::TokenKind::InputKeyword &&
+            formal.type.isSingleStruct()) {
+            // A struct formal is an aggregate local (leaf storage + leaf types). IEEE 1800-2023
+            // §13.5: the actual is assigned to the formal, so it must be the same struct type or a
+            // packed integral of the same width.
+            const auto actualLoc = resolveSourceLoc(*actual, ctx.sm);
+            const bool needsTarget =
+                expressionNeedsAssignmentPatternContext(actual) ||
+                (isContextChainRoot(actual) && formal.type.isPackedStruct() &&
+                 (actual->kind != SyntaxKind::ConditionalExpression ||
+                  conditionalHasChainArm(actual->as<ConditionalExpressionSyntax>())));
+            ExprValue actualValue = needsTarget
+                ? buildValueForTargetType(actual, formal.type, ctx, actualLoc, false)
+                : buildExprValue(actual, ctx);
+            if (!actualValue.leaves.empty()) {
+                if (!actualValue.type.isStruct()) {
+                    throw CompilerError("Cannot pass an array to struct formal '" + formal.name +
+                                        "' of function '" + funcName + "'", actualLoc);
+                }
+            } else if (!actualValue.scalar || !actualValue.type.unpacked_dims.empty() ||
+                       actualValue.type.isStruct() || !formal.type.isPackedStruct() ||
+                       actualValue.type.width != formal.type.width) {
+                throw CompilerError(
+                    "Argument for struct formal '" + formal.name + "' of function '" + funcName +
+                    "' must be the same struct type or a packed integral of the same width (" +
+                    std::to_string(formal.type.width) + " bits)", actualLoc);
+            }
+            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
+            declareLocalAggregateValue(sub, formal.name, formal.type);
+            resolveAssignImpl(nullptr, nullptr, actualLoc, sub, &actualValue, &formal.name);
+            continue;
+        }
         if (formal.direction == slang::parsing::TokenKind::InputKeyword) {
-            auto* argNode = buildExprDFG(actual, ctx);
-            sub.combDrivers[formal.name] = argNode;
-            sub.subroutine_locals.insert(formal.name);  // input formals are locals in sub-ctx
-        } else if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
+            // IEEE 1800-2023 §13.5: an input actual is assigned to the formal, so a scalar
+            // integral actual is converted to the formal's type (truncated, or extended by the
+            // actual's sign) and the formal's value and node agree on width.
+            // A chain actual is evaluated at the formal's width (§11.6.1), so `f(ua8 + 8'd1)`
+            // into an 8-bit formal truncates the carry.
+            ExprValue actualValue =
+                (formal.type.kind == TypeKind::Integer && !formal.type.isStruct() &&
+                 formal.type.unpacked_dims.empty() && formal.type.width > 0 &&
+                 isContextChainRoot(actual))
+                    ? buildScalarInContext(actual, formal.type, ctx)
+                    : buildScalarExprValue(actual, ctx);
+            Type boundType = formal.type;
+            const bool integralScalar =
+                formal.type.kind == TypeKind::Integer && formal.type.unpacked_dims.empty() &&
+                actualValue.type.kind == TypeKind::Integer && actualValue.type.unpacked_dims.empty();
+            if (formal.type.isStruct()) {
+                // Struct arrays are bound flattened: the formal takes the flattened actual's type.
+                boundType = actualValue.type;
+            } else if (integralScalar && actualValue.type.width != formal.type.width) {
+                actualValue = convertScalarWidth(std::move(actualValue), formal.type.width,
+                                                 formal.type.isSigned(), ctx,
+                                                 resolveSourceLoc(*actual, ctx.sm));
+            }
+            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{});
+            writeWholeTarget(sub, writeKey(sub, formal.name, std::nullopt), actualValue.scalar,
+                             resolveSourceLoc(*actual, ctx.sm));
+            continue;
+        }
+        sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
+        if (formal.direction == slang::parsing::TokenKind::OutputKeyword &&
+            formal.type.isSingleStruct()) {
+            declareLocalAggregateValue(sub, formal.name, formal.type);
+        }
+        if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
             outputBindings.emplace_back(formal.name, actual);
-            sub.subroutine_locals.insert(formal.name);
         } else if (formal.direction == slang::parsing::TokenKind::InOutKeyword) {
             throw CompilerError(
                 "inout ports not supported: " + formal.name,
@@ -2449,23 +3165,33 @@ DFGNode* inlineSubroutineCall(
 
     // 5. Elaborate body items
     std::string retName = getFuncName(*decl);
-    sub.subroutine_locals.insert(retName);  // implicit return variable is a local
+    if (returnVarType) {
+        // A single-struct return variable is an aggregate local (leaf storage + leaf types);
+        // struct arrays stay the flattened unsigned integer.
+        const Type retVarType = (returnVarType->isStruct() && !returnVarType->isSingleStruct())
+                                    ? Type::makeInteger(returnVarType->width, false)
+                                    : *returnVarType;
+        sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{});
+        if (returnVarType->isSingleStruct()) {
+            declareLocalAggregateValue(sub, retName, retVarType);
+        }
+    }
     sub.current_return_var = retName;       // allows case/if arms to convert 'return' to assignment
     DFGNode* result = nullptr;
     try {
         for (const auto* item : decl->items) {
             if (item->kind == SyntaxKind::DataDeclaration) {
                 auto& dataDecl = item->as<DataDeclarationSyntax>();
-                Type localType = resolveType(*dataDecl.type, sub.params, sub.namedTypeRegistry, &sub.pkgRegistry);
+                Type localType = resolveType(*dataDecl.type, sub.params, sub.constScope(), &sub.pkgRegistry);
                 for (auto* d : dataDecl.declarators) {
                     Type declaredType = localType;
-                    auto unpacked = ResolveDimensions(d->dimensions, sub.params, &sub.pkgRegistry, &sub.sm, &sub.namedTypeRegistry);
+                    auto unpacked = ResolveDimensions(d->dimensions, sub.params, &sub.pkgRegistry, &sub.sm, sub.constScope());
                     if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
                         unpacked.clear();
-                    declaredType.unpacked_dims = unpacked;
+                    declaredType = composeType(std::move(declaredType), {}, unpacked);
                     std::string localName(d->name.valueText());
-                    sub.subroutine_locals.insert(localName);
-                    sub.local_declared_types[localName] = declaredType;
+                    sub.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
+                                      SymbolTarget{});
                     if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
                         declareLocalAggregateValue(sub, localName, declaredType);
                     }
@@ -2474,37 +3200,68 @@ DFGNode* inlineSubroutineCall(
                 resolveStatementInPlace(&item->as<StatementSyntax>(), sub);
             }
         }
-        // No explicit return: read implicit function-name variable from combDrivers
-        auto it = sub.combDrivers.find(retName);
-        if (it != sub.combDrivers.end()) result = it->second;
+        // No explicit return: read the implicit function-name variable (declared for non-void)
+        if (returnVarType && !returnVarType->isSingleStruct()) {
+            result = readCurrent(sub, writeKey(sub, retName, std::nullopt));
+        }
     } catch (const ReturnValue& r) {
         result = r.value;
     }
+    // A struct return was written into the return variable (by `return` or by assignment).
+    std::optional<ExprValue> aggregateResult;
+    if (returnVarType && returnVarType->isSingleStruct()) {
+        aggregateResult = readLocalAggregate(sub, retName, *returnVarType,
+                                             resolveSourceLoc(invoc, ctx.sm), "return value");
+    }
 
-    // Module-level writes made inside the body landed in the sub-context's
-    // block environment; carry them back to the caller.
-    ctx.block_drivers = std::move(sub.block_drivers);
-
-    // Copy output formals back to caller context
+    // The body's writes to module targets are already in the shared write environment. Copy the
+    // output formals to their actuals, then drop the call's locals (formals, return variable,
+    // body locals): they have no Module node and die with the call.
     for (const auto& [formalOut, actualExpr] : outputBindings) {
         if (actualExpr->kind != SyntaxKind::IdentifierName)
             throw CompilerError("Output argument must be a simple identifier",
                                 resolveSourceLoc(invoc, ctx.sm));
-        std::string actualIdent(actualExpr->as<IdentifierNameSyntax>().identifier.valueText());
-        auto it = sub.combDrivers.find(formalOut);
-        if (it == sub.combDrivers.end())
+        // Drive the actual through the normal assignment path (IEEE 1800-2023 §13.5: the formal's
+        // value is assigned to the actual): a caller local, a net, or (in a sequential block) a
+        // flop's .d; the value is coerced to the actual's type; an undeclared actual throws.
+        const FormalArg* formalArg = nullptr;
+        for (const auto& f : formals) {
+            if (f.name == formalOut) formalArg = &f;
+        }
+        if (!formalArg) throw CompilerError("[BUG] output formal not found: " + formalOut,
+                                            resolveSourceLoc(invoc, ctx.sm));
+        if (formalArg->type.isSingleStruct()) {
+            resolveAssignToTarget(actualExpr,
+                                  readLocalAggregate(sub, formalOut, formalArg->type,
+                                                     resolveSourceLoc(invoc, ctx.sm),
+                                                     "output argument"),
+                                  resolveSourceLoc(invoc, ctx.sm), ctx);
+            continue;
+        }
+        DFGNode* outValue = readCurrent(sub, writeKey(sub, formalOut, std::nullopt));
+        if (!outValue)
             throw CompilerError("Output argument '" + formalOut + "' not assigned in task body",
                                 resolveSourceLoc(invoc, ctx.sm));
-        ctx.combDrivers[actualIdent] = it->second;
-        // Also wire to the DFG graph node (or the block environment, when
-        // inside a procedural block) for module-level outputs/internals.
-        if (!ctx.subroutine_locals.count(actualIdent)) {
-            if (lookupTargetNode(ctx, actualIdent))
-                connectDriver(ctx, actualIdent, it->second);
+        // A struct array formal is the flattened unsigned integer.
+        const Type outType = formalArg->type.isStruct()
+                                 ? Type::makeInteger(formalArg->type.width, false)
+                                 : formalArg->type;
+        resolveAssignToTarget(actualExpr,
+                              ExprValue{.type = outType, .scalar = outValue, .leaves = {},
+                                        .leaf_paths = {}},
+                              resolveSourceLoc(invoc, ctx.sm), ctx);
+    }
+    {
+        auto& env = *ctx.write_env;
+        for (auto it = env.targets.begin(); it != env.targets.end();) {
+            it = it->first.sym >= callSymbolMark ? env.targets.erase(it) : std::next(it);
+        }
+        for (auto it = env.arm_written.begin(); it != env.arm_written.end();) {
+            it = it->first.sym >= callSymbolMark ? env.arm_written.erase(it) : std::next(it);
         }
     }
 
-    return result;
+    return SubroutineResult{result, std::move(aggregateResult)};
 }
 
 void resolveExpressionStatementInPlace(
@@ -2522,6 +3279,7 @@ void resolveExpressionStatementInPlace(
                                                   SyntaxKind::AssignmentExpression;
 
     // Compound assignment: x op= y  →  x = x op y
+    bool lhsDeclaredSigned = false;  // sign of the LHS's IEEE type, set before compoundOp runs
     auto compoundOp = [&]() -> std::optional<std::function<DFGNode*(DFGNode*, DFGNode*)>> {
         switch (expr->kind) {
             case SyntaxKind::AddAssignmentExpression:
@@ -2540,20 +3298,70 @@ void resolveExpressionStatementInPlace(
             case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
                 return [&](DFGNode* a, DFGNode* b){ return ctx.graph.shl(a, b); };
             case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
-                return [&](DFGNode* a, DFGNode* b){ return ctx.graph.asr(a, b); };
+                return [&](DFGNode* a, DFGNode* b){
+                    // `>>>=` is arithmetic only for a signed left operand (§11.4.10).
+                    return lhsDeclaredSigned ? ctx.graph.asr(a, b) : ctx.graph.shr(a, b);
+                };
             default:
                 return std::nullopt;
         }
     }();
 
+    if (compoundOp && ctx.is_sequential) {
+        // A compound assignment is blocking, like `=`; both are rejected in a sequential block.
+        throw CompilerError(
+            "Compound assignments are blocking and are not supported in sequential blocks. Current: " +
+                std::string(toString(expr->kind)),
+            resolveSourceLoc(*exprStatement, ctx.sm));
+    }
+
     if (compoundOp) {
         const auto& assignExpr = expr->as<slang::syntax::BinaryExpressionSyntax>();
         auto loc = resolveSourceLoc(*exprStatement, ctx.sm);
-        DFGNode* lhsNode = buildExprDFG(assignExpr.left, ctx);
-        DFGNode* rhsNode = buildExprDFG(assignExpr.right, ctx);
-        DFGNode* combined = (*compoundOp)(lhsNode, rhsNode);
+        ExprValue lhsValue = buildScalarExprValue(assignExpr.left, ctx);
+        lhsDeclaredSigned = lhsValue.type.isSigned();
+        const bool isShift =
+            expr->kind == SyntaxKind::LogicalLeftShiftAssignmentExpression ||
+            expr->kind == SyntaxKind::ArithmeticLeftShiftAssignmentExpression ||
+            expr->kind == SyntaxKind::ArithmeticRightShiftAssignmentExpression;
+        // `x op= y` is `x = x op y`: a chain y is evaluated at x's width, and x is an operand of
+        // the chain sign (§11.8.1), so the carry of `y += a + b` is kept.
+        ExprValue rhsValue = (!isShift && lhsValue.type.width > 0 &&
+                              !lhsValue.type.isStruct() && lhsValue.type.unpacked_dims.empty() &&
+                              isContextChainRoot(assignExpr.right))
+            ? buildScalarInContext(assignExpr.right,
+                                   Type::makeInteger(lhsValue.type.width, lhsValue.type.isSigned()),
+                                   ctx, lhsValue.type.isSigned())
+            : buildScalarExprValue(assignExpr.right, ctx);
+        DFGNode* combined = nullptr;
+        Type combinedType;
+        if (isShift) {
+            combined = (*compoundOp)(lhsValue.scalar, rhsValue.scalar);
+            rejectFrontendEnum(lhsValue, to_string(combined->kind()), loc);
+            // A shift result takes the left operand's type (§11.4.10).
+            combinedType = lhsValue.type;
+            combined->type = dfgWidthType(combinedType);
+        } else {
+            // `x op= y` is `x = x op y`: the operation runs at x's width, both operands
+            // converted by the chain sign (§11.8.2, signed only if x and y are both signed).
+            const int width = lhsValue.type.width;
+            const bool chainSigned = lhsValue.type.isSigned() && rhsValue.type.isSigned();
+            const ExprValue lhsOperand = lhsValue;
+            const ExprValue rhsOperand = rhsValue;
+            DFGNode* lhsNode =
+                convertOperandToContext(std::move(lhsValue), width, chainSigned, ctx, loc).scalar;
+            DFGNode* rhsNode =
+                convertOperandToContext(std::move(rhsValue), width, chainSigned, ctx, loc).scalar;
+            combined = (*compoundOp)(lhsNode, rhsNode);
+            rejectFrontendEnum(lhsOperand, to_string(combined->kind()), loc);
+            rejectFrontendEnum(rhsOperand, to_string(combined->kind()), loc);
+            combinedType = Type::makeInteger(width, chainSigned);
+            combined->type = dfgWidthType(combinedType);
+        }
         combined->loc = loc;
-        resolveAssignExpression(assignExpr, ctx, combined);
+        const ExprValue combinedValue{.type = combinedType, .scalar = combined,
+                                      .leaves = {}, .leaf_paths = {}};
+        resolveAssignExpression(assignExpr, ctx, &combinedValue);
         return;
     }
 
@@ -2587,11 +3395,14 @@ void resolveConditionalStatementInPlace(
 
     // If the predicate is statically known in the current elaboration context,
     // only elaborate the reachable branch.
+    std::optional<BitVectorValue> staticPredicate;
     try {
-        int64_t predicateValue =
-            evaluateConstantExpr(predicateExpr, ctx.params, ctx.sm, *conditionalStatement,
-                                 &ctx.pkgRegistry, &ctx.namedTypeRegistry);
-        if (predicateValue) {
+        staticPredicate = evaluateConstantBits(predicateExpr, ctx);
+    } catch (const NotConstant&) {
+        // Non-constant predicate; fall through to structural branch merging.
+    }
+    if (staticPredicate) {
+        if (!staticPredicate->isZero()) {
             executeConditionalBranch(*conditionalStatement->statement, ctx);
         } else if (conditionalStatement->elseClause) {
             const auto& elseClause = conditionalStatement->elseClause->clause;
@@ -2599,51 +3410,53 @@ void resolveConditionalStatementInPlace(
             executeConditionalBranch(elseStatement, ctx);
         }
         return;
-    } catch (const std::runtime_error&) {
-        // Non-constant predicate; fall through to structural branch merging.
     }
 
     // Construct the predicate node used by branch merges.
     auto conditionNode = buildBooleanConditionNode(predicateExpr, ctx, condLoc);
     const auto baselineDrivers = snapshotDrivers(ctx);
 
-    std::optional<DriverMap> elseDrivers;
     std::optional<PartialDriverMap> elsePartialDrivers;
+    WrittenRanges elseWritten;
     if (conditionalStatement->elseClause) {
         const auto& elseClause = conditionalStatement->elseClause->clause;
         restoreDrivers(ctx, baselineDrivers);
         executeConditionalBranch(elseClause->as<StatementSyntax>(), ctx);
-        elseDrivers = modifiedDriversSince(ctx, baselineDrivers);
         elsePartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
+        elseWritten = ctx.write_env->arm_written;
     }
 
     restoreDrivers(ctx, baselineDrivers);
     executeConditionalBranch(*conditionalStatement->statement, ctx);
-    DriverMap ifDrivers = modifiedDriversSince(ctx, baselineDrivers);
     PartialDriverMap ifPartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
+    WrittenRanges ifWritten = ctx.write_env->arm_written;
 
     restoreDrivers(ctx, baselineDrivers);
     mergeIfBranches(ctx,
-                    {{conditionNode, {std::move(ifDrivers), std::move(ifPartialDrivers)}}},
-                    elseDrivers,
+                    {{conditionNode, {std::move(ifPartialDrivers), ifWritten}}},
                     elsePartialDrivers,
                     baselineDrivers,
                     condLoc);
+    ctx.write_env->arm_written = baselineDrivers.written;
+    addWritten(ctx.write_env->arm_written, ifWritten);
+    addWritten(ctx.write_env->arm_written, elseWritten);
 }
 
 void resolveCaseStatementInPlace(
         const CaseStatementSyntax* caseStatement,
         ResolutionContext& ctx) {
+    // unique and unique0 both make overlapping items X; only unique makes no match X (IEEE 12.5.3).
     bool uniqueCase = false;
+    bool unique0Case = false;
     if (caseStatement->uniqueOrPriority) {
         auto keyword = caseStatement->uniqueOrPriority.kind;
         if (keyword == slang::parsing::TokenKind::UniqueKeyword) {
             uniqueCase = true;
         } else if (keyword == slang::parsing::TokenKind::Unique0Keyword) {
-            throw CompilerError("unique0 modifiers are not supported on case",
-                                resolveSourceLoc(*caseStatement, ctx.sm));
+            unique0Case = true;
         }
     }
+    const bool overlapIsX = uniqueCase || unique0Case;
 
     auto caseKeyword = caseStatement->caseKeyword.kind;
     bool isCasez = (caseKeyword == slang::parsing::TokenKind::CaseZKeyword);
@@ -2657,22 +3470,30 @@ void resolveCaseStatementInPlace(
     const CaseExpressionKind selectorKind = classifyCaseExpr(caseStatement->expr, ctx);
     const auto selectorConstValue = selectorKind == CaseExpressionKind::Constant
         ? tryEvaluateCaseConstantExpr(caseStatement->expr, ctx)
-        : std::optional<int64_t>{};
+        : std::optional<BitVectorValue>{};
 
     if (isCasez && selectorKind == CaseExpressionKind::Constant) {
         throw CompilerError(
             "casez is not supported with a constant-expression selector", caseLoc);
     }
 
+    // A variable selector and all its items are one context (IEEE 1800-2023 §12.5.1, §11.8.1).
+    // The selector is built here, before any branch changes the driver state.
+    std::optional<SharedContext> sharedCtx;
+    size_t selectorRoot = 0;
+    if (selectorKind != CaseExpressionKind::Constant) {
+        sharedCtx.emplace(ctx);
+        selectorRoot = sharedCtx->add(caseStatement->expr);
+    }
+
     std::vector<CaseBranch> normalCases;
-    std::optional<DriverMap> defaultDrivers;
     std::optional<PartialDriverMap> defaultPartialDrivers;
-    std::vector<int64_t> xSelectorValues;
+    std::optional<WrittenRanges> defaultWritten;
 
     struct PendingConstantSelectorBranch {
         std::vector<DFGNode*> matches;
-        DriverMap modifiedDrivers;
         PartialDriverMap modifiedPartialDrivers;
+        WrittenRanges written;
     };
     std::vector<PendingConstantSelectorBranch> pendingConstantBranches;
 
@@ -2681,8 +3502,8 @@ void resolveCaseStatementInPlace(
             const auto& defaultItem = item->as<DefaultCaseItemSyntax>();
             restoreDrivers(ctx, baselineDrivers);
             executeConditionalBranch(defaultItem.clause->as<StatementSyntax>(), ctx);
-            defaultDrivers = modifiedDriversSince(ctx, baselineDrivers);
             defaultPartialDrivers = modifiedPartialDriversSince(ctx, baselineDrivers);
+            defaultWritten = ctx.write_env->arm_written;
         } else if (item->kind == SyntaxKind::StandardCaseItem) {
             const auto& caseItem = item->as<StandardCaseItemSyntax>();
 
@@ -2708,57 +3529,39 @@ void resolveCaseStatementInPlace(
                 executeConditionalBranch(caseItem.clause->as<StatementSyntax>(), ctx);
                 pendingConstantBranches.push_back({
                     std::move(itemMatches),
-                    modifiedDriversSince(ctx, baselineDrivers),
-                    modifiedPartialDriversSince(ctx, baselineDrivers)
+                    modifiedPartialDriversSince(ctx, baselineDrivers),
+                    ctx.write_env->arm_written
                 });
                 continue;
             }
 
-            std::vector<int64_t> caseValues;
-            if (isCasez) {
-                for (const auto* caseExpr : caseItem.expressions) {
-                    auto pat = evaluateCasezPattern(
-                        caseExpr, ctx, resolveSourceLoc(*caseExpr, ctx.sm));
-                    if (pat.wildcard_mask == 0) {
-                        caseValues.push_back(pat.value);
-                    } else {
-                        int numWildcards = __builtin_popcountll(
-                            static_cast<uint64_t>(pat.wildcard_mask));
-                        int64_t numCombinations = 1LL << numWildcards;
-                        for (int64_t combo = 0; combo < numCombinations; ++combo) {
-                            int64_t concrete = pat.value;
-                            int64_t remaining = pat.wildcard_mask;
-                            int comboIdx = 0;
-                            while (remaining) {
-                                int bit = __builtin_ctzll(static_cast<uint64_t>(remaining));
-                                if ((combo >> comboIdx) & 1) concrete |= (1LL << bit);
-                                remaining &= remaining - 1;
-                                ++comboIdx;
-                            }
-                            caseValues.push_back(concrete);
-                        }
+            std::vector<CaseItemValue> itemValues;
+            itemValues.reserve(caseItem.expressions.size());
+            for (const auto* caseExpr : caseItem.expressions) {
+                if (isCasez) {
+                    if (auto pat = evaluateCasezPattern(caseExpr, resolveSourceLoc(*caseExpr, ctx.sm))) {
+                        // A pattern with wildcard bits is an unsigned literal of its own width.
+                        const size_t root = sharedCtx->addTyped(pat->width, false);
+                        itemValues.push_back({root, std::move(pat->value),
+                                              std::move(pat->wildcard_mask), pat->fill_from});
+                        continue;
                     }
+                } else if (classifyCaseExpr(caseExpr, ctx) != CaseExpressionKind::Constant) {
+                    throw CompilerError(
+                        "Variable-expression case requires constant case items",
+                        resolveSourceLoc(*caseExpr, ctx.sm));
                 }
-            } else {
-                caseValues.reserve(caseItem.expressions.size());
-                for (const auto* caseExpr : caseItem.expressions) {
-                    if (classifyCaseExpr(caseExpr, ctx) != CaseExpressionKind::Constant) {
-                        throw CompilerError(
-                            "Variable-expression case requires constant case items",
-                            resolveSourceLoc(*caseExpr, ctx.sm));
-                    }
-                    caseValues.push_back(evaluateConstantExpr(
-                        caseExpr, ctx.params, ctx.sm, *caseExpr,
-                        &ctx.pkgRegistry, &ctx.namedTypeRegistry));
-                }
+                itemValues.push_back({sharedCtx->addConstant(caseExpr),
+                                      evaluateConstantBits(caseExpr, ctx), std::nullopt, 0});
             }
 
             restoreDrivers(ctx, baselineDrivers);
             executeConditionalBranch(caseItem.clause->as<StatementSyntax>(), ctx);
             normalCases.push_back({
-                std::move(caseValues),
-                {modifiedDriversSince(ctx, baselineDrivers),
-                 modifiedPartialDriversSince(ctx, baselineDrivers)}
+                {},
+                {modifiedPartialDriversSince(ctx, baselineDrivers),
+                 ctx.write_env->arm_written},
+                std::move(itemValues)
             });
         } else {
             throw CompilerError(
@@ -2768,129 +3571,201 @@ void resolveCaseStatementInPlace(
     }
 
     DFGNode* selectorNode = nullptr;
-    bool uncoveredToX = uniqueCase && !defaultDrivers.has_value();
+    const bool hasDefault = defaultPartialDrivers.has_value();
+    CaseMuxPlan plan;
+    // Every key of one case MUX, disjoint (first claim wins) and budgeted while it is built.
+    std::optional<MuxKeyClaims> claims;
     if (selectorKind == CaseExpressionKind::Constant) {
-        int selectorWidth = constantExprWidth(caseStatement->expr, &ctx.sm, &ctx.params,
-                                              &ctx.namedTypeRegistry, &ctx.pkgRegistry);
-        if (selectorWidth != 1) {
+        const int constantSelectorWidth = constantExprWidth(
+            caseStatement->expr, &ctx.sm, &ctx.params, ctx.constScope(), &ctx.pkgRegistry);
+        if (constantSelectorWidth != 1) {
             throw CompilerError("Constant-expression case selector must be exactly 1 bit wide", caseLoc);
         }
-        if (*selectorConstValue != 0 && *selectorConstValue != 1) {
-            throw CompilerError("Constant-expression case selector must be 1'b0 or 1'b1", caseLoc);
-        }
+        // A 1-bit selector is 0 or 1 by bit pattern; its int64 may be -1 when signed (1'sb1),
+        // so there is no further value check (case (1'sb1) is legal).
 
-        std::vector<DFGNode*> itemSelectorBits;
-        itemSelectorBits.reserve(pendingConstantBranches.size());
+        // One selector bit per branch: the OR of the branch's item matches.
+        std::vector<DFGNode*> branchBits;
+        branchBits.reserve(pendingConstantBranches.size());
         normalCases.clear();
         normalCases.reserve(pendingConstantBranches.size());
         for (auto& branch : pendingConstantBranches) {
             DFGNode* itemMatch = nullptr;
             for (DFGNode* match : branch.matches) {
                 itemMatch = itemMatch
-                    ? lowerLogicalBinary(DFGOp::BITWISE_OR, itemMatch, match, ctx, caseLoc)
+                    ? lowerLogicalBinary(DFGOp::BITWISE_OR,
+                                         ExprValue{.type = ieee::selfOneBit(), .scalar = itemMatch,
+                                                   .leaves = {}, .leaf_paths = {}},
+                                         ExprValue{.type = ieee::selfOneBit(), .scalar = match,
+                                                   .leaves = {}, .leaf_paths = {}},
+                                         ctx, caseLoc)
                     : match;
             }
             if (!itemMatch) {
                 throw CompilerError("Case item must have at least one expression", caseLoc);
             }
-            itemSelectorBits.push_back(itemMatch);
+            branchBits.push_back(itemMatch);
             normalCases.push_back({
                 {},
-                {std::move(branch.modifiedDrivers),
-                 std::move(branch.modifiedPartialDrivers)}
+                {std::move(branch.modifiedPartialDrivers),
+                 std::move(branch.written)},
+                {}
             });
         }
 
-        if (itemSelectorBits.empty()) {
-            selectorNode = ctx.graph.constant(0);
-            selectorNode->type = Type::makeInteger(1, false);
-            selectorNode->loc = caseLoc;
-        } else if (itemSelectorBits.size() == 1) {
-            selectorNode = itemSelectorBits.front();
-        } else {
-            selectorNode = ctx.graph.concat(itemSelectorBits);
-            selectorNode->loc = caseLoc;
-        }
-
-        int64_t selectorPatterns = selectorCodeCountOrThrow(selectorNode, caseLoc);
-        for (int64_t pattern = 0; pattern < selectorPatterns; ++pattern) {
-            int firstMatch = -1;
-            int matchCount = 0;
-            for (size_t itemIndex = 0; itemIndex < itemSelectorBits.size(); ++itemIndex) {
-                bool matched = ((pattern >> (itemSelectorBits.size() - 1 - itemIndex)) & 1LL) != 0;
-                if (!matched) continue;
-                if (firstMatch < 0) firstMatch = static_cast<int>(itemIndex);
-                ++matchCount;
+        // Branch i is selector bit i (the CONCAT lists bits MSB first). Every bit is one bit wide
+        // (normalizeCaseMatchExpr / lowerLogicalBinary). unique: exactly one bit set selects its
+        // branch, none selects the `default` item, several are X (the no-match value). Otherwise
+        // the lowest set bit's branch wins.
+        const int n = static_cast<int>(branchBits.size());
+        if (n > 0) {
+            if (n == 1) {
+                selectorNode = branchBits.front();
+            } else {
+                selectorNode = ctx.graph.concat(
+                    std::vector<DFGNode*>(branchBits.rbegin(), branchBits.rend()));
+                selectorNode->type = Type::makeInteger(n, false);
+                selectorNode->loc = caseLoc;
             }
-            if (matchCount == 0) continue;
-            if (uniqueCase && matchCount > 1) {
-                xSelectorValues.push_back(pattern);
-                continue;
+            claims.emplace(n, kMuxKeyBudget, caseLoc, "case statement");
+            for (int i = 0; i < n; ++i) {
+                normalCases[static_cast<size_t>(i)].keys = claims->claim(
+                    overlapIsX ? muxExactOneHotKey(i, n) : muxPriorityOneHotKey(i, n));
             }
-            normalCases[static_cast<size_t>(firstMatch)].selectorValues.push_back(pattern);
+            if (overlapIsX && hasDefault) {
+                plan.defaultItemKeys = claims->claim(DFGMuxKey::exact(BitVectorValue::zero(n, false)));
+            } else if (unique0Case) {
+                plan.retainedKeys = claims->claim(DFGMuxKey::exact(BitVectorValue::zero(n, false)));
+            }
         }
+        plan.noMatch = (overlapIsX && n > 0) ? CaseNoMatch::X
+            : hasDefault ? CaseNoMatch::DefaultItem
+            : uniqueCase ? CaseNoMatch::X
+            : CaseNoMatch::Retained;
     } else {
-        selectorNode = buildExprDFG(caseStatement->expr, ctx);
-
-        if (isCasez && uniqueCase) {
-            // unique casez: values claimed by multiple branches → X; others → first branch
-            std::map<int64_t, size_t> firstClaim;
-            std::set<int64_t> conflicted;
-            for (size_t i = 0; i < normalCases.size(); ++i) {
-                for (int64_t sv : normalCases[i].selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorNode, caseLoc);
-                    auto [it, inserted] = firstClaim.emplace(normalized, i);
-                    if (!inserted && it->second != i)
-                        conflicted.insert(normalized);
-                }
-            }
-            for (auto& branch : normalCases) {
-                std::vector<int64_t> kept;
-                for (int64_t sv : branch.selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorNode, caseLoc);
-                    if (!conflicted.count(normalized)) kept.push_back(normalized);
-                }
-                branch.selectorValues = std::move(kept);
-            }
-            for (int64_t sv : conflicted) xSelectorValues.push_back(sv);
-        } else {
-            std::set<int64_t> seenCaseValues;
-            for (auto& branch : normalCases) {
-                std::vector<int64_t> kept;
-                for (int64_t sv : branch.selectorValues) {
-                    int64_t normalized = normalizeSelectorCode(sv, selectorNode, caseLoc);
-                    if (!seenCaseValues.insert(normalized).second) {
-                        if (!isCasez) {
-                            throw CompilerError(
-                                std::format("Duplicate case item value {}", normalized),
-                                caseLoc);
-                        }
-                        // casez priority: first match wins, skip later claims
-                    } else {
-                        kept.push_back(normalized);
+        SharedContext& shared = *sharedCtx;
+        const Type contextType = shared.type();
+        const bool contextSigned = contextType.isSigned();
+        const auto itemAtContext = [&](const CaseItemValue& item) {
+            if (shared.isFill(item.root)) return *shared.constantValue(item.root);
+            // The value at the root's self type, then extended to the context by its sign.
+            const bool selfSigned = shared.selfSigned(item.root);
+            return item.value.resized(shared.selfWidth(item.root), item.value.isSigned())
+                .resized(shared.selfWidth(item.root), selfSigned)
+                .resized(contextType.width, contextSigned);
+        };
+        const auto caseItemText = [](const BitVectorValue& v) {
+            if (v.width() > 64) return "0x" + v.toHexString();
+            return v.isSigned() ? std::to_string(v.toInt64("case item"))
+                                : std::to_string(v.lowU64());
+        };
+        // Duplicate items are detected at the context width, before any item is narrowed or
+        // dropped (casez: first match wins).
+        if (!isCasez) {
+            std::set<std::string> seen;
+            for (const auto& branch : normalCases) {
+                for (const auto& item : branch.items) {
+                    const BitVectorValue v = itemAtContext(item);
+                    if (!seen.insert(v.toBinaryString()).second) {
+                        throw CompilerError(std::format("Duplicate case item value {}", caseItemText(v)),
+                                            caseLoc);
                     }
                 }
-                branch.selectorValues = std::move(kept);
             }
         }
+
+        // A leaf selector keeps its own width w; any other selector is built at the context
+        // width W.
+        const int W = contextType.width;
+        int w = W;
+        if (const ExprValue* leaf = shared.bareLeaf(selectorRoot)) {
+            selectorNode = leaf->scalar;
+            w = leaf->type.width;
+        } else {
+            selectorNode = shared.emit(selectorRoot);
+        }
+        // An item's key at the selector width, or none when no selector value equals it.
+        const auto itemKey = [&](const CaseItemValue& item) -> std::optional<DFGMuxKey> {
+            if (item.wildcard) {
+                // An unsigned literal of its own width, zero-extended to W: the bits above it are
+                // cared with value 0. A cared 1 above the leaf width never matches.
+                BitVectorValue wild = item.wildcard->resized(W, false);
+                // An unsized literal with a leftmost `?` is wildcard up to the context width.
+                if (item.fillFrom > 0) {
+                    for (int bit = item.fillFrom; bit < W; ++bit) wild.setBit(bit, true);
+                }
+                BitVectorValue mask = wild.bitwiseNot();
+                BitVectorValue value = item.value.resized(W, false).bitwiseAnd(mask);
+                if (w < W) {
+                    if (value.shr(static_cast<uint64_t>(w), false).reductionOr()) return std::nullopt;
+                    value = value.slice(w - 1, 0);
+                    mask = mask.slice(w - 1, 0);
+                }
+                return DFGMuxKey{value, mask};
+            }
+            // The item is kept iff it is the leaf value extended to the context by its sign.
+            const BitVectorValue v = itemAtContext(item);
+            if (!v.resized(w, contextSigned).resized(W, contextSigned).eq(v)) return std::nullopt;
+            return DFGMuxKey::exact(v.slice(w - 1, 0));
+        };
+
+        std::vector<std::vector<DFGMuxKey>> itemKeys(normalCases.size());
+        for (size_t b = 0; b < normalCases.size(); ++b) {
+            for (const auto& item : normalCases[b].items) {
+                if (auto key = itemKey(item)) itemKeys[b].push_back(std::move(*key));
+            }
+        }
+        claims.emplace(w, kMuxKeyBudget, caseLoc, "case statement");
+        if (overlapIsX && isCasez) {
+            // unique/unique0: a value matched by items of two branches is X; those keys claim first.
+            for (size_t a = 0; a < itemKeys.size(); ++a) {
+                for (size_t b = a + 1; b < itemKeys.size(); ++b) {
+                    for (const auto& ka : itemKeys[a]) {
+                        for (const auto& kb : itemKeys[b]) {
+                            if (!muxKeysOverlap(ka, kb)) continue;
+                            auto pieces = claims->claim(muxKeyIntersect(ka, kb));
+                            plan.xKeys.insert(plan.xKeys.end(), pieces.begin(), pieces.end());
+                        }
+                    }
+                }
+            }
+        }
+        // First match: each item keeps only the values no earlier item (or X key) claimed.
+        for (size_t b = 0; b < normalCases.size(); ++b) {
+            for (const auto& key : itemKeys[b]) {
+                auto pieces = claims->claim(key);
+                normalCases[b].keys.insert(normalCases[b].keys.end(), pieces.begin(), pieces.end());
+            }
+        }
+        plan.noMatch = hasDefault ? CaseNoMatch::DefaultItem
+            : uniqueCase ? CaseNoMatch::X
+            : CaseNoMatch::Retained;
     }
+    // Keys that cover every selector value leave no no-match value: the MUX has no default.
+    if (claims && claims->coversAll()) plan.noMatch = CaseNoMatch::None;
 
     restoreDrivers(ctx, baselineDrivers);
     mergeCaseBranches(ctx,
                       selectorNode,
                       normalCases,
-                      defaultDrivers,
+                      plan,
                       defaultPartialDrivers,
+                      defaultWritten,
                       baselineDrivers,
-                      caseLoc,
-                      xSelectorValues,
-                      uncoveredToX);
+                      caseLoc);
+    ctx.write_env->arm_written = baselineDrivers.written;
+    for (const auto& branch : normalCases) addWritten(ctx.write_env->arm_written, branch.delta.written);
+    if (defaultWritten) addWritten(ctx.write_env->arm_written, *defaultWritten);
 }
 
 void resolveSequentialBlockStatementInPlace(
         const slang::syntax::BlockStatementSyntax* seqStatement,
         ResolutionContext& ctx
 ){
+    // Locals declared in this block live in their own symbol scope, opened lazily
+    // so blocks without declarations create none.
+    ScopeRestore restoreScope(ctx);
+    bool blockScopeOpened = false;
     for (const auto* item: seqStatement->items){
         if (item->kind == SyntaxKind::DataDeclaration) {
             if (!ctx.is_subroutine_scope) {
@@ -2898,18 +3773,22 @@ void resolveSequentialBlockStatementInPlace(
                     "DataDeclaration inside procedural block not supported outside function body",
                     resolveSourceLoc(*item, ctx.sm));
             }
+            if (!blockScopeOpened) {
+                ctx.enterScope(ScopeKind::Block, ctx.instance_path);
+                blockScopeOpened = true;
+            }
             auto& dataDecl = item->as<DataDeclarationSyntax>();
             Type localType = resolveType(
-                *dataDecl.type, ctx.params, ctx.namedTypeRegistry, &ctx.pkgRegistry, &ctx.sm);
+                *dataDecl.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
             for (auto* decl : dataDecl.declarators) {
                 Type declaredType = localType;
-                auto unpacked = ResolveDimensions(decl->dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, &ctx.namedTypeRegistry);
+                auto unpacked = ResolveDimensions(decl->dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
                 if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
                     unpacked.clear();
-                declaredType.unpacked_dims = unpacked;
+                declaredType = composeType(std::move(declaredType), {}, unpacked);
                 std::string localName(decl->name.valueText());
-                ctx.subroutine_locals.insert(localName);
-                ctx.local_declared_types[localName] = declaredType;
+                ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
+                                  SymbolTarget{});
                 if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
                     declareLocalAggregateValue(ctx, localName, declaredType);
                 }
@@ -2944,38 +3823,55 @@ void resolveForLoopStatementInPlace(
         throw CompilerError(
             "For loop variable '" + loopVar + "' must have an initializer",
             resolveSourceLoc(*forLoop, ctx.sm));
-    int64_t initVal = evaluateConstantExpr(
-        decl.declarator->initializer->expr.get(), ctx.params, ctx.sm, *forLoop);
+    // The loop variable has its declared type (IEEE 1800-2023 12.7.1): `int` is 32-bit signed,
+    // `logic [3:0]` is 4-bit unsigned and wraps.
+    if (!decl.type) {
+        throw CompilerError("For loop variable '" + loopVar + "' must have a declared type",
+                            resolveSourceLoc(*forLoop, ctx.sm));
+    }
+    Type loopVarType;
+    try {
+        loopVarType =
+            resolveType(*decl.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(decl, ctx.sm));
+    }
+    if (loopVarType.kind != TypeKind::Integer || !loopVarType.unpacked_dims.empty() ||
+        loopVarType.width <= 0) {
+        throw CompilerError("For loop variable '" + loopVar +
+                                "' must have an integral (non-enum, non-struct) type",
+                            resolveSourceLoc(decl, ctx.sm));
+    }
+    ConstantValue initVal;
+    try {
+        initVal = evaluateConstant(decl.declarator->initializer->expr.get(), loopVarType,
+                                   ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(*forLoop, ctx.sm));
+    }
+
+    // The loop's own scope declares the loop variable, where the stop / step expressions
+    // resolve it.
+    const ScopeId loopScope = ctx.symbols->addScope(ctx.current_scope, ScopeKind::Block, "");
+    ctx.symbols->declare(loopScope, loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar});
+    const ConstScope loopConst{ctx.symbols, loopScope};
 
     ParameterContext iterCtx = ctx.params;
-    iterCtx.values[loopVar] = integerConstant(initVal);
+    iterCtx.values[loopVar] = std::move(initVal);
+    LoopUnrollGuard guard(loopVar, resolveSourceLoc(*forLoop, ctx.sm));
 
-    while (evaluateConstantExpr(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop)) {
-        ResolutionContext iterBodyCtx {
-            ctx.graph, ctx.thisModule, ctx.flopNames, iterCtx,
-            ctx.sm, ctx.is_sequential, ctx.triggers,
-            ctx.domain_facts, ctx.occurrence,
-            ctx.combDrivers,
-            ctx.instance_path, ctx.local_nodes, ctx.local_declared_types, ctx.local_aggregate_bindings, ctx.local_flop_names,
-            ctx.generate_scope_names,
-            ctx.namedTypeRegistry, ctx.enumMemberValues, ctx.pkgRegistry,
-            ctx.moduleLookup, ctx.globalImports,
-            ctx.current_write_origin, ctx.partial_drivers, ctx.write_states,
-            ctx.subroutineRegistry, ctx.subroutine_locals,
-            ctx.currently_inlining, ctx.is_subroutine_scope
-        };
-        iterBodyCtx.inheritInterfaceViews(ctx);
-        iterBodyCtx.allow_flop_initial_values = ctx.allow_flop_initial_values;
-        iterBodyCtx.in_procedural_block = ctx.in_procedural_block;
-        iterBodyCtx.block_drivers = ctx.block_drivers;
+    while (evaluateConstantCondition(forLoop->stopExpr, iterCtx, ctx.sm, *forLoop, &ctx.pkgRegistry, loopConst)) {
+        guard.enter(iterCtx.values.at(loopVar));
+        ResolutionContext iterBodyCtx = ctx.child(iterCtx);
+        iterBodyCtx.enterScope(ScopeKind::Block, ctx.instance_path);
+        iterBodyCtx.declareSymbol(loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar});
         resolveStatementInPlace(forLoop->statement.get(), iterBodyCtx);
-        ctx.combDrivers = iterBodyCtx.combDrivers;
-        ctx.partial_drivers = iterBodyCtx.partial_drivers;
-        ctx.write_states = iterBodyCtx.write_states;
-        ctx.block_drivers = std::move(iterBodyCtx.block_drivers);
+        // The write environment is shared with the iteration: nothing to copy back.
 
-        iterCtx.values[loopVar] =
-            integerConstant(evaluateStepExpr(forLoop->steps[0], loopVar, iterCtx));
+        iterCtx.values[loopVar] = evaluateStepExpr(
+            forLoop->steps[0], loopVar, loopVarType, iterCtx, &ctx.pkgRegistry, loopConst, &ctx.sm);
     }
 }
 
@@ -3012,7 +3908,34 @@ void resolveStatementInPlace(
 
         case SyntaxKind::ReturnStatement: {
             auto& ret = statement->as<ReturnStatementSyntax>();
-            DFGNode* val = ret.returnValue ? buildExprDFG(ret.returnValue, ctx) : nullptr;
+            const Type* retType = (ret.returnValue && !ctx.current_return_var.empty())
+                ? lookupDeclaredType(ctx.current_return_var, ctx)
+                : nullptr;
+            if (ret.returnValue && retType && retType->isSingleStruct()) {
+                // `return x;` assigns the struct return variable (§13.4.1): the same coercion as
+                // `f = x;`; inlineSubroutineCall reads the variable back as the call's value.
+                resolveAssignImpl(nullptr, ret.returnValue, resolveSourceLoc(*ret.returnValue, ctx.sm),
+                                  ctx, nullptr, &ctx.current_return_var);
+                throw ReturnValue{nullptr};
+            }
+            const bool retScalar = retType && !retType->isStruct() && retType->unpacked_dims.empty();
+            // A chain return value is evaluated at the return variable's width (§11.6.1).
+            std::optional<ExprValue> returnValue;
+            if (retScalar && !retType->isEnum() && retType->width > 0 &&
+                isContextChainRoot(ret.returnValue)) {
+                returnValue = buildScalarInContext(ret.returnValue, *retType, ctx);
+            } else if (ret.returnValue) {
+                returnValue = buildScalarExprValue(ret.returnValue, ctx);
+            }
+            // `return x;` assigns the function result (IEEE 1800-2023 §13.4.1), so an enum
+            // return type gets the same check as `f = x;` (§6.19.3: no integer→enum without a
+            // cast). Every scalar integral return type converts like an assignment (§10.7:
+            // extended by the value's own sign); struct return variables stay flattened.
+            if (returnValue && retScalar) {
+                returnValue = coerceAssignmentExprToWidth(ctx, std::move(*returnValue), *retType,
+                                                          resolveSourceLoc(*ret.returnValue, ctx.sm));
+            }
+            DFGNode* val = returnValue ? returnValue->scalar : nullptr;
             throw ReturnValue{val};
         }
 
@@ -3024,6 +3947,13 @@ void resolveStatementInPlace(
                 "We expect all statements to be expressions. Current: " + std::string(toString(statement->kind)),
                 resolveSourceLoc(*statement, ctx.sm));
     }
+}
+
+// Unique per block instance: the syntax node alone is shared by every
+// iteration of a generate loop, so the instance path is part of the origin.
+static std::string proceduralBlockOrigin(const ResolutionContext& ctx, const void* node) {
+    return scopedWriteOrigin(
+        ctx, std::format("procedural-block:{}", reinterpret_cast<uintptr_t>(node)));
 }
 
 // Resolve procedural combo block in-place on shared DFG
@@ -3038,11 +3968,8 @@ void resolveProceduralComboInPlace(
     }
     // always_comb is not sequential
     ctx.is_sequential = false;
-    ctx.combDrivers.clear();
-    ctx.current_write_origin = std::format("procedural-block:{}",
-                                           reinterpret_cast<uintptr_t>(statement));
+    ctx.current_write_origin = proceduralBlockOrigin(ctx, statement);
     ctx.in_procedural_block = true;
-    ctx.block_drivers.clear();
     resolveStatementInPlace(statement, ctx);
     commitBlockDrivers(ctx);
 }
@@ -3092,7 +4019,7 @@ std::vector<EventTriggerFact> extractSignalEventExpression(
         throw CompilerError(
                 "Edge must be posedge or negedge.");
     }
-    triggers.push_back({edge, name, resolveSourceLoc(sigEventExpr, sm)});
+    triggers.push_back({edge, name, std::nullopt, resolveSourceLoc(sigEventExpr, sm)});
     return triggers;
 }
 
@@ -3136,7 +4063,6 @@ void resolveProceduralTimingInPlace(
     switch (timingControl->kind){
         case SyntaxKind::ImplicitEventControl:
             ctx.is_sequential = false;
-            ctx.combDrivers.clear();
             break;
         case SyntaxKind::EventControlWithExpression:{
             const auto& eventControl = timingControl->as<EventControlWithExpressionSyntax>();
@@ -3151,11 +4077,10 @@ void resolveProceduralTimingInPlace(
 
     }
     ctx.triggers = std::move(triggerFacts);
-    ctx.current_write_origin = std::format("procedural-block:{}",
-                                           reinterpret_cast<uintptr_t>(timingStatement));
+    ctx.current_write_origin = proceduralBlockOrigin(ctx, timingStatement);
     ctx.in_procedural_block = true;
-    ctx.block_drivers.clear();
     resolveStatementInPlace(statement, ctx);
+    if (ctx.is_sequential) combineSequentialFlopWrites(ctx);
     commitBlockDrivers(ctx);
 }
 
@@ -3169,15 +4094,11 @@ static void declareLocalAggregateValue(ResolutionContext& ctx,
     collectAggregateLeafPlan(type, name, {}, localLeafPlan);
     for (auto& leaf : localLeafPlan) {
         auto* node = ctx.graph.signal("", leaf.name);
-        node->type = leaf.leaf_type;
+        node->type = dfgWidthType(leaf.leaf_type);
         leaf.leaf = node;
         ctx.local_nodes[leaf.name] = node;
-        if (ctx.is_subroutine_scope) {
-            ctx.subroutine_locals.insert(leaf.name);
-        }
     }
 
-    ctx.local_declared_types[name] = type;
     ModuleNodeBinding binding;
     binding.aggregate_leaves = localLeafPlan;
     for (const auto& leaf : localLeafPlan) binding.leaves.push_back(leaf.leaf);
@@ -3199,7 +4120,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                              const InstancePath& occurrencePath,
                              FrontendDomainFacts* domainFacts,
                              LangMetadata* langMeta,
-                             bool allowFlopInitialValues) {
+                             bool allowFlopInitialValues,
+                             const ParamOverrideSites* overrideSites) {
     const std::string langMetaModulePath = [&] {
         std::string path;
         for (const auto& elem : occurrencePath.elems) {
@@ -3210,6 +4132,17 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }();
     Module resolved;
     resolved.name = unresolved.name;
+    // Shadow symbol table (step 3b); one per module, outlives every context below.
+    SymbolTable symbolTable;
+    // Imports made outside any module live in the compilation-unit scope, the parent of the
+    // module scope: a module's own declarations and imports hide them.
+    const ScopeId unitScope = symbolTable.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
+    const ScopeId moduleScope = symbolTable.addScope(unitScope, ScopeKind::Module, "");
+    // The extractor leaves an external module's body empty, so the rest of this
+    // function naturally produces exactly the stub an external module needs:
+    // parameters and port nodes and nothing else. Only the port node kinds
+    // differ, at the pre-population step below.
+    resolved.external = unresolved.is_external;
     ModuleOccurrenceKey occurrence{occurrencePath, resolved.name};
     if (domainFacts) domainFacts->getOrCreate(occurrence);
     auto localCtx = std::make_unique<ParameterContext>(topCtx);
@@ -3217,55 +4150,73 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Header imports are visible to parameters and ports. Body imports are
     // applied only after the header has been resolved.
     NamedTypeRegistry  namedTypeRegistry;
-    EnumMemberMap enumMemberValues;
+
+    // Constant evaluation and type resolution resolve names through the symbol table from the
+    // module scope; the values stay in localCtx / mergedCtx and the package registry.
+    const ConstScope modScope{&symbolTable, moduleScope};
+    const ConstScope unitConstScope{&symbolTable, unitScope};
+    // The scope an interface's member types resolve in: the interface's parameters (values in
+    // `ifaceCtx`) over the compilation unit, never over the instantiating module (an interface
+    // does not see its instantiator's names or imports).
+    auto interfaceMemberScope = [&](const UnresolvedInterface& idef,
+                                    const ParameterContext& ifaceCtx) {
+        const ScopeId id = symbolTable.addScope(unitScope, ScopeKind::Block, "");
+        for (const auto& p : idef.parameters) {
+            symbolTable.declare(id, p.name, SymKind::Param, ifaceCtx.values.at(p.name).type(),
+                                ParamRef{p.name});
+        }
+        return ConstScope{&symbolTable, id};
+    };
 
     // Seed the header namespace from package imports.
-    applyImports(globalImports,      pkgRegistry, namedTypeRegistry, enumMemberValues, *localCtx);
-    applyImports(unresolved.headerImports, pkgRegistry, namedTypeRegistry, enumMemberValues, *localCtx);
+    applyImports(globalImports, pkgRegistry, symbolTable, unitScope);
+    applyImports(unresolved.headerImports, pkgRegistry, symbolTable, moduleScope);
 
     // Compilation-unit scope typedefs are visible to header parameters and
     // ports; register them before either resolves. They can only reference
     // package imports and earlier file-scope typedefs, never module state.
     for (const auto& td : unresolved.fileScopeEnumTypedefs) {
-        if (namedTypeRegistry.contains(td.name)) {
+        if (symbolTable.findInScope(unitScope, td.name)) {
             throw CompilerError(
                 "Duplicate compilation-unit typedef: " + td.name);
         }
-        auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
-        int width = 32;
-        if (enumSyntax->baseType) {
-            width = resolveType(*enumSyntax->baseType, *localCtx,
-                                namedTypeRegistry, &pkgRegistry).width;
-        }
-        std::vector<EnumMember> members;
-        int64_t nextValue = 0;
-        for (const auto* decl : enumSyntax->members) {
-            int64_t val = nextValue;
-            if (decl->initializer)
-                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry);
-            members.push_back({std::string(decl->name.valueText()), val});
-            nextValue = val + 1;
-        }
-        Type enumType = Type::makeEnum(td.name, width, members);
-        namedTypeRegistry[td.name] = enumType;
-        for (const auto& member : members) {
-            localCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
-            enumMemberValues[member.name] = {member.value, enumType};
+        const Type enumType = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, *localCtx,
+                                              unitConstScope, &pkgRegistry, &sourceManager);
+        namedTypeRegistry[td.name] = composeType(
+            enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
+        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
+        for (const auto& member : enumType.enumInfo().members) {
+            localCtx->values[member.name] = enumMemberConstant(enumType, member);
+            symbolTable.declare(unitScope, member.name, SymKind::EnumMember, enumType,
+                                ParamRef{member.name});
         }
     }
     for (const auto& td : unresolved.fileScopeStructTypedefs) {
-        if (namedTypeRegistry.contains(td.name)) {
+        if (symbolTable.findInScope(unitScope, td.name)) {
             throw CompilerError(
                 "Duplicate compilation-unit typedef: " + td.name);
         }
-        namedTypeRegistry[td.name] = resolveStructTypedef(
-            td, *localCtx, namedTypeRegistry, "$unit::" + td.name, &pkgRegistry);
+        namedTypeRegistry[td.name] = composeType(
+            resolveStructTypedef(
+                td, *localCtx, unitConstScope, "$unit::" + td.name, &pkgRegistry),
+            {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
+        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
     }
+
+    // Where a parameter is declared, for errors reported at its declaration.
+    auto paramLoc = [&](const UnresolvedParam& param) -> std::optional<SourceLoc> {
+        if (!param.defaultValue) return std::nullopt;
+        return resolveSourceLoc(*param.defaultValue, sourceManager);
+    };
 
     // Resolve header parameters before body imports and body-local typedefs.
     for (const auto& param : unresolved.parameters) {
         resolved.parameters.push_back(resolveParameter(
-            param, topCtx, *localCtx, false, &namedTypeRegistry, &pkgRegistry, &sourceManager));
+            param, topCtx, *localCtx, false, modScope, &pkgRegistry, &sourceManager,
+            overrideSites));
+        const Param& declared = resolved.parameters.back();
+        symbolTable.declare(moduleScope, declared.name, SymKind::Param, declared.type,
+                            ParamRef{declared.name}, paramLoc(param));
     }
 
     auto mergeLocalCtx = [&]() {
@@ -3284,25 +4235,15 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if (!seenInlineEnums.insert(enumSyntax).second) return;
         std::string typeName = "$anon_enum_" +
             std::to_string(reinterpret_cast<uintptr_t>(enumSyntax));
-        int width = 32;
-        if (enumSyntax->baseType) {
-            width = resolveType(
-                *enumSyntax->baseType, *mergedCtx, namedTypeRegistry, &pkgRegistry).width;
-        }
-        std::vector<EnumMember> members;
-        int64_t nextValue = 0;
-        for (const auto* decl : enumSyntax->members) {
-            int64_t value = nextValue;
-            if (decl->initializer)
-                value = evaluateConstantExpr(decl->initializer->expr, *mergedCtx, &pkgRegistry);
-            members.push_back({std::string(decl->name.valueText()), value});
-            nextValue = value + 1;
-        }
-        Type enumType = Type::makeEnum(typeName, width, members);
+        const Type enumType = resolveEnumType(*enumSyntax, typeName, *mergedCtx, modScope,
+                                              &pkgRegistry, &sourceManager);
         namedTypeRegistry[typeName] = enumType;
-        for (const auto& member : members) {
-            mergedCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
-            enumMemberValues[member.name] = {member.value, enumType};
+        for (const auto& member : enumType.enumInfo().members) {
+            // localCtx too: mergedCtx is rebuilt from it, and the body reads these members.
+            localCtx->values[member.name] = enumMemberConstant(enumType, member);
+            mergedCtx->values[member.name] = localCtx->values[member.name];
+            symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
+                                ParamRef{member.name});
         }
     };
 
@@ -3310,12 +4251,42 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     for (const auto& sig : unresolved.inputs)  registerInlineEnum(sig);
     for (const auto& sig : unresolved.outputs) registerInlineEnum(sig);
     for (const auto& input : unresolved.inputs) {
-        addInputNode(resolved, resolveModuleNode(
-            input, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager));
+        ModuleNode node = resolveModuleNode(
+            input, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+        addInputNode(resolved, node);  // reports name/role collisions before the table sees them
+        symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
+                            ModuleNodeRef{node.name});
     }
     for (const auto& output : unresolved.outputs) {
-        addOutputNode(resolved, resolveModuleNode(
-            output, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager));
+        ModuleNode node = resolveModuleNode(
+            output, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+        addOutputNode(resolved, node);  // reports name/role collisions before the table sees them
+        symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
+                            ModuleNodeRef{node.name});
+    }
+
+    // External modules carry packed ports: scalars, vectors and packed
+    // structs (the DPI wrapper connects a packed struct as one packed net and
+    // maps each field leaf to its bit range). Unpacked aggregates would need
+    // their own boundary handling, so reject them rather than mis-wire them.
+    if (resolved.external) {
+        if (!unresolved.interfacePorts.empty()) {
+            throw CompilerError(std::format(
+                "External module '{}': interface ports are not supported",
+                resolved.name));
+        }
+        forEachNamedValueNode(resolved, [&](const ModuleNode& port) {
+            if (!port.type.unpacked_dims.empty()) {
+                throw CompilerError(std::format(
+                    "External module '{}': port '{}' has unpacked dimensions, which are "
+                    "not supported", resolved.name, port.name));
+            }
+            if (port.type.isStruct() && !port.type.isPackedStruct()) {
+                throw CompilerError(std::format(
+                    "External module '{}': port '{}' has an unpacked struct type, which is "
+                    "not supported", resolved.name, port.name));
+            }
+        });
     }
 
     // Interface-typed ports: lower each member to a ModuleNode
@@ -3347,7 +4318,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             }
         }
         ParameterContext ifaceCtx =
-            resolveInterfaceParams(idef, ip.port_name, overrides, pkgRegistry);
+            resolveInterfaceParams(idef, ip.port_name, overrides, pkgRegistry, sourceManager);
+
+        const ConstScope ifaceScope = interfaceMemberScope(idef, ifaceCtx);
 
         IfacePortView view;
         view.interface_name = ip.interface_name;
@@ -3355,7 +4328,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if (ip.dimensions.syntax && !ip.dimensions.syntax->empty()) {
             view.dimensions = ResolveDimensions(*ip.dimensions.syntax, *mergedCtx,
                                                 &pkgRegistry, &sourceManager,
-                                                &namedTypeRegistry);
+                                                modScope);
         }
 
         for (const auto& p : idef.parameters) {
@@ -3372,9 +4345,11 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         auto addMember = [&](const UnresolvedSignal& sig, bool isOutput) {
             ModuleNode node = resolveInterfaceMemberNode(
                 ip.port_name + "." + sig.name, sig, view.dimensions, ifaceCtx,
-                namedTypeRegistry, &pkgRegistry, &sourceManager);
+                ifaceScope, &pkgRegistry, &sourceManager);
             if (isOutput) addOutputNode(resolved, node);
             else addInputNode(resolved, node);
+            symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
+                                ModuleNodeRef{node.name});
             view.member_is_output[sig.name] = isOutput;
         };
         std::map<std::string, bool> modportDirs;
@@ -3415,58 +4390,97 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
     // The extractor groups body members by kind, so body imports are currently
     // module-body-wide rather than lexically ordered within the body.
-    applyImports(unresolved.bodyImports, pkgRegistry, namedTypeRegistry, enumMemberValues, *localCtx);
+    applyImports(unresolved.bodyImports, pkgRegistry, symbolTable, moduleScope);
 
-    // === Build body-local enum and struct typedef registries ===
+    // A module-level typedef hides a wildcard-imported or compilation-unit type of the same
+    // name; a type imported explicitly is a conflict (reported by declareTypedef); another
+    // typedef of this module is a duplicate.
+    auto requireFreshTypeName = [&](const std::string& name) {
+        if (symbolTable.findInScope(moduleScope, name)) {
+            throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + name);
+        }
+    };
+
+    // === Body-local typedefs and localparams, in SOURCE order ===
+    // A later declaration may use an earlier one (a localparam sizing a typedef, a typedef
+    // sizing a localparam), and a local declaration hides a wildcard-imported name of the
+    // same name from its own position on (IEEE 1800-2023 26.3). The extractor groups members
+    // by kind, so each kind becomes items ordered by position here. Signals are not part of
+    // it: a constant expression cannot name a signal.
+    struct BodyItem {
+        SourceLoc loc;
+        std::function<void()> run;
+    };
+    std::vector<BodyItem> bodyItems;
+    // Where a signal is declared (its type, else its dimensions, else its initializer).
+    auto signalLoc = [&](const UnresolvedSignal& sig) -> std::optional<SourceLoc> {
+        if (sig.type.syntax) return resolveSourceLoc(*sig.type.syntax, sourceManager);
+        if (sig.dimensions.syntax && !sig.dimensions.syntax->empty()) {
+            return resolveSourceLoc(*sig.dimensions.syntax->front(), sourceManager);
+        }
+        if (sig.initializer) return resolveSourceLoc(*sig.initializer, sourceManager);
+        return std::nullopt;
+    };
+
     for (const auto& td : unresolved.enumTypedefs) {
-        const auto& typeName = td.name;
-        auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
-        if (namedTypeRegistry.contains(typeName)) {
-            throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + typeName);
-        }
-        // Resolve the underlying base type width (e.g. logic [1:0] → width 2)
-        int width = 32;  // default if no explicit base type
-        if (enumSyntax->baseType) {
-            Type base = resolveType(*enumSyntax->baseType, *localCtx, namedTypeRegistry, &pkgRegistry);
-            width = base.width;
-        }
+        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
+            const auto& typeName = td.name;
+            auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
+            requireFreshTypeName(typeName);
+            const Type enumType = resolveEnumType(*enumSyntax, typeName, *localCtx, modScope,
+                                                  &pkgRegistry, &sourceManager);
+            namedTypeRegistry[typeName] = composeType(
+                enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
+            symbolTable.declareTypedef(moduleScope, typeName, namedTypeRegistry[typeName],
+                                       resolveSourceLoc(*td.syntax, sourceManager));
 
-        // Walk members, auto-incrementing value unless overridden
-        std::vector<EnumMember> members;
-        int64_t nextValue = 0;
-        for (const auto* decl : enumSyntax->members) {
-            int64_t val = nextValue;
-            if (decl->initializer) {
-                val = evaluateConstantExpr(decl->initializer->expr, *localCtx, &pkgRegistry);
+            // Inject member names as integer constants (for evaluateConstantExpr in localparams)
+            // and as typed entries (for buildExprDFG)
+            for (const auto& member : enumType.enumInfo().members) {
+                localCtx->values[member.name] = enumMemberConstant(enumType, member);
+                symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
+                                    ParamRef{member.name});
             }
-            members.push_back({std::string(decl->name.valueText()), val});
-            nextValue = val + 1;
-        }
-
-        Type enumType = Type::makeEnum(typeName, width, members);
-        namedTypeRegistry[typeName] = enumType;
-
-        // Inject member names as integer constants (for evaluateConstantExpr in localparams)
-        // and as typed entries (for buildExprDFG)
-        for (const auto& member : members) {
-            localCtx->values[member.name] = ConstantValue::bits(enumType, member.value);
-            enumMemberValues[member.name] = {member.value, enumType};
-        }
+            }});
     }
-
     for (const auto& td : unresolved.structTypedefs) {
-        if (namedTypeRegistry.contains(td.name)) {
-            throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + td.name);
-        }
-        namedTypeRegistry[td.name] = resolveStructTypedef(
-            td, *localCtx, namedTypeRegistry, unresolved.name + "::" + td.name, &pkgRegistry);
+        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
+            requireFreshTypeName(td.name);
+            namedTypeRegistry[td.name] = composeType(
+                resolveStructTypedef(
+                    td, *localCtx, modScope, unresolved.name + "::" + td.name, &pkgRegistry),
+                {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
+            symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry[td.name],
+                                       resolveSourceLoc(*td.syntax, sourceManager));
+            }});
     }
     // Resolve localparams (cannot be overridden by instantiation context)
     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
     for (const auto& param : unresolved.localparams) {
-        resolved.localparams.push_back(resolveParameter(
-            param, topCtx, *localCtx, true, &namedTypeRegistry, &pkgRegistry, &sourceManager));
+        if (!param.defaultValue) {
+            throw CompilerError("localparam '" + param.name + "' has no value");
+        }
+        bodyItems.push_back({resolveSourceLoc(*param.defaultValue, sourceManager), [&]() {
+            resolved.localparams.push_back(resolveParameter(
+                param, topCtx, *localCtx, true, modScope, &pkgRegistry, &sourceManager));
+            const Param& declared = resolved.localparams.back();
+            symbolTable.declare(moduleScope, declared.name, SymKind::Localparam, declared.type,
+                                ParamRef{declared.name}, paramLoc(param));
+            }});
     }
+
+    for (const auto& item : bodyItems) {
+        if (item.loc.member_path.empty()) {
+            throw CompilerError("Declaration in module '" + unresolved.name +
+                                "' is not a module-body member: cannot order it", item.loc);
+        }
+    }
+    // Syntax-tree member order is source order (includes and macros are already inlined);
+    // declarators of one member (localparam A = 1, B = A;) fall back to line/column.
+    std::stable_sort(bodyItems.begin(), bodyItems.end(), [](const BodyItem& x, const BodyItem& y) {
+        return SourceLoc::before(x.loc, y.loc);
+    });
+    for (auto& item : bodyItems) item.run();
 
     mergedCtx = mergeLocalCtx();
     for (const auto& sig : unresolved.signals) registerInlineEnum(sig);
@@ -3476,7 +4490,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     std::set<std::string> generateParentFlopNames;
     for (const auto* genBlock : unresolved.generateBlocks) {
         collectGenerateNBATargetsFromMember(
-            genBlock, *mergedCtx, sourceManager, generateParentFlopNames);
+            genBlock, *mergedCtx, sourceManager, pkgRegistry, symbolTable, moduleScope,
+            generateParentFlopNames);
     }
     for (const auto& flop : unresolved.flops) {
         generateParentFlopNames.erase(flop.name);
@@ -3495,15 +4510,16 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 "targets) may have declaration initializers",
                 resolveSourceLoc(*signal.initializer, sourceManager));
         }
-        auto sig = resolveModuleNode(signal, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager);
-        addInternalNode(resolved, sig);
+        auto sig = resolveModuleNode(signal, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+        addInternalNode(resolved, sig);  // reports collisions before the table sees them
+        symbolTable.declare(moduleScope, sig.name, SymKind::Var, sig.type,
+                            ModuleNodeRef{sig.name}, signalLoc(signal));
     }
 
-    // Resolve flops and build flopNames set
-    std::set<std::string> flopNames;
+    // Resolve flops
     auto addResolvedFlop = [&](const UnresolvedSignal& flop) {
-        const auto& resolvedModuleNode = (resolveModuleNode(flop, *mergedCtx, namedTypeRegistry, &pkgRegistry, &sourceManager));
-        std::vector<int64_t> initialValues;
+        const auto& resolvedModuleNode = (resolveModuleNode(flop, *mergedCtx, modScope, &pkgRegistry, &sourceManager));
+        std::vector<BitVectorValue> initialValues;
         if (flop.initializer) {
             const auto initLoc = resolveSourceLoc(*flop.initializer, sourceManager);
             if (!allowFlopInitialValues) {
@@ -3515,9 +4531,17 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             }
             const ConstantValue initValue = evaluateConstantValue(
                 flop.initializer, resolvedModuleNode.type, *mergedCtx,
-                pkgRegistry, &namedTypeRegistry, sourceManager);
+                pkgRegistry, modScope, sourceManager);
             initialValues = flattenConstantToLeaves(
                 initValue, resolvedModuleNode.type, initLoc);
+        }
+        // A registered output is already declared as a port; promote it.
+        if (symbolTable.findInScope(moduleScope, resolvedModuleNode.name)) {
+            symbolTable.promoteToFlop(moduleScope, resolvedModuleNode.name,
+                                      resolvedModuleNode.type, resolved.flops.size());
+        } else {
+            symbolTable.declare(moduleScope, resolvedModuleNode.name, SymKind::Flop,
+                                resolvedModuleNode.type, FlopIndex{resolved.flops.size()});
         }
         resolved.flops.push_back(FlopInfo{
                 .name = resolvedModuleNode.name,
@@ -3529,7 +4553,6 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 .reset_domains = {},
                 .binding = {},
                 });
-        flopNames.insert(flop.name);
     };
     for (const auto& flop : unresolved.flops) {
         addResolvedFlop(flop);
@@ -3548,7 +4571,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // a flop (registered output); combinational outputs have no storage to
     // initialize.
     for (const auto& output : unresolved.outputs) {
-        if (output.initializer && !flopNames.contains(output.name)) {
+        const Symbol* outSym = symbolTable.findInScope(moduleScope, output.name);
+        if (output.initializer && !(outSym && outSym->kind == SymKind::Flop)) {
             throw CompilerError(
                 "Initializer on output port '" + output.name +
                 "' is not supported: only registered outputs (non-blocking "
@@ -3575,7 +4599,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
         std::map<std::string, ConstantValue> overrides = parseInterfaceParamOverrides(
             moduleInst->parameters, idef, *mergedCtx, pkgRegistry, sourceManager,
-            namedTypeRegistry);
+            modScope);
 
         for (const auto* inst : moduleInst->instances) {
             if (!inst->decl) {
@@ -3590,14 +4614,16 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                     resolveSourceLoc(*inst, sourceManager));
             }
             ParameterContext ifaceCtx =
-                resolveInterfaceParams(idef, instName, overrides, pkgRegistry);
+                resolveInterfaceParams(idef, instName, overrides, pkgRegistry, sourceManager);
+
+            const ConstScope ifaceScope = interfaceMemberScope(idef, ifaceCtx);
 
             IfaceInstanceView view;
             view.interface_name = typeName;
             if (!inst->decl->dimensions.empty()) {
                 view.dimensions = ResolveDimensions(inst->decl->dimensions, *mergedCtx,
                                                     &pkgRegistry, &sourceManager,
-                                                    &namedTypeRegistry);
+                                                    modScope);
             }
             for (const auto& [pname, value] : ifaceCtx.values) {
                 view.param_values.emplace(pname, value);
@@ -3614,9 +4640,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             }
 
             auto addMember = [&](const UnresolvedSignal& sig) {
-                addInternalNode(resolved, resolveInterfaceMemberNode(
+                ModuleNode memberNode = resolveInterfaceMemberNode(
                     instName + "." + sig.name, sig, view.dimensions, ifaceCtx,
-                    namedTypeRegistry, &pkgRegistry, &sourceManager));
+                    ifaceScope, &pkgRegistry, &sourceManager);
+                addInternalNode(resolved, memberNode);
+                symbolTable.declare(moduleScope, memberNode.name, SymKind::Var,
+                                    memberNode.type, ModuleNodeRef{memberNode.name});
                 view.member_names.insert(sig.name);
             };
             for (const auto& sig : idef.input_ports)  addMember(sig);
@@ -3652,24 +4681,15 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }
     if (!ifaceInstanceViews.empty()) mergedCtx = mergeLocalCtx();
 
-    // === Build subroutine registry from module-local functions ===
-    std::map<std::string, const FunctionDeclarationSyntax*> subroutineRegistry;
-    for (const auto* fn : unresolved.functions)
-        subroutineRegistry[getFuncName(*fn)] = fn;
-
-    // Also add wildcard-imported package functions so they can be called unqualified
-    auto addWildcardFunctions = [&](const std::vector<ImportSpec>& imports) {
-        for (const auto& spec : imports) {
-            if (spec.item) continue;  // skip explicit (non-wildcard) imports
-            auto pkgIt = pkgRegistry.find(spec.package_name);
-            if (pkgIt == pkgRegistry.end()) continue;
-            for (const auto& [fname, fdecl] : pkgIt->second.functions)
-                subroutineRegistry.emplace(fname, fdecl);  // module-local wins on conflict
-        }
-    };
-    addWildcardFunctions(globalImports);
-    addWildcardFunctions(unresolved.headerImports);
-    addWildcardFunctions(unresolved.bodyImports);
+    // === Module-local functions are Function symbols of the module scope ===
+    // A function's body resolves names and constants in the scope that declares it.
+    const SubroutineInfo::DeclScope moduleDeclScope{
+        .scope = moduleScope,
+        .params = &*mergedCtx};
+    for (const auto* fn : unresolved.functions) {
+        symbolTable.declareFunction(moduleScope, getFuncName(*fn), fn,
+                                    resolveSourceLoc(*fn, sourceManager));
+    }
 
     // === Create single DFG and pre-populate ===
     resolved.dfg = std::make_unique<DFG>();
@@ -3680,37 +4700,36 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if ((parameter.type.isStruct() || !parameter.type.unpacked_dims.empty())) {
             continue;
         }
-        if (auto scalar = parameter.value.asInt64()) {
-            parameter.dfg_node = graph.named_constant(*scalar, "", parameter.name);
-            parameter.dfg_node->type = parameter.type;
-        }
+        if (!parameter.value.isBits()) continue;  // e.g. real-valued
+        parameter.dfg_node =
+            graph.named_constant(parameter.value.toBitVectorValue(), "", parameter.name);
+        parameter.dfg_node->type = dfgWidthType(parameter.type);
     }
 
     // Pre-populate module LOCALPARAMS
-    // For enum-typed localparams, fix the node type and inject into enumMemberValues
-    // so that buildExprDFG returns properly-typed CONST nodes for them.
+    // For enum-typed localparams, fix the node type so that buildExprDFG returns
+    // properly-typed CONST nodes for them.
     for (auto& parameter : resolved.localparams) {
         if (parameter.type.isStruct() || !parameter.type.unpacked_dims.empty()) {
             continue;
         }
-        auto scalar = parameter.value.asInt64();
-        if (!scalar) continue;
-        auto* node = graph.named_constant(*scalar, "", parameter.name);
+        if (!parameter.value.isBits()) continue;  // e.g. real-valued
+        auto* node =
+            graph.named_constant(parameter.value.toBitVectorValue(), "", parameter.name);
         parameter.dfg_node = node;
-        node->type = parameter.type;
-        if (parameter.type.isEnum()) {
-            enumMemberValues[parameter.name] = {*scalar, parameter.type};
-        }
+        node->type = dfgWidthType(parameter.type);
     }
 
     // Pre-populate module INPUTS (ports only)
     forEachInputNode(resolved, [&](ModuleNode& input) {
-        prePopulateInput(graph, input);
+        if (resolved.external) prePopulateExternalInput(graph, input);
+        else prePopulateInput(graph, input);
     });
 
     // Pre-populate module OUTPUTS (ports only, no driver yet)
     forEachOutputNode(resolved, [&](ModuleNode& output) {
-        prePopulateOutput(graph, output);
+        if (resolved.external) prePopulateExternalOutput(graph, output);
+        else prePopulateOutput(graph, output);
     });
 
     // Pre-populate FLOP .d/.q DFG nodes directly from resolved.flops
@@ -3725,12 +4744,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
     // === Resolve all blocks into the shared graph ===
     // Create resolution context
-    ResolutionContext resCtx{
-        graph, &resolved, flopNames, *mergedCtx, sourceManager, false, {},
-        domainFacts, occurrence, {},
-        "", {}, {}, {}, {}, {}, namedTypeRegistry, enumMemberValues, pkgRegistry,
-        moduleLookup, globalImports, "", {}, {}, subroutineRegistry
-    };
+    ResolutionContext resCtx(
+        graph, &resolved, *mergedCtx, sourceManager, domainFacts, occurrence,
+        pkgRegistry, moduleLookup, globalImports);
+    resCtx.module_decl_scope = &moduleDeclScope;
+    resCtx.symbols = &symbolTable;
+    resCtx.current_scope = moduleScope;
     resCtx.interfaceLookup = &interfaceLookup;
     resCtx.interface_ports = std::move(ifacePortViews);
     resCtx.interface_instances = std::move(ifaceInstanceViews);
@@ -3796,8 +4815,13 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }
 
     for (const auto& assign : unresolved.assignStatements) {
-        resCtx.combDrivers.clear();  // each assign statement is independent
         resolveAssignInPlace(assign, resCtx);
+    }
+
+    // Net declaration assignments are continuous assigns to the declared net.
+    for (const auto& signal : unresolved.signals) {
+        if (!signal.netInitializer) continue;
+        resolveNetDeclAssign(signal.name, signal.netInitializer, resCtx);
     }
 
     for (const auto& genBlock : unresolved.generateBlocks) {
@@ -3815,9 +4839,11 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
 
         ParameterContext instCtx;
+        ParamOverrideSites instSites;
         if (moduleInst->parameters) {
             instCtx = parseParameterValueAssignment(
-                *moduleInst->parameters, *mergedCtx, pkgRegistry, sourceManager, &namedTypeRegistry);
+                *moduleInst->parameters, *it->second, *mergedCtx, pkgRegistry, sourceManager,
+                modScope, instSites);
         }
 
         // Process each instance: resolve the submodule fresh per instance so
@@ -3830,12 +4856,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
             InstancePath childOccurrencePath = appendInstancePath(occurrencePath, instanceName);
             instantiateSubmoduleInstance(*it->second, submoduleName, *inst,
-                                         instanceName, instCtx,
+                                         instanceName, instCtx, instSites,
                                          childOccurrencePath, resCtx);
         }
     }
 
-    validatePartialTargetsFullyDriven(resCtx.partial_drivers);
+    validatePartialTargetsFullyDriven(resCtx);
     rebuildModuleNodeIndexRecursively(resolved);
     return resolved;
 }
@@ -3912,6 +4938,19 @@ Module resolveModules(
     if (it == moduleLookup.end()) {
         throw CompilerError(std::format(
             "Top module '{}' not found in input files", topModuleName));
+    }
+
+    // A --params name must be a parameter of the top module.
+    for (const auto& [name, value] : topParams.values) {
+        const bool known = std::any_of(it->second->parameters.begin(), it->second->parameters.end(),
+                                       [&](const UnresolvedParam& p) { return p.name == name; });
+        if (!known) {
+            throw CompilerError(std::format(
+                "--params {}: top module '{}' has no parameter '{}'{}", name, topModuleName, name,
+                std::any_of(it->second->localparams.begin(), it->second->localparams.end(),
+                            [&](const UnresolvedParam& p) { return p.name == name; })
+                    ? " (it is a localparam, which cannot be overridden)" : ""));
+        }
     }
 
     return resolveModule(*it->second, topParams, moduleLookup, interfaceLookup,

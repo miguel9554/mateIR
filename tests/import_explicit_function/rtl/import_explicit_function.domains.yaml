@@ -1,0 +1,11 @@
+module_name: import_explicit_function
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [a, y]

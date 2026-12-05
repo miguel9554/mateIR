@@ -1,0 +1,29 @@
+module_name: const_eval_ieee
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - u
+    - x_o
+    - e_o
+    - l_o
+    - d_o
+    - m_o
+    - s_o
+    - w_o
+    - k_o
+    - p_o
+    - b_o
+    - r_o
+    - q_o
+    - g1_o
+    - g2_o
+    - g3_o
+    - g4_o
+    - gc_o

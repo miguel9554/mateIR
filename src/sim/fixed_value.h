@@ -1,9 +1,9 @@
 #pragma once
 
-#include "sim/word_ops.h"
+#include "util/word_ops.h"
 
-#ifdef MATE_FIXED_VALUE_ENABLE_SIMVALUE_INTEROP
-#include "sim/sim_value.h"
+#ifdef MATE_FIXED_VALUE_ENABLE_BIT_VECTOR_VALUE_INTEROP
+#include "util/bit_vector_value.h"
 #endif
 
 #include <algorithm>
@@ -91,13 +91,13 @@ struct FixedValue {
         }
     }
 
-#ifdef MATE_FIXED_VALUE_ENABLE_SIMVALUE_INTEROP
-    static FixedValue fromSimValue(const SimValue& value) {
+#ifdef MATE_FIXED_VALUE_ENABLE_BIT_VECTOR_VALUE_INTEROP
+    static FixedValue fromBitVectorValue(const BitVectorValue& value) {
         if (value.isAggregate()) {
-            throw std::invalid_argument("FixedValue cannot convert aggregate SimValue");
+            throw std::invalid_argument("FixedValue cannot convert aggregate BitVectorValue");
         }
         if (value.width() != Width) {
-            throw std::invalid_argument("FixedValue SimValue width mismatch");
+            throw std::invalid_argument("FixedValue BitVectorValue width mismatch");
         }
         FixedValue result;
         for (int bit = 0; bit < Width; ++bit) {
@@ -106,8 +106,8 @@ struct FixedValue {
         return result;
     }
 
-    SimValue toSimValue() const {
-        SimValue result = SimValue::zero(Width, Signed);
+    BitVectorValue toBitVectorValue() const {
+        BitVectorValue result = BitVectorValue::zero(Width, Signed);
         for (int bit = 0; bit < Width; ++bit) {
             if (getBit(bit)) result.setBit(bit, true);
         }
@@ -127,8 +127,10 @@ struct FixedValue {
         wordops::setBit(w, kWords, Width, bit, value);
     }
 
+    // Direct and branch-free (no wordops::requireBuffer throw edge): the buffer is the
+    // fixed member array, and a call here keeps -O1 from inlining fromU64/fromWords.
     void maskTopWord() {
-        wordops::maskTopWord(w, kWords, Width);
+        w[kWords - 1] &= kTopWordMask;
     }
 
     template <int NewWidth, bool NewSigned = Signed>
@@ -225,7 +227,7 @@ struct FixedValue {
     FixedValue shr(uint64_t amount, bool arithmetic) const {
         FixedValue result;
         if constexpr (kWords == 1) {
-            if (arithmetic && Signed) {
+            if (arithmetic) {
                 // Sign-extend to 64 bits, arithmetic-shift, re-mask. Clamp the
                 // amount to 63: the sign already fills every bit by then, and
                 // shifting an int64 by >= 64 is undefined.
@@ -238,7 +240,7 @@ struct FixedValue {
                 result.w[0] = amount >= 64 ? 0 : w[0] >> amount;
             }
         } else {
-            wordops::shiftRight(result.w, w, kWords, Width, amount, arithmetic, Signed);
+            wordops::shiftRight(result.w, w, kWords, Width, amount, arithmetic);
         }
         return result;
     }
@@ -263,146 +265,128 @@ struct FixedValue {
         return result;
     }
 
+    // Binary ops require equal operand widths (the DFG equal-width contract);
+    // nothing is extended here, so signedness never changes the result bits.
     template <int RWidth, bool RSigned>
-    FixedValue<(Width > RWidth ? Width : RWidth), Signed && RSigned>
+    FixedValue<Width, Signed && RSigned>
     bitwiseAnd(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int OutWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<OutWidth, Signed>();
-        auto rhs_wide = rhs.template resized<OutWidth, RSigned>();
-        FixedValue<OutWidth, Signed && RSigned> result;
-        if constexpr (result.kWords == 1) {
-            result.w[0] = lhs_wide.w[0] & rhs_wide.w[0];
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        FixedValue<Width, Signed && RSigned> result;
+        if constexpr (kWords == 1) {
+            result.w[0] = w[0] & rhs.w[0];
         } else {
-            wordops::bitwiseAnd(result.w, lhs_wide.w, rhs_wide.w, result.kWords, OutWidth);
+            wordops::bitwiseAnd(result.w, w, rhs.w, kWords, Width);
         }
         return result;
     }
 
     template <int RWidth, bool RSigned>
-    FixedValue<(Width > RWidth ? Width : RWidth), Signed && RSigned>
+    FixedValue<Width, Signed && RSigned>
     bitwiseOr(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int OutWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<OutWidth, Signed>();
-        auto rhs_wide = rhs.template resized<OutWidth, RSigned>();
-        FixedValue<OutWidth, Signed && RSigned> result;
-        if constexpr (result.kWords == 1) {
-            result.w[0] = lhs_wide.w[0] | rhs_wide.w[0];
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        FixedValue<Width, Signed && RSigned> result;
+        if constexpr (kWords == 1) {
+            result.w[0] = w[0] | rhs.w[0];
         } else {
-            wordops::bitwiseOr(result.w, lhs_wide.w, rhs_wide.w, result.kWords, OutWidth);
+            wordops::bitwiseOr(result.w, w, rhs.w, kWords, Width);
         }
         return result;
     }
 
     template <int RWidth, bool RSigned>
-    FixedValue<(Width > RWidth ? Width : RWidth), Signed && RSigned>
+    FixedValue<Width, Signed && RSigned>
     bitwiseXor(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int OutWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<OutWidth, Signed>();
-        auto rhs_wide = rhs.template resized<OutWidth, RSigned>();
-        FixedValue<OutWidth, Signed && RSigned> result;
-        if constexpr (result.kWords == 1) {
-            result.w[0] = lhs_wide.w[0] ^ rhs_wide.w[0];
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        FixedValue<Width, Signed && RSigned> result;
+        if constexpr (kWords == 1) {
+            result.w[0] = w[0] ^ rhs.w[0];
         } else {
-            wordops::bitwiseXor(result.w, lhs_wide.w, rhs_wide.w, result.kWords, OutWidth);
+            wordops::bitwiseXor(result.w, w, rhs.w, kWords, Width);
         }
         return result;
     }
 
     template <int RWidth, bool RSigned>
-    FixedValue<(Width > RWidth ? Width : RWidth), Signed && RSigned>
+    FixedValue<Width, Signed && RSigned>
     bitwiseXnor(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int OutWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<OutWidth, Signed>();
-        auto rhs_wide = rhs.template resized<OutWidth, RSigned>();
-        FixedValue<OutWidth, Signed && RSigned> result;
-        if constexpr (result.kWords == 1) {
-            result.w[0] = ~(lhs_wide.w[0] ^ rhs_wide.w[0]) & result.kTopWordMask;
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        FixedValue<Width, Signed && RSigned> result;
+        if constexpr (kWords == 1) {
+            result.w[0] = ~(w[0] ^ rhs.w[0]) & kTopWordMask;
         } else {
-            wordops::bitwiseXnor(result.w, lhs_wide.w, rhs_wide.w, result.kWords, OutWidth);
+            wordops::bitwiseXnor(result.w, w, rhs.w, kWords, Width);
         }
         return result;
     }
 
     template <int RWidth, bool RSigned>
-    FixedValue<(Width > RWidth ? Width : RWidth), Signed && RSigned>
+    FixedValue<Width, Signed && RSigned>
     add(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int OutWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<OutWidth, Signed>();
-        auto rhs_wide = rhs.template resized<OutWidth, RSigned>();
-        FixedValue<OutWidth, Signed && RSigned> result;
-        if constexpr (result.kWords == 1) {
-            result.w[0] = (lhs_wide.w[0] + rhs_wide.w[0]) & result.kTopWordMask;
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        FixedValue<Width, Signed && RSigned> result;
+        if constexpr (kWords == 1) {
+            result.w[0] = (w[0] + rhs.w[0]) & kTopWordMask;
         } else {
-            wordops::add(result.w, lhs_wide.w, rhs_wide.w, result.kWords, OutWidth);
+            wordops::add(result.w, w, rhs.w, kWords, Width);
         }
         return result;
     }
 
     template <int RWidth, bool RSigned>
-    FixedValue<(Width > RWidth ? Width : RWidth), Signed && RSigned>
+    FixedValue<Width, Signed && RSigned>
     sub(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int OutWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<OutWidth, Signed>();
-        auto rhs_wide = rhs.template resized<OutWidth, RSigned>();
-        FixedValue<OutWidth, Signed && RSigned> result;
-        if constexpr (result.kWords == 1) {
-            result.w[0] = (lhs_wide.w[0] - rhs_wide.w[0]) & result.kTopWordMask;
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        FixedValue<Width, Signed && RSigned> result;
+        if constexpr (kWords == 1) {
+            result.w[0] = (w[0] - rhs.w[0]) & kTopWordMask;
         } else {
-            wordops::sub(result.w, lhs_wide.w, rhs_wide.w, result.kWords, OutWidth);
+            wordops::sub(result.w, w, rhs.w, kWords, Width);
         }
         return result;
     }
 
     template <int RWidth, bool RSigned>
-    FixedValue<(Width > RWidth ? Width : RWidth), Signed && RSigned>
+    FixedValue<Width, Signed && RSigned>
     mul(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int OutWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<OutWidth, false>();
-        auto rhs_wide = rhs.template resized<OutWidth, false>();
-        FixedValue<OutWidth, Signed && RSigned> result;
-        if constexpr (result.kWords == 1) {
-            result.w[0] = (lhs_wide.w[0] * rhs_wide.w[0]) & result.kTopWordMask;
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        FixedValue<Width, Signed && RSigned> result;
+        if constexpr (kWords == 1) {
+            result.w[0] = (w[0] * rhs.w[0]) & kTopWordMask;
         } else {
-            wordops::mul(result.w, lhs_wide.w, rhs_wide.w, result.kWords, OutWidth);
+            wordops::mul(result.w, w, rhs.w, kWords, Width);
         }
         return result;
     }
 
     template <int RWidth, bool RSigned>
     bool eq(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int CompareWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<CompareWidth, Signed>();
-        auto rhs_wide = rhs.template resized<CompareWidth, RSigned>();
-        if constexpr (lhs_wide.kWords == 1) {
-            return lhs_wide.w[0] == rhs_wide.w[0];
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        if constexpr (kWords == 1) {
+            return w[0] == rhs.w[0];
         } else {
-            return wordops::eq(lhs_wide.w, rhs_wide.w, lhs_wide.kWords, CompareWidth);
+            return wordops::eq(w, rhs.w, kWords, Width);
         }
     }
 
     template <int RWidth, bool RSigned>
     bool unsignedLt(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int CompareWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<CompareWidth, false>();
-        auto rhs_wide = rhs.template resized<CompareWidth, false>();
-        if constexpr (lhs_wide.kWords == 1) {
-            return lhs_wide.w[0] < rhs_wide.w[0];
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        if constexpr (kWords == 1) {
+            return w[0] < rhs.w[0];
         } else {
-            return wordops::unsignedLt(lhs_wide.w, rhs_wide.w, lhs_wide.kWords, CompareWidth);
+            return wordops::unsignedLt(w, rhs.w, kWords, Width);
         }
     }
 
     template <int RWidth, bool RSigned>
     bool signedLt(const FixedValue<RWidth, RSigned>& rhs) const {
-        constexpr int CompareWidth = Width > RWidth ? Width : RWidth;
-        auto lhs_wide = resized<CompareWidth, true>();
-        auto rhs_wide = rhs.template resized<CompareWidth, true>();
-        if constexpr (lhs_wide.kWords == 1) {
-            constexpr uint64_t sign_bit = uint64_t{1} << (CompareWidth - 1);
-            return static_cast<int64_t>((lhs_wide.w[0] ^ sign_bit) - sign_bit) <
-                   static_cast<int64_t>((rhs_wide.w[0] ^ sign_bit) - sign_bit);
+        static_assert(RWidth == Width, "FixedValue binary ops require equal widths");
+        if constexpr (kWords == 1) {
+            constexpr uint64_t sign_bit = uint64_t{1} << (Width - 1);
+            return static_cast<int64_t>((w[0] ^ sign_bit) - sign_bit) <
+                   static_cast<int64_t>((rhs.w[0] ^ sign_bit) - sign_bit);
         } else {
-            return wordops::signedLt(lhs_wide.w, rhs_wide.w, lhs_wide.kWords, CompareWidth);
+            return wordops::signedLt(w, rhs.w, kWords, Width);
         }
     }
 

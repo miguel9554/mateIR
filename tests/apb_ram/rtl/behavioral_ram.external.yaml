@@ -1,0 +1,6 @@
+# behavioral_ram is a behavioral memory model: its storage is a SystemVerilog
+# associative array written with a blocking assignment, which mate does not
+# lower. Declaring it external means only its port list is extracted; the
+# instance's ports become reversed-direction boundary nodes at the model
+# boundary, and the generated SV wrapper instantiates the real module.
+module_name: behavioral_ram

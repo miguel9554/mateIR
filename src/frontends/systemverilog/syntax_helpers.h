@@ -1,6 +1,7 @@
 #pragma once
 
 #include "frontends/systemverilog/unresolved.h"
+#include "slang/text/SourceManager.h"
 
 // Forward declarations for slang types
 namespace slang::syntax {
@@ -27,7 +28,8 @@ std::string getFuncName(const slang::syntax::FunctionDeclarationSyntax& decl);
 UnresolvedType extractDataType(const slang::syntax::DataTypeSyntax& syntax);
 
 // Extract module header information (name, ports, parameters) - all unresolved
-UnresolvedModule extractModuleHeader(const slang::syntax::ModuleHeaderSyntax& header);
+UnresolvedModule extractModuleHeader(const slang::syntax::ModuleHeaderSyntax& header,
+                                     const slang::SourceManager& sm);
 
 std::vector<UnresolvedParam> extractParameter(const slang::syntax::ParameterDeclarationBaseSyntax* declaration, std::vector<UnresolvedParam> params);
 

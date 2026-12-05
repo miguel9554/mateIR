@@ -1,0 +1,16 @@
+module_name: external_struct_ports
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - done_q
+    - code_q
+    - tag_q
+    - mix_q
+    - arr1_q
+    - arr0_q

@@ -1,0 +1,11 @@
+module_name: output_port_select_targets
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [in, o_vd, o_vo, o_va, o_vp, o_vi, o_v3, o_v5, o_va2, o_s, o_s2, o_m, o_mo]

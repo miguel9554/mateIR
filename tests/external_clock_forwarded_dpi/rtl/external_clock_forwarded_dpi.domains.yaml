@@ -1,0 +1,12 @@
+module_name: external_clock_forwarded_dpi
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - d
+    - a_o
+    - b_o

@@ -1,0 +1,21 @@
+# Top ports synchronous to a clock made by an external instance deep in the
+# hierarchy: the domain's source is `<instance path>.<port>`, an input AND an
+# output port in the same domain.
+module_name: external_clock_top_source_static
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - en
+    - d
+    - q
+  gated:
+    source: w.u1.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - dg
+    - qg

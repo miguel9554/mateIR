@@ -1,0 +1,18 @@
+module_name: external_clock_output_same
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en
+    - d
+    - q
+  gclk:
+    source: u_cg.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - cnt_a_o
+    - cnt_b_o

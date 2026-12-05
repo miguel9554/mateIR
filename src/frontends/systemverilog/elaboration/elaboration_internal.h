@@ -8,6 +8,7 @@
 #include "mateir/types.h"
 #include "frontends/systemverilog/domain_facts.h"
 #include "frontends/systemverilog/elaboration/elaboration.h"
+#include "frontends/systemverilog/elaboration/symbol_table.h"
 #include "frontends/systemverilog/unresolved.h"
 #include "mateir/dfg.h"
 #include "mateir/lang_metadata.h"
@@ -16,6 +17,7 @@
 
 #include <optional>
 #include <set>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -32,8 +34,18 @@ namespace mate {
 
 // Named type registry: typedef name → Type (enum/struct)
 using NamedTypeRegistry  = std::map<std::string, Type>;
-// Map from enum member/enum-typed-localparam name → (integer value, enum Type)
-using EnumMemberMap = std::map<std::string, std::pair<int64_t, Type>>;
+// Map from enum member name → its value, typed as its enum
+using EnumMemberMap = std::map<std::string, ConstantValue>;
+
+// The scope constant evaluation and type resolution resolve names in. Every name (constant,
+// enum member, genvar, typedef) is looked up through the symbol table from `scope`: own
+// declarations, explicit imports, wildcard imports, then the parent scope (IEEE 1800-2023 23.9,
+// 26.3). The values themselves stay in the ParameterContext / PackageEntry the evaluator is
+// given; the table decides which name they belong to.
+struct ConstScope {
+    const SymbolTable* symbols;
+    ScopeId scope;
+};
 
 // Package registry: package name → its resolved enum types and members
 struct PackageEntry {
@@ -41,6 +53,9 @@ struct PackageEntry {
     EnumMemberMap enumMembers;
     std::map<std::string, ConstantValue> constants;
     std::map<std::string, const slang::syntax::FunctionDeclarationSyntax*> functions;
+    // The package's constants and enum members as a context: the environment its functions'
+    // bodies evaluate constants in (IEEE 1800-2023 26.2: names resolve inside the package).
+    ParameterContext paramCtx;
 };
 using PackageRegistry = std::map<std::string, PackageEntry>;
 
@@ -56,9 +71,52 @@ struct PartialSliceDriver {
 struct PartialTargetState {
     Type type;
     std::vector<PartialSliceDriver> slices;
+    // The materialized value of `slices` as last published, by the block (write origin) that
+    // published it: what a read of the target in that block sees (readCurrent). Part of the run
+    // state, so a branch baseline restores it with the runs.
+    DFGNode* current = nullptr;
+    std::string current_origin;
 };
 
-using PartialDriverMap = std::unordered_map<std::string, PartialTargetState>;
+// Run state by target (branch baselines and arm deltas): only targets that have runs.
+using PartialDriverMap = std::map<TargetKey, PartialTargetState>;
+
+// Bit ranges per target assigned by the branch arm (or block) being elaborated; branch merges
+// start each arm empty and fold the arms back into the enclosing one. The case no-match X covers
+// exactly these ranges, not the run state (which also holds baseline).
+using WrittenRanges = std::map<TargetKey, std::vector<std::pair<int64_t, int64_t>>>;
+
+struct WrittenRange {
+    int64_t low;
+    int64_t high;
+    std::optional<SourceLoc> loc;
+};
+
+// Everything the frontend knows about writes to one target (one declared leaf and role). Keyed by
+// TargetKey, so two declarations that share a name (a generate local shadowing a module signal,
+// the same local of two generate iterations) never share state.
+struct WriteState {
+    // The runs written so far: disjoint, only bits actually written. A single full-width run
+    // materializes as the bare expression, several as one CONCAT; bits no run covers are held
+    // (q / the target's storage / X) when materialized. Empty = no live run state.
+    PartialTargetState runs;
+    std::optional<std::string> full_origin;
+    std::optional<SourceLoc> full_loc;
+    // Sequential flop targets: bits written by the block being elaborated (union over all
+    // branches), consumed at block end.
+    std::vector<WrittenRange> block_written;
+    // Slices written by finished sequential blocks (the target's owned bits), stamped with each
+    // block's origin. Only bits actually written; holds are not recorded.
+    std::vector<PartialSliceDriver> committed_slices;
+};
+
+// The write environment of one module: shared by every ResolutionContext of the module's
+// elaboration (generate scopes, loop iterations, inlined subroutines), so writes made in a child
+// are visible to the parent without copying back. Frontend-private: dies with resolveModule.
+struct WriteEnv {
+    std::map<TargetKey, WriteState> targets;
+    WrittenRanges arm_written;
+};
 
 // Elaboration-time view of an interface-typed module port after lowering.
 // Members become ModuleNodes named "<port>.<member>"; directions come from the
@@ -83,26 +141,48 @@ struct IfaceInstanceView {
     std::set<std::string> member_names;
 };
 
-// Context struct for resolution - bundles all parameters needed during DFG building
-struct ResolutionContext {
-    DFG& graph;
-    Module* thisModule;
-    const std::set<std::string>& flopNames;
-    const ParameterContext& params;
-    const slang::SourceManager& sm;
-    bool is_sequential;
+// A registered subroutine. Bodies resolve names and constants in the scope where the
+// subroutine is DECLARED (static scoping, IEEE 1800-2023 13 / 23.9), never at the call site.
+struct SubroutineInfo {
+    struct DeclScope {
+        ScopeId scope = InvalidScope;
+        const ParameterContext* params = nullptr;
+    };
+    const slang::syntax::FunctionDeclarationSyntax* decl = nullptr;
+    // The scope of the declaring module or package.
+    DeclScope decl_scope;
+};
+
+// All by-value scope state of a ResolutionContext. Split from the reference
+// members (which cannot be reassigned) so a child scope can copy every field.
+struct ResolutionState {
+    Module* thisModule = nullptr;
+    bool is_sequential = false;
     std::vector<EventTriggerFact> triggers;
-    FrontendDomainFacts* domain_facts;
+    FrontendDomainFacts* domain_facts = nullptr;
     ModuleOccurrenceKey occurrence;
 
-    // In combinational blocks, tracks the current driver for each named target.
-    // When a target is assigned (e.g., `x = expr`), the driver is stored here.
-    // Subsequent reads of `x` in the same block return this driver instead of
-    // the bound DFG node, avoiding structural cycles from patterns like:
-    //   x = 42 + count;
-    //   x = 43 + x;   // RHS `x` must resolve to ADD(42, count), not SIGNAL(x)
-    std::map<std::string, DFGNode*> combDrivers;
+    // Per-module symbol table (owned by resolveModule) and the scope this context
+    // declares into / looks up from. Shadow-only in step 3b.
+    SymbolTable* symbols = nullptr;
+    ScopeId current_scope = InvalidScope;
 
+    // The scope constant evaluation and type resolution resolve names in.
+    ConstScope constScope() const {
+        if (!symbols) throw CompilerError("constScope: no symbol table in this context");
+        return ConstScope{symbols, current_scope};
+    }
+
+    // Opens a child scope of current_scope and makes it current.
+    void enterScope(ScopeKind kind, std::string path) {
+        if (!symbols) throw CompilerError("enterScope: no symbol table in this context");
+        current_scope = symbols->addScope(current_scope, kind, std::move(path));
+    }
+    // Declares a symbol in current_scope.
+    void declareSymbol(std::string name, SymKind kind, Type type, SymbolTarget target) {
+        if (!symbols) throw CompilerError("declareSymbol: no symbol table in this context");
+        symbols->declare(current_scope, std::move(name), kind, std::move(type), std::move(target));
+    }
     // Generate-scope fields:
     // instance_path: the generate scope path (e.g. "g_lane[0]") — empty for top-level
     std::string instance_path;
@@ -111,51 +191,29 @@ struct ResolutionContext {
     // Wires: "name[i]" → leaf_node (for arrays; no aggregate base-name entry)
     //        "name" → node (for scalars)
     std::map<std::string, DFGNode*> local_nodes;
-    // local_declared_types: base name -> full declared type for local aggregate
-    // values that are not represented as a module-level ModuleNode.
-    std::map<std::string, Type> local_declared_types;
     // Local aggregate bindings keyed by base declaration name.
     std::map<std::string, ModuleNodeBinding> local_aggregate_bindings;
-    // local_flop_names: base names of flops declared in this generate scope
-    std::set<std::string> local_flop_names;
-    // generate_scope_names: base names declared in the current named generate block.
-    // canonicalTargetKey prefixes only these names, leaving inherited module-level
-    // names unqualified even when instance_path is non-empty.
-    std::set<std::string> generate_scope_names;
 
     // Enum type registry and member map (populated in resolveModule before elaboration)
-    const NamedTypeRegistry&   namedTypeRegistry;
-    const EnumMemberMap&  enumMemberValues;
     // Package registry (for pkg::type and pkg::MEMBER references)
-    const PackageRegistry& pkgRegistry;
     // Module lookup and global imports (needed for hierarchy instantiation in generate)
-    const ModuleLookup& moduleLookup;
-    const std::vector<ImportSpec>& globalImports;
 
     // Current user-originated write scope. Procedural blocks use one shared origin
     // so sequential assignments inside the same block remain legal; continuous
     // assignments and submodule output connections use distinct origins.
     std::string current_write_origin;
 
-    // Packed targets normalized into canonical partial-write state.
-    // Each target keeps disjoint slice drivers and is materialized as a single CONCAT.
-    PartialDriverMap partial_drivers;
+    // Per-target write state (runs, ownership, conflict tracking), shared by child scopes. Subroutine
+    // locals (formals, return variable, body locals) have a state too, never committed.
+    std::shared_ptr<WriteEnv> write_env = std::make_shared<WriteEnv>();
 
-    struct TargetWriteState {
-        std::optional<std::string> full_origin;
-        std::optional<SourceLoc> full_loc;
-    };
-
-    // Elaborated target key -> user-visible write state accumulated so far.
-    std::unordered_map<std::string, TargetWriteState> write_states;
-
-    // Subroutine support
-    std::map<std::string, const slang::syntax::FunctionDeclarationSyntax*> subroutineRegistry = {};
-    std::set<std::string> subroutine_locals = {};   // names of function-local variables
+    // Subroutine support. Functions are Function symbols in the symbol table (module and
+    // package scopes); this is the environment of the module's own scope.
+    const SubroutineInfo::DeclScope* module_decl_scope = nullptr;
     std::set<std::string> currently_inlining = {};  // recursion guard
     bool is_subroutine_scope = false;               // true when elaborating a function body
     // Name of the implicit return variable for the current function (empty if not in a function).
-    // Used to convert 'return expr' inside control flow (case/if arms) into combDrivers assignments.
+    // Used to convert 'return expr' inside control flow (case/if arms) into assignments to it.
     std::string current_return_var = {};
 
     // Interface support (set after construction in resolveModule):
@@ -167,29 +225,76 @@ struct ResolutionContext {
     // Language-metadata sidecar collector (frontend-owned; may be null).
     LangMetadata* lang_meta = nullptr;
 
-    // Block environment (Phase 2a of the procedural refactor): while a
-    // procedural block is being elaborated (in_procedural_block == true),
-    // target writes land in block_drivers instead of on the shared DFG
-    // nodes. The block resolver commits the final environment to the graph
-    // once, at the end of the block (commitBlockDrivers). Keyed by the same
-    // elaborated target names connectDriver uses ("x", "x[2].f", "x.d").
-    // NOTE: keep these fields last — several sites construct
-    // ResolutionContext with positional aggregate initialization.
+    // True while a procedural block is being elaborated. Target writes then land only in
+    // the write state's runs (a whole write is one full-width run); the block resolver drives the
+    // graph once, at the end of the block (commitBlockDrivers / combineSequentialFlopWrites).
     bool in_procedural_block = false;
-    std::map<std::string, DFGNode*> block_drivers = {};
 
     // FPGA-style declaration initializers on flops. False = ASIC-strict mode.
-    // Set after construction in resolveModule; child contexts built with
-    // fresh aggregate initialization must copy it from their parent.
+    // Set after construction in resolveModule; inherited by child().
     bool allow_flop_initial_values = true;
 
-    // Child contexts (generate scopes, loop bodies) must inherit the parent's
-    // interface views so interface member references keep resolving.
-    void inheritInterfaceViews(const ResolutionContext& parent) {
-        interfaceLookup = parent.interfaceLookup;
-        interface_ports = parent.interface_ports;
-        interface_instances = parent.interface_instances;
+    // One X node per width in this module's graph, shared by every dynamic read
+    // (CSE never merges X nodes). Shared by child scopes: they all build into the same graph.
+    std::shared_ptr<std::map<int, DFGNode*>> shared_x = std::make_shared<std::map<int, DFGNode*>>();
+
+    DFGNode* sharedX(DFG& graph, int width) {
+        auto [it, inserted] = shared_x->try_emplace(width, nullptr);
+        if (inserted) it->second = graph.x(dfgWidthType(width));
+        return it->second;
     }
+};
+
+// Restores a state's current_scope on scope exit (including exceptions).
+struct ScopeRestore {
+    ResolutionState& state;
+    ScopeId saved;
+    explicit ScopeRestore(ResolutionState& s) : state(s), saved(s.current_scope) {}
+    ~ScopeRestore() { state.current_scope = saved; }
+    ScopeRestore(const ScopeRestore&) = delete;
+    ScopeRestore& operator=(const ScopeRestore&) = delete;
+};
+
+// Context struct for resolution - bundles all parameters needed during DFG building.
+// Reference members live here; every other field lives in ResolutionState.
+struct ResolutionContext : ResolutionState {
+    DFG& graph;
+    const ParameterContext& params;
+    const slang::SourceManager& sm;
+    // Package registry (for pkg::type and pkg::MEMBER references)
+    const PackageRegistry& pkgRegistry;
+    // Module lookup and global imports (needed for hierarchy instantiation in generate)
+    const ModuleLookup& moduleLookup;
+    const std::vector<ImportSpec>& globalImports;
+
+    // Root context (module level). Everything not listed is default-initialized.
+    ResolutionContext(DFG& graph_, Module* thisModule_,
+                      const ParameterContext& params_, const slang::SourceManager& sm_,
+                      FrontendDomainFacts* domain_facts_, ModuleOccurrenceKey occurrence_,
+                      const PackageRegistry& pkgRegistry_,
+                      const ModuleLookup& moduleLookup_, const std::vector<ImportSpec>& globalImports_)
+        : graph(graph_), params(params_), sm(sm_),
+          pkgRegistry(pkgRegistry_), moduleLookup(moduleLookup_), globalImports(globalImports_) {
+        thisModule = thisModule_;
+        domain_facts = domain_facts_;
+        occurrence = std::move(occurrence_);
+    }
+
+    // Child scope: every by-value field is copied from the parent (ResolutionState
+    // copy), and every reference member must be listed here (a new one fails to
+    // compile), so a field can never be silently dropped. Callers then override
+    // only scope-specific fields (instance_path, ...).
+    ResolutionContext child(const ParameterContext& childParams) const {
+        return ResolutionContext(*this, childParams);
+    }
+
+    ResolutionContext(const ResolutionContext&) = default;
+
+private:
+    ResolutionContext(const ResolutionContext& p, const ParameterContext& params_)
+        : ResolutionState(p), graph(p.graph), params(params_), sm(p.sm),
+          pkgRegistry(p.pkgRegistry),
+          moduleLookup(p.moduleLookup), globalImports(p.globalImports) {}
 };
 
 // Returns the member-direction view if baseName names an interface port or an
@@ -251,18 +356,35 @@ struct ExprValue {
     DFGNode* scalar = nullptr;      // valid when type.unpacked_dims is empty
     std::vector<DFGNode*> leaves;   // valid when type.unpacked_dims is non-empty
     std::vector<AggregatePath> leaf_paths;
+    // The IEEE type of each leaf, parallel to `leaves` (declared struct/array leaf types, merged
+    // types for `?:`). DFG node types are width-only, so a leaf's sign/enum/struct identity
+    // lives here. Empty exactly when `leaves` is empty.
+    std::vector<Type> leaf_types;
+    // Set only by an unbased unsized literal ('0/'1/'x/'z): its width is context-determined,
+    // so coercion fills the whole target. Any cast clears it.
+    bool fill_literal = false;
 };
+
+// The leaf types of aggregate `type`, in collectAggregateLeafPlan order.
+std::vector<Type> aggregateLeafTypes(const Type& type);
 
 // Cross-TU functions defined in elaboration.cpp, used by expr_build.cpp.
 void resolveStatementInPlace(
         const slang::syntax::StatementSyntax* statement,
         ResolutionContext& ctx
 );
-DFGNode* inlineSubroutineCall(
+// The value of an inlined call: `scalar` for a scalar return, `aggregate` (leaves + leaf types)
+// for a struct return; both empty for a void function.
+struct SubroutineResult {
+    DFGNode* scalar = nullptr;
+    std::optional<ExprValue> aggregate;
+};
+// `declaredReturn`, when given, receives the declared return type (nullopt for void).
+SubroutineResult inlineSubroutineCall(
         const slang::syntax::InvocationExpressionSyntax& invoc,
-        ResolutionContext& ctx
+        ResolutionContext& ctx,
+        std::optional<Type>* declaredReturn = nullptr
 );
-void connectDriver(ResolutionContext& ctx, const std::string& name, DFGNode* driver);
 DFGNode* lookupNamedNodeInModule(const ResolutionContext& ctx, const std::string& name);
 
 
@@ -274,12 +396,22 @@ void recordFullWrite(ResolutionContext& ctx,
                      const std::optional<SourceLoc>& writeLoc,
                      const std::string& origin);
 DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name);
+// The value of a target as the current block has written it so far (its runs, materialized when
+// last published); nullptr when this block has not written it, then a read takes the target's
+// storage. Covers combinational targets and subroutine locals, shared across inlined calls.
+DFGNode* readCurrent(const ResolutionContext& ctx, const TargetKey& key);
+
 void writePartialTargetSlice(ResolutionContext& ctx,
                              const std::string& targetName,
+                             const Type& targetType,
                              int64_t high,
                              int64_t low,
                              DFGNode* expr,
                              const std::optional<SourceLoc>& loc);
+// Drives the lvalue `left` (any form a continuous assign accepts) with an already built
+// value; selects and members resolve exactly as on the left of an assignment.
+void resolveAssignToTarget(const slang::syntax::ExpressionSyntax* left, const ExprValue& value,
+        const SourceLoc& loc, ResolutionContext& ctx);
 void resolveAssignInPlace(
         const slang::syntax::ContinuousAssignSyntax* syntax,
         ResolutionContext& ctx);
@@ -289,6 +421,10 @@ void resolveProceduralComboInPlace(
 void resolveProceduralTimingInPlace(
         const UnresolvedTypes::ProceduralTiming& timingStatement,
         ResolutionContext& ctx);
+// Where each #(...) override of an instantiation was written, by parameter name, so an override
+// that cannot convert to the child's declared type is reported at the override.
+using ParamOverrideSites = std::map<std::string, SourceLoc>;
+
 Module resolveModule(const UnresolvedModule& unresolved,
                      const ParameterContext& topCtx,
                      const ModuleLookup& moduleLookup,
@@ -299,6 +435,7 @@ Module resolveModule(const UnresolvedModule& unresolved,
                      const InstancePath& occurrencePath,
                      FrontendDomainFacts* domainFacts,
                      LangMetadata* langMeta,
-                     bool allowFlopInitialValues);
+                     bool allowFlopInitialValues,
+                     const ParamOverrideSites* overrideSites = nullptr);
 
 } // namespace mate

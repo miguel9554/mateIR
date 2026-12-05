@@ -9,21 +9,28 @@
 namespace mate {
 
 ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterContext& ctx,
-                             const NamedTypeRegistry& namedTypeRegistry,
+                             const ConstScope& scope,
                              const PackageRegistry* pkgRegistry = nullptr,
                              const slang::SourceManager* sm = nullptr);
 
 void prePopulateInput(DFG& graph, ModuleNode& sig);
 void prePopulateOutput(DFG& graph, ModuleNode& sig);
+// External modules reverse port direction: see hierarchy_elaboration.cpp.
+void prePopulateExternalInput(DFG& graph, ModuleNode& sig);
+void prePopulateExternalOutput(DFG& graph, ModuleNode& sig);
 void prePopulateModuleNode(DFG& graph, ModuleNode& sig);
 void prePopulateFlopNodes(DFG& graph, FlopInfo& flop);
 
+// The overrides of a #(...) at an instantiation of `child`; `sites` receives where each was
+// written. A name that is not a header parameter of `child` is a located error.
 ParameterContext parseParameterValueAssignment(
         const slang::syntax::ParameterValueAssignmentSyntax& paramAssign,
+        const UnresolvedModule& child,
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const NamedTypeRegistry* namedTypeRegistry = nullptr);
+        const ConstScope& scope,
+        ParamOverrideSites& sites);
 
 const UnresolvedModport* findModport(const UnresolvedInterface& iface,
                                      const std::string& modportName);
@@ -32,7 +39,8 @@ ParameterContext resolveInterfaceParams(
         const UnresolvedInterface& iface,
         const std::string& useSiteName,
         const std::map<std::string, ConstantValue>& overrides,
-        const PackageRegistry& pkgRegistry);
+        const PackageRegistry& pkgRegistry,
+        const slang::SourceManager& sm);
 
 std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
         const slang::syntax::ParameterValueAssignmentSyntax* paramAssign,
@@ -40,27 +48,8 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const NamedTypeRegistry& namedTypeRegistry);
+        const ConstScope& scope);
 
-void resolveNamedPortConnection(
-        const slang::syntax::NamedPortConnectionSyntax& named,
-        Module& submodule,
-        ModuleInstanceBinding& binding,
-        ResolutionContext& ctx,
-        std::set<std::string>& connectedPorts);
-
-void resolveWildcardPortConnection(
-        Module& submodule,
-        ModuleInstanceBinding& binding,
-        ResolutionContext& ctx,
-        std::set<std::string>& connectedPorts);
-
-void resolvePortConnection(
-        const slang::syntax::PortConnectionSyntax* conn,
-        Module& submodule,
-        ModuleInstanceBinding& binding,
-        ResolutionContext& ctx,
-        std::set<std::string>& connectedPorts);
 
 void instantiateSubmoduleInstance(
         const UnresolvedModule& submoduleUnresolved,
@@ -68,6 +57,7 @@ void instantiateSubmoduleInstance(
         const slang::syntax::HierarchicalInstanceSyntax& inst,
         const std::string& instanceName,
         const ParameterContext& instCtx,
+        const ParamOverrideSites& instSites,
         const InstancePath& childOccurrencePath,
         ResolutionContext& ctx);
 

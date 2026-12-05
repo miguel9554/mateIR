@@ -1,0 +1,19 @@
+module_name: casez_pad_wildcard
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a
+    - b
+    - d
+    - e
+    - f
+    - y_q
+    - z_q
+    - w_q
+    - u_q
+    - v_q

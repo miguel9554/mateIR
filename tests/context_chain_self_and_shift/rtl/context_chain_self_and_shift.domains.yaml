@@ -1,0 +1,38 @@
+module_name: context_chain_self_and_shift
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a8
+    - b8
+    - c9
+    - sa4
+    - sb4
+    - sa8
+    - s3
+    - i4
+    - j4
+    - v
+    - cat9_o
+    - cat8_o
+    - shl9_o
+    - shladd9_o
+    - sshl8_o
+    - lsr8_o
+    - asr8_o
+    - asr9_o
+    - uasr8_o
+    - shr4_o
+    - shr4add_o
+    - shlv9_o
+    - shrv9_o
+    - idx_o
+    - cmp_o
+    - cmp9_o
+    - w1_o
+    - w2_o
+    - y40_o

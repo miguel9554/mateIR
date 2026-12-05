@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/passes/flop_resolve.h"
+#include "frontends/systemverilog/passes/clock_reset_demands.h"
 #include "mateir/dfg.h"
 #include "util/source_loc.h"
 
@@ -39,9 +40,56 @@ InstancePath childPath(InstancePath path, const std::string& instanceName) {
     return path;
 }
 
-DFGNode* nodeForTrigger(const Module& resolved, const EventTriggerFact& trigger) {
+const DFGNode* nodeForTrigger(const Module& resolved, const EventTriggerFact& trigger) {
+    if (trigger.external_output) {
+        const DFGNode* leaf = nullptr;
+        for (const auto& child : resolved.hierarchyInstantiation) {
+            if (!child.external || child.instance_name != trigger.external_output->instance_name)
+                continue;
+            forEachOutputNode(child, [&](const ModuleNode& output) {
+                const auto& leaves = moduleNodeLeaves(output);
+                if (output.name == trigger.external_output->port_name && leaves.size() == 1)
+                    leaf = leaves.front();
+            });
+        }
+        return leaf;
+    }
     const auto* input = findInputNode(resolved, trigger.local_signal_name);
     return input ? scalarModuleNode(*input) : nullptr;
+}
+
+// The end of a pure SIGNAL/OUTPUT passthrough chain.
+const DFGNode* stripAlias(const DFGNode* node) {
+    std::set<const DFGNode*> seen;
+    while (node && seen.insert(node).second &&
+            (node->kind() == DFGOp::SIGNAL || node->kind() == DFGOp::OUTPUT)) {
+        auto driver = node->driver();
+        if (!driver || driver->port != 0 || !driver->node) break;
+        node = driver->node;
+    }
+    return node;
+}
+
+// Whether `trigger` is the signal selecting the reset MUX `sel`, either directly
+// or through a transparent alias of it (the trigger's names are resolved to the
+// alias target, but the MUX may select the alias).
+bool triggerSelects(const Module& resolved, const EventTriggerFact& trigger, const DFGNode* sel) {
+    const DFGNode* node = nodeForTrigger(resolved, trigger);
+    if (!node) return false;
+    return node == sel || stripAlias(node) == stripAlias(sel);
+}
+
+// Rewrite a flop trigger's signal to what it is a transparent alias of: the
+// module input (then it is that input from here on), or an external child's
+// output (recorded in `external_output`). Anything else is left as written for
+// the "not an input port" check to report.
+EventTriggerFact resolveTriggerAlias(const Module& resolved,
+                                     const InstancePath& path,
+                                     EventTriggerFact trigger) {
+    auto end = resolveAliasEnd(resolved, path, trigger.local_signal_name);
+    if (end.local_input) trigger.local_signal_name = *end.local_input;
+    else if (end.external_output) trigger.external_output = end.external_output;
+    return trigger;
 }
 
 bool isFlopQValue(const DFGNode* node, const std::string& flop_name) {
@@ -55,13 +103,9 @@ bool isFlopQValue(const DFGNode* node, const std::string& flop_name) {
     return source->kind() == DFGOp::INPUT && source->name == flop_name + ".q";
 }
 
-int64_t maskForWidth(int width) {
-    if (width <= 0) return 0;
-    if (width >= 64) return ~0LL;
-    return (1LL << width) - 1;
-}
-
-std::optional<int64_t> constantValueOfNode(const DFGNode* node) {
+// The constant value of a reset branch (CONST, or SLICE/CONCAT of constants),
+// at any width; nullopt when the branch is not constant.
+std::optional<BitVectorValue> constantValueOfNode(const DFGNode* node) {
     if (node->kind() == DFGOp::CONST) {
         return node->constValue();
     }
@@ -69,24 +113,23 @@ std::optional<int64_t> constantValueOfNode(const DFGNode* node) {
         auto src = constantValueOfNode(node->sliceSource().node);
         if (!src) return std::nullopt;
         const auto& indices = node->sliceIndices();
-        if (indices.size() > 63) return std::nullopt;
-        int64_t value = 0;
+        auto value = BitVectorValue::zero(static_cast<int>(indices.size()));
         for (size_t j = 0; j < indices.size(); ++j) {
-            if (indices[j] > 62) return std::nullopt;
-            value |= ((*src >> indices[j]) & 1) << j;
+            if (indices[j] < 0 || indices[j] >= src->width()) return std::nullopt;
+            value.setBit(static_cast<int>(j), src->getBit(static_cast<int>(indices[j])));
         }
         return value;
     }
     if (node->kind() == DFGOp::CONCAT) {
-        int64_t value = 0;
+        std::vector<BitVectorValue> parts;
         for (const auto& input : node->concatParts()) {
             auto part = constantValueOfNode(input.node);
             if (!part || !input.node->type) return std::nullopt;
             int width = input.node->type->width;
-            if (width <= 0 || width > 63) return std::nullopt;
-            value = (value << width) | (*part & maskForWidth(width));
+            if (width <= 0) return std::nullopt;
+            parts.push_back(part->resized(width, false));
         }
-        return value;
+        return BitVectorValue::concat(parts);
     }
     return std::nullopt;
 }
@@ -99,13 +142,39 @@ bool extract_reset_from_concat(
     const Module& resolved,
     EventTriggerFact& reset,
     EventTriggerFact& clock,
-    int64_t& reset_value,
+    std::optional<BitVectorValue>& reset_value,
     DFGNode*& functionalLogic)
 {
     if (dNodeDriver->concatParts().empty()) {
         throw CompilerError(
             std::format("flop '{}' reset CONCAT has no inputs", flop_name),
             dNodeDriver->loc);
+    }
+
+    // Bits written by no reset block hold q.q instead of being a reset MUX: they
+    // have no reset value (a partial reset, which is unsupported). The gap-filling
+    // happens per block in elaboration, where a later block may still write the
+    // bits, so the complete picture is only visible here.
+    {
+        std::string missing;
+        int64_t high = dNodeDriver->type ? dNodeDriver->type->width - 1 : -1;
+        bool widthsKnown = high >= 0;
+        for (const auto& input : dNodeDriver->concatParts()) {
+            if (!input.node->type) { widthsKnown = false; break; }
+            int64_t w = input.node->type->width;
+            if (input.node->kind() != DFGOp::MUX) {
+                if (!missing.empty()) missing += ", ";
+                missing += w == 1 ? std::format("[{}]", high)
+                                  : std::format("[{}:{}]", high, high - w + 1);
+            }
+            high -= w;
+        }
+        if (widthsKnown && !missing.empty()) {
+            throw CompilerError(
+                std::format("Flop '{}' has bits {} not written by any reset block; "
+                            "partial resets are not supported", flop_name, missing),
+                dNodeDriver->loc);
+        }
     }
 
     const DFGNode* firstMux = dNodeDriver->concatParts().front().node;
@@ -122,10 +191,10 @@ bool extract_reset_from_concat(
     }
 
     auto* mux_sel = firstMux->muxSelector().node;
-    if (nodeForTrigger(resolved, triggers[0]) == mux_sel) {
+    if (triggerSelects(resolved, triggers[0], mux_sel)) {
         reset = triggers[0];
         clock = triggers[1];
-    } else if (nodeForTrigger(resolved, triggers[1]) == mux_sel) {
+    } else if (triggerSelects(resolved, triggers[1], mux_sel)) {
         reset = triggers[1];
         clock = triggers[0];
     } else {
@@ -140,7 +209,8 @@ bool extract_reset_from_concat(
 
     bool resetIsConst = true;
     bool resetIsQ = true;
-    int64_t assembledReset = 0;
+    std::vector<BitVectorValue> resetParts;
+    int64_t partWidthSum = 0;
 
     for (const auto& input : dNodeDriver->concatParts()) {
         auto* mux = input.node;
@@ -166,15 +236,16 @@ bool extract_reset_from_concat(
         functionalParts.push_back(functionalBranch);
 
         int partWidth = mux->type ? mux->type->width : (resetBranch->type ? resetBranch->type->width : 0);
-        if (partWidth <= 0 || partWidth > 63) {
+        if (partWidth <= 0) {
             throw CompilerError(
                 std::format("flop '{}' reset CONCAT contains unsupported slice width {}", flop_name, partWidth),
                 mux->loc);
         }
 
+        partWidthSum += partWidth;
+
         if (auto constValue = constantValueOfNode(resetBranch)) {
-            assembledReset = (assembledReset << partWidth) |
-                (*constValue & maskForWidth(partWidth));
+            resetParts.push_back(constValue->resized(partWidth, false));
             resetIsQ = false;
         } else if (isFlopQValue(resetBranch, flop_name)) {
             resetIsConst = false;
@@ -191,8 +262,17 @@ bool extract_reset_from_concat(
         }
     }
 
+    // The reset shape is recovered from D; parts that do not tile D exactly would silently
+    // shift or drop reset bits.
+    if (dNodeDriver->type && dNodeDriver->type->width != partWidthSum) {
+        throw CompilerError(
+            std::format("flop '{}' reset CONCAT parts are {} bits wide but D is {} bits",
+                        flop_name, partWidthSum, dNodeDriver->type->width),
+            dNodeDriver->loc);
+    }
+
     if (resetIsConst) {
-        reset_value = assembledReset;
+        reset_value = BitVectorValue::concat(resetParts);
     } else if (!resetIsQ) {
         throw CompilerError(
             std::format("flop '{}' reset CONCAT is not a pure reset constant nor retained .q", flop_name),
@@ -213,7 +293,7 @@ bool extract_reset(
     const Module& resolved,
     EventTriggerFact& reset,
     EventTriggerFact& clock,
-    int64_t& reset_value,
+    std::optional<BitVectorValue>& reset_value,
     DFGNode*& functionalLogic)
 {
     if (dNodeDriver->kind() == DFGOp::CONCAT) {
@@ -243,10 +323,10 @@ bool extract_reset(
     // rather than name, because after DFG inlining the trigger's INPUT node is replaced
     // by the parent's bound node (with a different name), and the input binding tracks
     // that replacement.
-    if (nodeForTrigger(resolved, triggers[0]) == mux_sel) {
+    if (triggerSelects(resolved, triggers[0], mux_sel)) {
         reset = triggers[0];
         clock = triggers[1];
-    } else if (nodeForTrigger(resolved, triggers[1]) == mux_sel) {
+    } else if (triggerSelects(resolved, triggers[1], mux_sel)) {
         reset = triggers[1];
         clock = triggers[0];
     } else {
@@ -279,6 +359,7 @@ FlopInfo extractFlopClockAndReset(
     Module& resolved,
     const std::string& flop_name,
     const std::string& instance_path,
+    const InstancePath& instancePath,
     const FlopInfo& flopIn,
     ModuleDomainFacts& moduleFacts,
     DFGNode*& functionalLogic)
@@ -308,12 +389,14 @@ FlopInfo extractFlopClockAndReset(
             "flop_resolve: missing trigger facts for flop '{}' in module '{}'",
             flopIn.name, resolved.name));
     }
-    const auto& triggers = triggerIt->second.triggers;
+    std::vector<EventTriggerFact> triggers;
+    for (const auto& trigger : triggerIt->second.triggers)
+        triggers.push_back(resolveTriggerAlias(resolved, instancePath, trigger));
 
     EventTriggerFact clock;
     EventTriggerFact reset;
     bool has_reset;
-    int64_t reset_value;
+    std::optional<BitVectorValue> reset_value;
 
     if (triggers.size() == 1) {
         clock = triggers[0];
@@ -519,7 +602,7 @@ static void resolveFlopsForModule(Module& resolved,
             DFGNode* functional_logic;
             resolved_flops.push_back(
                 extractFlopClockAndReset(
-                    graph, resolved, name, dfgInstancePath, flop, privateFacts, functional_logic));
+                    graph, resolved, name, dfgInstancePath, instance_path, flop, privateFacts, functional_logic));
             // After flop_resolve, every FlopInfo represents one physical flop leaf.
             {
                 auto* dNode = graph.getGraphOutput(dfgInstancePath, name + ".d");
@@ -550,8 +633,18 @@ static void resolveFlopsForModule(Module& resolved,
 
             // Validate clock/reset are input ports; final SyncType assignment happens
             // after global domain resolution in domains_propagate_and_check.
-            find_unique_input(clock.local_signal_name, "clock");  // validate it's an input port
+            // A clock that is a transparent alias of an input is that input (rewritten
+            // above); one that ends at an external child's output is that output.
+            if (!clock.external_output)
+                find_unique_input(clock.local_signal_name, "clock");  // validate it's an input port
             if (reset) {
+                if (reset->external_output) {
+                    throw CompilerError(std::format(
+                        "reset sourced from external module output '{}{}{}.{}' is not supported",
+                        inDFG(instance_path), instance_path.elems.empty() ? "" : ".",
+                        reset->external_output->instance_name, reset->external_output->port_name),
+                        reset->loc);
+                }
                 find_unique_input(reset->local_signal_name, "reset");  // validate it's an input port
             }
 

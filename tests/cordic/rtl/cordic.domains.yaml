@@ -4,8 +4,14 @@ resets:
     polarity: negative
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - start
     - angle_in
     - random_val
+    - cos_out
+    - done
+    - sin_out
+    - test
+    - test_2

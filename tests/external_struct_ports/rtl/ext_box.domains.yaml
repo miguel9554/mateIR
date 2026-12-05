@@ -1,0 +1,11 @@
+module_name: ext_box
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - cfg_i
+    - d
+    - rsp_o
+    - arr_i
+    - arr_o

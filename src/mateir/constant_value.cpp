@@ -43,33 +43,8 @@ std::vector<uint64_t> sliceWords(const std::vector<uint64_t>& words, int offset,
     return result;
 }
 
-std::vector<uint64_t> parseDigits(std::string_view text, int base, int width) {
-    std::vector<uint64_t> words(wordCount(width), 0);
-    bool sawDigit = false;
-    for (char ch : text) {
-        if (ch == '_') continue;
-        int digit = -1;
-        if (ch >= '0' && ch <= '9') digit = ch - '0';
-        else if (ch >= 'a' && ch <= 'f') digit = 10 + ch - 'a';
-        else if (ch >= 'A' && ch <= 'F') digit = 10 + ch - 'A';
-        if (digit < 0 || digit >= base) {
-            throw CompilerError("Unsupported digit in constant literal");
-        }
-        sawDigit = true;
-        unsigned __int128 carry = digit;
-        for (auto& word : words) {
-            const unsigned __int128 next = static_cast<unsigned __int128>(word) * base + carry;
-            word = static_cast<uint64_t>(next);
-            carry = next >> 64;
-        }
-    }
-    if (!sawDigit) throw CompilerError("Constant literal has no digits");
-    maskHighBits(words, width);
-    return words;
-}
-
 size_t aggregateElementCount(const Type& type) {
-    if (!type.unpacked_dims.empty()) return type.unpacked_dims.front().size();
+    if (type.hasElementLeaves()) return type.outerDim().size();
     if (type.isStruct()) return type.structInfo().fields.size();
     throw CompilerError("Expected aggregate constant type");
 }
@@ -115,6 +90,18 @@ ConstantValue ConstantValue::bitWords(Type type, std::vector<uint64_t> words) {
     const int width = integralWidth(type);
     words.resize(wordCount(width), 0);
     maskHighBits(words, width);
+    if (type.isPackedStruct() && !type.packed_dims.empty()) {
+        // Packed array of packed structs: split into elements, MSB first.
+        const Type elementType = type.elementType();
+        const int count = type.outerDim().size();
+        std::vector<ConstantValue> elements;
+        elements.reserve(static_cast<size_t>(count));
+        for (int i = count; i-- > 0;) {
+            elements.push_back(bitWords(
+                elementType, sliceWords(words, i * elementType.width, elementType.width)));
+        }
+        return aggregate(std::move(type), std::move(elements));
+    }
     if (type.isPackedStruct()) {
         std::vector<ConstantValue> reversedElements;
         reversedElements.reserve(type.structInfo().fields.size());
@@ -151,7 +138,7 @@ ConstantValue ConstantValue::aggregate(Type type, std::vector<ConstantValue> ele
 }
 
 ConstantValue ConstantValue::orderedStruct(Type type, std::vector<ConstantValue> fields) {
-    if (!type.isStruct() || !type.unpacked_dims.empty()) {
+    if (!type.isSingleStruct()) {
         throw CompilerError("Ordered struct constant requires a struct type");
     }
     if (fields.size() != type.structInfo().fields.size()) {
@@ -164,7 +151,7 @@ ConstantValue ConstantValue::orderedStruct(Type type, std::vector<ConstantValue>
 }
 
 ConstantValue ConstantValue::namedStruct(Type type, std::map<std::string, ConstantValue> fields) {
-    if (!type.isStruct() || !type.unpacked_dims.empty()) {
+    if (!type.isSingleStruct()) {
         throw CompilerError("Named struct constant requires a struct type");
     }
     std::vector<ConstantValue> orderedFields;
@@ -185,11 +172,11 @@ ConstantValue ConstantValue::namedStruct(Type type, std::map<std::string, Consta
 }
 
 ConstantValue ConstantValue::array(Type type, std::vector<ConstantValue> elements) {
-    if (type.unpacked_dims.empty()) {
-        throw CompilerError("Array constant requires an unpacked array type");
+    if (!type.hasElementLeaves()) {
+        throw CompilerError(
+            "Array constant requires an unpacked array or packed array of structs type");
     }
-    Type elementType = type;
-    elementType.unpacked_dims.erase(elementType.unpacked_dims.begin());
+    const Type elementType = type.elementType();
     for (const auto& element : elements) {
         validateElementType(elementType, element);
     }
@@ -201,7 +188,11 @@ ConstantValue ConstantValue::concatenate(Type type, const std::vector<ConstantVa
     std::vector<uint64_t> words(wordCount(width), 0);
     size_t outputBit = 0;
     for (auto it = elements.rbegin(); it != elements.rend(); ++it) {
-        const auto& input = it->asBits();
+        if (!it->type().unpacked_dims.empty()) {
+            throw CompilerError("Cannot concatenate an unpacked array constant");
+        }
+        const ConstantValue flatInput = it->flattenToBits();
+        const auto& input = flatInput.asBits();
         for (int inputBit = 0; inputBit < input.width && outputBit < static_cast<size_t>(width);
              ++inputBit, ++outputBit) {
             const bool set = ((input.words[inputBit / 64] >> (inputBit % 64)) & 1) != 0;
@@ -211,25 +202,34 @@ ConstantValue ConstantValue::concatenate(Type type, const std::vector<ConstantVa
     return bitWords(std::move(type), std::move(words));
 }
 
+BitVectorValue ConstantValue::toBitVectorValue() const {
+    const ConstantValue flat = flattenToBits();
+    if (!flat.isBits()) {
+        throw CompilerError("Constant is not a bit vector: " + debugString());
+    }
+    const auto& bits = flat.asBits();
+    BitVectorValue result = BitVectorValue::zero(bits.width, bits.is_signed);
+    for (int bit = 0; bit < bits.width; ++bit) {
+        if ((bits.words[static_cast<size_t>(bit / 64)] >> (bit % 64)) & 1) result.setBit(bit, true);
+    }
+    return result;
+}
+
 ConstantValue ConstantValue::fill(const Type& type, bool one) {
     return bits(type, one ? -1 : 0);
 }
 
-ConstantValue ConstantValue::integerLiteral(const Type& type, std::string_view text) {
+ConstantValue ConstantValue::resizedBits(const ConstantValue& source, const Type& type) {
+    const auto& bits = source.asBits();
     const int width = integralWidth(type);
-    return bitWords(type, parseDigits(text, 10, width));
-}
-
-ConstantValue ConstantValue::vectorLiteral(const Type& type,
-                                           std::string_view,
-                                           std::string_view baseText,
-                                           std::string_view valueText) {
-    int base = 10;
-    if (baseText.find_first_of("hH") != std::string_view::npos) base = 16;
-    else if (baseText.find_first_of("bB") != std::string_view::npos) base = 2;
-    else if (baseText.find_first_of("oO") != std::string_view::npos) base = 8;
-    const int width = integralWidth(type);
-    return bitWords(type, parseDigits(valueText, base, width));
+    std::vector<uint64_t> words(wordCount(width), 0);
+    const bool negative = bits.is_signed && ((bits.words[(bits.width - 1) / 64] >> ((bits.width - 1) % 64)) & 1);
+    for (int bit = 0; bit < width; ++bit) {
+        bool set = negative;
+        if (bit < bits.width) set = ((bits.words[bit / 64] >> (bit % 64)) & 1) != 0;
+        if (set) words[bit / 64] |= uint64_t(1) << (bit % 64);
+    }
+    return bitWords(type, std::move(words));
 }
 
 bool ConstantValue::isBits() const {
@@ -260,7 +260,7 @@ const ConstantAggregate& ConstantValue::asAggregate() const {
 }
 
 const ConstantValue& ConstantValue::field(std::string_view name) const {
-    if (!type_.isStruct() || !type_.unpacked_dims.empty()) {
+    if (!type_.isSingleStruct()) {
         throw CompilerError("Field selection requires a struct constant");
     }
     const auto& fields = type_.structInfo().fields;

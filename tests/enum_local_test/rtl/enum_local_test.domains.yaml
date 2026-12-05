@@ -4,6 +4,7 @@ resets:
     polarity: negative
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - op_in
@@ -12,3 +13,10 @@ clock_domains:
     - prio_in
     - data_a
     - data_b
+    - accum_out
+    - color_out
+    - overflow_out
+    - result_out
+    - state_out
+    - status_out
+    - valid_out

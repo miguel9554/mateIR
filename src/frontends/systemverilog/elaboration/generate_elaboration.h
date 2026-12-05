@@ -11,6 +11,9 @@ namespace mate {
 void collectGenerateNBATargetsFromMember(const slang::syntax::MemberSyntax* member,
                                          const ParameterContext& ctx,
                                          const slang::SourceManager& sm,
+                                         const PackageRegistry& pkgRegistry,
+                                         SymbolTable& symbols,
+                                         ScopeId scope,
                                          std::set<std::string>& out);
 
 void resolveGenerateMembersInPlace(

@@ -4,6 +4,7 @@ resets:
     polarity: negative
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
     - sel
@@ -12,3 +13,13 @@ clock_domains:
     - b
     - c
     - d
+    - default_o
+    - grouped_o
+    - plain_exact_o
+    - plain_o
+    - priority_o
+    - retained_o
+    - sequential_o
+    - unique_default_o
+    - unique_nooverlap_o
+    - unique_overlap_o

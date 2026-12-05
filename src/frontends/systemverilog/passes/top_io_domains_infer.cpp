@@ -48,19 +48,21 @@ std::string pathString(const InstancePath& path) {
     return out.empty() ? "<top>" : out;
 }
 
-void collectTopInputLeaves(
-        const Module& module,
-        std::map<const DFGNode*, std::string>& topInputPortByLeaf) {
-    forEachInputNode(module, [&](const ModuleNode& input) {
+// The leaves of the top module's input ports, by port name. mate infers only
+// the top; an external module's ports are declared in its own sidecar.
+std::map<const DFGNode*, std::string> collectTopInputLeaves(Module& top) {
+    std::map<const DFGNode*, std::string> topInputByLeaf;
+    forEachInputNode(top, [&](ModuleNode& input) {
         for (DFGNode* leaf : moduleNodeLeaves(input)) {
-            if (leaf) topInputPortByLeaf[leaf] = input.name;
+            if (leaf) topInputByLeaf[leaf] = input.name;
         }
     });
+    return topInputByLeaf;
 }
 
 void walkConeForTopInputs(
         const DFGNode* root,
-        const std::map<const DFGNode*, std::string>& topInputPortByLeaf,
+        const std::map<const DFGNode*, std::string>& topInputByLeaf,
         std::set<std::string>& foundPorts) {
     if (!root) return;
 
@@ -73,7 +75,7 @@ void walkConeForTopInputs(
         if (!node || !visited.insert(node).second) continue;
         if (node->kind() == DFGOp::CONST) continue;
 
-        if (auto it = topInputPortByLeaf.find(node); it != topInputPortByLeaf.end()) {
+        if (auto it = topInputByLeaf.find(node); it != topInputByLeaf.end()) {
             foundPorts.insert(it->second);
             continue;
         }
@@ -88,7 +90,7 @@ void collectFlopConeEvidence(
         const Module& module,
         const InstancePath& path,
         const FrontendDomainFacts& domainFacts,
-        const std::map<const DFGNode*, std::string>& topInputPortByLeaf,
+        const std::map<const DFGNode*, std::string>& topInputByLeaf,
         const std::set<std::string>& excludedPorts,
         std::map<std::string, TopInputInferenceEvidence>& evidenceByPort) {
     ModuleOccurrenceKey key{path, module.name};
@@ -102,7 +104,7 @@ void collectFlopConeEvidence(
     for (const auto& flop : module.flops) {
         std::set<std::string> conePorts;
         for (DFGNode* leaf : flopDLeaves(flop))
-            walkConeForTopInputs(leaf, topInputPortByLeaf, conePorts);
+            walkConeForTopInputs(leaf, topInputByLeaf, conePorts);
 
         bool isSynchronizer = moduleFacts->cdc.synchronizer_flops.contains(flop.name);
         for (const auto& portName : conePorts) {
@@ -126,26 +128,82 @@ void collectFlopConeEvidence(
             sub,
             childPath(path, sub.instance_name),
             domainFacts,
-            topInputPortByLeaf,
+            topInputByLeaf,
             excludedPorts,
             evidenceByPort);
 }
 
-void collectTopOutputReachability(
-        const Module& module,
-        const std::map<const DFGNode*, std::string>& topInputPortByLeaf,
+// A top input that reaches a boundary sink leaves mate's view without being
+// sampled: a top output, or an external module's input that its sidecar does
+// not declare sync. An external input declared sync to clock X is instead a
+// sampling point on X, exactly like a flop clocked by X, so it feeds the same
+// evidence set as flops (X resolved from the sidecar's declaration).
+// Reaching a boundary sink never forces async; it only picks the reason
+// (OutputOnly vs Unused) when there is no sampling evidence
+// (outputReachablePorts is read only where that reason is chosen).
+void collectBoundarySinkReachability(
+        Module& module,
+        const InstancePath& path,
+        const FrontendDomainFacts& domainFacts,
+        const std::map<const DFGNode*, std::string>& topInputByLeaf,
         const std::set<std::string>& excludedPorts,
+        std::map<std::string, TopInputInferenceEvidence>& evidenceByPort,
         std::set<std::string>& outputReachablePorts) {
-    forEachOutputNode(module, [&](const ModuleNode& output) {
+    auto walkCone = [&](ModuleNode& sink) {
         std::set<std::string> conePorts;
-        for (DFGNode* leaf : moduleNodeLeaves(output))
-            walkConeForTopInputs(leaf, topInputPortByLeaf, conePorts);
-
-        for (const auto& portName : conePorts) {
+        for (DFGNode* leaf : moduleNodeLeaves(sink))
+            walkConeForTopInputs(leaf, topInputByLeaf, conePorts);
+        return conePorts;
+    };
+    auto walkSink = [&](ModuleNode& sink) {
+        for (const auto& portName : walkCone(sink)) {
             if (!excludedPorts.contains(portName))
                 outputReachablePorts.insert(portName);
         }
-    });
+    };
+
+    if (path.elems.empty()) {
+        forEachOutputNode(module, walkSink);
+    } else if (module.external) {
+        const auto* extFacts = domainFacts.find(ModuleOccurrenceKey{path, module.name});
+        if (!extFacts) {
+            throw CompilerError(std::format(
+                "top_io_domains_infer: missing domain facts for external module '{}' at {}",
+                module.name, pathString(path)));
+        }
+        forEachInputNode(module, [&](ModuleNode& input) {
+            auto portIt = extFacts->ports.find(input.name);
+            if (portIt == extFacts->ports.end() ||
+                    portIt->second.cls != LocalPortClass::Sync) {
+                walkSink(input);
+                return;
+            }
+            if (!portIt->second.local_domain_name) {
+                throw CompilerError(std::format(
+                    "top_io_domains_infer: sync port '{}' of external instance '{}' has no "
+                    "local clock domain fact",
+                    input.name, pathString(path)));
+            }
+            auto resolvedIt =
+                extFacts->resolved_input_domains.find(*portIt->second.local_domain_name);
+            if (resolvedIt == extFacts->resolved_input_domains.end() ||
+                    !resolvedIt->second.clock_domain) {
+                throw CompilerError(std::format(
+                    "top_io_domains_infer: port '{}' of external instance '{}' references "
+                    "unresolved clock domain '{}'",
+                    input.name, pathString(path), *portIt->second.local_domain_name));
+            }
+            for (const auto& portName : walkCone(input)) {
+                if (!excludedPorts.contains(portName))
+                    evidenceByPort[portName].clock_domains.insert(*resolvedIt->second.clock_domain);
+            }
+        });
+    }
+
+    for (auto& sub : module.hierarchyInstantiation)
+        collectBoundarySinkReachability(sub, childPath(path, sub.instance_name),
+                                        domainFacts, topInputByLeaf, excludedPorts,
+                                        evidenceByPort, outputReachablePorts);
 }
 
 std::optional<std::string> resolvedTopClockDomainName(
@@ -296,6 +354,44 @@ void inferTopClockResetDomains(Module& module, FrontendDomainFacts& domainFacts)
     }
 }
 
+void inferTopExternalClockDomains(FrontendDomainFacts& domainFacts) {
+    if (!domainFacts.top_inputs) {
+        throw CompilerError(
+            "top_io_domains_infer: missing top input facts before external clock inference");
+    }
+    std::set<std::string> usedNames;
+    for (const auto& [name, clock] : domainFacts.top_inputs->clocks) usedNames.insert(name);
+    for (const auto& [name, reset] : domainFacts.top_inputs->resets) usedNames.insert(name);
+
+    // An external output its sidecar declares an independent clock is a
+    // top-level clock domain just like a top clock input, sourced at
+    // `<inst path>.<port>` and named by its registry display name (with the
+    // edge appended when there are two). Only the edges something uses become
+    // domains; a port nothing uses keeps every declared edge, as the registry does.
+    for (const auto& [key, extFacts] : domainFacts.modules) {
+        if (key.instance_path.elems.empty()) continue;
+        for (const auto& [portName, declaredEdges] : extFacts.independent_output_clocks) {
+            auto usedIt = extFacts.used_output_clock_edges.find(portName);
+            const std::set<edge_t>& edges =
+                usedIt != extFacts.used_output_clock_edges.end() ? usedIt->second : declaredEdges;
+            HierSignalRef source{key.instance_path, SignalNamespace::Output, portName};
+            std::string display = pathString(key.instance_path) + "." + portName;
+            for (edge_t edge : edges) {
+                std::string domainName = reserveUniqueName(
+                    edges.size() == 1 ? display
+                                      : std::format("{}_{}", display, edgeSuffix(edge)),
+                    usedNames);
+                domainFacts.top_inputs->clocks[domainName] = TopClockInputFact{
+                    .domain_name = domainName,
+                    .input_port = "",
+                    .edge = edge,
+                    .external_source = source,
+                };
+            }
+        }
+    }
+}
+
 void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
     Module& module = ir.top;
     ModuleDomainFacts& moduleFacts = domainFacts.getOrCreate({{}, module.name});
@@ -320,6 +416,7 @@ void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
     std::set<std::string> excludedPorts;
     for (const auto& [domainName, clock] : domainFacts.top_inputs->clocks) {
         (void)domainName;
+        if (clock.external_source) continue;
         excludedPorts.insert(clock.input_port);
     }
     for (const auto& [resetName, reset] : domainFacts.top_inputs->resets) {
@@ -327,95 +424,29 @@ void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
         excludedPorts.insert(reset.signal_name);
     }
 
-    std::map<const DFGNode*, std::string> topInputPortByLeaf;
-    collectTopInputLeaves(module, topInputPortByLeaf);
+    const auto topInputByLeaf = collectTopInputLeaves(module);
 
     std::map<std::string, TopInputInferenceEvidence> evidenceByPort;
-    collectFlopConeEvidence(module, {}, domainFacts, topInputPortByLeaf, excludedPorts, evidenceByPort);
+    collectFlopConeEvidence(module, {}, domainFacts, topInputByLeaf, excludedPorts,
+                            evidenceByPort);
 
     std::set<std::string> outputReachablePorts;
-    collectTopOutputReachability(module, topInputPortByLeaf, excludedPorts, outputReachablePorts);
+    collectBoundarySinkReachability(module, {}, domainFacts, topInputByLeaf,
+                                    excludedPorts, evidenceByPort,
+                                    outputReachablePorts);
 
-    std::vector<std::string> topPortNames;
+    // Every top input that is not a clock or reset, in a stable order.
+    std::set<std::string> topInputs;
     forEachInputNode(module, [&](const ModuleNode& input) {
-        if (!excludedPorts.contains(input.name))
-            topPortNames.push_back(input.name);
+        if (!excludedPorts.contains(input.name)) topInputs.insert(input.name);
     });
 
-    for (const auto& portName : topPortNames) {
-        auto evidenceIt = evidenceByPort.find(portName);
-        const TopInputInferenceEvidence* evidence =
-            evidenceIt == evidenceByPort.end() ? nullptr : &evidenceIt->second;
-
-        if (!evidence ||
-                (evidence->clock_domains.empty() && evidence->synchronizer_flops.empty())) {
-            TopInputAsyncReason reason = outputReachablePorts.contains(portName)
-                ? TopInputAsyncReason::OutputOnly
-                : TopInputAsyncReason::Unused;
-            moduleFacts.ports[portName] = LocalPortDomainFact{
-                .port_name = portName,
-                .cls = LocalPortClass::Async,
-                .local_domain_name = std::nullopt,
-                .edge = std::nullopt,
-            };
-            domainFacts.top_inputs->async_inputs.insert(portName);
-            domainFacts.top_inputs->async_input_facts[portName] = TopAsyncInputFact{
-                .port_name = portName,
-                .reason = reason,
-                .evidence_clock_domains = {},
-                .impossible_clock_domains = {},
-                .evidence_synchronizer_flops = {},
-                .impossible_domain_synchronizer_flops = {},
-            };
-            emitAsyncDiagnostic(ir, portName, domainFacts.top_inputs->async_input_facts.at(portName));
-            continue;
-        }
-
-        const std::set<ClockId>& positiveDomains = evidence->clock_domains;
-
-        if (positiveDomains.empty() && !evidence->synchronizer_flops.empty()) {
-            moduleFacts.ports[portName] = LocalPortDomainFact{
-                .port_name = portName,
-                .cls = LocalPortClass::Async,
-                .local_domain_name = std::nullopt,
-                .edge = std::nullopt,
-            };
-            domainFacts.top_inputs->async_inputs.insert(portName);
-            domainFacts.top_inputs->async_input_facts[portName] = TopAsyncInputFact{
-                .port_name = portName,
-                .reason = TopInputAsyncReason::Synchronizer,
-                .evidence_clock_domains = positiveDomains,
-                .impossible_clock_domains = evidence->impossible_clock_domains,
-                .evidence_synchronizer_flops = evidence->synchronizer_flops,
-                .impossible_domain_synchronizer_flops = evidence->impossible_domain_synchronizer_flops,
-            };
-            emitAsyncDiagnostic(ir, portName, domainFacts.top_inputs->async_input_facts.at(portName));
-            continue;
-        }
-
-        if (positiveDomains.size() == 1) {
-            auto domainName = resolvedTopClockDomainName(domainFacts, *positiveDomains.begin());
-            if (!domainName) {
-                throw CompilerError(std::format(
-                    "top_io_domains_infer: no top-level clock domain name resolved for ClockId {} "
-                    "while classifying top input '{}'",
-                    positiveDomains.begin()->value, portName));
-            }
-            moduleFacts.ports[portName] = LocalPortDomainFact{
-                .port_name = portName,
-                .cls = LocalPortClass::Sync,
-                .local_domain_name = *domainName,
-                .edge = std::nullopt,
-            };
-            domainFacts.top_inputs->sync_inputs[portName] = TopSyncInputFact{
-                .port_name = portName,
-                .clock_domain_name = *domainName,
-                .synced_into_domain_synchronizer_flops = evidence->impossible_domain_synchronizer_flops,
-            };
-            emitSyncDiagnostic(ir, portName, domainFacts.top_inputs->sync_inputs.at(portName));
-            continue;
-        }
-
+    // `withSynchronizerFlops` is false for the multi-domain case, whose
+    // diagnostic reports the conflicting domains rather than synchronizers.
+    auto recordAsync = [&](const std::string& portName,
+                           TopInputAsyncReason reason,
+                           const TopInputInferenceEvidence* ev,
+                           bool withSynchronizerFlops = true) {
         moduleFacts.ports[portName] = LocalPortDomainFact{
             .port_name = portName,
             .cls = LocalPortClass::Async,
@@ -425,13 +456,96 @@ void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
         domainFacts.top_inputs->async_inputs.insert(portName);
         domainFacts.top_inputs->async_input_facts[portName] = TopAsyncInputFact{
             .port_name = portName,
-            .reason = TopInputAsyncReason::Multidomain,
-            .evidence_clock_domains = positiveDomains,
-            .impossible_clock_domains = evidence->impossible_clock_domains,
-            .evidence_synchronizer_flops = {},
-            .impossible_domain_synchronizer_flops = evidence->impossible_domain_synchronizer_flops,
+            .reason = reason,
+            .evidence_clock_domains = ev ? ev->clock_domains : std::set<ClockId>{},
+            .impossible_clock_domains = ev ? ev->impossible_clock_domains : std::set<ClockId>{},
+            .evidence_synchronizer_flops = (ev && withSynchronizerFlops)
+                ? ev->synchronizer_flops
+                : std::set<std::string>{},
+            .impossible_domain_synchronizer_flops =
+                ev ? ev->impossible_domain_synchronizer_flops
+                   : std::map<ClockId, std::set<std::string>>{},
         };
         emitAsyncDiagnostic(ir, portName, domainFacts.top_inputs->async_input_facts.at(portName));
+    };
+
+    auto recordSync = [&](const std::string& portName,
+                          ClockId domain,
+                          const TopInputInferenceEvidence& ev) {
+        auto domainName = resolvedTopClockDomainName(domainFacts, domain);
+        if (!domainName) {
+            throw CompilerError(std::format(
+                "top_io_domains_infer: no top-level clock domain name resolved for ClockId {} "
+                "while classifying top input '{}'",
+                domain.value, portName));
+        }
+        moduleFacts.ports[portName] = LocalPortDomainFact{
+            .port_name = portName,
+            .cls = LocalPortClass::Sync,
+            .local_domain_name = *domainName,
+            .edge = std::nullopt,
+        };
+        domainFacts.top_inputs->sync_inputs[portName] = TopSyncInputFact{
+            .port_name = portName,
+            .clock_domain_name = *domainName,
+            .synced_into_domain_synchronizer_flops = ev.impossible_domain_synchronizer_flops,
+        };
+        emitSyncDiagnostic(ir, portName, domainFacts.top_inputs->sync_inputs.at(portName));
+    };
+
+    for (const auto& source : topInputs) {
+        auto evidenceIt = evidenceByPort.find(source);
+        const TopInputInferenceEvidence* evidence =
+            evidenceIt == evidenceByPort.end() ? nullptr : &evidenceIt->second;
+
+        // One rule for every top input:
+        //   - reaches flops of exactly one clock domain -> sync to that domain
+        //   - anything else (no flop, several domains, only synchronizers) -> async
+        if (!evidence ||
+                (evidence->clock_domains.empty() && evidence->synchronizer_flops.empty())) {
+            recordAsync(source,
+                        outputReachablePorts.contains(source)
+                            ? TopInputAsyncReason::OutputOnly
+                            : TopInputAsyncReason::Unused,
+                        nullptr);
+            continue;
+        }
+
+        const std::set<ClockId>& positiveDomains = evidence->clock_domains;
+
+        // Sampling clocks that share a root (a derived clock and its root, or
+        // siblings) are synchronous: one clock domain for this rule. The input
+        // is declared on the root's top domain when it has one, else on the
+        // first sampling clock that does.
+        if (positiveDomains.size() > 1) {
+            std::set<ClockId> roots;
+            for (ClockId id : positiveDomains) roots.insert(rootClock(ir.clocks, id));
+            if (roots.size() == 1) {
+                ClockId pick = *positiveDomains.begin();
+                if (resolvedTopClockDomainName(domainFacts, *roots.begin())) {
+                    pick = *roots.begin();
+                } else {
+                    for (ClockId id : positiveDomains) {
+                        if (resolvedTopClockDomainName(domainFacts, id)) { pick = id; break; }
+                    }
+                }
+                recordSync(source, pick, *evidence);
+                continue;
+            }
+        }
+
+        if (positiveDomains.empty() && !evidence->synchronizer_flops.empty()) {
+            recordAsync(source, TopInputAsyncReason::Synchronizer, evidence);
+            continue;
+        }
+
+        if (positiveDomains.size() == 1) {
+            recordSync(source, *positiveDomains.begin(), *evidence);
+            continue;
+        }
+
+        recordAsync(source, TopInputAsyncReason::Multidomain, evidence,
+                    /*withSynchronizerFlops=*/false);
     }
 }
 

@@ -1,13 +1,16 @@
 module_name: struct_field_read_write
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
-      - in_a
-      - in_b
-      - addend
+    - in_a
+    - in_b
+    - addend
+    - out_b_arst
+    - out_b_norst
+    - y_arst
+    - y_norst

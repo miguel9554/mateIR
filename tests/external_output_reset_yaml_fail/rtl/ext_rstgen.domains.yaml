@@ -1,0 +1,8 @@
+# rst_o is declared async data: the sidecar cannot declare an output a reset.
+module_name: ext_rstgen
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+async_domain:
+- rst_o

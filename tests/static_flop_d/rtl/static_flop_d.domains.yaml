@@ -1,10 +1,16 @@
 module_name: static_flop_d
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
-    inputs_outputs: []
+    inputs_outputs:
+    - q
+    - q_arr_g
+    - q_enum_g
+    - q_enum_rst
+    - q_nonzero_rst
+    - q_struct_g
+    - q_struct_rst

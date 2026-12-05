@@ -4,6 +4,8 @@
 #include <compare>
 #include <cstdint>
 #include <cstddef>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -76,8 +78,32 @@ struct ClockDomain {
     std::string display_name;
     edge_t edge;
     HierSignalRef source;
+    // Set for a derived clock (a gate or divider output of an external module):
+    // it has its own edges but is synchronous to this clock. See rootClock().
+    std::optional<ClockId> derived_from = std::nullopt;
     auto operator<=>(const ClockDomain&) const = default;
 };
+
+// The root of a clock's derived_from chain (the clock itself when it is not
+// derived). `clocks` is the registry indexed by ClockId::value.
+inline ClockId rootClock(const std::vector<ClockDomain>& clocks, ClockId id) {
+    for (std::size_t hops = 0; hops <= clocks.size(); ++hops) {
+        if (id.value >= clocks.size())
+            throw std::logic_error("rootClock: invalid ClockId " + std::to_string(id.value));
+        const auto& derived = clocks[id.value].derived_from;
+        if (!derived) return id;
+        id = *derived;
+    }
+    throw std::logic_error("rootClock: derived_from cycle in the clock registry");
+}
+
+// Two clocks are synchronous when they are the same clock or share a root:
+// a derived clock and its root, or two clocks derived (through any chain) from
+// the same root. Distinct roots stay unrelated (as posedge/negedge of one
+// source are today), so crossing them needs a synchronizer.
+inline bool clocksSynchronous(const std::vector<ClockDomain>& clocks, ClockId a, ClockId b) {
+    return a == b || rootClock(clocks, a) == rootClock(clocks, b);
+}
 
 struct ResetDomain {
     ResetId id;

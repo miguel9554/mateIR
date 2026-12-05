@@ -1,0 +1,14 @@
+module_name: external_input_async_fail
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - d
+  gclk:
+    source: u1.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - q
+async_domain:
+- a

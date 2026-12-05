@@ -1,0 +1,6 @@
+module_name: domains_missing_source_fail
+clock_domains:
+  clk:
+    polarity: posedge
+    inputs_outputs:
+    - q

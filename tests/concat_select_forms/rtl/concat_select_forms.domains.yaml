@@ -1,0 +1,24 @@
+module_name: concat_select_forms
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a
+    - b
+    - i4
+    - i3
+    - i2
+    - j2
+    - o_cat
+    - o_rep
+    - o_low
+    - o_p1
+    - o_m1
+    - o_mm
+    - o_win

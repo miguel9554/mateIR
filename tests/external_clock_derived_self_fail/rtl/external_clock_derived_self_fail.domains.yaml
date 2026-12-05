@@ -1,0 +1,13 @@
+module_name: external_clock_derived_self_fail
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en
+    - q
+  gclk:
+    source: u_cg.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - g_o

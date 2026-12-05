@@ -1,0 +1,12 @@
+module_name: gen_local_shadow_partial
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - x
+    - q_t
+    - q_g

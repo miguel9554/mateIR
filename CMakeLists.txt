@@ -7,6 +7,12 @@ find_package(Threads REQUIRED)
 # Set C++20 standard
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Use ccache when available (mate-dev inherits it from the verilator base image; docker-run.sh persists CCACHE_DIR).
+find_program(CCACHE_PROGRAM ccache)
+if(CCACHE_PROGRAM AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+  set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
@@ -46,6 +52,11 @@ else()
     )
 endif()
 find_package(slang REQUIRED CONFIG)
+
+# Dev/debug/sanitized builds check DFG node types after every pass (--check-dfg-types default).
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+    add_compile_definitions(MATE_DFG_TYPE_CHECK_DEFAULT)
+endif()
 
 # Check if yaml-cpp submodule is initialized
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/yaml-cpp/CMakeLists.txt")
@@ -89,6 +100,8 @@ endif()
 set(MATEIR_SOURCES
     src/mateir/constant_value.cpp
     src/mateir/dfg.cpp
+    src/mateir/dfg_eval.cpp
+    src/mateir/dfg_types.cpp
     src/mateir/lang_metadata.cpp
     src/mateir/module.cpp
     src/mateir/types.cpp
@@ -102,6 +115,7 @@ set(SYSTEMVERILOG_FRONTEND_SOURCES
     src/frontends/systemverilog/passes/clock_reset_demands.cpp
     src/frontends/systemverilog/passes/condition_normalization.cpp
     src/frontends/systemverilog/elaboration/constant_eval.cpp
+    src/frontends/systemverilog/elaboration/select_path.cpp
     src/frontends/systemverilog/passes/constant_fold.cpp
     src/frontends/systemverilog/passes/cse.cpp
     src/frontends/systemverilog/passes/dce.cpp
@@ -109,10 +123,12 @@ set(SYSTEMVERILOG_FRONTEND_SOURCES
     src/frontends/systemverilog/passes/domains_propagate_and_check.cpp
     src/frontends/systemverilog/elaboration/elaboration.cpp
     src/frontends/systemverilog/elaboration/expr_build.cpp
+    src/frontends/systemverilog/elaboration/expr_types.cpp
     src/frontends/systemverilog/passes/extractor.cpp
     src/frontends/systemverilog/passes/flop_resolve.cpp
     src/frontends/systemverilog/elaboration/generate_elaboration.cpp
     src/frontends/systemverilog/elaboration/hierarchy_elaboration.cpp
+    src/frontends/systemverilog/elaboration/symbol_table.cpp
     src/frontends/systemverilog/passes/global_domain_resolve.cpp
     src/frontends/systemverilog/passes/io_domains_set.cpp
     src/frontends/systemverilog/passes/sync_domain_propagate.cpp
@@ -127,8 +143,8 @@ set(SYSTEMVERILOG_FRONTEND_SOURCES
     src/frontends/systemverilog/unresolved.cpp
 )
 
-set(SIM_VALUE_SOURCES
-    src/sim/sim_value.cpp
+set(BIT_VECTOR_VALUE_SOURCES
+    src/util/bit_vector_value.cpp
 )
 
 set(RTL_RUNTIME_SOURCES
@@ -149,16 +165,9 @@ set(TRACER_SOURCES
     src/tracer/vcd_backend.cpp
 )
 
-set(VECTOR_SIMULATOR_SOURCES
-    tools/mate-vector-simulator/sim_engine.cpp
-    tools/mate-vector-simulator/simulator_consumer.cpp
-    tools/mate-vector-simulator/simulator.cpp
-    tools/mate-vector-simulator/vcd_writer.cpp
-)
-
 add_library(mate-mateir STATIC ${MATEIR_SOURCES})
 target_include_directories(mate-mateir PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(mate-mateir PRIVATE slang::slang)
+target_link_libraries(mate-mateir PUBLIC mate-bit-vector-value PRIVATE slang::slang)
 mate_configure_project_target(mate-mateir)
 
 add_library(mate-systemverilog-frontend STATIC ${SYSTEMVERILOG_FRONTEND_SOURCES})
@@ -172,13 +181,13 @@ target_link_libraries(mate-systemverilog-frontend
 )
 mate_configure_project_target(mate-systemverilog-frontend)
 
-add_library(mate-sim-value STATIC ${SIM_VALUE_SOURCES})
-target_include_directories(mate-sim-value PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-mate_configure_project_target(mate-sim-value)
+add_library(mate-bit-vector-value STATIC ${BIT_VECTOR_VALUE_SOURCES})
+target_include_directories(mate-bit-vector-value PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+mate_configure_project_target(mate-bit-vector-value)
 
 add_library(mate-rtl-runtime STATIC ${RTL_RUNTIME_SOURCES})
 target_include_directories(mate-rtl-runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(mate-rtl-runtime PUBLIC mate-mateir mate-sim-value)
+target_link_libraries(mate-rtl-runtime PUBLIC mate-mateir mate-bit-vector-value)
 mate_configure_project_target(mate-rtl-runtime)
 
 add_library(mate-rtl-runtime-compiler STATIC ${RTL_RUNTIME_COMPILER_SOURCES})
@@ -227,54 +236,36 @@ target_link_libraries(mate-dpi-codegen PUBLIC
 )
 mate_configure_project_target(mate-dpi-codegen)
 
-add_library(mate-vector-simulator-lib STATIC ${VECTOR_SIMULATOR_SOURCES})
-target_include_directories(mate-vector-simulator-lib PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/mate-vector-simulator
-)
-target_link_libraries(mate-vector-simulator-lib
-    PUBLIC mate-rtl-runtime mate-dpi-codegen mate-vcd-tracer ${CMAKE_DL_LIBS}
-)
-target_compile_definitions(mate-vector-simulator-lib PRIVATE
-    MATE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-)
-mate_configure_project_target(mate-vector-simulator-lib)
-
 add_library(mate-static-analysis STATIC src/consumers/static_analysis/static_analysis.cpp)
 target_include_directories(mate-static-analysis PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate-static-analysis PUBLIC mate-mateir)
 mate_configure_project_target(mate-static-analysis)
 
 add_executable(mate src/main.cpp)
-target_include_directories(mate PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/mate-vector-simulator
-)
+target_include_directories(mate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate PRIVATE
     mate-rtl-runtime-compiler
     mate-static-analysis
-    mate-vector-simulator-lib
     mate-dpi-codegen
     slang::slang
     Threads::Threads
 )
 mate_configure_project_target(mate)
 
-add_executable(mate-vector-simulator tools/mate-vector-simulator/main.cpp)
-target_include_directories(mate-vector-simulator PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/mate-vector-simulator
-)
-target_link_libraries(mate-vector-simulator PRIVATE
-    mate-rtl-runtime-compiler
-    mate-vector-simulator-lib
-)
-mate_configure_project_target(mate-vector-simulator)
-
 add_executable(mate-fixed-value-diff-test tests/unit/fixed_value_diff_test.cpp)
 target_include_directories(mate-fixed-value-diff-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(mate-fixed-value-diff-test PRIVATE mate-sim-value)
+target_link_libraries(mate-fixed-value-diff-test PRIVATE mate-bit-vector-value)
 mate_configure_project_target(mate-fixed-value-diff-test)
+
+add_executable(mate-bit-vector-value-test tests/unit/bit_vector_value_test.cpp)
+target_include_directories(mate-bit-vector-value-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(mate-bit-vector-value-test PRIVATE mate-bit-vector-value)
+mate_configure_project_target(mate-bit-vector-value-test)
+
+add_executable(mate-pass-unit-test tests/unit/constant_fold_test.cpp)
+target_include_directories(mate-pass-unit-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(mate-pass-unit-test PRIVATE mate-systemverilog-frontend)
+mate_configure_project_target(mate-pass-unit-test)
 
 # Print build configuration
 message(STATUS "")

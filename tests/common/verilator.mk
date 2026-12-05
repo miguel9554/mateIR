@@ -34,7 +34,6 @@ RTL_DIR        = $(ROOT_DIR)/rtl
 TB_DIR         = $(ROOT_DIR)/tb
 GEN_DIR        = $(TB_DIR)/generated
 MODULE_NAME    = $(notdir $(realpath $(ROOT_DIR)))
-CUSTOM_SIM_DIR = $(ROOT_DIR)/work/custom-sim
 
 # Source file discovery — packages before modules that import them
 RTL_GEN_DIR  = $(RTL_DIR)/generated
@@ -49,7 +48,7 @@ DOMAINS_YAML = $(RTL_DIR)/$(MODULE_NAME).domains.yaml
 TOP_MODULE   = tb
 OUT          = obj_dir/V$(TOP_MODULE)
 GEN_TB_SCRIPT = $(PROJECT_ROOT)/tools/gen_tb.py
-GEN_TB_OUTPUTS = $(GEN_DIR)/tb.sv $(GEN_DIR)/uut_if.sv $(GEN_DIR)/uut_recorder.sv $(GEN_DIR)/checker_dpi.sv
+GEN_TB_OUTPUTS = $(GEN_DIR)/tb.sv $(GEN_DIR)/uut_if.sv $(GEN_DIR)/checker_dpi.sv
 
 # -Wno-ZERODLY: tb_common.sv's progress-reporting delay (step_ns) is a real
 # variable set from a runtime plusarg (PROGRESS_STEP_NS), so Verilator can
@@ -75,12 +74,11 @@ endif
 
 # TB_VARIANT selects which single-DUT tb.sv gen_tb.py emits, for isolated
 # simulation-performance measurement of one side at a time (no dual
-# instantiation, no checker_dpi comparison, no stimuli recorder -- see
+# instantiation, no checker_dpi comparison -- see
 # gen_tb.py's gen_tb_solo). Leave empty for the normal DPI=1 (dual RTL+DPI
-# with checker) / DPI=0 (RTL + stimuli recorder, for custom-sim/vector-sim)
-# testbenches.
+# with checker) / DPI=0 (RTL only) testbenches.
 #   TB_VARIANT=dpi-only  (requires DPI=1) -- DPI model only
-#   TB_VARIANT=rtl-only  (requires DPI=0) -- RTL module only, no recorder
+#   TB_VARIANT=rtl-only  (requires DPI=0) -- RTL module only
 # Run both variants on the same module and compare tb_common's [SIM SPEED]
 # report from each run for an apples-to-apples RTL-vs-DPI comparison, e.g.:
 #   make simulate DPI=0 TB_VARIANT=rtl-only
@@ -244,7 +242,6 @@ endif
 PLUSARGS ?=
 
 $(WAVES): $(OUT) force
-	mkdir -p $(CUSTOM_SIM_DIR)/stimuli
 	$(SANITIZER_ENV) ./obj_dir/V$(TOP_MODULE) $(WAVES_ARG) $(SEED_ARG) $(PLUSARGS)
 
 simulate:
@@ -255,9 +252,7 @@ simulate:
 # +MATE_DPI_TRACE) against Verilator's native RTL trace produced by this
 # same Makefile, using the compiler's own hierarchy.json (emitted under
 # debug_output/ alongside the DPI model) as the source of truth for what
-# must match. Requires DPI=1. Unlike `compare` in tests/common/vcd-diff.mk
-# (legacy custom-sim vs Verilator), this exercises the DPI model's tracer,
-# not the vector-sim path.
+# must match. Requires DPI=1. This exercises the DPI model's tracer.
 #
 # DPI_TRACE_FLAT selects the tracer's flat-hierarchy mode (see
 # src/tracer/vcd_backend.h) -- it must stay 1 for this comparison to have a

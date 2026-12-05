@@ -62,9 +62,6 @@ Build:
 Per-test:
 - `make -C tests/<name>/work/verilator simulate DPI=1` (Verilator vs DPI model)
 - `make -C tests/<name>/work/static analyze`
-- Manual-only (not run by regression): the legacy vector-sim path via
-  `make -C tests/<name>/work/validate validate` and
-  `make -C tests/<name>/work/custom-sim simulate`
 
 Regression uses:
 - `python tests/regression.py`
@@ -111,3 +108,32 @@ Prefer repo tools over ad hoc scripts:
 - `tools/vcd_inspect.py`
 
 Shared workflow skills live under `skills/`. 
+
+## Verification tools
+
+Run from the host; they wrap docker themselves. Use these instead of hand-built worktrees and
+probe tests (details: `skills/verify-change/SKILL.md`).
+
+Heavy runs (build, regression, fuzz, dfg_diff, perf, probes) go to the LAN build server, not the
+local machine: prefix the command with `scripts/remote.sh` (syncs the tree incl. uncommitted
+changes, runs it there under bash; `--no-sync`, `--sync-only`, `--fetch <path>` to copy results
+back). Put probe snippets in `build/snippets/` (the only synced part of `build/`). See `build_server.md`. One agent at a time on the server (every call re-syncs with
+`--delete`). The server's `build/` is its own: fuzz refs and `build/ref/` caches live there.
+Example: `scripts/remote.sh scripts/docker-run.sh python3 tests/regression.py`.
+Long runs (regression, fuzz, full acceptance) are jobs, not foreground commands, and agents never
+poll: `scripts/remote.sh --job <name> <cmd...>` syncs once and starts `<cmd>` detached (logs in the
+server-only `build/jobs/<name>/`, never synced or deleted; refuses if `<name>` still runs); then ONE
+`scripts/remote.sh --wait <name> [--timeout S]` blocks, prints phases + log tail and exits with the
+job's code. Also `--log`, `--jobs`, `--fetch-job <name>`. Inside a job wrap steps in
+`scripts/job_phase.sh <phase> <cmd...>` to record durations. Each job records its tree hash
+(HEAD + diff + untracked tests/src files); `scripts/remote.sh --tree` prints the current one.
+Reviewer rule: rerun acceptance only if `--tree` differs from the job's recorded tree (`--wait`
+says SAME/DIFFERS), and still run your own targeted probes. ccache persists in
+`MATE_CCACHE_DIR` (default `~/.cache/mate-ccache`; `/mnt/ssd/build/ccache` on the server).
+`perf_ibex.sh` waits for a quiet machine (other mate-dev containers, load > `MATE_PERF_MAX_LOAD`).
+- `scripts/ref_build.sh <rev>`: cached dev `mate` + DPI libs of any git rev in `build/ref/<hash>/`.
+- `tools/probe.py f.sv --top m [--ref <rev>] [--mate BIN]`: random-stimulus DPI-vs-Verilator on a snippet; one PASS / MISMATCH / MATE_ERROR / BUILD_FAIL line per binary.
+- `tools/dfg_diff.py --a BIN --b BIN (--tests t1,t2 | --all-pass)`: per-pass DFG diff between two binaries, pointer names normalized. `--all-pass` is slow (~20 min); use it only for behaviour-neutral refactors or on request, otherwise `--tests <targeted>` / `--tests ibex_core`.
+- `tools/fuzz/check.py [--update-ref]`: fuzz seeds 0:100, both configs, vs the refs in `build/fuzz/ref_{all,restricted}.txt`; exits nonzero if a seed leaves PASS.
+- `scripts/perf_ibex.sh [--mate BIN] [--runs 3]`: ibex_core `--dpi-lib` compile time, median; accept within 10% of the baseline measured on the same machine (server baseline in
+  `docs/plan.md` Rules; laptop 13.34 s).

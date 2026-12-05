@@ -15,10 +15,27 @@ enum class TopDomainMode {
     Infer,
 };
 
+// DFG node-type checks after each pass. Log: compare every node's type with the forward type
+// rule and write the findings (dfg_type_check.log). Check: throw a located CompilerError when a
+// node type is not width-only (an unsigned integer: no sign, dims, enum or struct). Dev builds
+// default to Check, release builds to Off.
+enum class DfgTypeCheckMode {
+    Off,
+    Log,
+    Check,
+};
+
+#ifdef MATE_DFG_TYPE_CHECK_DEFAULT
+inline constexpr DfgTypeCheckMode kDefaultDfgTypeCheckMode = DfgTypeCheckMode::Check;
+#else
+inline constexpr DfgTypeCheckMode kDefaultDfgTypeCheckMode = DfgTypeCheckMode::Off;
+#endif
+
 struct FrontendOptions {
     std::vector<std::string> source_files;
     std::optional<std::string> top_module;
-    std::map<std::string, int64_t> parameters;
+    // Top parameter overrides: name -> SV constant expression text (`-2`, `8'hFF`, `4'hF+4'h1`).
+    std::map<std::string, std::string> parameters;
     std::vector<std::string> domain_files;
     TopDomainMode top_domain_mode = TopDomainMode::Yaml;
     bool infer_synchronizers = false;
@@ -26,6 +43,7 @@ struct FrontendOptions {
     std::optional<std::string> emit_inferred_synchronizers_dir;
     std::vector<DebugNodeSpec> debug_dfg_nodes;
     bool dump_passes = false;
+    DfgTypeCheckMode check_dfg_types = kDefaultDfgTypeCheckMode;
     // FPGA-style declaration initializers on flops (e.g. `logic q = 1'b0;`).
     // When false (ASIC-strict mode), such initializers are a compile error.
     bool allow_flop_initial_values = true;

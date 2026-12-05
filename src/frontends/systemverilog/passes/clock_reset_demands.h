@@ -36,7 +36,15 @@ void addClockResetDemand(std::map<LocalPortDemandKey, LocalPortDemand>& demands,
 std::vector<LocalPortDemandKey> sortedDemandKeys(
         const std::map<LocalPortDemandKey, LocalPortDemand>& demands);
 
-std::optional<std::string> resolveAliasToLocalInput(
+// Where a clock/reset alias walk ends: at one of the module's own input ports,
+// at an external child instance's output port, or nowhere supported (both
+// empty).
+struct AliasEnd {
+    std::optional<std::string> local_input;
+    std::optional<ExternalOutputRef> external_output;
+};
+
+AliasEnd resolveAliasEnd(
         const Module& module,
         const InstancePath& path,
         const std::string& signalName);

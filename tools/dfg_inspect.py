@@ -92,7 +92,7 @@ def fmt_dims(dims):
 def fmt_type(t):
     if not t:
         return "<?>"
-    sign = "s" if t.get("signed") else "u"
+    sign = ("s" if t.get("signed") else "u") if "signed" in t else ""  # node types are width-only
     suffix = ""
     if t.get("packed_dims"):
         suffix += f", packed_dims={fmt_dims(t['packed_dims'])}"
@@ -127,9 +127,10 @@ def print_node_details(graph, node):
         t = node["type"]
         print(
             "  type: "
-            f"kind={t.get('kind', 'integer')} width={t['width']} signed={'true' if t.get('signed') else 'false'} "
-            f"packed_dims={fmt_dims(t.get('packed_dims', []))} "
-            f"unpacked_dims={fmt_dims(t.get('unpacked_dims', []))}"
+            f"width={t['width']}"
+            + (f" signed={'true' if t.get('signed') else 'false'}" if "signed" in t else "")
+            + (f" packed_dims={fmt_dims(t['packed_dims'])}" if t.get("packed_dims") else "")
+            + (f" unpacked_dims={fmt_dims(t['unpacked_dims'])}" if t.get("unpacked_dims") else "")
         )
     inputs = node_inputs(node)
     if inputs:
@@ -441,6 +442,15 @@ def cmd_group(graph, args):
         print(f"    <- {driver_str}")
 
 
+def _mux_key_matches(key, value):
+    """A dump key is "'h<value>" (exact) or "'h<value>/'h<mask>"."""
+    parts = key.split("/")
+    v = int(parts[0][2:], 16)
+    if len(parts) == 1:
+        return value == v
+    return (value & int(parts[1][2:], 16)) == v
+
+
 def cmd_mux_case(graph, args):
     if len(args) < 2:
         sys.exit("mux-case requires <node_id> <case_value>")
@@ -449,18 +459,21 @@ def cmd_mux_case(graph, args):
     n = graph["nodes"][nid]
     if n["op"] != "MUX":
         sys.exit(f"Node {nid} is {n['op']}, not MUX")
-    selector_values = n.get("mux_selector_values", [])
+    arms = n.get("mux_arms")
     inputs = node_inputs(n)
-    if not selector_values:
-        sys.exit(f"MUX [{nid}] has no mux_selector_values")
-    for i, value in enumerate(selector_values):
-        if value == target:
-            arm = graph["nodes"][inputs[i + 1]["node"]]
-            print(f"MUX [{nid}] case {target} (0x{target:x}):")
-            print(f"  selector: {fmt_node(graph['nodes'][inputs[0]['node']])}")
-            print(f"  arm:      {fmt_node(arm)}")
-            return
-    print(f"MUX [{nid}] has no case {target} (0x{target:x}).")
+    if not arms:
+        sys.exit(f"MUX [{nid}] has no mux_arms")
+    print(f"MUX [{nid}] case {target} (0x{target:x}):")
+    print(f"  selector: {fmt_node(graph['nodes'][inputs[0]['node']])}")
+    for i, keys in enumerate(arms):
+        for key in keys:
+            if _mux_key_matches(key, target):
+                print(f"  arm[{i}] key {key}: {fmt_node(graph['nodes'][inputs[i + 1]['node']])}")
+                return
+    if n.get("mux_has_default"):
+        print(f"  default:  {fmt_node(graph['nodes'][inputs[len(arms) + 1]['node']])}")
+        return
+    print("  no arm matches and there is no default.")
 
 
 def cmd_search(graph, args):
@@ -488,7 +501,8 @@ def node_signature(graph, node):
         "type": node.get("type"),
         "loc": node.get("loc"),
         "value": node.get("value"),
-        "mux_selector_values": node.get("mux_selector_values"),
+        "mux_arms": node.get("mux_arms"),
+        "mux_has_default": node.get("mux_has_default"),
         "inputs": [
             {
                 "role": ref["role"],

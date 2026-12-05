@@ -1,0 +1,25 @@
+module_name: generate_int_types
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - u
+    - gbits_o
+    - gcat_o
+    - b_o
+    - bcat_o
+    - wbits_o
+    - wcat_o
+    - jsum_o
+    - jbits_o
+    - kn_o
+    - nib_o
+    - prs_o
+    - x_o
+    - y_o

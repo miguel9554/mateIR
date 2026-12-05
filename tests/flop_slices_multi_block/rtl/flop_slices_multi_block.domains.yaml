@@ -1,0 +1,18 @@
+module_name: flop_slices_multi_block
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - en
+    - d
+    - qa
+    - qb
+    - qc
+    - r_mix
+    - qd

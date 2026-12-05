@@ -1,0 +1,24 @@
+module_name: packed_array_named_types
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - sel
+    - sel2
+    - pair_q
+    - state_q
+    - pick_q
+    - state_pick_q
+    - word_q
+    - bit_q
+    - arr_q
+    - arr2_q
+    - is_c_q
+    - mod_q

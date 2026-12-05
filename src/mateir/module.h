@@ -64,6 +64,9 @@ struct ModuleNodeLeafRef {
     DFGNode* node = nullptr;
     std::string leaf_name;
     size_t leaf_index = 0;
+    // Declared SV type of this leaf (from the Module binding, not the DFG node).
+    // ABI/runtime metadata signedness and width come from here.
+    Type leaf_type;
 };
 
 struct FlopLeafRef {
@@ -72,6 +75,8 @@ struct FlopLeafRef {
     std::string leaf_name;
     size_t leaf_index = 0;
     bool is_q_leaf = false;
+    // Declared SV type of this leaf (from the Module binding, not the DFG node).
+    Type leaf_type;
 };
 
 struct ModuleRootSelection {
@@ -185,12 +190,12 @@ struct FlopInfo {
     std::string name;
     Type type;
     flopType_t flop_type;
-    std::optional<int64_t> reset_value;
+    std::optional<BitVectorValue> reset_value;
     // FPGA-style declaration initializer (e.g. `logic q = 1'b0;`). Distinct
     // from reset_value: applied once at time 0 when the runtime enables
     // initial values, never on reset. One value per aggregate leaf in
     // declaration order (empty = no initializer).
-    std::vector<int64_t> initial_values;
+    std::vector<BitVectorValue> initial_values;
     ClockId clock_domain = InvalidClockId;
     ResetDomains reset_domains;
     // Leaf bindings in declaration order.
@@ -228,6 +233,14 @@ struct ModuleInstanceBinding {
 struct Module {
     std::string name;           // module type name
     std::string instance_name;  // instance name (empty for the top module)
+    // Declared external by a `<module>.external.yaml` sidecar: the body is
+    // never elaborated, so this Module holds only parameters and port nodes.
+    // Its port DFG nodes are direction-reversed relative to a normal module --
+    // an input port leaf is an OUTPUT sink driven by the parent, an output port
+    // leaf is a producer-less INPUT source -- so the instance behaves as a set
+    // of implicit IOs at the model boundary, shaped exactly like a flop's
+    // .d/.q pair and surviving dfg_inline the same way.
+    bool external = false;
     std::vector<Param> parameters;
     // Module-level localparams plus generate-local localparams qualified with
     // their generate instance path (for example `g_lane[0].Cnt`).

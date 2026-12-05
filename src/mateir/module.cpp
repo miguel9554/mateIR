@@ -31,11 +31,43 @@ Type scalarLeafType(Type type) {
 bool typeContainsStruct(const Type& type) {
     if (type.isStruct()) return true;
     if (!type.unpacked_dims.empty()) {
-        Type elem = type;
-        elem.unpacked_dims.erase(elem.unpacked_dims.begin());
-        return typeContainsStruct(elem);
+        return typeContainsStruct(type.elementType());
     }
     return false;
+}
+
+// A flop reset value as a decimal integer. Up to 64 bits this is toInt64 (a
+// signed value is sign-extended); wider values print their unsigned value.
+std::string resetValueToString(const BitVectorValue& value) {
+    if (value.width() <= 64) {
+        return std::to_string(value.toInt64("flop reset value"));
+    }
+    std::vector<uint32_t> limbs;  // little-endian base-2^32 digits
+    for (int low = 0; low < value.width(); low += 32) {
+        const int high = std::min(low + 31, value.width() - 1);
+        limbs.push_back(static_cast<uint32_t>(value.slice(high, low).lowU64()));
+    }
+    std::string digits;
+    while (!limbs.empty()) {
+        uint64_t rem = 0;
+        for (size_t i = limbs.size(); i-- > 0;) {
+            const uint64_t cur = (rem << 32) | limbs[i];
+            limbs[i] = static_cast<uint32_t>(cur / 10);
+            rem = cur % 10;
+        }
+        digits.push_back(static_cast<char>('0' + rem));
+        while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+    }
+    if (digits.empty()) digits = "0";
+    std::reverse(digits.begin(), digits.end());
+    return digits;
+}
+
+// A flop declaration initializer value as a decimal integer: up to 64 bits its raw bit pattern
+// as an int64 (as the former int64 leaf values printed); wider values print their unsigned value.
+std::string initialValueToString(const BitVectorValue& value) {
+    if (value.width() <= 64) return std::to_string(static_cast<int64_t>(value.lowU64()));
+    return resetValueToString(value.resized(value.width(), false));
 }
 
 } // namespace
@@ -44,10 +76,10 @@ void collectAggregateLeafPlan(const Type& type,
                               const std::string& base_name,
                               const AggregatePath& path,
                               std::vector<AggregateLeafBinding>& out) {
-    if (!type.unpacked_dims.empty()) {
-        Type elem = type;
-        const auto dim = elem.unpacked_dims.front();
-        elem.unpacked_dims.erase(elem.unpacked_dims.begin());
+    if (type.hasElementLeaves()) {
+        // Unpacked dims first, then packed dims of a packed array of structs.
+        const Dimension dim = type.outerDim();
+        const Type elem = type.elementType();
         int step = dim.left <= dim.right ? 1 : -1;
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step) {
             AggregatePath child_path = path;
@@ -389,6 +421,7 @@ std::vector<ModuleNodeLeafRef> moduleNodeLeafRefs(const ModuleNode& module_node)
             .node = module_node.binding.aggregate_leaves.front().leaf,
             .leaf_name = module_node.binding.aggregate_leaves.front().name,
             .leaf_index = 0,
+            .leaf_type = module_node.binding.aggregate_leaves.front().leaf_type,
         });
         return refs;
     }
@@ -399,6 +432,7 @@ std::vector<ModuleNodeLeafRef> moduleNodeLeafRefs(const ModuleNode& module_node)
             .node = leaf.leaf,
             .leaf_name = leaf.name,
             .leaf_index = i,
+            .leaf_type = leaf.leaf_type,
         });
     }
     return refs;
@@ -413,10 +447,13 @@ static std::vector<FlopLeafRef> flopLeafRefsImpl(const FlopInfo& flop,
     const std::string suffix = isQLeaf ? ".q" : ".d";
     for (size_t i = 0; i < leaves.size(); ++i) {
         std::string leafName;
+        Type leafType;
         if (!flop.binding.aggregate_leaves.empty()) {
             leafName = flop.binding.aggregate_leaves.at(i).name + suffix;
+            leafType = flop.binding.aggregate_leaves.at(i).leaf_type;
         } else if (leaves.size() == 1) {
             leafName = flop.name + suffix;
+            leafType = scalarLeafType(flop.type);
         } else {
             throw CompilerError(std::format(
                 "flop '{}' is missing aggregate leaf metadata for {} leaves",
@@ -428,6 +465,7 @@ static std::vector<FlopLeafRef> flopLeafRefsImpl(const FlopInfo& flop,
             .leaf_name = std::move(leafName),
             .leaf_index = i,
             .is_q_leaf = isQLeaf,
+            .leaf_type = std::move(leafType),
         });
     }
     return refs;
@@ -569,11 +607,11 @@ void FlopInfo::print(std::ostream& os, int indent) const {
         os << std::endl;
     }
     if (reset_value) {
-        os << indent_str(indent + 1) << "reset_value: " << *reset_value << std::endl;
+        os << indent_str(indent + 1) << "reset_value: " << resetValueToString(*reset_value) << std::endl;
     }
     if (!initial_values.empty()) {
         os << indent_str(indent + 1) << "initial_values:";
-        for (int64_t v : initial_values) os << " " << v;
+        for (const BitVectorValue& v : initial_values) os << " " << initialValueToString(v);
         os << std::endl;
     }
 }
@@ -716,7 +754,7 @@ static std::string typeToJson(const Type& t) {
         for (size_t i = 0; i < ei.members.size(); ++i) {
             if (i) ss << ", ";
             ss << "{\"name\": \"" << ei.members[i].name
-               << "\", \"value\": " << ei.members[i].value << "}";
+               << "\", \"value\": " << ei.members[i].value.toDecimalString() << "}";
         }
         ss << "]";
     } else if (t.kind == TypeKind::Struct) {
@@ -895,13 +933,13 @@ static std::string flopToJson(const FlopInfo& f) {
     ss << "\"clock_domain\": " << f.clock_domain.value << ", ";
     ss << "\"reset_domains\": " << resetDomainsToJson(f.reset_domains);
     if (f.reset_value) {
-        ss << ", \"reset_value\": " << *f.reset_value;
+        ss << ", \"reset_value\": " << resetValueToString(*f.reset_value);
     }
     if (!f.initial_values.empty()) {
         ss << ", \"initial_values\": [";
         for (size_t i = 0; i < f.initial_values.size(); ++i) {
             if (i) ss << ", ";
-            ss << f.initial_values[i];
+            ss << initialValueToString(f.initial_values[i]);
         }
         ss << "]";
     }
@@ -1014,6 +1052,8 @@ static std::string clockDomainToJson(const ClockDomain& clock) {
     ss << "\"display_name\": \"" << clock.display_name << "\", ";
     ss << "\"edge\": \"" << edgeToJson(clock.edge) << "\", ";
     ss << "\"source\": " << hierSignalRefToJson(clock.source);
+    // Only derived clocks carry the key, so registries without one are unchanged.
+    if (clock.derived_from) ss << ", \"derived_from\": " << clock.derived_from->value;
     ss << "}";
     return ss.str();
 }

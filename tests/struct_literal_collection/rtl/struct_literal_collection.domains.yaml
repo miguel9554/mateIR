@@ -1,11 +1,26 @@
 module_name: struct_literal_collection
-
 resets:
   rst_n:
     polarity: negative
-
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
-      - sel
+    - sel
+    - default_ok_arst
+    - default_ok_norst
+    - named_flag_arst
+    - named_flag_norst
+    - named_x_arst
+    - named_x_norst
+    - named_y_arst
+    - named_y_norst
+    - positional_a_arst
+    - positional_a_norst
+    - positional_b_arst
+    - positional_b_norst
+    - typed_x_arst
+    - typed_x_norst
+    - typed_y_arst
+    - typed_y_norst

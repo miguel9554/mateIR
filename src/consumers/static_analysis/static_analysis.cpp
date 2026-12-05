@@ -101,10 +101,7 @@ bool debugPathMatches(const std::string& currentPath,
 std::string debugInputLabel(const DFGNode* node, size_t index) {
     switch (node->kind()) {
         case DFGOp::MUX:
-            if (index == 0) return "sel";
-            if (index > 0 && index - 1 < node->muxValues().size()) {
-                return std::format("d[{}]", node->muxValues()[index - 1]);
-            }
+            if (auto label = dfgMuxEdgeLabel(*node, index); !label.empty()) return label;
             break;
         case DFGOp::SLICE:
             if (index == 0) return "src";
@@ -120,8 +117,7 @@ std::string formatNodeHeader(const DFGNode* node) {
     out << "node: " << node->str() << "\n";
     out << "op: " << to_string(node->kind()) << "\n";
     if (node->hasType()) {
-        out << "type: width=" << node->type->width
-            << ", signed=" << (node->type->isSigned() ? "true" : "false") << "\n";
+        out << "type: width=" << node->type->width << "\n";
     }
     if (node->loc) {
         out << "loc: " << node->loc->str() << "\n";
@@ -137,15 +133,22 @@ std::string formatInputEdge(const DFGNode* user,
         << " -> " << input.node->str();
     if (input.port != 0) out << " (port " << input.port << ")";
     if (input.node->hasType()) {
-        out << " [w=" << input.node->type->width
-            << ", s=" << (input.node->type->isSigned() ? "1" : "0") << "]";
+        out << " [w=" << input.node->type->width << "]";
     }
     return out.str();
 }
 
-std::string dependencyKindLabel(const DFGNode* node) {
-    if (node->name.ends_with(".q")) return "flop_q";
-    return "top_input";
+// Flop .q source nodes of `module` and every descendant, from the modules' flop bindings
+// (a name suffix cannot tell a flop from a struct port field called "q").
+void collectFlopQNodes(const Module& module, std::set<const DFGNode*>& out) {
+    for (const auto& flop : module.flops) {
+        out.insert(flop.binding.q_leaves.begin(), flop.binding.q_leaves.end());
+    }
+    for (const auto& child : module.hierarchyInstantiation) collectFlopQNodes(child, out);
+}
+
+std::string dependencyKindLabel(const DFGNode* node, const std::set<const DFGNode*>& flopQ) {
+    return flopQ.contains(node) ? "flop_q" : "top_input";
 }
 
 std::string dependencyDisplayName(const DFGNode* node) {
@@ -496,6 +499,9 @@ void printRequestedNodeDeps(const MateIR& ir,
                             std::ostream& out) {
     if (specs.empty()) return;
 
+    std::set<const DFGNode*> flopQ;
+    collectFlopQNodes(ir.top, flopQ);
+
     out << "  dfg_node_dependencies:\n";
     for (const auto& spec : specs) {
         const DebugNodeMatch match = findDebugNodeInIR(ir.top, spec);
@@ -531,11 +537,10 @@ void printRequestedNodeDeps(const MateIR& ir,
         } else {
             out << "      global_dependencies:\n";
             for (const DFGNode* dep : deps) {
-                out << "        " << dependencyKindLabel(dep)
+                out << "        " << dependencyKindLabel(dep, flopQ)
                     << " " << dependencyDisplayName(dep);
                 if (dep->hasType()) {
-                    out << " [w=" << dep->type->width
-                        << ", s=" << (dep->type->isSigned() ? "1" : "0") << "]";
+                    out << " [w=" << dep->type->width << "]";
                 }
                 out << "\n";
             }
@@ -549,8 +554,7 @@ void printRequestedNodeDeps(const MateIR& ir,
             for (const auto& dep : local.deps) {
                 out << "        " << dep.kind << " " << dep.name;
                 if (dep.node && dep.node->hasType()) {
-                    out << " [w=" << dep.node->type->width
-                        << ", s=" << (dep.node->type->isSigned() ? "1" : "0") << "]";
+                    out << " [w=" << dep.node->type->width << "]";
                 }
                 out << "\n";
             }
@@ -562,7 +566,7 @@ void printRequestedNodeDeps(const MateIR& ir,
             for (const DFGNode* dep : local.escaped_inputs) {
                 if (!first) escaped << ", ";
                 first = false;
-                escaped << dependencyKindLabel(dep) << " " << dependencyDisplayName(dep);
+                escaped << dependencyKindLabel(dep, flopQ) << " " << dependencyDisplayName(dep);
             }
             throw CompilerError(std::format(
                 "debug_dfg_node_deps: local dependency reduction for '{}' escaped module '{}'; reached nonlocal graph inputs: {}",
@@ -684,8 +688,9 @@ void printDomainRegistry(const MateIR& ir, std::ostream& out) {
             out << "    " << clock.id.value
                 << ": " << clock.display_name
                 << " edge=" << edgeName(clock.edge)
-                << " source=" << hierSignalRefName(clock.source)
-                << "\n";
+                << " source=" << hierSignalRefName(clock.source);
+            if (clock.derived_from) out << " derived_from=" << clock.derived_from->value;
+            out << "\n";
         }
     }
 

@@ -4,9 +4,12 @@ resets:
     polarity: negative
 clock_domains:
   clk:
+    source: clk
     polarity: posedge
     inputs_outputs:
       - din
+      - q
 async_domain:
   - passthrough_in
   - unused_in
+  - out_only

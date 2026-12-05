@@ -1,0 +1,11 @@
+module_name: const_eval_zero_repl_probe
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [a, b, o_first, o_last]

@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -17,7 +18,12 @@ MANIFEST = TESTS_DIR / "regression_tests.txt"
 DFG_API_GUARD = TESTS_DIR / "check_dfg_api_surface.py"
 MODULE_NODE_API_GUARD = TESTS_DIR / "check_module_node_api_surface.py"
 LANG_METADATA_CHECK = TESTS_DIR / "check_lang_metadata.py"
-FIXED_VALUE_DIFF_TEST = "mate-fixed-value-diff-test"
+# (summary step key, binary under build/<preset>/, display name)
+UNIT_TEST_BINARIES = [
+    ("fixed_value_diff_test", "mate-fixed-value-diff-test", "FixedValue differential test"),
+    ("pass_unit_test", "mate-pass-unit-test", "Pass unit tests"),
+    ("bit_vector_value_test", "mate-bit-vector-value-test", "BitVectorValue unit tests"),
+]
 
 GREEN = "\033[32m"
 RED = "\033[31m"
@@ -103,6 +109,78 @@ def filter_cases_by_name(cases, names):
         raise RuntimeError(f"unknown test name(s): {', '.join(missing)}")
     return selected
 
+# Per-test guards: a runaway simulation once grew to ~25 GB and hung the host.
+# Configured from --timeout / --mem-limit-gb in main(). Limits apply to every
+# child process tree started via run_guarded (inside the container when run
+# through scripts/docker-run.sh, since this script itself runs there).
+GUARD = {"timeout": 300.0, "mem_bytes": 4 << 30}
+MEMORY_ERROR_MARKERS = (
+    "std::bad_alloc",
+    "Cannot allocate memory",
+    "virtual memory exhausted",
+    "out of memory",
+    "Out of memory",
+    "MemoryError",
+)
+
+
+def _capped(cmd):
+    """Prefix cmd with prlimit so the cap is applied by exec, not preexec_fn
+    (preexec_fn in a forked child is deadlock-prone with live pool threads)."""
+    if not GUARD["mem_bytes"]:
+        return cmd
+    prlimit = shutil.which("prlimit")
+    if prlimit is None:
+        raise RuntimeError("prlimit not found; cannot apply --mem-limit-gb")
+    return [prlimit, f"--as={GUARD['mem_bytes']}", "--", *cmd]
+
+
+def run_guarded(cmd, **kwargs):
+    """subprocess.run replacement with wall-clock timeout and memory cap.
+
+    The child runs in its own session; on timeout the whole process group is
+    killed. Returns a CompletedProcess (stdout/stderr as text). Timeout gives
+    returncode -999 and a "[regression] TIMEOUT" line; hitting the address
+    space cap (detected from allocation-failure messages) appends
+    "[regression] MEMORY". RLIMIT_AS is skipped when GUARD["mem_bytes"] is 0
+    (set for --build sanitized: ASan reserves terabytes of virtual memory).
+    """
+    proc = subprocess.Popen(
+        _capped(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        **kwargs,
+    )
+    try:
+        out, err = proc.communicate(timeout=GUARD["timeout"])
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", "[regression] pipes still held by a grandchild after kill\n"
+        err = (err or "") + (
+            f"\n[regression] TIMEOUT: killed after {GUARD['timeout']:.0f} s\n"
+        )
+        return subprocess.CompletedProcess(cmd, -999, out, err)
+    # Reap any stragglers left in the group.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if proc.returncode != 0 and GUARD["mem_bytes"]:
+        text = (out or "") + (err or "")
+        if any(m in text for m in MEMORY_ERROR_MARKERS):
+            err = (err or "") + (
+                f"\n[regression] MEMORY: child failed under the "
+                f"{GUARD['mem_bytes'] >> 30} GB address-space cap\n"
+            )
+        elif proc.returncode == -signal.SIGSEGV:
+            err = (err or "") + "\n[regression] CRASH: child died with SIGSEGV\n"
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
 
 def run_clean(name):
     """Run make clean for a test case in its verilator work dir."""
@@ -133,11 +211,9 @@ def run_static_check(name, build_target):
     # The tree is built once upfront; avoid racing cmake in parallel tests.
     env["STATIC_BUILD_TARGET"] = "noop"
     env.setdefault("STATIC_BUILD_PRESET", build_target)
-    result = subprocess.run(
+    result = run_guarded(
         ["bash", str(regression_script)],
         cwd=static_work_dir,
-        capture_output=True,
-        text=True,
         env=env,
     )
     output = result.stdout + result.stderr
@@ -151,7 +227,7 @@ def run_simulate(name, build_target):
     # cmake on the shared build directory, which would race when tests run in
     # parallel; the tree is built once upfront. DPI_BUILD_PRESET still selects
     # which prebuilt build dir (dev or sanitized) the test uses.
-    result = subprocess.run(
+    result = run_guarded(
         [
             "make",
             "simulate",
@@ -160,8 +236,6 @@ def run_simulate(name, build_target):
             f"DPI_BUILD_PRESET={build_target}",
         ],
         cwd=work_dir,
-        capture_output=True,
-        text=True,
     )
     output = result.stdout + result.stderr
     # The Verilator DPI harness reports a value mismatch via $fatal(1) in a
@@ -215,9 +289,9 @@ def ensure_simulator(build_target):
     return result.returncode == 0, output
 
 
-def run_fixed_value_diff_test(build_target):
-    """Run the FixedValue-vs-SimValue differential test binary."""
-    test_binary = REPO_ROOT / "build" / build_target / FIXED_VALUE_DIFF_TEST
+def run_unit_test_binary(build_target, binary):
+    """Run a C++ unit test binary; it exits non-zero on failure."""
+    test_binary = REPO_ROOT / "build" / build_target / binary
     result = subprocess.run(
         [str(test_binary)],
         capture_output=True,
@@ -290,11 +364,9 @@ def run_expected_failure(name, expected, mate_binary, build_target):
     env = os.environ.copy()
     if build_target == "sanitized":
         env.update(SANITIZER_ENV)
-    result = subprocess.run(
+    result = run_guarded(
         cmd,
         cwd=test_dir,
-        capture_output=True,
-        text=True,
         env=env,
     )
     output = result.stdout + result.stderr
@@ -372,7 +444,23 @@ def main():
         dest="tests",
         help="Run only the named manifest test. May be passed more than once.",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Per-subprocess wall-clock timeout in seconds (default: 300)",
+    )
+    parser.add_argument(
+        "--mem-limit-gb",
+        type=float,
+        default=4.0,
+        help="Per-subprocess address-space cap in GB, 0 disables "
+        "(default: 4; always disabled for --build sanitized, ASan reserves "
+        "huge virtual memory)",
+    )
     args = parser.parse_args()
+    GUARD["timeout"] = args.timeout
+    GUARD["mem_bytes"] = 0 if args.build == "sanitized" else int(args.mem_limit_gb * (1 << 30))
     mate_binary = REPO_ROOT / "build" / args.build / "mate"
     run_logs_dir = make_run_logs_dir(args.build)
     test_logs_dir = run_logs_dir / "tests"
@@ -461,24 +549,25 @@ def main():
         print(output)
         sys.exit(1)
 
-    print("Running FixedValue differential test...", flush=True)
-    ok, output = run_fixed_value_diff_test(args.build)
-    summary["steps"]["fixed_value_diff_test"] = {
-        "log": str((run_logs_dir / "fixed_value_diff_test.log").relative_to(REPO_ROOT)),
-        "ok": ok,
-    }
-    write_text_log(
-        run_logs_dir / "fixed_value_diff_test.log",
-        "FixedValue differential test",
-        output,
-        ok=ok,
-        metadata={"binary": FIXED_VALUE_DIFF_TEST, "step": "fixed_value_diff_test"},
-    )
-    if not ok:
-        write_summary(run_logs_dir, summary)
-        print(f"{RED}FixedValue differential test failed{RESET}")
-        print(output)
-        sys.exit(1)
+    for step, binary, display_name in UNIT_TEST_BINARIES:
+        print(f"Running {display_name}...", flush=True)
+        ok, output = run_unit_test_binary(args.build, binary)
+        summary["steps"][step] = {
+            "log": str((run_logs_dir / f"{step}.log").relative_to(REPO_ROOT)),
+            "ok": ok,
+        }
+        write_text_log(
+            run_logs_dir / f"{step}.log",
+            display_name,
+            output,
+            ok=ok,
+            metadata={"binary": binary, "step": step},
+        )
+        if not ok:
+            write_summary(run_logs_dir, summary)
+            print(f"{RED}{display_name} failed{RESET}")
+            print(output)
+            sys.exit(1)
 
     print("Checking language-metadata sidecar artifacts...", flush=True)
     ok, output = run_lang_metadata_check(mate_binary)

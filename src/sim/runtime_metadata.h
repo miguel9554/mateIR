@@ -1,7 +1,7 @@
 #pragma once
 
 #include "mateir/mateir.h"
-#include "sim/sim_value.h"
+#include "util/bit_vector_value.h"
 
 #include <cstddef>
 #include <map>
@@ -59,15 +59,9 @@ enum class RuntimeObservableKind {
     FlopQ,
 };
 
-enum class FlopsInitial {
-    Random,
-    AllZeros,
-    AllOnes,
-};
-
 struct RuntimeInputUpdate {
     RuntimeInputId input;
-    SimValue value;
+    BitVectorValue value;
 };
 
 struct RuntimeInputLeafMetadata {
@@ -116,8 +110,8 @@ struct RuntimeFlopLeafMetadata {
     const DFGNode* d_node = nullptr;
     const DFGNode* q_node = nullptr;
     // Declaration initializer value, applied at time 0 when the runtime
-    // enables initial values (instead of the FlopsInitial policy).
-    std::optional<int64_t> initial_value;
+    // enables initial values (instead of the flops-initial policy).
+    std::optional<BitVectorValue> initial_value;
 };
 
 struct RuntimeFlopMetadata {
@@ -127,7 +121,7 @@ struct RuntimeFlopMetadata {
     Type type;
     ClockId clock_domain = InvalidClockId;
     ResetDomains reset_domains;
-    std::optional<int64_t> reset_value;
+    std::optional<BitVectorValue> reset_value;
     std::vector<RuntimeFlopLeafMetadata> leaves;
 };
 
@@ -188,9 +182,6 @@ struct MateIRRuntimeMetadata {
     // and emit exactly one storage entry per distinct traced value, even
     // when multiple names alias it.
     std::vector<RuntimeObservableId> storage_slot_owner;
-    std::map<std::string, std::vector<ClockId>> clock_domains_by_top_input;
-    std::map<std::string, std::vector<ResetId>> reset_domains_by_top_input;
-    std::map<ResetId, std::string> reset_top_input_by_id;
     std::map<ClockId, std::vector<RuntimeFlopId>> flops_by_clock;
     std::map<ResetId, std::vector<RuntimeFlopId>> flops_by_reset;
 

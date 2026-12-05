@@ -1,0 +1,14 @@
+module_name: struct_formal_member_read
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - in_a
+    - in_b
+    - out_lo
+    - out_swap
+    - out_mux

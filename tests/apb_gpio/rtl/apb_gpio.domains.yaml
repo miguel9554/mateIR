@@ -4,6 +4,7 @@ resets:
     polarity: negative
 clock_domains:
   HCLK:
+    source: HCLK
     polarity: posedge
     inputs_outputs:
     - dft_cg_enable_i
@@ -12,5 +13,13 @@ clock_domains:
     - PSEL
     - PWDATA
     - PWRITE
+    - PRDATA
+    - gpio_dir
+    - gpio_in_sync
+    - gpio_out
+    - gpio_padcfg
+    - interrupt
 async_domain:
 - gpio_in
+- PREADY
+- PSLVERR

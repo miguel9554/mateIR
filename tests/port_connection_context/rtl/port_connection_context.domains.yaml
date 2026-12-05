@@ -1,0 +1,32 @@
+module_name: port_connection_context
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a8
+    - b8
+    - sa4
+    - d4
+    - d2
+    - add9_o
+    - trunc4_o
+    - sext_in_o
+    - same8_o
+    - param8_o
+    - out_s4_o
+    - out_u4_o
+    - sel_trunc_o
+    - sel_zext_o
+    - sel_sext_o
+    - carry_chain_o
+    - sub_o
+    - cond_o
+    - imp_named_o
+    - imp_wild_o
+    - ps_o
+    - pss_o
+    - psf_o

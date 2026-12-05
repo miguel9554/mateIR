@@ -12,7 +12,7 @@ Each has `--help`. Never use git stash/checkout/reset in the main tree to get a 
 `build_server.md`). E.g. `scripts/remote.sh tools/fuzz/check.py`,
 `scripts/remote.sh tools/probe.py build/x/p.sv --top m --ref HEAD`; copy artifacts back with
 `scripts/remote.sh --fetch build/<path>`. Probe snippets go in `build/snippets/` (synced by
-remote.sh; the rest of `build/` is not). Only one agent may use the server at a time. Perf numbers are only comparable on the
+remote.sh; the rest of `build/` is not). Each agent uses its own server workspace (`MATE_REMOTE_WS`, default derived from the checkout), so concurrent use is fine; ref builds and fuzz refs are shared (`build_server.md`). Perf numbers are only comparable on the
 same machine.
 
 ## Jobs (acceptance on the server)
@@ -40,11 +40,11 @@ the load is <= `MATE_PERF_MAX_LOAD` (2.0), prints the load, and fails clearly on
 
 ## Tools
 
-`scripts/ref_build.sh <rev>` prints `build/ref/<hash>/mate`. `<rev>` is resolved to a 7-char hash;
-the build is `git archive` of that rev into `build/ref/src-<hash>/` (external/ symlinked to the main
+`scripts/ref_build.sh <rev>` prints `<cache>/ref/<hash>/mate` (`<cache>` = `build/` locally, `$MATE_SHARED_DIR` on the server). `<rev>` is resolved to a 7-char hash;
+the build is `git archive` of that rev into `build/ref-src/src-<hash>/` (external/ symlinked to the main
 tree's), `cmake --preset dev`, then artifacts copied out and the source removed. Output dir
-`build/ref/<hash>/` holds `mate`, the three DPI libs and that rev's `src/` headers. Cached: a second
-call returns in ~0.2 s; `rm -rf build/ref/<hash>` to force a rebuild. First build is minutes.
+`<cache>/ref/<hash>/` holds `mate`, the three DPI libs and that rev's `src/` headers. Cached: a second
+call returns in ~0.2 s; `rm -rf <cache>/ref/<hash>` to force a rebuild. First build is minutes.
 
 `tools/probe.py f.sv --top m [--ref REV]... [--mate BIN]... [--cycles N] [--keep]`
 Scratch test under `build/probe/run-*` (deleted unless `--keep`): domains yaml (clock `clk`/`clock`,

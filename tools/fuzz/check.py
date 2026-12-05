@@ -7,7 +7,7 @@ Runs tools/fuzz/run.py twice (build/dev/mate must be current: `make dev`):
   all         all features
   restricted  --disable dynamic,dynpart,struct
 writes the per-seed classes to build/fuzz/last_{all,restricted}.txt (one `<seed> <CLASS>` per
-line), compares them to the references build/fuzz/ref_{all,restricted}.txt and prints every
+line), compares them to the references ref_{all,restricted}.txt (build/fuzz/, or $MATE_SHARED_DIR/fuzz/ on the server) and prints every
 change as `[config] seed N: OLD -> NEW`. Exit status 1 if any seed that was PASS in the reference
 is not PASS now (transitions between non-PASS classes, or improvements, are printed but do not
 fail). A CRASH whose message is a TIMEOUT (machine load) is re-run alone before it counts.
@@ -17,10 +17,12 @@ the old refs); do it only for an accepted change. Kept (non-PASS) seed dirs: bui
 Runs from the host (re-executes itself in docker).
 """
 import argparse
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -29,7 +31,9 @@ import _mate_env as env  # noqa: E402
 env.ensure_docker(__file__)
 
 ROOT = env.ROOT
-FUZZ = ROOT / "build" / "fuzz"
+FUZZ = ROOT / "build" / "fuzz"  # last_*.txt, per-seed dirs: per workspace
+# Reference classifications are shared by all server workspaces when MATE_SHARED_DIR is set.
+REF = Path(os.environ["MATE_SHARED_DIR"]) / "fuzz" if os.environ.get("MATE_SHARED_DIR") else FUZZ
 RUN = ROOT / "tools" / "fuzz" / "run.py"
 CONFIGS = {"all": [], "restricted": ["--disable", "dynamic,dynpart,struct"]}
 SEEDS = range(100)
@@ -83,11 +87,26 @@ def write(path, d):
     path.write_text("".join(f"{s} {d[s]}\n" for s in sorted(d)))
 
 
+def publish_ref(src, dst):
+    """Atomically replace dst with a copy of src (concurrent readers never see a partial file)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dst.parent, prefix=dst.name + ".tmp.")  # unique even across containers
+    try:
+        with os.fdopen(fd, "wb") as f, open(src, "rb") as s:
+            shutil.copyfileobj(s, f)
+        shutil.copymode(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("--jobs", type=int, default=8)
-    ap.add_argument("--update-ref", action="store_true", help="overwrite build/fuzz/ref_*.txt with this run")
+    ap.add_argument("--update-ref", action="store_true", help="overwrite the ref_*.txt references (build/fuzz/, or $MATE_SHARED_DIR/fuzz/) with this run")
     a = ap.parse_args()
     if not (ROOT / "build" / "dev" / "mate").is_file():
         sys.exit("build/dev/mate missing; run `make dev`")
@@ -96,7 +115,7 @@ def main():
     for name, extra in CONFIGS.items():
         new = classify(name, extra, a.jobs)
         write(FUZZ / f"last_{name}.txt", new)
-        old = read_ref(FUZZ / f"ref_{name}.txt")
+        old = read_ref(REF / f"ref_{name}.txt")
         for s in SEEDS:
             if old[s] != new[s]:
                 changed += 1
@@ -106,7 +125,7 @@ def main():
         npass = sum(c == "PASS" for c in new.values())
         print(f"[{name}] {npass}/100 PASS")
         if a.update_ref:
-            shutil.copy(FUZZ / f"last_{name}.txt", FUZZ / f"ref_{name}.txt")
+            publish_ref(FUZZ / f"last_{name}.txt", REF / f"ref_{name}.txt")
     print(f"summary: {changed} transition(s), {failed} seed(s) left PASS" + ("; refs updated" if a.update_ref else ""))
     if failed:
         sys.exit(1)

@@ -64,8 +64,21 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
 
     // Extract parameters
     if (header.parameters) {
+        int order = 0;
+        // A `localparam` in the header parameter port list is not overridable. A
+        // declaration with no keyword takes the kind of the previous one (LRM 6.20.1).
+        bool lastLocal = false;
         for (auto* declaration : header.parameters->declarations) {
-            info.parameters = extractParameter(declaration, info.parameters);
+            if (declaration->kind == SyntaxKind::ParameterDeclaration) {
+                const auto kw = declaration->as<ParameterDeclarationSyntax>().keyword.kind;
+                if (kw == TokenKind::LocalParamKeyword) lastLocal = true;
+                else if (kw == TokenKind::ParameterKeyword) lastLocal = false;
+            }
+            const bool isLocal = lastLocal;
+            auto& target = isLocal ? info.localparams : info.parameters;
+            const size_t before = target.size();
+            target = extractParameter(declaration, std::move(target));
+            for (size_t i = before; i < target.size(); ++i) target[i].header_order = order++;
         }
     }
 

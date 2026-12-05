@@ -80,6 +80,9 @@ struct UnresolvedParam {
     UnresolvedType type;
     UnresolvedDimension dimensions;
     const slang::syntax::ExpressionSyntax* defaultValue = nullptr;
+    // Position among the module header's parameter port list declarations
+    // (parameters and header localparams interleaved); -1 for body declarations.
+    int header_order = -1;
 
     void print(std::ostream& os) const;
 };

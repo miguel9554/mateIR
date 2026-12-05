@@ -1,0 +1,15 @@
+module_name: header_localparam
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - addr
+    - din
+    - q_int
+    - q_ext

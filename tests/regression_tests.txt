@@ -422,3 +422,6 @@ parent_flop_drives_submodule_input PASS
 parent_flop_drives_submodule_input_deep PASS
 parent_flop_drives_submodule_input_parent_use PASS
 parent_flop_drives_submodule_input_multibit PASS
+header_localparam PASS
+param_override_header_localparam_fail FAIL is a localparam, which cannot be overridden
+param_override_header_localparam_inherit_fail FAIL is a localparam, which cannot be overridden

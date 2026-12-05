@@ -11,4 +11,8 @@ clock_domains:
     - d
     - dg
     - q
+  gclk:
+    source: w.u1.clk_o
+    polarity: posedge
+    inputs_outputs:
     - qg

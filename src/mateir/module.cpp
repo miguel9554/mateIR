@@ -1052,6 +1052,8 @@ static std::string clockDomainToJson(const ClockDomain& clock) {
     ss << "\"display_name\": \"" << clock.display_name << "\", ";
     ss << "\"edge\": \"" << edgeToJson(clock.edge) << "\", ";
     ss << "\"source\": " << hierSignalRefToJson(clock.source);
+    // Only derived clocks carry the key, so registries without one are unchanged.
+    if (clock.derived_from) ss << ", \"derived_from\": " << clock.derived_from->value;
     ss << "}";
     return ss.str();
 }

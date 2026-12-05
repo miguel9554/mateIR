@@ -5,9 +5,13 @@ clock_domains:
     polarity: posedge
     inputs_outputs:
     - d
-    - q
   clk2:
     source: clk2
     polarity: posedge
     inputs_outputs:
     - b
+  gclk:
+    source: u1.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - q

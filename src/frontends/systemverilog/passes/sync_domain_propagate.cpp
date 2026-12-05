@@ -339,7 +339,11 @@ bool isIdentityOp(DFGOp op) {
            op == DFGOp::CONST || op == DFGOp::X;
 }
 
-SyncType mergeSyncTypes(const std::vector<SyncType>& inputs) {
+// Combines the sync types feeding a node. Different clocks make the result
+// async, EXCEPT clocks that are synchronous (same root, see
+// clocksSynchronous): their value is sync to that root, so a derived clock and
+// its root combine without a synchronizer.
+SyncType mergeSyncTypes(const MateIR& ir, const std::vector<SyncType>& inputs) {
     std::optional<ClockId> clock;
     ResetDomains resets;
     bool sawSync = false;
@@ -372,7 +376,9 @@ SyncType mergeSyncTypes(const std::vector<SyncType>& inputs) {
         if (!clock) {
             clock = sync->clock_domain;
         } else if (*clock != sync->clock_domain) {
-            return AsyncSignal{};
+            if (!clocksSynchronous(ir.clocks, *clock, sync->clock_domain))
+                return AsyncSignal{};
+            clock = rootClock(ir.clocks, *clock);
         }
         for (ResetId resetId : sync->reset_domains.ids)
             resets.insert(resetId);
@@ -399,6 +405,7 @@ SyncType mergeSyncTypes(const std::vector<SyncType>& inputs) {
 }
 
 void setNodeSync(
+        const MateIR& ir,
         std::map<const DFGNode*, SyncType>& nodeSync,
         const DFGNode* node,
         const SyncType& syncType) {
@@ -409,7 +416,7 @@ void setNodeSync(
     } else if (it->second == syncType) {
         return;
     } else {
-        it->second = mergeSyncTypes({it->second, syncType});
+        it->second = mergeSyncTypes(ir, {it->second, syncType});
     }
 }
 
@@ -437,7 +444,7 @@ void seedDeclaredInputSyncTypes(
         input.sync_type = expectedPortSyncType(module, path, ir, facts, moduleFacts, input);
         validateSyncTypeIds(ir, input.sync_type, module, path, input.name);
         for (auto* leaf : moduleNodeLeaves(input))
-            setNodeSync(nodeSync, leaf, input.sync_type);
+            setNodeSync(ir, nodeSync, leaf, input.sync_type);
     });
 
     for (auto& sub : module.hierarchyInstantiation)
@@ -485,6 +492,7 @@ void seedExternalSourceSyncTypes(
 
 
 void seedFlopSyncTypes(
+        const MateIR& ir,
         const Module& module,
         std::map<const DFGNode*, SyncType>& nodeSync) {
     for (const auto& flop : module.flops) {
@@ -493,10 +501,10 @@ void seedFlopSyncTypes(
             .reset_domains = flop.reset_domains,
         };
         for (auto* leaf : flopQLeaves(flop))
-            setNodeSync(nodeSync, leaf, syncType);
+            setNodeSync(ir, nodeSync, leaf, syncType);
     }
     for (const auto& sub : module.hierarchyInstantiation)
-        seedFlopSyncTypes(sub, nodeSync);
+        seedFlopSyncTypes(ir, sub, nodeSync);
 }
 
 std::map<const DFGNode*, SyncType> propagateNodeSyncTypes(
@@ -541,7 +549,7 @@ std::map<const DFGNode*, SyncType> propagateNodeSyncTypes(
                 }
             }
 
-            SyncType computed = hasNonConstInput ? mergeSyncTypes(inputs) : StaticSignal{};
+            SyncType computed = hasNonConstInput ? mergeSyncTypes(ir, inputs) : StaticSignal{};
 
             auto it = nodeSync.find(node);
             if (it == nodeSync.end() || it->second != computed) {
@@ -555,6 +563,7 @@ std::map<const DFGNode*, SyncType> propagateNodeSyncTypes(
 }
 
 SyncType syncTypeForLeaves(
+        const MateIR& ir,
         const std::vector<DFGNode*>& leaves,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
     std::vector<SyncType> leafSyncTypes;
@@ -562,7 +571,7 @@ SyncType syncTypeForLeaves(
         auto syncType = nodeSyncType(nodeSync, leaf);
         if (syncType) leafSyncTypes.push_back(*syncType);
     }
-    return mergeSyncTypes(leafSyncTypes);
+    return mergeSyncTypes(ir, leafSyncTypes);
 }
 
 bool hasNonConstFanin(const DFGNode* node, std::set<const DFGNode*>& visited) {
@@ -589,6 +598,7 @@ bool hasNonConstFanin(const std::vector<DFGNode*>& leaves) {
 }
 
 std::optional<SyncType> computeSyncTypeFromFanin(
+        const MateIR& ir,
         const DFGNode* node,
         const std::map<const DFGNode*, SyncType>& nodeSync,
         std::map<const DFGNode*, std::optional<SyncType>>& memo) {
@@ -600,7 +610,7 @@ std::optional<SyncType> computeSyncTypeFromFanin(
     DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
         if (input.node->kind() == DFGOp::CONST) return;
         hasInput = true;
-        auto inputSync = computeSyncTypeFromFanin(input.node, nodeSync, memo);
+        auto inputSync = computeSyncTypeFromFanin(ir, input.node, nodeSync, memo);
         if (inputSync) inputs.push_back(*inputSync);
     });
 
@@ -616,26 +626,28 @@ std::optional<SyncType> computeSyncTypeFromFanin(
     } else if (inputs.empty()) {
         result = std::nullopt;
     } else {
-        result = mergeSyncTypes(inputs);
+        result = mergeSyncTypes(ir, inputs);
     }
     memo[node] = result;
     return result;
 }
 
 std::optional<SyncType> computeSyncTypeFromFanin(
+        const MateIR& ir,
         const std::vector<DFGNode*>& leaves,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
     std::map<const DFGNode*, std::optional<SyncType>> memo;
     std::vector<SyncType> leafSyncTypes;
     for (const auto* leaf : leaves) {
-        auto syncType = computeSyncTypeFromFanin(leaf, nodeSync, memo);
+        auto syncType = computeSyncTypeFromFanin(ir, leaf, nodeSync, memo);
         if (syncType) leafSyncTypes.push_back(*syncType);
     }
     if (leafSyncTypes.empty()) return std::nullopt;
-    return mergeSyncTypes(leafSyncTypes);
+    return mergeSyncTypes(ir, leafSyncTypes);
 }
 
 FlopDInputDomain flopDInputDomainForLeaves(
+        const MateIR& ir,
         const std::vector<DFGNode*>& leaves,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
     if (!hasNonConstFanin(leaves)) {
@@ -644,7 +656,7 @@ FlopDInputDomain flopDInputDomainForLeaves(
         };
     }
 
-    auto syncType = computeSyncTypeFromFanin(leaves, nodeSync);
+    auto syncType = computeSyncTypeFromFanin(ir, leaves, nodeSync);
     if (syncType) {
         return FlopDInputDomain{
             .sync_type = *syncType,
@@ -656,13 +668,14 @@ FlopDInputDomain flopDInputDomainForLeaves(
 }
 
 SyncType syncTypeForModuleNodeLeaves(
+        const MateIR& ir,
         const ModuleNode& module_node,
         const std::map<const DFGNode*, SyncType>& nodeSync) {
     auto leaves = moduleNodeLeaves(module_node);
     // Leaves that are all folded constants carry no timing: static, not the
     // async that merging an empty set would give (same rule as flop D inputs).
     if (!hasNonConstFanin(leaves)) return StaticSignal{};
-    return syncTypeForLeaves(leaves, nodeSync);
+    return syncTypeForLeaves(ir, leaves, nodeSync);
 }
 
 // Whether two sync types make the same timing claim. Only the domain identity
@@ -711,7 +724,7 @@ void assignModuleNodeSyncTypes(
         if (useDeclared) {
             input.sync_type = expectedPortSyncType(module, path, ir, facts, moduleFacts, input);
         } else {
-            input.sync_type = syncTypeForModuleNodeLeaves(input, nodeSync);
+            input.sync_type = syncTypeForModuleNodeLeaves(ir, input, nodeSync);
             if (module.external) {
                 // An external data input is a boundary sink, like a top-level
                 // output: the design must give it exactly the domain the
@@ -756,7 +769,7 @@ void assignModuleNodeSyncTypes(
     };
 
     auto assignDrivenModuleNode = [&](ModuleNode& module_node) {
-        SyncType propagated = syncTypeForModuleNodeLeaves(module_node, nodeSync);
+        SyncType propagated = syncTypeForModuleNodeLeaves(ir, module_node, nodeSync);
         if (moduleFacts.ports.contains(module_node.name)) {
             SyncType expected = expectedPortSyncType(
                 module, path, ir, facts, moduleFacts, module_node);
@@ -799,14 +812,15 @@ void assignModuleNodeSyncTypes(
 }
 
 void collectFlopDSyncTypes(
+        const MateIR& ir,
         const Module& module,
         const std::map<const DFGNode*, SyncType>& nodeSync,
         std::map<const FlopInfo*, FlopDInputDomain>& flopDSync) {
     for (const auto& flop : module.flops)
-        flopDSync[&flop] = flopDInputDomainForLeaves(flopDLeaves(flop), nodeSync);
+        flopDSync[&flop] = flopDInputDomainForLeaves(ir, flopDLeaves(flop), nodeSync);
 
     for (const auto& sub : module.hierarchyInstantiation)
-        collectFlopDSyncTypes(sub, nodeSync, flopDSync);
+        collectFlopDSyncTypes(ir, sub, nodeSync, flopDSync);
 }
 
 } // anonymous namespace
@@ -819,7 +833,7 @@ SyncDomainAnalysis propagateSyncDomains(
     if (!module.dfg) return analysis;
 
     seedDeclaredInputSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
-    seedFlopSyncTypes(module, analysis.node_sync);
+    seedFlopSyncTypes(ir, module, analysis.node_sync);
     // External boundary sources come from their declared interface timing, so
     // this needs no propagation round and no fixpoint.
     seedExternalSourceSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
@@ -827,7 +841,7 @@ SyncDomainAnalysis propagateSyncDomains(
     analysis.node_sync = propagateNodeSyncTypes(ir, *module.dfg, std::move(analysis.node_sync));
 
     assignModuleNodeSyncTypes(module, {}, ir, domainFacts, analysis.node_sync);
-    collectFlopDSyncTypes(module, analysis.node_sync, analysis.flop_d_domains);
+    collectFlopDSyncTypes(ir, module, analysis.node_sync, analysis.flop_d_domains);
     return analysis;
 }
 

@@ -1,0 +1,17 @@
+module_name: external_clock_derived_unrelated_fail
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en
+  clk2:
+    source: clk2
+    polarity: posedge
+    inputs_outputs:
+    - q_o
+  gclk:
+    source: u_cg.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - p_o

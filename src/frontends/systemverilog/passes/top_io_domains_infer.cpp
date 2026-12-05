@@ -513,6 +513,27 @@ void inferTopDataInputDomains(MateIR& ir, FrontendDomainFacts& domainFacts) {
 
         const std::set<ClockId>& positiveDomains = evidence->clock_domains;
 
+        // Sampling clocks that share a root (a derived clock and its root, or
+        // siblings) are synchronous: one clock domain for this rule. The input
+        // is declared on the root's top domain when it has one, else on the
+        // first sampling clock that does.
+        if (positiveDomains.size() > 1) {
+            std::set<ClockId> roots;
+            for (ClockId id : positiveDomains) roots.insert(rootClock(ir.clocks, id));
+            if (roots.size() == 1) {
+                ClockId pick = *positiveDomains.begin();
+                if (resolvedTopClockDomainName(domainFacts, *roots.begin())) {
+                    pick = *roots.begin();
+                } else {
+                    for (ClockId id : positiveDomains) {
+                        if (resolvedTopClockDomainName(domainFacts, id)) { pick = id; break; }
+                    }
+                }
+                recordSync(source, pick, *evidence);
+                continue;
+            }
+        }
+
         if (positiveDomains.empty() && !evidence->synchronizer_flops.empty()) {
             recordAsync(source, TopInputAsyncReason::Synchronizer, evidence);
             continue;

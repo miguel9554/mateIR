@@ -78,6 +78,11 @@
             "items": {
               "$ref": "#/$defs/signal_with_attrs"
             }
+          },
+
+          "derived_from": {
+            "type": "string",
+            "description": "External module sidecars only. Names another clock domain of the same sidecar this clock is derived from (a clock gate or divider output). 'source' must then be an output port. The derived clock has its own edges (it is its own clock) but is synchronous to the named domain for domain/CDC analysis, so crossings between them need no synchronizer. Use 'outputed_at' instead for an output that forwards the input clock itself (same edges). The chain of derived_from references must not cycle."
           }
         },
 

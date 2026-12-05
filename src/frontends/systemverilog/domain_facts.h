@@ -38,6 +38,9 @@ struct YamlClockDomainFact {
     std::vector<std::string> matched_ports;
     // Output ports that carry this domain's clock (external modules only).
     std::vector<std::string> outputed_at;
+    // External modules only: the clock domain this one is derived from (a gate
+    // or divider output; own edges, synchronous to that domain). Empty if none.
+    std::string derived_from;
 };
 
 struct YamlResetDomainFact {

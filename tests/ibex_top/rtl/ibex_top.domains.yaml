@@ -10,27 +10,12 @@ clock_domains:
     polarity: posedge
     inputs_outputs:
     - test_en_i
-    - alert_major_bus_o
-    - hart_id_i
     - boot_addr_i
     - instr_req_o
-    - instr_gnt_i
-    - instr_rvalid_i
     - instr_addr_o
-    - instr_rdata_i
     - instr_rdata_intg_i
-    - instr_err_i
-    - data_req_o
-    - data_gnt_i
-    - data_rvalid_i
-    - data_we_o
-    - data_be_o
-    - data_addr_o
-    - data_wdata_o
     - data_wdata_intg_o
-    - data_rdata_i
     - data_rdata_intg_i
-    - data_err_i
     - irq_software_i
     - irq_timer_i
     - irq_external_i
@@ -41,7 +26,6 @@ clock_domains:
     - scramble_nonce_i
     - scramble_req_o
     - debug_req_i
-    - crash_dump_o
     - double_fault_seen_o
     - fetch_enable_i
     - core_sleep_o
@@ -54,6 +38,26 @@ clock_domains:
     - data_wdata_intg_shadow_o
     - instr_req_shadow_o
     - instr_addr_shadow_o
+  core_clk_gated:
+    source: core_clock_gate_i.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - data_err_i
+    - data_gnt_i
+    - data_rdata_i
+    - data_rvalid_i
+    - hart_id_i
+    - instr_err_i
+    - instr_gnt_i
+    - instr_rdata_i
+    - instr_rvalid_i
+    - alert_major_bus_o
+    - crash_dump_o
+    - data_addr_o
+    - data_be_o
+    - data_req_o
+    - data_wdata_o
+    - data_we_o
 
 async_domain:
 - ram_cfg_icache_tag_i

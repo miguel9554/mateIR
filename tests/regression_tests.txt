@@ -408,3 +408,13 @@ external_clock_sync_input_dpi PASS
 external_clock_feeds_external_dpi PASS
 external_clock_divider_dpi PASS
 external_clock_through_logic_fail FAIL parent signal 'c2' is not a resolved clock input alias
+external_clock_output_same PASS
+external_clock_derived_dpi PASS
+external_clock_forwarded_dpi PASS
+external_clock_derived_unrelated_fail FAIL cross-domain violation
+external_clock_derived_unknown_fail FAIL names no clock domain of this sidecar
+external_clock_derived_input_source_fail FAIL so its 'source' must be an output port
+external_clock_derived_top_fail FAIL derived_from is only supported in external module sidecars
+external_clock_derived_cycle_fail FAIL forms a cycle
+external_clock_derived_self_fail FAIL names the domain itself
+external_clock_derived_polarity_fail FAIL must have the same polarity as its root

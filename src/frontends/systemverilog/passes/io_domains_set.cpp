@@ -168,6 +168,7 @@ static void loadModuleIODomains(Module& module,
         std::string polarity;   // "posedge" or "negedge"
         std::vector<std::string> matched_ports;
         std::vector<std::string> outputed_at;  // output ports carrying this clock
+        std::string derived_from;  // clock domain this one is derived from (external only)
     };
     std::map<std::string, ClockDomainInfo> clockDomains;
 
@@ -185,6 +186,16 @@ static void loadModuleIODomains(Module& module,
             }
             info.polarity = domainNode["polarity"].as<std::string>();
             edge_t clockEdge = (info.polarity == "posedge") ? POSEDGE : NEGEDGE;
+
+            if (domainNode["derived_from"]) {
+                if (topInputs) {
+                    throw CompilerError(std::format(
+                        "io_domains_set: module '{}': clock domain '{}' in '{}' has key "
+                        "'derived_from': derived_from is only supported in external module sidecars",
+                        module.name, domainName, yamlPath));
+                }
+                info.derived_from = domainNode["derived_from"].as<std::string>();
+            }
 
             // The domain name is only a name. `source` says where the clock
             // comes from: an input, an output, or an internal signal.
@@ -212,6 +223,15 @@ static void loadModuleIODomains(Module& module,
                     module.name, domainName, yamlPath));
             }
             // (A missing source is valid only for an external module's sidecar.)
+            if (!info.derived_from.empty() && info.source_kind != YamlClockSourceKind::Output) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' in '{}' has key 'derived_from', "
+                    "so its 'source' must be an output port of the module ({})",
+                    module.name, domainName, yamlPath,
+                    info.source.empty() ? std::string("'source' is missing")
+                                        : std::format("'source: {}' is not an output port",
+                                                      info.source)));
+            }
             // Classify the clock source port itself
             if (info.source_kind == YamlClockSourceKind::Input ||
                     info.source_kind == YamlClockSourceKind::Output) {
@@ -322,6 +342,7 @@ static void loadModuleIODomains(Module& module,
                 .edge = clockEdge,
                 .matched_ports = stored.matched_ports,
                 .outputed_at = stored.outputed_at,
+                .derived_from = stored.derived_from,
             };
             if (stored.source_kind == YamlClockSourceKind::Output)
                 privateFacts.independent_output_clocks[stored.source].insert(clockEdge);
@@ -333,6 +354,52 @@ static void loadModuleIODomains(Module& module,
                 .yaml_path = yamlPath,
                 .outputed_at = stored.outputed_at,
             };
+        }
+    }
+
+    // derived_from: the referenced domain must be another clock domain of this
+    // sidecar with a usable (input or output) source, and the chain must end.
+    for (const auto& [domainName, info] : clockDomains) {
+        if (info.derived_from.empty()) continue;
+        std::set<std::string> chain{domainName};
+        std::string current = domainName;
+        while (!clockDomains.at(current).derived_from.empty()) {
+            const std::string& ref = clockDomains.at(current).derived_from;
+            auto refIt = clockDomains.find(ref);
+            if (refIt == clockDomains.end()) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' in '{}': 'derived_from: {}' "
+                    "names no clock domain of this sidecar",
+                    module.name, current, yamlPath, ref));
+            }
+            if (refIt->second.polarity != clockDomains.at(current).polarity) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' ({}) in '{}': 'derived_from: {}' "
+                    "is a {} clock; a derived clock must have the same polarity as its root "
+                    "(its edges must be a subset of the root's)",
+                    module.name, current, clockDomains.at(current).polarity, yamlPath, ref,
+                    refIt->second.polarity));
+            }
+            if (ref == current) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' in '{}': 'derived_from' "
+                    "names the domain itself",
+                    module.name, current, yamlPath));
+            }
+            if (!chain.insert(ref).second) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' in '{}': 'derived_from: {}' "
+                    "forms a cycle",
+                    module.name, current, yamlPath, ref));
+            }
+            const auto kind = refIt->second.source_kind;
+            if (kind != YamlClockSourceKind::Input && kind != YamlClockSourceKind::Output) {
+                throw CompilerError(std::format(
+                    "io_domains_set: module '{}': clock domain '{}' in '{}': 'derived_from: {}' "
+                    "names a domain whose 'source' is not an input or output port",
+                    module.name, current, yamlPath, ref));
+            }
+            current = ref;
         }
     }
 

@@ -688,8 +688,9 @@ void printDomainRegistry(const MateIR& ir, std::ostream& out) {
             out << "    " << clock.id.value
                 << ": " << clock.display_name
                 << " edge=" << edgeName(clock.edge)
-                << " source=" << hierSignalRefName(clock.source)
-                << "\n";
+                << " source=" << hierSignalRefName(clock.source);
+            if (clock.derived_from) out << " derived_from=" << clock.derived_from->value;
+            out << "\n";
         }
     }
 

@@ -1,14 +1,16 @@
 # Timing half of prim_clock_gating's interface (a black box: mate never sees its
 # body). The enables are latched while clk_i is low and take effect at the next
 # clk_i rising edge, so they are sampled on clk_i. clk_o is the gated copy of
-# clk_i: it carries clk_i's clock, not a clock of its own.
+# clk_i: a DERIVED clock (its own edges, none while disabled), synchronous to clk_i.
 module_name: prim_clock_gating
 clock_domains:
   clk_i:
     source: clk_i
     polarity: posedge
-    outputed_at:
-    - clk_o
     inputs_outputs:
     - en_i
     - test_en_i
+  gclk:
+    source: clk_o
+    polarity: posedge
+    derived_from: clk_i

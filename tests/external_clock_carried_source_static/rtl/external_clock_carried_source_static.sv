@@ -1,6 +1,6 @@
-// The top domain 'gclk' is sourced at an external output the sidecar says carries
-// the input clock (outputed_at). It is therefore the SAME registry clock as 'clk':
-// the flop on the gated clock and the ports declared in 'gclk' are in clk's domain.
+// The top domain 'gclk' is sourced at an external output the sidecar declares a
+// clock derived from the input clock (derived_from). It is its OWN registry clock,
+// linked to 'clk' as its root: the flop on the gated clock is in 'gclk'.
 module external_clock_carried_source_static (
     input  logic clk,
     input  logic rst_n,

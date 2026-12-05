@@ -1,0 +1,27 @@
+module_name: external_clock_derived_dpi
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en_a
+    - en_b
+    - a_o
+  g1p:
+    source: u_cg1.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - p1_o
+  g1n:
+    source: u_cg1.clk_o
+    polarity: negedge
+    inputs_outputs:
+    - n1_o
+  g2p:
+    source: u_cg2.clk_o
+    polarity: posedge
+    inputs_outputs:
+    - p2_o

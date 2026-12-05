@@ -5,6 +5,10 @@ clock_domains:
     polarity: posedge
     inputs_outputs:
     - d
+  gclk:
+    source: u1.clk_o
+    polarity: posedge
+    inputs_outputs:
     - q
 async_domain:
 - a

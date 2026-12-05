@@ -1,0 +1,9 @@
+# clk_o FORWARDS clk_i: same domain, same edges (outputed_at), unlike a gate or
+# divider output, which is a derived clock with edges of its own.
+module_name: ext_fwd
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    outputed_at:
+    - clk_o

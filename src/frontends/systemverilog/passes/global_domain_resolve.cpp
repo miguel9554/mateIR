@@ -522,6 +522,7 @@ public:
                 if (clock.external_source) resolveTopExternalClock(domainName, clock);
             }
         }
+        linkDerivedClocks();
         validateRegistries();
     }
 
@@ -593,6 +594,90 @@ private:
         throw fail(std::format(
             "the '{}' domains sidecar does not declare that port a clock (it needs a clock "
             "domain with 'source: {}' or an 'outputed_at' entry)", extModuleName, src.name));
+    }
+
+    // Sets `derived_from` on every registry clock that is the output of an
+    // external instance whose sidecar declares it `derived_from: <domain>`. The
+    // root is the clock that domain resolves to in the parent: an input-sourced
+    // domain resolves to the clock driving that input (as resolved above), an
+    // output-sourced one to its own registry clock at {instance, Output, port}
+    // and its declared edge. Runs after every clock is interned; interning a
+    // chain's root may append to the registry, so this indexes by position.
+    void linkDerivedClocks() {
+        for (size_t i = 0; i < ir_.clocks.size(); ++i) {
+            const HierSignalRef src = ir_.clocks[i].source;
+            const edge_t edge = ir_.clocks[i].edge;
+            if (src.ns != SignalNamespace::Output || src.instance_path.elems.empty()) continue;
+
+            const ModuleDomainFacts* extFacts = nullptr;
+            for (const auto& [key, moduleFacts] : facts_.modules) {
+                if (key.instance_path == src.instance_path) extFacts = &moduleFacts;
+            }
+            if (!extFacts) {
+                throw CompilerError(std::format(
+                    "global_domain_resolve: clock '{}' has no domain facts for its external "
+                    "instance", displayPath(src)));
+            }
+
+            std::optional<std::string> derivedFrom;
+            bool declared = false;
+            for (const auto& [domainName, yamlClock] : extFacts->yaml_clocks) {
+                if (yamlClock.source_kind != YamlClockSourceKind::Output ||
+                        yamlClock.source != src.name || yamlClock.edge != edge) {
+                    continue;
+                }
+                const std::optional<std::string> mine =
+                    yamlClock.derived_from.empty()
+                        ? std::nullopt : std::optional<std::string>(yamlClock.derived_from);
+                if (declared && mine != derivedFrom) {
+                    throw CompilerError(std::format(
+                        "global_domain_resolve: external output clock '{}' is declared by several "
+                        "sidecar domains that disagree on 'derived_from'", displayPath(src)));
+                }
+                declared = true;
+                derivedFrom = mine;
+            }
+            if (!derivedFrom) continue;
+
+            auto rootIt = extFacts->yaml_clocks.find(*derivedFrom);
+            if (rootIt == extFacts->yaml_clocks.end()) {
+                throw CompilerError(std::format(
+                    "global_domain_resolve: clock '{}': derived_from '{}' is not a clock domain "
+                    "of the external module's sidecar", displayPath(src), *derivedFrom));
+            }
+            const YamlClockDomainFact& root = rootIt->second;
+            ClockId rootId = InvalidClockId;
+            if (root.source_kind == YamlClockSourceKind::Input) {
+                auto inIt = extFacts->resolved_input_domains.find(root.input_port);
+                if (inIt == extFacts->resolved_input_domains.end() ||
+                        !inIt->second.clock_domain) {
+                    throw CompilerError(std::format(
+                        "global_domain_resolve: clock '{}' is derived from domain '{}' (input "
+                        "'{}'), which resolved to no clock", displayPath(src), *derivedFrom,
+                        root.input_port));
+                }
+                rootId = *inIt->second.clock_domain;
+                if (ir_.clocks[rootId.value].edge != root.edge) {
+                    throw CompilerError(std::format(
+                        "global_domain_resolve: clock '{}' is derived from domain '{}', declared "
+                        "at a different edge than the clock driving input '{}'",
+                        displayPath(src), *derivedFrom, root.input_port));
+                }
+            } else if (root.source_kind == YamlClockSourceKind::Output) {
+                rootId = internClock(
+                    HierSignalRef{src.instance_path, SignalNamespace::Output, root.source},
+                    root.edge);
+            } else {
+                throw CompilerError(std::format(
+                    "global_domain_resolve: clock '{}': derived_from '{}' has no input or output "
+                    "source", displayPath(src), *derivedFrom));
+            }
+            if (rootId.value == i) {
+                throw CompilerError(std::format(
+                    "global_domain_resolve: clock '{}' is derived from itself", displayPath(src)));
+            }
+            ir_.clocks[i].derived_from = rootId;
+        }
     }
 
     // A top domain declared with an external instance's output as its source
@@ -1118,6 +1203,14 @@ private:
                     ir_.clocks[clock.id.value].id != clock.id) {
                 throw CompilerError(std::format(
                     "global_domain_resolve: invalid ClockId {}", clock.id.value));
+            }
+            if (clock.derived_from) {
+                if (clock.derived_from->value >= ir_.clocks.size()) {
+                    throw CompilerError(std::format(
+                        "global_domain_resolve: clock {} has invalid derived_from {}",
+                        clock.id.value, clock.derived_from->value));
+                }
+                (void)rootClock(ir_.clocks, clock.id);  // throws on a cycle
             }
         }
         for (const auto& reset : ir_.resets) {

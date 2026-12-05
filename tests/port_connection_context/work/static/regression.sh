@@ -34,6 +34,24 @@ for i in d["instances"]:
         f = n["fanout"]
         assert f["own"] <= f["full"] <= f["total"], f"fanout order at '{i['path']}'"
         assert n["width"] > 0
+        assert "operand_widths" not in n, "operand_widths must be gone"
+        op, w = n["op"], n["width"]
+        need = {
+            "EQ": ["operand_width"], "LT": ["operand_width"], "LE": ["operand_width"],
+            "GT": ["operand_width"], "GE": ["operand_width"], "SLT": ["operand_width"],
+            "SLE": ["operand_width"], "SGT": ["operand_width"], "SGE": ["operand_width"],
+            "SHL": ["shamt_width"], "SHR": ["shamt_width"], "ASR": ["shamt_width"],
+            "MUX": ["sel_width", "arms", "has_default"],
+            "CONCAT": ["parts"], "SLICE": ["src_width"],
+        }.get(op, ["operand_width"] if op.startswith("REDUCTION_") else [])
+        base = {"id", "op", "width", "fanout"}
+        assert set(n) == base | set(need), f"keys for {op}: {sorted(n)}"
+        if op.startswith("REDUCTION_") or op in ("EQ", "LT", "LE", "GT", "GE", "SLT", "SLE", "SGT", "SGE"):
+            assert w == 1
+        if op == "CONCAT":
+            assert sum(n["parts"]) == w
+        if op == "MUX":
+            assert isinstance(n["has_default"], bool) and n["arms"] >= 1
 
 # Repeated instances: every pc_pass instance is listed, with its own nodes.
 pc = [i for i in d["instances"] if i["module"] == "pc_pass"]

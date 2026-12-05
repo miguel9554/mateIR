@@ -77,6 +77,80 @@ int nodeWidth(const DFGNode* n) {
     return n->type->width;
 }
 
+[[noreturn]] void contractViolation(const DFGNode* n, const std::string& what) {
+    throw CompilerError(std::format("resources: node #{} ({}): {}", n->debug_id, to_string(n->kind()), what));
+}
+
+// Checks the op's width contract and returns the op-specific JSON fields
+// (each starting with ", ").
+std::string opFields(const DFGNode* n) {
+    const DFGOp op = n->kind();
+    const int w = nodeWidth(n);
+    std::vector<int> in;
+    DFGTraversal::forEachInput(n, [&](size_t, const DFGOutput& e) { in.push_back(nodeWidth(e.node)); });
+    auto need = [&](size_t count) {
+        if (in.size() != count) {
+            contractViolation(n, std::format("expected {} operands, got {}", count, in.size()));
+        }
+    };
+    auto eq = [&](int got, int want, const char* what) {
+        if (got != want) contractViolation(n, std::format("{} width {} != expected {}", what, got, want));
+    };
+    switch (op) {
+        case DFGOp::ADD: case DFGOp::SUB: case DFGOp::MUL:
+        case DFGOp::BITWISE_AND: case DFGOp::BITWISE_OR:
+        case DFGOp::BITWISE_XOR: case DFGOp::BITWISE_XNOR:
+            need(2);
+            eq(in[0], w, "lhs");
+            eq(in[1], w, "rhs");
+            return "";
+        case DFGOp::UNARY_NEGATE: case DFGOp::BITWISE_NOT:
+            need(1);
+            eq(in[0], w, "operand");
+            return "";
+        case DFGOp::EQ: case DFGOp::LT: case DFGOp::LE: case DFGOp::GT: case DFGOp::GE:
+        case DFGOp::SLT: case DFGOp::SLE: case DFGOp::SGT: case DFGOp::SGE:
+            need(2);
+            eq(in[1], in[0], "rhs");
+            eq(w, 1, "result");
+            return std::format(", \"operand_width\": {}", in[0]);
+        case DFGOp::REDUCTION_AND: case DFGOp::REDUCTION_NAND:
+        case DFGOp::REDUCTION_OR: case DFGOp::REDUCTION_NOR:
+        case DFGOp::REDUCTION_XOR: case DFGOp::REDUCTION_XNOR:
+            need(1);
+            eq(w, 1, "result");
+            return std::format(", \"operand_width\": {}", in[0]);
+        case DFGOp::SHL: case DFGOp::SHR: case DFGOp::ASR:
+            need(2);
+            eq(in[0], w, "value");
+            return std::format(", \"shamt_width\": {}", in[1]);
+        case DFGOp::MUX: {
+            const bool hasDefault = n->muxDefault() != nullptr;
+            const size_t arms = n->muxArmCount();
+            need(1 + arms + (hasDefault ? 1 : 0));
+            for (size_t i = 1; i < in.size(); ++i) eq(in[i], w, "arm/default");
+            return std::format(", \"sel_width\": {}, \"arms\": {}, \"has_default\": {}", in[0], arms,
+                               hasDefault ? "true" : "false");
+        }
+        case DFGOp::CONCAT: {
+            if (in.empty()) contractViolation(n, "CONCAT has no parts");
+            long long sum = 0;
+            std::string parts;
+            for (size_t i = 0; i < in.size(); ++i) {
+                sum += in[i];
+                parts += (i ? ", " : "") + std::to_string(in[i]);
+            }
+            if (sum != w) contractViolation(n, std::format("part widths sum {} != width {}", sum, w));
+            return ", \"parts\": [" + parts + "]";
+        }
+        case DFGOp::SLICE:
+            need(1);
+            return std::format(", \"src_width\": {}", in[0]);
+        default:
+            contractViolation(n, "unhandled op in resources.json");
+    }
+}
+
 // Instance path derivation matches dfg_inline: child path is
 // parent_path + "." + child.instance_name (instance_name may itself contain dots
 // for generate scopes); the top's path is "".
@@ -265,14 +339,8 @@ std::string resourcesToJson(const MateIR& ir) {
             const NodeRec& r = inst.nodes[k];
             if (k) ss << ",";
             ss << "\n        {\"id\": " << r.id << ", \"op\": " << jsonStr(to_string(r.node->kind()))
-               << ", \"width\": " << nodeWidth(r.node) << ", \"operand_widths\": [";
-            bool first = true;
-            DFGTraversal::forEachInput(r.node, [&](size_t, const DFGOutput& in) {
-                if (!first) ss << ", ";
-                first = false;
-                ss << nodeWidth(in.node);
-            });
-            ss << "], \"fanout\": {\"own\": " << r.fanout_own << ", \"full\": " << r.fanout_full
+               << ", \"width\": " << nodeWidth(r.node) << opFields(r.node)
+               << ", \"fanout\": {\"own\": " << r.fanout_own << ", \"full\": " << r.fanout_full
                << ", \"total\": " << r.fanout_total << "}}";
         }
         ss << (inst.nodes.empty() ? "]" : "\n      ]") << "\n    }";

@@ -1,4 +1,5 @@
 #include "consumers/static_analysis/static_analysis.h"
+#include "consumers/static_analysis/resources.h"
 
 #include <algorithm>
 #include <format>
@@ -786,6 +787,7 @@ void StaticAnalysisConsumer::consume(const MateIR& ir) {
     printModuleDomains(ir, ir.top, out_);
     printRequestedNodeDeps(ir, debug_dfg_node_deps_, out_);
     printRequestedNodePaths(ir, debug_dfg_node_paths_, out_);
+    writeResourcesJson(ir);
 }
 
 StaticAnalysisSummary analyzeMateIR(const MateIR& ir) {

@@ -3011,14 +3011,17 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         const auto& type = checkedType(node);
         std::string value_expr;
         if (node->kind() == DFGOp::INPUT) {
-            const auto* input = findInputForNode(model.metadata(), node);
-            if (!input) {
+            if (const auto* input = findInputForNode(model.metadata(), node)) {
+                value_expr = loadExpr("inputs", input->id.value, type);
+            } else if (auto q_index = storageIndexForObservable(
+                           model, node, RuntimeObservableKind::FlopQ)) {
+                value_expr = loadExpr("storage", *q_index, type);
+            } else {
                 throw CompilerError(std::format(
                     "mate-dpi-codegen: internal observable '{}' is bound to INPUT node '{}' "
-                    "that is not a top-level input leaf",
+                    "that is not a top-level input leaf or flop Q",
                     observable.full_path, node->name));
             }
-            value_expr = loadExpr("inputs", input->id.value, type);
         } else {
             value_expr = fixedValueFromTypeExpr(node->constValue(), type);
         }

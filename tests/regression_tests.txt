@@ -418,3 +418,7 @@ external_clock_derived_top_fail FAIL derived_from is only supported in external 
 external_clock_derived_cycle_fail FAIL forms a cycle
 external_clock_derived_self_fail FAIL names the domain itself
 external_clock_derived_polarity_fail FAIL must have the same polarity as its root
+parent_flop_drives_submodule_input PASS
+parent_flop_drives_submodule_input_deep PASS
+parent_flop_drives_submodule_input_parent_use PASS
+parent_flop_drives_submodule_input_multibit PASS

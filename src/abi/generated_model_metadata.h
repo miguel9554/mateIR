@@ -104,7 +104,7 @@ using GeneratedResetApplyFn = void (*)(std::span<NativeWordSlot> storage);
 // at its active level, read from `inputs`).
 // FlopD values are read from `flopd` (indexed like `storage`), not from
 // `storage`: the caller passes either the live storage or the pre-edge
-// snapshot taken by mate_begin_edges.
+// snapshot taken by beginEdges (abi_native_internal.h).
 using GeneratedClockCommitFn = void (*)(
     std::span<const NativeWordSlot> inputs,
     std::span<NativeWordSlot> storage,

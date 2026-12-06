@@ -9,10 +9,10 @@ w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 cp -r "$here/rtl" "$w/rtl"
 (cd "$w" && "$MATE" --analyze --top $top --domains rtl/$top.domains.yaml rtl/*.sv > log.txt 2>&1) \
     || { cat "$w/log.txt"; exit 1; }
-python3 - "$w/debug_output/$top/hierarchy.json" <<'PY'
+python3 - "$w/debug_output/$top/mateir.json" <<'PY'
 import json, sys
 h = json.load(open(sys.argv[1]))
-clocks = h['clock_domains']
+clocks = h['clocks']
 names = {c['display_name']: c for c in clocks}
 assert len(clocks) == 2 and set(names) == {'clk', 'u1.clk_o'}, clocks
 assert 'derived_from' not in names['clk'], names['clk']

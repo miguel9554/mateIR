@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "VCDFile.hpp"
 #include "VCDFileParser.hpp"
 #include "VCDValue.hpp"
@@ -209,7 +211,7 @@ static InputSpec parse_arg(const char *arg) {
 }
 
 // ============================================================================
-// Hierarchy JSON parser
+// MateIR JSON reader (hierarchy)
 // ============================================================================
 
 enum class SignalCategory { Input, Output, Signal, Flop, Param, Unknown };
@@ -517,286 +519,144 @@ static SignalCategory get_category(const HierarchyModule *mod, const std::string
     return SignalCategory::Unknown;
 }
 
-struct HierarchyParser {
-    const char *p, *end;
+// Reads the hierarchy from a MateIR JSON file (mate --emit-ir, format in src/mateir/ir_json.h).
+// Only module names, the module node list (role, name, type, aggregate_leaves), flop names and
+// types, parameters and submodules are used. Anything missing or mistyped throws.
+using json = nlohmann::json;
 
-    void skip_ws() {
-        while (p < end && std::isspace((unsigned char)*p)) ++p;
-    }
+static const json &need(const json &o, const char *key) {
+    if (!o.is_object())
+        throw std::runtime_error(std::string("IR JSON: expected an object around '") + key + "'");
+    auto it = o.find(key);
+    if (it == o.end())
+        throw std::runtime_error(std::string("IR JSON: missing key '") + key + "'");
+    return *it;
+}
 
-    char peek() { skip_ws(); return p < end ? *p : '\0'; }
+static const json &need_array(const json &o, const char *key) {
+    const json &v = need(o, key);
+    if (!v.is_array())
+        throw std::runtime_error(std::string("IR JSON: '") + key + "' must be an array");
+    return v;
+}
 
-    void expect(char c) {
-        skip_ws();
-        if (p >= end || *p != c)
-            throw std::runtime_error(
-                std::string("hierarchy JSON: expected '") + c + "'");
-        ++p;
-    }
+static std::string need_string(const json &o, const char *key) {
+    const json &v = need(o, key);
+    if (!v.is_string())
+        throw std::runtime_error(std::string("IR JSON: '") + key + "' must be a string");
+    return v.get<std::string>();
+}
 
-    std::string parse_string() {
-        expect('"');
-        std::string s;
-        while (p < end && *p != '"') {
-            if (*p == '\\') {
-                ++p;
-                if (p < end) {
-                    switch (*p) {
-                    case '"':  s += '"';  break;
-                    case '\\': s += '\\'; break;
-                    case 'n':  s += '\n'; break;
-                    case 'r':  s += '\r'; break;
-                    case 't':  s += '\t'; break;
-                    default:   s += *p;   break;
-                    }
-                    ++p;
-                }
-            } else {
-                s += *p++;
-            }
-        }
-        expect('"');
-        return s;
-    }
-
-    // Skip any JSON value without interpreting it.
-    void skip_value() {
-        skip_ws();
-        if (p >= end) return;
-        char c = *p;
-        if (c == '"') { parse_string(); return; }
-        if (c == '{') {
-            ++p;
-            if (peek() != '}') {
-                do { parse_string(); expect(':'); skip_value(); skip_ws(); }
-                while (peek() == ',' && (++p, true));
-            }
-            expect('}');
-            return;
-        }
-        if (c == '[') {
-            ++p;
-            if (peek() != ']') {
-                do { skip_value(); skip_ws(); }
-                while (peek() == ',' && (++p, true));
-            }
-            expect(']');
-            return;
-        }
-        // number / bool / null — consume until a JSON delimiter
-        while (p < end && *p != ',' && *p != '}' && *p != ']' &&
-               !std::isspace((unsigned char)*p))
-            ++p;
-    }
-
-    int parse_integer() {
-        skip_ws();
-        int val = 0, sign = 1;
-        if (p < end && *p == '-') { sign = -1; ++p; }
-        while (p < end && std::isdigit((unsigned char)*p))
-            val = val * 10 + (*p++ - '0');
-        return sign * val;
-    }
-
-    struct ParsedType {
-        int width = 0;
-        std::vector<std::pair<int,int>> unpacked_dims;
-    };
-
-    // Parse a type object, returning its width and unpacked_dims.
-    ParsedType parse_type() {
-        ParsedType type;
-        expect('{');
-        skip_ws();
-        if (peek() != '}') {
-            do {
-                std::string key = parse_string();
-                expect(':');
-                if (key == "width") {
-                    type.width = parse_integer();
-                } else if (key == "unpacked_dims") {
-                    expect('[');
-                    skip_ws();
-                    if (peek() != ']') {
-                        do {
-                            expect('{');
-                            skip_ws();
-                            int left = 0, right = 0;
-                            if (peek() != '}') {
-                                do {
-                                    std::string k = parse_string();
-                                    expect(':');
-                                    int v = parse_integer();
-                                    if      (k == "left")  left  = v;
-                                    else if (k == "right") right = v;
-                                    skip_ws();
-                                } while (peek() == ',' && (++p, true));
-                            }
-                            expect('}');
-                            type.unpacked_dims.push_back({left, right});
-                            skip_ws();
-                        } while (peek() == ',' && (++p, true));
-                    }
-                    expect(']');
-                } else {
-                    skip_value();
-                }
-                skip_ws();
-            } while (peek() == ',' && (++p, true));
-        }
-        expect('}');
-        return type;
-    }
-
-    // Parse [{..., "name": "x", "type": {...}, ...}, ...] collecting signal
-    // names into out. Signals with unpacked_dims are expanded to "name[i]..."
-    // to match the flat per-element names that VCD uses.
-    void parse_named_array(std::set<std::string> &out,
-                           std::vector<ExpectedSignal> *structured,
-                           SignalCategory category) {
-        expect('[');
-        skip_ws();
-        if (peek() == ']') { ++p; return; }
-        std::map<std::string, size_t> grouped_indices;
-        do {
-            skip_ws();
-            expect('{');
-            skip_ws();
-            std::string found;
-            ParsedType parsed_type;
-            std::set<std::string> binding_leaves;
-            std::vector<StructuredLeafSpec> structured_leaves;
-            if (peek() != '}') {
-                do {
-                    std::string key = parse_string();
-                    expect(':');
-                    if      (key == "name") found = parse_string();
-                    else if (key == "type") parsed_type = parse_type();
-                    else if (key == "binding_leaves") {
-                        expect('[');
-                        skip_ws();
-                        if (peek() != ']') {
-                            do {
-                                expect('{');
-                                skip_ws();
-                                std::string leaf_name;
-                                size_t leaf_width = 0;
-                                if (peek() != '}') {
-                                    do {
-                                        std::string leaf_key = parse_string();
-                                        expect(':');
-                                        if (leaf_key == "name") leaf_name = parse_string();
-                                        else if (leaf_key == "type") {
-                                            ParsedType leaf_type = parse_type();
-                                            leaf_width = static_cast<size_t>(leaf_type.width);
-                                        }
-                                        else skip_value();
-                                        skip_ws();
-                                    } while (peek() == ',' && (++p, true));
-                                }
-                                expect('}');
-                                if (!leaf_name.empty()) {
-                                    binding_leaves.insert(leaf_name);
-                                    structured_leaves.push_back(StructuredLeafSpec{
-                                        .name = leaf_name,
-                                        .width = leaf_width,
-                                    });
-                                }
-                                skip_ws();
-                            } while (peek() == ',' && (++p, true));
-                        }
-                        expect(']');
-                    }
-                    else                    skip_value();
-                    skip_ws();
-                } while (peek() == ',' && (++p, true));
-            }
-            expect('}');
-            if (!found.empty()) {
-                if (category == SignalCategory::Flop && !binding_leaves.empty()) {
-                    std::string grouped_name = aggregate_root_name(found);
-                    if (structured) {
-                        auto [it, inserted] = grouped_indices.emplace(grouped_name, structured->size());
-                        if (inserted) {
-                            structured->push_back(ExpectedSignal{
-                                .name = grouped_name,
-                                .category = category,
-                            });
-                        }
-                        auto &group = (*structured)[it->second];
-                        if (group.leaves.empty()) {
-                            group.name = grouped_name;
-                            group.category = category;
-                        }
-                        for (auto &leaf : structured_leaves)
-                            group.leaves.push_back(std::move(leaf));
-                    }
-                } else if (!binding_leaves.empty()) {
-                    if (structured) {
-                        structured->push_back(ExpectedSignal{
-                            .name = found,
-                            .category = category,
-                            .leaves = std::move(structured_leaves),
-                        });
-                    }
-                } else if (category == SignalCategory::Flop) {
-                    out.insert(found);
-                } else if (!parsed_type.unpacked_dims.empty()) {
-                    expand_unpacked(found, parsed_type.unpacked_dims, 0, out);
-                } else {
-                    out.insert(found);
-                }
-            }
-            skip_ws();
-        } while (peek() == ',' && (++p, true));
-        expect(']');
-    }
-
-    HierarchyModule parse_module() {
-        HierarchyModule m;
-        expect('{');
-        skip_ws();
-        if (peek() != '}') {
-            do {
-                std::string key = parse_string();
-                expect(':');
-                if      (key == "name")          m.name          = parse_string();
-                else if (key == "instance_name") m.instance_name = parse_string();
-                else if (key == "inputs")        parse_named_array(m.inputs, &m.structured_signals, SignalCategory::Input);
-                else if (key == "outputs")       parse_named_array(m.outputs, &m.structured_signals, SignalCategory::Output);
-                else if (key == "signals")       parse_named_array(m.signals, &m.structured_signals, SignalCategory::Signal);
-                else if (key == "flops")         parse_named_array(m.flops, &m.structured_signals, SignalCategory::Flop);
-                else if (key == "parameters")    parse_named_array(m.params, nullptr, SignalCategory::Param);
-                else if (key == "localparams")   parse_named_array(m.params, nullptr, SignalCategory::Param);
-                else if (key == "top")            m = parse_module();
-                else if (key == "submodules") {
-                    expect('[');
-                    skip_ws();
-                    if (peek() != ']') {
-                        do {
-                            m.submodules.push_back(parse_module());
-                            skip_ws();
-                        } while (peek() == ',' && (++p, true));
-                    }
-                    expect(']');
-                }
-                else skip_value();
-                skip_ws();
-            } while (peek() == ',' && (++p, true));
-        }
-        expect('}');
-        return m;
-    }
+struct ParsedType {
+    int width = 0;
+    std::vector<std::pair<int,int>> unpacked_dims;
 };
+
+static ParsedType parse_type(const json &t) {
+    ParsedType type;
+    type.width = need(t, "width").get<int>();
+    auto it = t.find("unpacked_dims");
+    if (it != t.end()) {
+        for (const auto &d : *it)
+            type.unpacked_dims.push_back({need(d, "left").get<int>(), need(d, "right").get<int>()});
+    }
+    return type;
+}
+
+// Collect the entries of `items` (module nodes of one role, or flops) into out/structured.
+// Signals with unpacked_dims are expanded to "name[i]..." to match the flat per-element names
+// that VCD uses.
+static void collect_named(const std::vector<const json *> &items,
+                          std::set<std::string> &out,
+                          std::vector<ExpectedSignal> *structured,
+                          SignalCategory category) {
+    std::map<std::string, size_t> grouped_indices;
+    for (const json *item : items) {
+        const std::string found = need_string(*item, "name");
+        const ParsedType parsed_type = parse_type(need(*item, "type"));
+        std::set<std::string> binding_leaves;
+        std::vector<StructuredLeafSpec> structured_leaves;
+        for (const auto &leaf : need_array(*item, "aggregate_leaves")) {
+            const std::string leaf_name = need_string(leaf, "name");
+            const ParsedType leaf_type = parse_type(need(leaf, "type"));
+            if (!leaf_name.empty()) {
+                binding_leaves.insert(leaf_name);
+                structured_leaves.push_back(StructuredLeafSpec{
+                    .name = leaf_name,
+                    .width = static_cast<size_t>(leaf_type.width),
+                });
+            }
+        }
+        if (found.empty()) continue;
+        if (category == SignalCategory::Flop && !binding_leaves.empty()) {
+            std::string grouped_name = aggregate_root_name(found);
+            if (structured) {
+                auto [it, inserted] = grouped_indices.emplace(grouped_name, structured->size());
+                if (inserted) {
+                    structured->push_back(ExpectedSignal{
+                        .name = grouped_name,
+                        .category = category,
+                    });
+                }
+                auto &group = (*structured)[it->second];
+                if (group.leaves.empty()) {
+                    group.name = grouped_name;
+                    group.category = category;
+                }
+                for (auto &leaf : structured_leaves)
+                    group.leaves.push_back(std::move(leaf));
+            }
+        } else if (!binding_leaves.empty()) {
+            if (structured) {
+                structured->push_back(ExpectedSignal{
+                    .name = found,
+                    .category = category,
+                    .leaves = std::move(structured_leaves),
+                });
+            }
+        } else if (category == SignalCategory::Flop) {
+            out.insert(found);
+        } else if (!parsed_type.unpacked_dims.empty()) {
+            expand_unpacked(found, parsed_type.unpacked_dims, 0, out);
+        } else {
+            out.insert(found);
+        }
+    }
+}
+
+static HierarchyModule parse_module(const json &mj) {
+    HierarchyModule m;
+    m.name = need_string(mj, "name");
+    m.instance_name = need_string(mj, "instance_name");
+
+    // Module nodes: the role selects the category (inputs, outputs, internal signals).
+    std::vector<const json *> in_nodes, out_nodes, sig_nodes, flop_items, param_items;
+    for (const auto &n : need_array(mj, "nodes")) {
+        const std::string role = need_string(n, "role");
+        if (role == "input") in_nodes.push_back(&n);
+        else if (role == "output") out_nodes.push_back(&n);
+        else if (role == "internal") sig_nodes.push_back(&n);
+        else throw std::runtime_error("IR JSON: unknown node role '" + role + "'");
+    }
+    for (const auto &f : need_array(mj, "flops")) flop_items.push_back(&f);
+    collect_named(in_nodes, m.inputs, &m.structured_signals, SignalCategory::Input);
+    collect_named(out_nodes, m.outputs, &m.structured_signals, SignalCategory::Output);
+    collect_named(sig_nodes, m.signals, &m.structured_signals, SignalCategory::Signal);
+    collect_named(flop_items, m.flops, &m.structured_signals, SignalCategory::Flop);
+    for (const char *key : {"parameters", "localparams"}) {
+        for (const auto &p : need_array(mj, key)) m.params.insert(need_string(p, "name"));
+    }
+    for (const auto &s : need_array(mj, "submodules")) m.submodules.push_back(parse_module(s));
+    return m;
+}
 
 static HierarchyModule load_hierarchy(const std::string &path) {
     std::ifstream f(path);
-    if (!f) throw std::runtime_error("Cannot open hierarchy file: " + path);
-    std::string content((std::istreambuf_iterator<char>(f)), {});
-    HierarchyParser parser;
-    parser.p   = content.data();
-    parser.end = content.data() + content.size();
-    return parser.parse_module();
+    if (!f) throw std::runtime_error("Cannot open IR file: " + path);
+    json root = json::parse(f);  // throws nlohmann::json::exception on malformed JSON
+    if (need(root, "format_version").get<int>() != 1)
+        throw std::runtime_error("IR JSON: unsupported format_version (expected 1)");
+    return parse_module(need(root, "top"));
 }
 
 // Build a map from VCD scope_path → HierarchyModule*.
@@ -1388,9 +1248,9 @@ int main(int argc, char *argv[]) {
     std::vector<std::string> alias_args;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--hierarchy") == 0) {
+        if (std::strcmp(argv[i], "--ir") == 0) {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "Error: --hierarchy requires a file argument\n");
+                std::fprintf(stderr, "Error: --ir requires a file argument\n");
                 return 1;
             }
             hierarchy_path = argv[++i];
@@ -1413,9 +1273,9 @@ int main(int argc, char *argv[]) {
 
     if (positional.size() != 2 || hierarchy_path.empty()) {
         std::fprintf(stderr,
-            "Usage: %s --hierarchy <file> [--start-time <time>] <label1>=<file1.vcd>:<scope1> <label2>=<file2.vcd>:<scope2>\n"
+            "Usage: %s --ir <file> [--start-time <time>] <label1>=<file1.vcd>:<scope1> <label2>=<file2.vcd>:<scope2>\n"
             "\n"
-            "  --hierarchy <file>   Path to hierarchy.json produced by the compiler.\n"
+            "  --ir <file>          Path to the MateIR JSON produced by the compiler (mate --emit-ir).\n"
             "                       The hierarchy is mandatory and defines the exact\n"
             "                       scopes and signals that must appear in both VCDs.\n"
             "  --start-time <time>  Ignore merged timestamps before this time, e.g. 11ns.\n"
@@ -1547,7 +1407,7 @@ int main(int argc, char *argv[]) {
         hier_root = std::make_unique<HierarchyModule>(load_hierarchy(hierarchy_path));
         build_scope_map(*hier_root, scope_path1, scope_map);
     } catch (const std::exception &e) {
-        std::fprintf(stderr, "\033[1;31mError:\033[0m could not load hierarchy file: %s\n", e.what());
+        std::fprintf(stderr, "\033[1;31mError:\033[0m could not load IR file: %s\n", e.what());
         return 1;
     }
 

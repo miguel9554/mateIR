@@ -168,7 +168,7 @@ set(TRACER_SOURCES
 
 # mate_version recorded in the serialized MateIR (src/mateir/ir_json.cpp). The header is
 # regenerated on every build by cmake/mate_version.cmake.in (priority: -DMATE_VERSION=..., then
-# $MATE_VERSION, then the git hash, then a hash of src/**) and only touched when the version
+# $MATE_VERSION, then a hash of src/**, never the git HEAD) and only touched when the version
 # changes, so only ir_json.cpp recompiles. The custom target is not part of any dependency edge
 # except mate-mateir's, so no other target is affected.
 set(MATE_VERSION_HEADER_DIR ${CMAKE_BINARY_DIR}/generated)

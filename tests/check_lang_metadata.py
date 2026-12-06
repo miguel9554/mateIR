@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Assert the language-metadata sidecar artifact for interface and
-port-type testcases.
+"""Assert the language-metadata records of interface and port-type testcases.
 
-Compiles two interface tests with mate (a plain compile; the sidecar
-artifact is written unconditionally by the frontend pipeline) and asserts
-lang_metadata.json content: record kinds, attrs, and role->anchor bindings.
+Compiles two interface tests with mate (a plain compile; the frontend pipeline writes
+debug_output/<top>/mateir.json unconditionally) and asserts the "lang_metadata" records in that
+file: record kinds, attrs, and role->anchor bindings.
 
 Usage: check_lang_metadata.py <mate-binary>
 """
@@ -37,13 +36,13 @@ def compile_and_load(mate_binary, test_name):
                 f"{test_name}: mate compile failed\n"
                 f"stdout/stderr:\n{result.stdout}{result.stderr}"
             )
-        artifact = tmp_path / "debug_output" / test_name / "lang_metadata.json"
+        artifact = tmp_path / "debug_output" / test_name / "mateir.json"
         if not artifact.exists():
             raise AssertionError(
-                f"{test_name}: lang_metadata.json was not written\n"
+                f"{test_name}: mateir.json was not written\n"
                 f"stdout/stderr:\n{result.stdout}{result.stderr}"
             )
-        return json.loads(artifact.read_text())
+        return json.loads(artifact.read_text())["lang_metadata"]["records"]
 
 
 def index(records):

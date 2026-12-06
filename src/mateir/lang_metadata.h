@@ -74,8 +74,6 @@ struct LangMetadata {
     std::vector<LangMetaRecord> records;
 };
 
-std::string langMetadataToJson(const LangMetadata& meta, int indent = 0);
-
 // Verify every record against its kind's schema and resolve every anchor
 // against the module hierarchy. Throws CompilerError on any violation.
 void validateLangMetadata(const LangMetadata& meta, const Module& top);

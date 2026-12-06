@@ -244,7 +244,7 @@ scripts/docker-run.sh python tests/check_module_node_api_surface.py
 
 Compiler debug output is written under `debug_output/<top>/`, usually inside a
 test work directory. Common artifacts include per-pass DFG `.json` and `.dot`
-files, `hierarchy.json`, and flop snapshots around domain and flop passes.
+files, `mateir.json` (the final MateIR), and flop snapshots around domain and flop passes.
 
 Prefer the repository inspection tools over ad hoc scripts:
 

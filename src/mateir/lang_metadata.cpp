@@ -10,21 +10,6 @@ namespace mate {
 
 namespace {
 
-std::string jsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\t': out += "\\t"; break;
-            default:   out += c; break;
-        }
-    }
-    return out;
-}
-
 const Module* findModuleByPath(const Module& top, const std::string& module_path) {
     const Module* current = &top;
     std::string remainder = module_path;
@@ -62,43 +47,6 @@ bool moduleHasParam(const Module& module, const std::string& name) {
 }
 
 } // anonymous namespace
-
-std::string langMetadataToJson(const LangMetadata& meta, int indent) {
-    auto ind = [&](int n) { return std::string(static_cast<size_t>(n) * 2, ' '); };
-    std::ostringstream ss;
-    ss << "[\n";
-    bool firstRecord = true;
-    for (const auto& record : meta.records) {
-        if (!firstRecord) ss << ",\n";
-        firstRecord = false;
-        ss << ind(indent + 1) << "{\n";
-        ss << ind(indent + 2) << "\"kind\": \"" << jsonEscape(record.kind) << "\",\n";
-        ss << ind(indent + 2) << "\"name\": \"" << jsonEscape(record.name) << "\",\n";
-        ss << ind(indent + 2) << "\"attrs\": {";
-        bool firstAttr = true;
-        for (const auto& [key, value] : record.attrs) {
-            if (!firstAttr) ss << ", ";
-            firstAttr = false;
-            ss << "\"" << jsonEscape(key) << "\": \"" << jsonEscape(value) << "\"";
-        }
-        ss << "},\n";
-        ss << ind(indent + 2) << "\"bindings\": [\n";
-        bool firstBinding = true;
-        for (const auto& binding : record.bindings) {
-            if (!firstBinding) ss << ",\n";
-            firstBinding = false;
-            ss << ind(indent + 3) << "{\"role\": \"" << jsonEscape(binding.role)
-               << "\", \"anchor\": {\"module_path\": \""
-               << jsonEscape(binding.anchor.module_path)
-               << "\", \"entity\": \"" << jsonEscape(binding.anchor.entity)
-               << "\", \"name\": \"" << jsonEscape(binding.anchor.name) << "\"}}";
-        }
-        ss << "\n" << ind(indent + 2) << "]\n";
-        ss << ind(indent + 1) << "}";
-    }
-    ss << "\n" << ind(indent) << "]";
-    return ss.str();
-}
 
 void validateLangMetadata(const LangMetadata& meta, const Module& top) {
     for (const auto& record : meta.records) {

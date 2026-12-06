@@ -4,21 +4,10 @@
 # mate_version_header target (CMakeLists.txt), not just at configure time.
 #
 # Inputs: -DSRC_DIR=<repo root> -DOUT=<header path> [-DMATE_VERSION=<override>]
-# Priority: -DMATE_VERSION, then $MATE_VERSION, then the git hash, then (git unavailable, e.g. a
-# worktree inside the docker image or a synced tree without .git) a hash of src/**.
+# Priority: -DMATE_VERSION, then $MATE_VERSION, then a hash of src/** (not the git HEAD, so
+# uncommitted edits change the version).
 if(NOT MATE_VERSION AND DEFINED ENV{MATE_VERSION})
     set(MATE_VERSION "$ENV{MATE_VERSION}")
-endif()
-if(NOT MATE_VERSION)
-    execute_process(
-        COMMAND git -C ${SRC_DIR} rev-parse --short=12 HEAD
-        OUTPUT_VARIABLE MATE_GIT_HASH
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        RESULT_VARIABLE MATE_GIT_RESULT
-        ERROR_QUIET)
-    if(MATE_GIT_RESULT EQUAL 0 AND MATE_GIT_HASH)
-        set(MATE_VERSION "git-${MATE_GIT_HASH}")
-    endif()
 endif()
 if(NOT MATE_VERSION)
     file(GLOB_RECURSE MATE_SRC_FILES ${SRC_DIR}/src/*.cpp ${SRC_DIR}/src/*.h)

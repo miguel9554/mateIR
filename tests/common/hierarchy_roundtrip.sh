@@ -3,7 +3,7 @@
 # emitting the inferred top domains file, then compile again in yaml mode using
 # that file as the top's domains yaml and the test's committed external sidecars
 # (mate infers only the top). The two runs must produce a byte-identical
-# debug_output/<top>/hierarchy.json (same clock registry, same ClockIds, same
+# debug_output/<top>/mateir.json (same clock registry, same ClockIds, same
 # per-port and per-flop domains). Not part of regression.
 # usage: hierarchy_roundtrip.sh <mate-binary> <test-dir>
 set -e
@@ -22,7 +22,7 @@ done
 cp "$w/infer/rtl/$top.inferred.domains.yaml" "$w/yaml/rtl/$top.domains.yaml"
 (cd "$w/yaml" && "$MATE" --analyze --top "$top" --domains "rtl/$top.domains.yaml" rtl/*.sv > log.txt 2>&1) \
     || { cat "$w/yaml/log.txt"; echo "roundtrip: yaml run failed"; exit 1; }
-if ! diff "$w/infer/debug_output/$top/hierarchy.json" "$w/yaml/debug_output/$top/hierarchy.json" > "$w/diff.txt"; then
-    head -40 "$w/diff.txt"; echo "roundtrip: hierarchy.json DIFFERS"; exit 1
+if ! diff "$w/infer/debug_output/$top/mateir.json" "$w/yaml/debug_output/$top/mateir.json" > "$w/diff.txt"; then
+    head -40 "$w/diff.txt"; echo "roundtrip: mateir.json DIFFERS"; exit 1
 fi
-echo "roundtrip OK: hierarchy.json identical"
+echo "roundtrip OK: mateir.json identical"

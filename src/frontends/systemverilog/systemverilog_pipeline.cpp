@@ -492,14 +492,11 @@ void runMateIRPipeline(MateIR& ir,
 
     std::string dir = DEBUG_OUTPUT_DIR + "/" + topModule.name;
     std::filesystem::create_directories(dir);
-    std::ofstream(dir + "/hierarchy.json") << hierarchyToJson(ir);
     {
         std::ofstream irOut(dir + "/mateir.json");
         if (!irOut) throw CompilerError("cannot open " + dir + "/mateir.json for writing");
         writeMateIRJson(ir, irOut);
     }
-    std::ofstream(dir + "/lang_metadata.json")
-        << langMetadataToJson(ir.lang_metadata) << "\n";
 
     if (topDomainMode == TopDomainMode::Infer && emitInferredDomainsPath) {
         emitInferredTopDomainsYaml(topModule, domainFacts, *emitInferredDomainsPath);

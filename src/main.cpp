@@ -59,7 +59,7 @@ void printUsage(const char* progName) {
               << "  --debug-nodes <n1,n2,...> Comma-separated node names for debug DOTs\n"
               << "  --debug-node-deps <...>   Comma-separated node names to dump direct DFG inputs\n"
               << "  --debug-node-paths <...>  Comma-separated SOURCE=TARGET queries to dump one dependency chain\n"
-              << "  --dump-passes             Dump per-pass DFG .dot/.json and final DFG dump\n"
+              << "  --dump-passes             Dump per-pass DFG .dot/.json\n"
               << "  --check-dfg-types=<mode>  DFG node-type checks after every pass: off, log (compare with\n"
               << "                            the forward type rule, dfg_type_check.log) or check (throw on\n"
               << "                            a non-width-only node type). Default: check in dev builds\n"
@@ -378,14 +378,15 @@ int main(int argc, char** argv) {
             writeMateIRJson(mateir, irOut);
         }
 
-        if (!dpiLibMode) {
+        // A run that only writes the IR (--emit-ir without --analyze/--dpi-lib) skips the full dump;
+        // the consumer run that loads the file prints it.
+        if (!dpiLibMode && (analyzeMode || emitIrPath.empty())) {
             std::cout << "----------------------------------------\n";
             std::cout << "\nmateir:\n";
             std::cout << "========================================\n";
             mateir.top.print();
             std::cout << "\n";
         }
-        if (dumpPasses) mateir.top.dumpDfgFiles();
 
         if (analyzeMode) {
             std::cout << "========================================\n";

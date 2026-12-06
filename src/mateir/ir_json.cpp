@@ -190,7 +190,7 @@ json resetToJson(const ResetDomain& r) {
             {"source", hierSignalRefToJson(r.source)}};
 }
 
-json langMetadataToJsonValue(const LangMetadata& meta) {
+json langMetadataValue(const LangMetadata& meta) {
     json records = json::array();
     for (const auto& r : meta.records) {
         json attrs = json::object();
@@ -231,7 +231,7 @@ public:
         json resets = json::array();
         for (const auto& r : ir.resets) resets.push_back(resetToJson(r));
         root["resets"] = std::move(resets);
-        root["lang_metadata"] = langMetadataToJsonValue(ir.lang_metadata);
+        root["lang_metadata"] = langMetadataValue(ir.lang_metadata);
         root["top"] = std::move(top);
         return root;
     }
@@ -1043,6 +1043,9 @@ struct MateIRJsonReader {
         readNameMap(dfg.inputs, dj, "inputs");
         readNameMap(dfg.outputs, dj, "outputs");
         readNameMap(dfg.constants, dj, "constants");
+        // debug_id is not checked against next_debug_id or for uniqueness: dfg_inline moves nodes
+        // from submodule DFGs into their parent keeping the debug_id they had there, so a valid
+        // final IR has duplicate ids in one DFG and ids >= next_debug_id.
         dfg.next_debug_id_ = static_cast<uint64_t>(getInt(dj, "next_debug_id", 1));
     }
 

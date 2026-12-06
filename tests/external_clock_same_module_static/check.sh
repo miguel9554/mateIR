@@ -1,8 +1,8 @@
 #!/bin/bash
 # Static-only (not in regression until Step 3). usage: check.sh <mate-binary>
-#  1. infer -> emit -> yaml round trip gives an identical hierarchy.json
+#  1. infer -> emit -> yaml round trip gives an identical mateir.json
 #  2. yaml mode with the committed domains files (gated clock independent)
-#     gives the same hierarchy.json as infer mode
+#     gives the same mateir.json as infer mode
 #  3. yaml mode where the sidecar says clk_o carries clk_i's clock: flops
 #     clocked by the external output (direct or aliased) are in clk's domain,
 #     so the registry has exactly one clock
@@ -15,8 +15,8 @@ mkdir "$w/a" "$w/b"; cp -r "$here/rtl" "$w/a/rtl"; cp -r "$here/rtl" "$w/b/rtl"
     || { cat "$w/a/log.txt"; exit 1; }
 (cd "$w/b" && "$MATE" --analyze --top $top --infer-top-domains rtl/*.sv > /dev/null 2>&1) \
     || { echo "infer run failed"; exit 1; }
-diff "$w/a/debug_output/$top/hierarchy.json" "$w/b/debug_output/$top/hierarchy.json" \
-    || { echo "yaml-mode and infer-mode hierarchy.json differ"; exit 1; }
+diff "$w/a/debug_output/$top/mateir.json" "$w/b/debug_output/$top/mateir.json" \
+    || { echo "yaml-mode and infer-mode mateir.json differ"; exit 1; }
 mkdir "$w/c"; cp -r "$here/rtl" "$w/c/rtl"
 cat > "$w/c/rtl/ext_clkgate.domains.yaml" <<'YAML'
 module_name: ext_clkgate
@@ -48,10 +48,10 @@ clock_domains:
 YAML
 (cd "$w/c" && "$MATE" --analyze --top $top --domains rtl/$top.domains.yaml rtl/*.sv > log.txt 2>&1) \
     || { cat "$w/c/log.txt"; exit 1; }
-python3 - "$w/c/debug_output/$top/hierarchy.json" <<'PY'
+python3 - "$w/c/debug_output/$top/mateir.json" <<'PY'
 import json, sys
 h = json.load(open(sys.argv[1]))
-assert len(h['clock_domains']) == 1, h['clock_domains']
+assert len(h['clocks']) == 1, h['clocks']
 for f in h['top']['flops']:
     assert f['clock_domain'] == 0, f
 print("same-source variant OK: one clock, all flops on it")

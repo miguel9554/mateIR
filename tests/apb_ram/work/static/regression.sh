@@ -19,9 +19,9 @@ make analyze INFER_TOP_DOMAINS=1 \
 python3 - <<'PY'
 import json, sys
 
-hierarchy = json.load(open("debug_output/apb_ram/hierarchy.json"))
-ram = next(s for s in hierarchy["top"]["submodules"] if s["name"] == "behavioral_ram")
-ports = {p["name"]: p.get("sync_kind") for p in ram["inputs"] + ram["outputs"]}
+ir = json.load(open("debug_output/apb_ram/mateir.json"))
+ram = next(s for s in ir["top"]["submodules"] if s["name"] == "behavioral_ram")
+ports = {n["name"]: n["sync_type"]["kind"] for n in ram["nodes"] if n["role"] in ("input", "output")}
 if ports.get("rdata") != "sync":
     sys.exit(f"expected behavioral_ram.rdata sync (from its sidecar), got {ports.get('rdata')!r}")
 if ports.get("clk") != "clock":

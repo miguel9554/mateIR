@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """MateIR JSON round-trip check.
 
-Loads the mateir.json a test's compile wrote (work/verilator/debug_output/<top>/mateir.json)
-with `mate --ir`, writes it back with `--emit-ir` and requires the two files to be
+Loads the IR file a test's build wrote and its DPI codegen consumed
+(<test>/rtl/generated/<top>.mateir.json) with `mate --ir`, writes it back with `--emit-ir` and
+requires the two files to be
 byte-identical. A reader that drops or alters any field, or a writer that is not a function of the
 IR alone, fails here.
 
@@ -23,10 +24,11 @@ def _plain_run(cmd, cwd):
 def check_roundtrip(mate_binary, test_name, work_dir, run=_plain_run):
     """Returns (ok, output). `run(cmd, cwd)` returns a CompletedProcess with text stdout/stderr
     (regression passes its guarded runner)."""
-    artifacts = sorted(Path(work_dir).glob("debug_output/*/mateir.json"))
+    gen_dir = Path(work_dir) / ".." / ".." / "rtl" / "generated"
+    artifacts = sorted(gen_dir.glob("*.mateir.json"))
     if len(artifacts) != 1:
         return False, (
-            f"{test_name}: expected exactly one {work_dir}/debug_output/*/mateir.json, "
+            f"{test_name}: expected exactly one {gen_dir}/*.mateir.json, "
             f"found {len(artifacts)}: {[str(a) for a in artifacts]}"
         )
     original = artifacts[0]

@@ -6,4 +6,4 @@ cd "$(dirname "$0")"
 module_name=top_domains_infer_data_unused_async_pass
 make analyze INFER_TOP_DOMAINS=1 2>&1 | tee mate.log
 grep -nF "top input 'unused_in' inferred async (sinks: none; synced-into: none)" mate.log
-grep -nE '"name": "unused_in".*"sync_kind": "async"' "debug_output/$module_name/hierarchy.json"
+python3 ../../../common/ir_port_sync_kind.py "debug_output/$module_name/mateir.json" unused_in async

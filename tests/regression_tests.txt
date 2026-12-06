@@ -431,3 +431,4 @@ parent_flop_drives_submodule_input_multibit PASS
 header_localparam PASS
 param_override_header_localparam_fail FAIL is a localparam, which cannot be overridden
 param_override_header_localparam_inherit_fail FAIL is a localparam, which cannot be overridden
+dpi_async_reset_same_pass PASS

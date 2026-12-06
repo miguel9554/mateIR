@@ -179,6 +179,49 @@ MateStatusCode mate_record_inputs(MateInstance* instance,
                                   int32_t update_count,
                                   MateStatus* status);
 /*
+ * Deferred (post-NBA) commit model -- used by the SV DPI wrapper.
+ *
+ * mate_commit_clock / mate_commit_reset do NOT write live flop Q state. They
+ * write a per-domain PENDING buffer (one per clock domain, one per reset
+ * domain) tagged with the epoch passed to the preceding mate_begin_edges, and
+ * the pending values become visible only once the caller's epoch differs from
+ * that tag -- i.e. after the wrapper's non-blocking `nba_epoch <= ~nba_epoch`
+ * has taken effect. Until then evaluations (mate_eval_cone, mate_settle_if_dirty
+ * ...) see the pre-edge Q values, exactly as a design observed in the Active
+ * region before the NBA region of the edge's timestep.
+ *
+ * mate_sync(instance, epoch) applies every pending whose tag != epoch:
+ * clock pendings first, then reset pendings (a reset dominates a clock commit
+ * landing in the same epoch, as an async reset does in RTL). It is idempotent,
+ * and marks the instance dirty if it applied anything. Reset release rule: a
+ * reset pending belongs to the reset signal, not to a clock domain, so every
+ * flop it resets -- whatever clock domain it is in -- is released by the
+ * single epoch toggle that follows that reset edge's own wrapper process.
+ * Pendings created in one scheduler pass all carry the same tag (the epoch
+ * only changes in the NBA region), and mate_sync/mate_begin_edges flush older
+ * ones before a newer one is created, so at most one tag is ever outstanding.
+ *
+ * mate_instance_init discards all pendings. mate_apply_clock/mate_apply_reset
+ * (immediate-commit harness form) must not be mixed with outstanding
+ * pendings and fail if any exist.
+ */
+MateStatusCode mate_sync(MateInstance* instance, int32_t epoch, MateStatus* status);
+/*
+ * Single entry point for a wrapper's combinational-output process: applies
+ * `updates`, mate_sync(epoch), evaluates only if something is dirty (an
+ * input changed value, or a pending was applied), and publishes outputs
+ * (readable through mate_get_output). `group_id` is reserved for per-cone
+ * evaluation and ignored today: every call evaluates the WHOLE design. Future
+ * cone-scoped evaluation will evaluate only the dirty part of group
+ * `group_id`; callers should already pass a stable id per output group.
+ */
+MateStatusCode mate_eval_cone(MateInstance* instance,
+                              int32_t group_id,
+                              int32_t epoch,
+                              const MateInputUpdate* updates,
+                              int32_t update_count,
+                              MateStatus* status);
+/*
  * Commit-only clock/reset edges, plus an explicit settle. Split out of
  * mate_apply_clock/mate_apply_reset so a caller can process every edge landing
  * in one simulation pass before evaluating once:
@@ -186,7 +229,16 @@ MateStatusCode mate_record_inputs(MateInstance* instance,
  *     mate_settle_if_dirty(...)   // restore the settled invariant, if needed
  *     mate_begin_edges(..., epoch) // pre-edge FlopD snapshot, once per pass
  *     for each domain with an edge this pass: mate_commit_clock/reset(...)
- *     mate_settle(...)
+ *
+ * Under the deferred model above these commits only fill the pending buffers;
+ * live Q is unchanged and no settle is needed after them. Their effect becomes
+ * visible only once the wrapper toggles its epoch (non-blocking, so in the NBA
+ * region) and a later mate_sync / mate_eval_cone sees the new epoch. A reset
+ * commit pends EVERY flop slot reset_apply writes (even when the value equals
+ * live Q), so it dominates a clock commit of the same epoch whichever order
+ * the wrapper processes ran in: a clock edge and an async reset edge in one
+ * scheduler pass resolve to the reset value, as in RTL.
+ * mate_settle remains for the immediate (mate_apply_*) form.
  *
  * (1) mate_commit_clock reads flop D from the snapshot taken by
  *     mate_begin_edges, never from live storage. The snapshot is retaken only

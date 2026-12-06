@@ -145,6 +145,9 @@ struct GeneratedModelMetadata {
     // `evaluate_combinational` is set. Empty when the model has no native
     // combinational evaluator (interpreter-only fallback).
     std::vector<GeneratedResetApplyFn> reset_apply;
+    // Parallel to reset_apply: the exact FlopQ storage indices each reset_apply
+    // writes. A deferred reset commit pends exactly these slots.
+    std::vector<std::vector<size_t>> reset_written_storage_indices;
     std::vector<GeneratedClockCommitFn> clock_commit;
     // Set alongside evaluate_combinational for native models.
     GeneratedFlopsInitFn flops_init = nullptr;

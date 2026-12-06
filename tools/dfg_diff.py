@@ -3,11 +3,12 @@
 
   tools/dfg_diff.py --a BIN_A --b BIN_B (--tests t1,t2 | --all-pass) [--jobs 8]
 
-For each test, takes the mate command from the test's own Makefile (`make -n` of the DPI stamp
-rule in tests/<t>/work/verilator, so source list, --top, --domains and --params follow the
-Makefile), drops the --dpi-* options, adds --dump-passes, and runs it with each binary in its own
+For each test, takes the frontend mate command from the test's own Makefile (`make -n` of the IR
+rule, rtl/generated/<t>.mateir.json, in tests/<t>/work/verilator, so source list, --top, --domains
+and any FRONTEND_ARGS follow the Makefile; the DPI codegen step runs from the IR and is not
+involved), drops --emit-ir, adds --dump-passes, and runs it with each binary in its own
 cwd under build/dfg_diff/<test>/{a,b}/ (debug_output/<top>/NN_<pass>.json is written there).
-Then compares the per-pass JSON (and *.txt snapshots) after normalizing pointer-like names
+Then compares the per-pass JSON (and *.txt snapshots) and mateir.json (mate_version blanked) after normalizing pointer-like names
 (`$anon_enum_<hex>`, 0x<hex> addresses) so allocation order does not show up as a diff.
 Pre-Step-SM MUX dumps (`mux_selector_values`, roles `data[<code>]`) are rewritten to the sparse
 form (`mux_arms`, one exact key per arm, no default, roles `arm[i]`) so old and new binaries compare.
@@ -36,8 +37,13 @@ env.ensure_docker(__file__)
 ROOT = env.ROOT
 OUT = ROOT / "build" / "dfg_diff"
 DROP_FLAG = {"--dpi-lib", "--dpi-no-observables"}
-DROP_VAL = {"--output-dir", "--module-name", "--function-prefix", "--dpi-out-lib",
+DROP_VAL = {"--emit-ir", "--output-dir", "--module-name", "--function-prefix", "--dpi-out-lib",
             "--dpi-include-dirs", "--dpi-link-libs", "--dpi-cxx-flags"}
+# Artifacts that older binaries (before the MateIR file replaced them) wrote and current ones do
+# not. They are ignored when only one side has them, so a ref build from before their removal
+# can still be compared.
+REMOVED_ARTIFACTS = ("hierarchy.json", "lang_metadata.json")
+REMOVED_SUFFIX = "_dfg.json"  # the final <top>_dfg.json of --dump-passes
 PTR = [(re.compile(r"\$anon_enum_[0-9a-fA-FxX]+"), "$anon_enum_N"),
        (re.compile(r"0x[0-9a-fA-F]{6,}"), "0xPTR")]
 
@@ -103,14 +109,14 @@ def mate_args(test):
     if not vdir.is_dir():
         sys.exit(f"dfg_diff: no such test dir {vdir}")
     rc, out = env.run(["make", "-n", "-B", "-C", str(vdir), "DPI=1", "GENERATE_TB=0",
-                       "DPI_BUILD_TARGET=noop", f"PROJECT_ROOT={ROOT}", "../../rtl/generated/.stamp"],
+                       "DPI_BUILD_TARGET=noop", f"PROJECT_ROOT={ROOT}", f"../../rtl/generated/{test}.mateir.json"],
                       ROOT, 60)
     if rc != 0:
         sys.exit(f"dfg_diff: `make -n` failed for {test}:\n{out[-500:]}")
     text = out.replace("\\\n", " ")
-    line = next((l for l in text.splitlines() if "--dpi-lib" in l and "mate" in l), None)
+    line = next((l for l in text.splitlines() if "--emit-ir" in l and "mate" in l), None)
     if line is None:
-        sys.exit(f"dfg_diff: no mate --dpi-lib command in `make -n` output for {test}")
+        sys.exit(f"dfg_diff: no mate --emit-ir (frontend) command in `make -n` output for {test}")
     toks = shlex.split(line)[1:]  # drop the binary
     args, i = [], 0
     while i < len(toks):
@@ -173,14 +179,32 @@ def summarize(name, ta, tb):
     return s
 
 
+def is_removed_artifact(name):
+    return name in REMOVED_ARTIFACTS or name.endswith(REMOVED_SUFFIX)
+
+
+def blank_mate_version(text):
+    """mateir.json carries the binary's build id; two binaries always differ there."""
+    return re.sub(r'"mate_version":"[^"]*"', '"mate_version":"-"', text)
+
+
 def compare(da, db):
     fa = {p.name: p for p in da.iterdir() if p.suffix in (".json", ".txt")}
     fb = {p.name: p for p in db.iterdir() if p.suffix in (".json", ".txt")}
+    for fs in (fa, fb):
+        for name in [n for n in fs if is_removed_artifact(n)]:
+            del fs[name]
     if set(fa) != set(fb):
         return f"file set differs: only A {sorted(set(fa) - set(fb))}, only B {sorted(set(fb) - set(fa))}"
-    for name in sorted(fa):  # NN_ prefixes sort in pass order; hierarchy/lang_metadata after
+    for name in sorted(fa):  # NN_ prefixes sort in pass order; mateir.json after
         norm = normalize_json if name.endswith(".json") else normalize
-        ta, tb = norm(fa[name].read_text()), norm(fb[name].read_text())
+        ta, tb = fa[name].read_text(), fb[name].read_text()
+        if name == "mateir.json":
+            ta, tb = normalize(blank_mate_version(ta)), normalize(blank_mate_version(tb))
+            if ta != tb:
+                return "mateir.json differs"
+            continue
+        ta, tb = norm(ta), norm(tb)
         if ta != tb:
             return summarize(name, ta, tb) if name.endswith(".json") else f"{name}: text differs"
     return None

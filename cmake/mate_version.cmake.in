@@ -1,0 +1,32 @@
+# (Named .cmake.in because .gitignore ignores *.cmake.)
+# Writes <OUT> (a header defining MATE_VERSION_STRING) only when its content changes, so the
+# files that include it recompile exactly when the version changes. Run on every build by the
+# mate_version_header target (CMakeLists.txt), not just at configure time.
+#
+# Inputs: -DSRC_DIR=<repo root> -DOUT=<header path> [-DMATE_VERSION=<override>]
+# Priority: -DMATE_VERSION, then $MATE_VERSION, then a hash of src/** (not the git HEAD, so
+# uncommitted edits change the version).
+if(NOT MATE_VERSION AND DEFINED ENV{MATE_VERSION})
+    set(MATE_VERSION "$ENV{MATE_VERSION}")
+endif()
+if(NOT MATE_VERSION)
+    file(GLOB_RECURSE MATE_SRC_FILES ${SRC_DIR}/src/*.cpp ${SRC_DIR}/src/*.h)
+    list(SORT MATE_SRC_FILES)
+    set(MATE_SRC_HASHES "")
+    foreach(f IN LISTS MATE_SRC_FILES)
+        file(SHA256 ${f} h)
+        string(APPEND MATE_SRC_HASHES "${h}\n")
+    endforeach()
+    string(SHA256 MATE_SRC_HASH "${MATE_SRC_HASHES}")
+    string(SUBSTRING "${MATE_SRC_HASH}" 0 12 MATE_SRC_HASH)
+    set(MATE_VERSION "src-${MATE_SRC_HASH}")
+endif()
+
+set(content "#pragma once\n#define MATE_VERSION_STRING \"${MATE_VERSION}\"\n")
+set(old "")
+if(EXISTS "${OUT}")
+    file(READ "${OUT}" old)
+endif()
+if(NOT old STREQUAL content)
+    file(WRITE "${OUT}" "${content}")
+endif()

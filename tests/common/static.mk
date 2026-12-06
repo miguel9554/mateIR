@@ -1,4 +1,4 @@
-.PHONY: analyze clean
+.PHONY: analyze clean force
 
 ROOT_DIR = ../..
 PROJECT_ROOT = $(ROOT_DIR)/../..
@@ -34,21 +34,42 @@ DEBUG_NODE_PATHS_ARG = $(if $(DEBUG_NODE_PATHS),--debug-node-paths $(DEBUG_NODE_
 
 all: analyze
 
-analyze:
+# analyze is two mate runs. The frontend run compiles the RTL once and writes the final MateIR
+# (IR_FILE, via --emit-ir); every option that affects the frontend (INFER_*, --emit-inferred-*,
+# --domains, --debug-nodes, EXTRA_ARGS / static.args) goes on it. The consumer run is
+# `mate --ir IR_FILE --analyze` with only the consumer options (--debug-node-deps/paths).
+#
+# The frontend run is not cached: it has side effects that callers and the per-test
+# regression.sh scripts rely on every time (its stdout, the emitted inferred YAMLs, debug_output/),
+# so IR_FILE depends on `force`. IR_FILE lives next to the Makefile, not in debug_output/, so
+# `rm -rf debug_output` does not delete it.
+IR_FILE = $(MODULE_NAME).mateir.json
+
+# A failed frontend run must not leave a truncated IR_FILE behind.
+.DELETE_ON_ERROR:
+
+analyze: $(IR_FILE)
+	$(SANITIZER_ENV) $(STATIC_ANALYZER) --ir $(IR_FILE) --analyze --top $(MODULE_NAME) \
+		$(DEBUG_NODE_DEPS_ARG) \
+		$(DEBUG_NODE_PATHS_ARG)
+	#@find debug_output -type f -name '*.dot' -print0 | \
+		#xargs -0 -P$$(nproc) -I{} sh -c 'echo "Generating $${1%.dot}.svg"; dot -Tsvg "$$1" -o "$${1%.dot}.svg"' _ {}
+
+$(IR_FILE): force
 	$(MAKE) -C $(PROJECT_ROOT) $(STATIC_BUILD_TARGET)
 	rm -rf debug_output
-	$(SANITIZER_ENV) $(STATIC_ANALYZER) --analyze --top $(MODULE_NAME) \
+	$(SANITIZER_ENV) $(STATIC_ANALYZER) --top $(MODULE_NAME) \
 		$(INFER_TOP_DOMAINS_ARG) \
 		$(EMIT_INFERRED_DOMAINS_ARG) \
 		$(INFER_SYNCHRONIZERS_ARG) \
 		$(EMIT_INFERRED_SYNCHRONIZERS_ARG) \
 		$(DOMAINS_ARG) \
 		$(DEBUG_NODES_ARG) \
-		$(DEBUG_NODE_DEPS_ARG) \
-		$(DEBUG_NODE_PATHS_ARG) \
-		$(EXTRA_ARGS) $(RTL_SRCS)
-	#@find debug_output -type f -name '*.dot' -print0 | \
-		#xargs -0 -P$$(nproc) -I{} sh -c 'echo "Generating $${1%.dot}.svg"; dot -Tsvg "$$1" -o "$${1%.dot}.svg"' _ {}
+		$(EXTRA_ARGS) \
+		--emit-ir $@ \
+		$(RTL_SRCS)
+
+force:
 
 clean:
-	rm -rf debug_output
+	rm -rf debug_output $(IR_FILE)

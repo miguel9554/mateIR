@@ -10,7 +10,7 @@ Canonical builds:
 - `python tests/regression.py`
 
 Important:
-- regression is DPI-only: PASS tests run `make simulate DPI=1` in `work/verilator`; FAIL tests run a plain `mate` compile
+- regression is DPI-only: PASS tests run `make simulate DPI=1` in `work/verilator` (a frontend run writes `rtl/generated/<top>.mateir.json`, then `mate --ir ... --dpi-lib` builds the model from it); FAIL tests run a plain `mate` compile
 - `--build sanitized` (default `dev`) runs mate, the generated DPI model, and the Verilator link under ASan/UBSan
 - debug builds require Debug slang
 - prefer wrapping build, test, and compiler commands with `scripts/docker-run.sh` unless the current environment is already known-good

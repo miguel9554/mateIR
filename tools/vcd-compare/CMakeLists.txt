@@ -46,6 +46,7 @@ target_include_directories(vcd_compare PRIVATE
     ${VCD_PARSER_SRC}
     ${VCD_GEN_DIR}
 )
+target_include_directories(vcd_compare SYSTEM PRIVATE ${REPO_ROOT}/external/nlohmann)
 
 set_target_properties(vcd_compare PROPERTIES OUTPUT_NAME vcd-compare)
 

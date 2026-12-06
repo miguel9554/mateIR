@@ -21,6 +21,7 @@
 #include "frontends/systemverilog/passes/type_propagation.h"
 #include "frontends/systemverilog/domain_facts.h"
 #include "mateir/dfg_types.h"
+#include "mateir/ir_json.h"
 #include "mateir/lang_metadata.h"
 #include "util/debug.h"
 
@@ -491,9 +492,11 @@ void runMateIRPipeline(MateIR& ir,
 
     std::string dir = DEBUG_OUTPUT_DIR + "/" + topModule.name;
     std::filesystem::create_directories(dir);
-    std::ofstream(dir + "/hierarchy.json") << hierarchyToJson(ir);
-    std::ofstream(dir + "/lang_metadata.json")
-        << langMetadataToJson(ir.lang_metadata) << "\n";
+    {
+        std::ofstream irOut(dir + "/mateir.json");
+        if (!irOut) throw CompilerError("cannot open " + dir + "/mateir.json for writing");
+        writeMateIRJson(ir, irOut);
+    }
 
     if (topDomainMode == TopDomainMode::Infer && emitInferredDomainsPath) {
         emitInferredTopDomainsYaml(topModule, domainFacts, *emitInferredDomainsPath);

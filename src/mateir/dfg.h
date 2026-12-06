@@ -176,6 +176,7 @@ inline Type dfgWidthType(int width) { return Type::makeInteger(width, false); }
 inline Type dfgWidthType(const Type& type) { return dfgWidthType(type.width); }
 struct DFG;     // forward declare
 struct DFGTraversal; // forward declare
+struct MateIRJsonReader; // ir_json.cpp: rebuilds nodes, debug ids and name maps from a file
 
 struct DFGOutput {
     DFGNode* node;
@@ -473,6 +474,7 @@ private:
 
     friend struct DFG;
     friend struct DFGTraversal;
+    friend struct MateIRJsonReader;
 
 public:
     std::optional<DFGOutput> driver() const {
@@ -521,6 +523,10 @@ public:
         if (!type || type->width <= 0) return bits;
         return bits.resized(type->width, false);
     }
+
+    // The CONST payload's raw stored bits (>= 64 wide, zero-extended), not narrowed to the node's
+    // width like constValue(). Used by serialization, which must keep the payload exactly.
+    const BitVectorValue& constBits() const { return std::get<DFGConstPayload>(payload_).bits; }
 
     int num_outputs() const { return 1; }
 
@@ -906,6 +912,9 @@ struct DFG {
         outputs[nodeKey(node->instance_path, node->name)] = node;
     }
 
+    // The debug_id the next created node gets (serialized with the graph).
+    uint64_t nextDebugId() const { return next_debug_id_; }
+
     // Positions in `nodes` are the stable node identity: debug_id restarts per
     // DFG and survives inlining, so it is not unique in a flattened graph, and
     // addresses depend on allocation. `nodes` order is creation order.
@@ -945,6 +954,8 @@ struct DFG {
     }
 
 private:
+    friend struct MateIRJsonReader;
+
     template<typename... Args>
     std::unique_ptr<DFGNode> makeNode(Args&&... args) {
         auto node = std::make_unique<DFGNode>(DFGNode::ConstructionKey{}, std::forward<Args>(args)...);

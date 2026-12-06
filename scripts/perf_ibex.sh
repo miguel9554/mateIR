@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Time `mate --dpi-lib` on tests/ibex_core: prints each run's wall time and the median.
+# Time the ibex_core DPI build, `mate` frontend run (--emit-ir) plus `mate --ir ... --dpi-lib`, timed
+# together (the former single --dpi-lib run): prints each run's wall time and the median.
 #
 #   scripts/perf_ibex.sh [--mate <bin>] [--runs N]     (default: build/dev/mate, 3 runs)
 #
-# The mate command line (sources, --top, --domains, flags) is taken from the ibex_core test's own
+# The two mate command lines (sources, --top, --domains, flags) are taken from the ibex_core test's own
 # Makefile via `make -n`, so it cannot drift. Output goes to build/perf/out-<pid>/ (removed
 # afterwards), not into tests/ibex_core. --mate BIN must be named `mate` and sit next to the three
 # DPI link libs; a src/ next to it (build/ref/<rev>/ has one) supplies the headers, else the
@@ -11,7 +12,8 @@
 # Guard (host side, before the container starts): waits up to MATE_PERF_WAIT_TIMEOUT s (default 900)
 # while other mate-dev containers run or the 1-min load exceeds MATE_PERF_MAX_LOAD (default 2.0),
 # then fails with a clear message. Prints the load at start and records start/end load in the output.
-# Exits nonzero if any mate run fails. Reference: 13.34 s at f0e2a9e; accept within 10%.
+# Exits nonzero if any mate run fails. Reference: 13.34 s at f0e2a9e (one --dpi-lib run from RTL);
+# the baseline for the two-step total is whatever this script measures on the base build; accept within 10%.
 # Runs from the host (re-executes itself through scripts/docker-run.sh).
 set -euo pipefail
 
@@ -67,10 +69,14 @@ vdir="$ROOT/tests/ibex_core/work/verilator"
 out="$ROOT/build/perf/out-$$"
 mkdir -p "$out"
 trap 'rm -rf "$out"' EXIT
-cmd="$(make -n -B -C "$vdir" DPI=1 GENERATE_TB=0 DPI_BUILD_TARGET=noop PROJECT_ROOT="$ROOT" \
+mk_n="$(make -n -B -C "$vdir" DPI=1 GENERATE_TB=0 DPI_BUILD_TARGET=noop PROJECT_ROOT="$ROOT" \
         BUILD_DIR="$dist" DPI_INCLUDE_DIRS="$inc" ../../rtl/generated/.stamp \
-        | sed -e ':a;/\\$/N;s/\\\n//;ta' | grep -e '--dpi-lib' | head -1)"
+        | sed -e ':a;/\\$/N;s/\\\n//;ta')"
+fe_cmd="$(grep -e '--emit-ir' <<<"$mk_n" | head -1)"
+cmd="$(grep -e '--dpi-lib' <<<"$mk_n" | head -1)"
+[ -n "$fe_cmd" ] || { echo "perf_ibex: no mate --emit-ir (frontend) command found in ibex_core's make -n output" >&2; exit 1; }
 [ -n "$cmd" ] || { echo "perf_ibex: no mate --dpi-lib command found in ibex_core's make -n output" >&2; exit 1; }
+fe_cmd="${fe_cmd//..\/..\/rtl\/generated/$out}"
 cmd="${cmd//..\/..\/rtl\/generated/$out}"
 
 echo "mate: $mate  (runs: $runs, load: $load/$cores cores)"
@@ -78,7 +84,7 @@ times=()
 cd "$vdir"
 for i in $(seq 1 "$runs"); do
   s=$(date +%s.%N)
-  if ! eval "$cmd" >"$out/run$i.log" 2>&1; then
+  if ! { eval "$fe_cmd" && eval "$cmd"; } >"$out/run$i.log" 2>&1; then
     echo "perf_ibex: run $i FAILED; first error:" >&2
     grep -m3 -i "error" "$out/run$i.log" >&2 || tail -3 "$out/run$i.log" >&2
     exit 1

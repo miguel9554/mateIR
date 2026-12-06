@@ -23,6 +23,4 @@ struct MateIR {
     LangMetadata lang_metadata;
 };
 
-std::string hierarchyToJson(const MateIR& ir);
-
 } // namespace mate

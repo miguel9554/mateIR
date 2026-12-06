@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-Hierarchy JSON inspection tool.
+MateIR hierarchy inspection tool.
+
+Reads a MateIR JSON file (debug_output/<top>/mateir.json, or one written by
+`mate --emit-ir <path>`; format in src/mateir/ir_json.h).
 
 Usage:
-  hierarchy_inspect.py <json_file> <command> [args...]
+  hierarchy_inspect.py <mateir.json> <command> [args...]
 
 Commands:
   tree                    Print the full module hierarchy as an indented tree
@@ -24,17 +27,108 @@ from pathlib import Path
 
 
 # ── loading ───────────────────────────────────────────────────────────────────
+#
+# The IR file stores modules as one "nodes" list (role per node), bit vectors as hex words and no
+# derived fields. The commands below work on a per-module view with inputs / outputs / signals
+# lists, sync_kind, signed types and decimal reset / initial values; _module_view builds it.
+
+IR_FORMAT_VERSION = 1
+
+
+def _bv_unsigned(bv):
+    """Unsigned integer value of an IR bit vector {"width","signed","hex"}."""
+    if "hex" not in bv:
+        raise SystemExit("aggregate bit vector where a scalar was expected")
+    return int(bv["hex"], 16) if bv["hex"] else 0
+
+
+def _reset_value_str(bv):
+    """Decimal string, as the former separate hierarchy dump printed: up to 64 bits a signed value is
+    sign-extended (an unsigned one is read as int64, i.e. wraps at 64 bits), wider values print
+    their unsigned value."""
+    v = _bv_unsigned(bv)
+    w = bv["width"]
+    if w <= 64:
+        if v >> (w - 1) & 1 and (bv["signed"] or w == 64) and w > 0:
+            v -= 1 << w
+    return str(v)
+
+
+def _initial_value_str(bv):
+    """Decimal string: up to 64 bits the raw bit pattern as an int64, wider unsigned."""
+    v = _bv_unsigned(bv)
+    if bv["width"] <= 64 and v >> 63 & 1:
+        v -= 1 << 64
+    return str(v)
+
+
+def _type_view(t):
+    """Type with the computed "signed" flag (Type::isSigned: integer metadata only)."""
+    t = dict(t)
+    meta = t.get("metadata") or {}
+    t["signed"] = bool(meta.get("info") == "integer" and meta.get("is_signed"))
+    return t
+
+
+def _param_view(p):
+    v = p["value"]
+    bits = v.get("bits")
+    if bits is not None and bits["width"] <= 64:
+        value = _bv_unsigned(bits)
+    else:
+        value = "<aggregate/real/wide>"
+    return {"name": p["name"], "type": _type_view(p["type"]), "value": value}
+
+
+def _node_view(n):
+    out = dict(n)
+    out["type"] = _type_view(n["type"])
+    out["sync_kind"] = n["sync_type"]["kind"]
+    out["binding_leaves"] = n["aggregate_leaves"]
+    return out
+
+
+def _flop_view(f):
+    out = dict(f)
+    out["type"] = _type_view(f["type"])
+    out["binding_leaves"] = f["aggregate_leaves"]
+    if f.get("reset_value") is not None:
+        out["reset_value"] = _reset_value_str(f["reset_value"])
+    else:
+        out.pop("reset_value", None)
+    if f.get("initial_values"):
+        out["initial_values"] = [_initial_value_str(v) for v in f["initial_values"]]
+    else:
+        out.pop("initial_values", None)
+    return out
+
+
+def _module_view(m):
+    nodes = m["nodes"]
+    role = lambda r: [_node_view(n) for n in nodes if n["role"] == r]
+    return {
+        "name": m["name"],
+        "instance_name": m["instance_name"],
+        "parameters": [_param_view(p) for p in m["parameters"]],
+        "localparams": [_param_view(p) for p in m["localparams"]],
+        "inputs": role("input"),
+        "outputs": role("output"),
+        "signals": role("internal"),
+        "flops": [_flop_view(f) for f in m["flops"]],
+        "submodules": [_module_view(s) for s in m["submodules"]],
+    }
+
 
 def load(path):
     with open(path) as f:
         data = json.load(f)
-    if "top" in data:
-        top = data["top"]
-        top["__clock_domains"] = data.get("clock_domains", [])
-        top["__reset_domains"] = data.get("reset_domains", [])
-        top["__lang_metadata"] = data.get("lang_metadata", [])
-        return top
-    return data
+    if data.get("format_version") != IR_FORMAT_VERSION or "top" not in data:
+        sys.exit(f"{path}: not a MateIR JSON file (format_version {IR_FORMAT_VERSION} expected)")
+    top = _module_view(data["top"])
+    top["__clock_domains"] = data["clocks"]
+    top["__reset_domains"] = data["resets"]
+    top["__lang_metadata"] = data["lang_metadata"]["records"]
+    return top
 
 
 # ── hierarchy navigation ───────────────────────────────────────────────────────

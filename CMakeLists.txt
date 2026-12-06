@@ -102,6 +102,7 @@ set(MATEIR_SOURCES
     src/mateir/dfg.cpp
     src/mateir/dfg_eval.cpp
     src/mateir/dfg_types.cpp
+    src/mateir/ir_json.cpp
     src/mateir/lang_metadata.cpp
     src/mateir/module.cpp
     src/mateir/types.cpp
@@ -165,8 +166,29 @@ set(TRACER_SOURCES
     src/tracer/vcd_backend.cpp
 )
 
+# mate_version recorded in the serialized MateIR (src/mateir/ir_json.cpp). The header is
+# regenerated on every build by cmake/mate_version.cmake.in (priority: -DMATE_VERSION=..., then
+# $MATE_VERSION, then a hash of src/**, never the git HEAD) and only touched when the version
+# changes, so only ir_json.cpp recompiles. The custom target is not part of any dependency edge
+# except mate-mateir's, so no other target is affected.
+set(MATE_VERSION_HEADER_DIR ${CMAKE_BINARY_DIR}/generated)
+set(MATE_VERSION_HEADER ${MATE_VERSION_HEADER_DIR}/mate_version.h)
+set(MATE_VERSION_DEFINE "")
+if(MATE_VERSION)
+    set(MATE_VERSION_DEFINE "-DMATE_VERSION=${MATE_VERSION}")
+endif()
+add_custom_target(mate_version_header ALL
+    COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${MATE_VERSION_HEADER}
+            ${MATE_VERSION_DEFINE} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/mate_version.cmake.in
+    BYPRODUCTS ${MATE_VERSION_HEADER}
+    COMMENT "Generating mate_version.h"
+    VERBATIM)
+
 add_library(mate-mateir STATIC ${MATEIR_SOURCES})
 target_include_directories(mate-mateir PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(mate-mateir SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external/nlohmann)
+target_include_directories(mate-mateir PRIVATE ${MATE_VERSION_HEADER_DIR})
+add_dependencies(mate-mateir mate_version_header)
 target_link_libraries(mate-mateir PUBLIC mate-bit-vector-value PRIVATE slang::slang)
 mate_configure_project_target(mate-mateir)
 

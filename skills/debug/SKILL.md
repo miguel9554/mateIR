@@ -23,7 +23,7 @@ Artifacts live under the work directory used to reproduce the failure:
 
 Key files:
 - per-pass DFG: `NN_<pass_name>.json` and `.dot`
-- `hierarchy.json`
+- `mateir.json` (final MateIR; also `rtl/generated/<top>.mateir.json` in verilator tests)
 - `06_flop_resolve_flops.txt`
 - `11_domains_propagate_flops.txt` or `12_domains_propagate_flops.txt`
 - VCDs under `verilator/` (`waves.vcd`, `dpi_trace.vcd`)
@@ -38,6 +38,6 @@ When the symptom is a wrong value or wrong structure:
 ## Sub-skills
 
 - `read-dfg` - static DFG artifact inspection with `node`, `nodes`, `deps`, `uses`, `neighborhood`, and structural `diff`
-- `read-hierarchy` - `hierarchy.json` inspection (`tree`, `flops`, `find`, `clocks`)
+- `read-hierarchy` - `mateir.json` hierarchy inspection (`tree`, `flops`, `find`, `clocks`)
 - `read-vcd` - waveform inspection and unified cross-sim diff (`vcd_inspect.py`, `vcd_diff.py`)
 - `debug-domains` - domain/CDC pass workflow and sidecar schema

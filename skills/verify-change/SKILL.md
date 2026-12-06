@@ -58,8 +58,8 @@ or one numeric packed range; other modules in the file are children. Use `--keep
 generated RTL/TB or to re-run by hand.
 
 `tools/dfg_diff.py --a BIN --b BIN (--tests t1,t2 | --all-pass) [--jobs 8]`
-Takes each test's mate command from its Makefile (`make -n`), drops the `--dpi-*` options, adds
-`--dump-passes`, runs both binaries, and compares `debug_output/<top>/*.json|txt` per pass after
+Takes each test's frontend mate command (the IR rule, `--emit-ir`) from its Makefile (`make -n`), drops
+`--emit-ir`, adds `--dump-passes`, runs both binaries, and compares `debug_output/<top>/*.json|txt` per pass after
 normalizing `$anon_enum_<hex>` and `0x<hex>` names. Prints IDENTICAL, or the first differing pass
 with op-count deltas and the first differing node (changed fields A vs B). `--all-pass` is every PASS
 test in `tests/regression_tests.txt` (~3 min). Exit 1 on any DIFF/MATE_FAIL. Intended differences
@@ -74,8 +74,8 @@ only after the change is accepted (the refs live in gitignored `build/`, so reco
 changes in docs/plan.md).
 
 `scripts/perf_ibex.sh [--mate BIN] [--runs 3]`
-Times `mate --dpi-lib` on ibex_core using the command from its Makefile; prints every run and the
-median; warns when loadavg > cores/2; exit 1 if mate fails. Baseline 13.34 s, accept within 10%.
+Times the ibex_core frontend run (`mate --emit-ir`) plus `mate --ir ... --dpi-lib`, together, using the
+commands from its Makefile; prints every run and the median; warns when loadavg > cores/2; exit 1 if mate fails. Baseline 13.34 s, accept within 10%.
 Compare a rev with `--mate build/ref/<hash>/mate` run back to back with the working tree.
 
 ## When to use what

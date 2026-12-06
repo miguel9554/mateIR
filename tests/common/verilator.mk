@@ -118,6 +118,20 @@ GEN_SV      = $(DPI_GEN_DIR)/$(MODULE_NAME)_dpi.sv
 DPI_LIB     = $(DPI_GEN_DIR)/$(MODULE_NAME)_dpi.a
 GEN_STAMP   = $(DPI_GEN_DIR)/.stamp
 
+# The build is two steps. The frontend (slang, passes) runs once and writes the final MateIR as
+# JSON (IR_FILE, via mate --emit-ir). The codegen step (mate --ir ... --dpi-lib) reads that file and
+# never sees the RTL. FRONTEND_ARGS adds frontend-only mate options (e.g. --dump-passes,
+# --params N=V). FRONTEND_FLAGS_STAMP holds the frontend flag string and is rewritten only when
+# that string changes, so changing a make variable that reaches the frontend (DOMAINS_YAML,
+# FRONTEND_ARGS, the source list) rebuilds the IR and nothing else does.
+IR_FILE = $(DPI_GEN_DIR)/$(MODULE_NAME).mateir.json
+FRONTEND_ARGS ?=
+FRONTEND_FLAGS = --top $(MODULE_NAME) --domains $(DOMAINS_YAML) $(FRONTEND_ARGS) $(RTL_SRCS)
+FRONTEND_FLAGS_STAMP = $(DPI_GEN_DIR)/.frontend.flags
+
+# A mate run that fails midway must not leave a truncated IR/stamp that looks up to date.
+.DELETE_ON_ERROR:
+
 # mate --dpi-lib compiles the generated DPI glue/model into one self-contained
 # static library; Verilator only needs to link it, not compile any of our
 # C++ itself. These are the only two things that step needs to know about our
@@ -175,12 +189,25 @@ else
 endif
 endif
 
-$(GEN_STAMP): $(RTL_SRCS) $(DOMAINS_YAML) $(BUILD_DIR)/mate $(DPI_LINK_LIB_FILES) | prep
+$(FRONTEND_FLAGS_STAMP): force
+	@mkdir -p $(DPI_GEN_DIR)
+	@printf '%s\n' '$(FRONTEND_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(FRONTEND_FLAGS)' > $@
+
+$(IR_FILE): $(RTL_SRCS) $(DOMAINS_YAML) $(BUILD_DIR)/mate $(FRONTEND_FLAGS_STAMP) | prep
 	mkdir -p $(DPI_GEN_DIR)
 	$(SANITIZER_ENV) $(BUILD_DIR)/mate \
-		--dpi-lib \
 		--top $(MODULE_NAME) \
 		--domains $(DOMAINS_YAML) \
+		$(FRONTEND_ARGS) \
+		--emit-ir $@ \
+		$(RTL_SRCS)
+
+$(GEN_STAMP): $(IR_FILE) $(BUILD_DIR)/mate $(DPI_LINK_LIB_FILES) | prep
+	mkdir -p $(DPI_GEN_DIR)
+	$(SANITIZER_ENV) $(BUILD_DIR)/mate \
+		--ir $(IR_FILE) \
+		--dpi-lib \
+		--top $(MODULE_NAME) \
 		--output-dir $(DPI_GEN_DIR) \
 		--module-name $(MODULE_NAME)_dpi \
 		--function-prefix mate_$(MODULE_NAME) \
@@ -188,8 +215,7 @@ $(GEN_STAMP): $(RTL_SRCS) $(DOMAINS_YAML) $(BUILD_DIR)/mate $(DPI_LINK_LIB_FILES
 		--dpi-include-dirs $(DPI_INCLUDE_DIRS) \
 		--dpi-link-libs $(DPI_LINK_LIBS) \
 		$(DPI_OBSERVABLES_ARG) \
-		$(DPI_CXX_FLAGS_ARG) \
-		$(RTL_SRCS)
+		$(DPI_CXX_FLAGS_ARG)
 	touch $(GEN_STAMP)
 
 $(GEN_SV_PKG) $(GEN_SV) $(DPI_LIB): $(GEN_STAMP)
@@ -250,14 +276,14 @@ simulate:
 # --- DPI tracer vs Verilator VCD comparison -------------------------------
 # Cross-validates the DPI wrapper's own waveform tracer (src/tracer/,
 # +MATE_DPI_TRACE) against Verilator's native RTL trace produced by this
-# same Makefile, using the compiler's own hierarchy.json (emitted under
-# debug_output/ alongside the DPI model) as the source of truth for what
-# must match. Requires DPI=1. This exercises the DPI model's tracer.
+# same Makefile, using the compiler's own MateIR JSON (IR_FILE, the file the DPI
+# model was generated from) as the source of truth for what must match.
+# Requires DPI=1. This exercises the DPI model's tracer.
 #
 # DPI_TRACE_FLAT selects the tracer's flat-hierarchy mode (see
 # src/tracer/vcd_backend.h) -- it must stay 1 for this comparison to have a
-# chance of matching hierarchy.json; grouped mode (0) nests every signal
-# under a synthetic inputs/outputs/signals/flops sub-scope that hierarchy.json
+# chance of matching the IR hierarchy; grouped mode (0) nests every signal
+# under a synthetic inputs/outputs/signals/flops sub-scope that the IR
 # knows nothing about, so it exists here only to sanity-check that
 # dpi-vcd-compare actually fails against the wrong hierarchy shape.
 VCD_COMPARE_BUILD_TARGET ?= dev
@@ -265,7 +291,6 @@ VCD_COMPARE_BUILD_DIR = $(PROJECT_ROOT)/build/vcd-compare/$(VCD_COMPARE_BUILD_TA
 VCD_COMPARE = $(VCD_COMPARE_BUILD_DIR)/vcd-compare
 DPI_TRACE_VCD ?= dpi_trace.vcd
 DPI_TRACE_FLAT ?= 1
-HIERARCHY_JSON = debug_output/$(MODULE_NAME)/hierarchy.json
 DPI_TRACE_TOP_SCOPE = $(MODULE_NAME)_dpi
 RTL_TOP_SCOPE = tb.uut
 
@@ -279,7 +304,7 @@ endif
 	$(MAKE) $(WAVES) PLUSARGS="+MATE_DPI_TRACE=$(DPI_TRACE_VCD) $(if $(filter 1,$(DPI_TRACE_FLAT)),+MATE_DPI_TRACE_FLAT=1) $(PLUSARGS)"
 	cmake --preset $(VCD_COMPARE_BUILD_TARGET) -S $(PROJECT_ROOT)/tools/vcd-compare
 	cmake --build $(VCD_COMPARE_BUILD_DIR) --parallel
-	$(SANITIZER_ENV) $(VCD_COMPARE) --hierarchy $(HIERARCHY_JSON) \
+	$(SANITIZER_ENV) $(VCD_COMPARE) --ir $(IR_FILE) \
 		dpi=$(DPI_TRACE_VCD):$(DPI_TRACE_TOP_SCOPE) \
 		verilator=$(WAVES):$(RTL_TOP_SCOPE)
 

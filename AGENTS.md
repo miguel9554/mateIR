@@ -77,6 +77,14 @@ exit code, so pass/fail is judged by scanning stdout/stderr for the
 `make` return code. FAIL tests run a plain `mate` compile and match the
 expected error substring.
 
+The DPI build is two mate runs: a frontend run (`mate --emit-ir rtl/generated/<top>.mateir.json
+<frontend flags> <sources>`), then `mate --ir <that file> --dpi-lib <codegen flags>`. The IR rule
+reruns when the RTL, `DOMAINS_YAML`, mate, or the frontend flags (`FRONTEND_ARGS=...`) change;
+the codegen rule reruns when the IR or the DPI link libs change. `make analyze` in
+`work/static` runs the frontend (with `--emit-ir <top>.mateir.json`) and then `mate --ir ...
+--analyze`. Regression also round-trips each PASS test's IR (`tests/check_ir_roundtrip.py`) and
+checks the language metadata in the IR (`tests/check_lang_metadata.py`).
+
 `--build sanitized` (default `dev`) runs the whole regression — mate, the
 generated DPI model, and the final Verilator link — under ASan/UBSan.
 
@@ -99,7 +107,11 @@ directories.
 
 Important artifacts:
 - per-pass DFG `.json` and `.dot`
-- `hierarchy.json`
+- `mateir.json`: the final MateIR (hierarchy, ports, flops, DFGs, clock/reset registries,
+  language metadata; schema in `src/mateir/ir_json.h`). View it with `tools/hierarchy_inspect.py`.
+  Consumers load it with `mate --ir <file> [--analyze|--dpi-lib ...]` instead of recompiling the
+  RTL; `--emit-ir <path>` writes an extra copy. mate refuses a file from a different build
+  (`mate_version` is a hash of `src/**`).
 - flop snapshots around domain / flop passes
 
 Prefer repo tools over ad hoc scripts:

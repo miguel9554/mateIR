@@ -171,10 +171,15 @@ struct MateInstance {
     bool inputs_dirty = false;
     // Pre-edge FlopD snapshot (mate_begin_edges): slots parallel to
     // observable_slots, only the model's FlopD indices are backed by words.
-    // snapshot_epoch is -1 until the first mate_begin_edges after init.
+    // snapshot_gens is the generation vector the snapshot was taken under; it is
+    // empty with snapshot_valid false until the first mate_begin_edges after init.
     std::vector<uint64_t> flopd_snapshot_words;
     std::vector<NativeWordSlot> flopd_snapshot_slots;
-    int32_t snapshot_epoch = -1;
+    bool snapshot_valid = false;
+    std::vector<uint32_t> snapshot_gens;
+    // Length of the generation vector, fixed by the first call that passes one
+    // (-1 until then, reset by mate_instance_init); every later call must match.
+    int32_t gen_count = -1;
 
     // Deferred (post-NBA) flop commits; see the "Deferred commit model" block in
     // mate_model_abi.h. One pending per clock domain and per reset domain. A
@@ -182,7 +187,11 @@ struct MateInstance {
     // (mask), parallel to model->flopq_storage_indices.
     struct PendingCommit {
         bool valid = false;
-        int32_t epoch = 0;
+        // Owning wrapper process (index into the gen vector) and the value its
+        // gen had when the commit ran; the pending is due once gens[gen_index]
+        // differs from gen_tag.
+        int32_t gen_index = -1;
+        uint32_t gen_tag = 0;
         std::vector<uint8_t> mask;
         std::vector<uint64_t> words;
         std::vector<NativeWordSlot> slots;  // parallel to observable_slots; only FlopQ backed
@@ -425,29 +434,42 @@ void clearPendings(MateInstance& instance) {
 
 // Runs a commit/reset-apply function against scratch copies of the live FlopQ
 // slots, then moves every slot whose value changed into `pending` (tagged with
-// the epoch of the last mate_begin_edges). Live Q state is untouched. A second
-// commit into a still-outstanding pending of the same epoch merges (later
-// values win); both read the same pre-edge snapshot, so they agree. Clock
-// domains own disjoint flops, so clock pendings never overlap each other.
+// the owning process's gen value in the last mate_begin_edges snapshot). Live Q
+// state is untouched. A second commit by the same process into a
+// still-outstanding pending merges (later values win); both read the same
+// pre-edge snapshot, so they agree. Clock domains own disjoint flops, so clock
+// pendings never overlap each other.
 //
 // `reset_positions` (reset pendings): positions into flopq_storage_indices of
 // exactly the slots the reset writes (emitted at codegen time). Those slots are
 // pended with the value `fn` produced even when it equals live Q: a clock
-// pending of the same epoch may hold a different value for that slot, and an
+// pending of the same generation may hold a different value for that slot, and an
 // unmasked reset would lose to it at mate_sync. Reset pendings are applied
 // after clock pendings, so reset dominates regardless of process order.
 template <typename Fn>
-void commitToPending(MateInstance& instance, MateInstance::PendingCommit& pending, Fn&& fn,
+void commitToPending(MateInstance& instance, MateInstance::PendingCommit& pending,
+                     int32_t gen_index, Fn&& fn,
                      const std::vector<size_t>* reset_positions = nullptr) {
-    if (instance.snapshot_epoch < 0) {
+    if (!instance.snapshot_valid) {
         throw mate::CompilerError(
             "Mate ABI: deferred commit without a pre-edge snapshot "
             "(mate_begin_edges was not called since init)");
     }
-    if (pending.valid && pending.epoch != instance.snapshot_epoch) {
+    if (gen_index < 0 || static_cast<size_t>(gen_index) >= instance.snapshot_gens.size()) {
+        throw mate::CompilerError(std::format(
+            "Mate ABI: deferred commit with gen index {} outside the gen vector (length {})",
+            gen_index, instance.snapshot_gens.size()));
+    }
+    const uint32_t tag = instance.snapshot_gens[static_cast<size_t>(gen_index)];
+    if (pending.valid && pending.gen_index != gen_index) {
+        throw mate::CompilerError(std::format(
+            "Mate ABI: deferred commit by gen {} into a pending owned by gen {}",
+            gen_index, pending.gen_index));
+    }
+    if (pending.valid && pending.gen_tag != tag) {
         throw mate::CompilerError(
-            "Mate ABI: deferred commit while a pending from an earlier epoch is unapplied "
-            "(mate_sync was not called after the epoch changed)");
+            "Mate ABI: deferred commit while a pending from an earlier generation is unapplied "
+            "(mate_sync was not called after the gen changed)");
     }
     const auto& q_indices = instance.model->flopq_storage_indices;
     for (size_t idx : q_indices) {
@@ -472,7 +494,8 @@ void commitToPending(MateInstance& instance, MateInstance::PendingCommit& pendin
         pending.mask[k] = 1;
     }
     pending.valid = true;
-    pending.epoch = instance.snapshot_epoch;
+    pending.gen_index = gen_index;
+    pending.gen_tag = tag;
 }
 
 void applyPending(MateInstance& instance, MateInstance::PendingCommit& pending) {
@@ -488,17 +511,34 @@ void applyPending(MateInstance& instance, MateInstance::PendingCommit& pending) 
     pending.valid = false;
 }
 
-// Applies every pending whose epoch tag differs from `epoch` (clock pendings,
+// Validates a caller's generation vector: non-negative length, non-null when
+// non-empty, and the same length as on every earlier call since init.
+void checkGens(MateInstance& instance, const uint32_t* gens, int32_t ngens) {
+    if (ngens < 0 || (ngens > 0 && !gens)) {
+        throw mate::CompilerError(std::format("Mate ABI: invalid gen vector (length {})", ngens));
+    }
+    if (instance.gen_count < 0) {
+        instance.gen_count = ngens;
+    } else if (instance.gen_count != ngens) {
+        throw mate::CompilerError(std::format(
+            "Mate ABI: gen vector length {} does not match the length {} used earlier",
+            ngens, instance.gen_count));
+    }
+}
+
+bool pendingDue(const MateInstance::PendingCommit& p, const uint32_t* gens) {
+    return p.valid && gens[p.gen_index] != p.gen_tag;
+}
+
+// Applies every pending whose owning gen differs from its tag (clock pendings,
 // then reset pendings: reset dominates). Marks the instance dirty if any was
 // applied. Idempotent.
-void syncPendings(MateInstance& instance, int32_t epoch) {
-    if (epoch != 0 && epoch != 1) {
-        throw mate::CompilerError(std::format("Mate ABI: invalid edge epoch {}", epoch));
-    }
+void syncPendings(MateInstance& instance, const uint32_t* gens, int32_t ngens) {
+    checkGens(instance, gens, ngens);
     bool applied = false;
     for (auto* list : {&instance.clock_pending, &instance.reset_pending}) {
         for (auto& p : *list) {
-            if (!p.valid || p.epoch == epoch) continue;
+            if (!pendingDue(p, gens)) continue;
             applyPending(instance, p);
             applied = true;
         }
@@ -516,7 +556,8 @@ void commitClockEdge(MateInstance& instance,
                      MateEdge edge,
                      const MateInputUpdate* updates_before_edge,
                      int32_t update_count,
-                     bool evaluate_before_commit) {
+                     bool evaluate_before_commit,
+                     int32_t gen_index) {
     const bool active_edge = (edge == clock.active_edge);
     if (!active_edge && update_count > 0) {
         throw mate::CompilerError(std::format(
@@ -569,7 +610,7 @@ void commitClockEdge(MateInstance& instance,
                                                       instance.observable_slots);
         } else {
             // Deferred: write the domain's pending, not live Q (see mate_sync).
-            commitToPending(instance, instance.clock_pending.at(clock_id),
+            commitToPending(instance, instance.clock_pending.at(clock_id), gen_index,
                             [&](std::span<NativeWordSlot> scratch) {
                 instance.model->clock_commit.at(clock_id)(instance.input_slots, scratch,
                                                           instance.flopd_snapshot_slots);
@@ -581,14 +622,14 @@ void commitClockEdge(MateInstance& instance,
 // Drive the reset source signal and, on the active edge, apply reset values to
 // this domain's FlopQ storage.
 void commitResetEdge(MateInstance& instance, size_t reset_id, const AbiReset& reset, MateEdge edge,
-                     bool deferred) {
+                     bool deferred, int32_t gen_index) {
     const AbiInput& source = instance.model->inputs.at(reset.source_storage_index);
     setStorageFromEdge(instance.model->input_storage.at(source.storage_index), edge,
                        instance.input_words.dataAt(source.storage_index),
                        instance.input_words.countAt(source.storage_index));
     if (edge == reset.active_edge) {
         if (deferred) {
-            commitToPending(instance, instance.reset_pending.at(reset_id),
+            commitToPending(instance, instance.reset_pending.at(reset_id), gen_index,
                             [&](std::span<NativeWordSlot> scratch) {
                 instance.model->reset_apply.at(reset_id)(scratch);
             }, &instance.model->reset_written_flopq_positions.at(reset_id));
@@ -1042,7 +1083,9 @@ MateStatusCode mate_instance_init(MateInstance* instance,
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
         std::mt19937_64 rng(seed);
-        checked.snapshot_epoch = -1;
+        checked.snapshot_valid = false;
+        checked.snapshot_gens.clear();
+        checked.gen_count = -1;
         clearPendings(checked);
         checked.model->flops_init(checked.observable_slots, flops_initial,
                                   use_initial_values != 0, rng);
@@ -1370,6 +1413,7 @@ const AbiReset& checkedReset(const MateInstance& instance, int32_t reset_id) {
 
 MateStatusCode mate_commit_clock(MateInstance* instance,
                                  int32_t clock_id,
+                                 int32_t gen_index,
                                  MateEdge edge,
                                  const MateInputUpdate* updates,
                                  int32_t update_count,
@@ -1378,36 +1422,42 @@ MateStatusCode mate_commit_clock(MateInstance* instance,
         MateInstance& checked = checkedInstance(instance);
         commitClockEdge(checked, static_cast<size_t>(clock_id),
                         checkedClock(checked, clock_id), edge, updates, update_count,
-                        /*evaluate_before_commit=*/false);
+                        /*evaluate_before_commit=*/false, gen_index);
     });
 }
 
 MateStatusCode mate_commit_reset(MateInstance* instance,
                                  int32_t reset_id,
+                                 int32_t gen_index,
                                  MateEdge edge,
                                  MateStatus* status) {
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
         commitResetEdge(checked, static_cast<size_t>(reset_id),
-                        checkedReset(checked, reset_id), edge, /*deferred=*/true);
+                        checkedReset(checked, reset_id), edge, /*deferred=*/true, gen_index);
     });
 }
 
-MateStatusCode mate_begin_edges(MateInstance* instance, int32_t epoch, MateStatus* status) {
+MateStatusCode mate_begin_edges(MateInstance* instance,
+                                 const uint32_t* gens,
+                                 int32_t ngens,
+                                 MateStatus* status) {
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
-        if (epoch != 0 && epoch != 1) {
-            throw mate::CompilerError(std::format("Mate ABI: invalid edge epoch {}", epoch));
+        checkGens(checked, gens, ngens);
+        // Same gen vector as the snapshot: same pre-NBA pass, snapshot stands.
+        if (checked.snapshot_valid &&
+            std::equal(gens, gens + ngens, checked.snapshot_gens.begin())) {
+            return;
         }
-        if (checked.snapshot_epoch == epoch) return;
         // A due pending must already be applied AND settled: the snapshot copies
         // live D, which is only current after mate_sync + mate_settle_if_dirty.
         for (const auto* list : {&checked.clock_pending, &checked.reset_pending}) {
             for (const auto& p : *list) {
-                if (p.valid && p.epoch != epoch) {
+                if (pendingDue(p, gens)) {
                     throw mate::CompilerError(
                         "Mate ABI: mate_begin_edges with an unapplied pending from an earlier "
-                        "epoch (call mate_sync and mate_settle_if_dirty first)");
+                        "generation (call mate_sync and mate_settle_if_dirty first)");
                 }
             }
         }
@@ -1416,19 +1466,24 @@ MateStatusCode mate_begin_edges(MateInstance* instance, int32_t epoch, MateStatu
             const NativeWordSlot& dst = checked.flopd_snapshot_slots[idx];
             std::copy(src.words, src.words + src.nwords, dst.words);
         }
-        checked.snapshot_epoch = epoch;
+        checked.snapshot_gens.assign(gens, gens + ngens);
+        checked.snapshot_valid = true;
     });
 }
 
-MateStatusCode mate_sync(MateInstance* instance, int32_t epoch, MateStatus* status) {
+MateStatusCode mate_sync(MateInstance* instance,
+                        const uint32_t* gens,
+                        int32_t ngens,
+                        MateStatus* status) {
     return guard(status, [&]() {
-        syncPendings(checkedInstance(instance), epoch);
+        syncPendings(checkedInstance(instance), gens, ngens);
     });
 }
 
 MateStatusCode mate_eval_cone(MateInstance* instance,
                               int32_t group_id,
-                              int32_t epoch,
+                              const uint32_t* gens,
+                              int32_t ngens,
                               const MateInputUpdate* updates,
                               int32_t update_count,
                               MateStatus* status) {
@@ -1436,7 +1491,7 @@ MateStatusCode mate_eval_cone(MateInstance* instance,
         MateInstance& checked = checkedInstance(instance);
         (void)group_id;  // reserved: whole-design evaluation today, see mate_model_abi.h
         applyRawInputUpdates(checked, updates, update_count);
-        syncPendings(checked, epoch);
+        syncPendings(checked, gens, ngens);
         if (checked.inputs_dirty) evaluateAndPublish(checked);
     });
 }
@@ -1469,7 +1524,7 @@ MateStatusCode mate_apply_clock(MateInstance* instance,
         commitClockEdge(checked, static_cast<size_t>(clock_id),
                         checkedClock(checked, clock_id), edge,
                         updates_before_edge, update_count,
-                        /*evaluate_before_commit=*/true);
+                        /*evaluate_before_commit=*/true, /*gen_index=*/-1);
         evaluateAndPublish(checked);
     });
 }
@@ -1485,7 +1540,7 @@ MateStatusCode mate_apply_reset(MateInstance* instance,
                 "Mate ABI: mate_apply_reset with outstanding deferred commits (mate_sync first)");
         }
         commitResetEdge(checked, static_cast<size_t>(reset_id),
-                        checkedReset(checked, reset_id), edge, /*deferred=*/false);
+                        checkedReset(checked, reset_id), edge, /*deferred=*/false, /*gen_index=*/-1);
         evaluateAndPublish(checked);
     });
 }

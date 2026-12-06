@@ -963,15 +963,23 @@ const RuntimeClockMetadata& runtimeClockForPortEdge(
         "mate-dpi-codegen: clock '{}' has no runtime clock domain", port.name));
 }
 
-// The data-input ports appearing in some output's combinational cone: the
-// wrapper's output process is sensitive to exactly these (plus nba_epoch and
-// `initialized`). Purely registered outputs only change when a deferred
-// commit lands, i.e. on nba_epoch. Flop boundaries need no special casing in either
-// direction: flop Q sources are producer-less INPUT nodes (backward
-// reachability stops there) and flop D drivers have no DFG users past the D
-// sink (forward reachability stops there).
+// One wrapper comb process (one always_comb, one DPI call). It is the sole
+// writer of every leaf of its output ports and is sensitive to exactly the data
+// inputs in `input_leaves` (plus nba_epoch and `initialized`). Purely
+// registered outputs have no input support: they only change when a deferred
+// commit lands, i.e. on nba_epoch. Flop boundaries need no special casing:
+// flop Q sources are producer-less INPUT nodes, so backward reachability from an
+// output stops there.
+struct WrapperOutputGroup {
+    std::vector<size_t> output_ports;      // indices into ModelPorts::outputs
+    std::vector<LeafIndex> output_leaves;  // every leaf of those ports
+    std::vector<LeafIndex> input_leaves;   // data-input leaves reaching any of them
+};
+
+// Output PORTS (never split: an always_comb variable has one writer) grouped by
+// identical data-input support. External-instance sink nets are ports too.
 struct WrapperCombAnalysis {
-    std::set<std::string> cone_input_port_names;
+    std::vector<WrapperOutputGroup> groups;
 };
 
 // Clock/reset source signals are NOT supported on the datapath: the wrapper's
@@ -1050,74 +1058,96 @@ void rejectClockResetReachingOutput(const ModelPorts& ports, const RtlRuntimeMod
 
 WrapperCombAnalysis analyzeWrapperCombDependence(const ModelPorts& ports,
                                                  const RtlRuntimeModel& model) {
-    WrapperCombAnalysis result;
     if (!model.top().dfg) {
         throw CompilerError("mate-dpi-codegen: top module has no DFG");
     }
 
-    std::map<const DFGNode*, size_t> port_by_data_input_node;
     std::vector<LeafIndex> data_inputs;
     data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
     data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    for (LeafIndex index : data_inputs) {
-        const auto& leaf = inputLeaf(ports, index);
+    std::map<const DFGNode*, size_t> data_input_by_node;  // node -> position in data_inputs
+    for (size_t pos = 0; pos < data_inputs.size(); ++pos) {
+        const auto& leaf = inputLeaf(ports, data_inputs[pos]);
         const auto* input = model.metadata().findInput(leaf.leaf_name);
         if (!input || !input->node) {
             throw CompilerError(std::format(
                 "mate-dpi-codegen: data input leaf '{}' has no runtime input node",
                 leaf.leaf_name));
         }
-        port_by_data_input_node[input->node] = index.port;
+        if (!data_input_by_node.emplace(input->node, pos).second) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: data input leaf '{}' shares its runtime input node with "
+                "another data input leaf", leaf.leaf_name));
+        }
     }
 
-    std::map<const DFGNode*, std::vector<const DFGNode*>> users;
-    for (const auto& node : model.top().dfg->nodes) {
-        DFGTraversal::forEachInput(node.get(), [&](size_t, const DFGOutput& input) {
-            users[input.node].push_back(node.get());
-        });
+    WrapperCombAnalysis result;
+    std::map<std::vector<size_t>, size_t> group_by_support;
+    for (size_t port_index = 0; port_index < ports.outputs.size(); ++port_index) {
+        const auto& port = ports.outputs[port_index];
+        // Backward reachability from every leaf of the port, jointly.
+        std::set<size_t> support;
+        std::set<const DFGNode*> seen;
+        std::vector<const DFGNode*> stack;
+        for (const auto& leaf : port.leaves) {
+            const auto* output = model.metadata().findOutput(leaf.leaf_name);
+            if (!output) {
+                throw CompilerError(std::format(
+                    "mate-dpi-codegen: output leaf '{}' has no runtime metadata", leaf.leaf_name));
+            }
+            if (!output->node) {
+                throw CompilerError(std::format(
+                    "mate-dpi-codegen: output leaf '{}' has no DFG node", leaf.leaf_name));
+            }
+            stack.push_back(output->node);
+        }
+        while (!stack.empty()) {
+            const DFGNode* node = stack.back();
+            stack.pop_back();
+            if (!seen.insert(node).second) continue;
+            if (auto it = data_input_by_node.find(node); it != data_input_by_node.end()) {
+                support.insert(it->second);
+            }
+            DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
+                stack.push_back(input.node);
+            });
+        }
+        const std::vector<size_t> key(support.begin(), support.end());
+        auto [it, inserted] = group_by_support.try_emplace(key, result.groups.size());
+        if (inserted) {
+            WrapperOutputGroup group;
+            for (size_t pos : key) group.input_leaves.push_back(data_inputs[pos]);
+            result.groups.push_back(std::move(group));
+        }
+        auto& group = result.groups[it->second];
+        group.output_ports.push_back(port_index);
+        for (size_t leaf = 0; leaf < port.leaves.size(); ++leaf) {
+            group.output_leaves.push_back(LeafIndex{.port = port_index, .leaf = leaf});
+        }
     }
-    std::set<const DFGNode*> output_nodes;
-    for (const auto& output : model.metadata().output_leaves) {
-        if (output.node) output_nodes.insert(output.node);
-    }
-    std::map<const DFGNode*, bool> reaches_output;
-    std::function<bool(const DFGNode*)> reachesOutput = [&](const DFGNode* node) -> bool {
-        auto it = reaches_output.find(node);
-        if (it != reaches_output.end()) return it->second;
-        reaches_output[node] = false;
-        bool reaches = output_nodes.contains(node);
-        if (auto users_it = users.find(node); users_it != users.end()) {
-            for (const DFGNode* user : users_it->second) {
-                if (reaches) break;
-                if (reachesOutput(user)) reaches = true;
+
+    // Every output leaf is written by exactly one group.
+    std::set<std::pair<size_t, size_t>> assigned;
+    for (const auto& group : result.groups) {
+        for (LeafIndex leaf : group.output_leaves) {
+            if (!assigned.insert({leaf.port, leaf.leaf}).second) {
+                throw CompilerError(std::format(
+                    "mate-dpi-codegen: output leaf '{}' assigned to two comb groups",
+                    outputLeaf(ports, leaf).leaf_name));
             }
         }
-        return reaches_output[node] = reaches;
-    };
-    for (const auto& [node, port_index] : port_by_data_input_node) {
-        if (reachesOutput(node)) {
-            result.cone_input_port_names.insert(ports.inputs[port_index].name);
-        }
+    }
+    if (assigned.size() != allOutputLeaves(ports).size()) {
+        throw CompilerError("mate-dpi-codegen: an output leaf is in no comb group");
     }
     return result;
-}
-
-// Data-input leaves of every port that appears in some output's cone.
-std::vector<LeafIndex> coneInputLeaves(const ModelPorts& ports, const WrapperCombAnalysis& analysis) {
-    std::vector<LeafIndex> data_inputs;
-    data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
-    data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    std::vector<LeafIndex> cone;
-    for (LeafIndex index : data_inputs) {
-        if (analysis.cone_input_port_names.contains(ports.inputs[index.port].name)) cone.push_back(index);
-    }
-    return cone;
 }
 
 std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRuntimeModel& model) {
     std::ostringstream out;
     const auto input_leaves = allInputLeaves(ports);
     const auto output_leaves = allOutputLeaves(ports);
+    const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
     out << "#include \"abi/mate_model_abi.h\"\n";
     out << "#include \"svdpi.h\"\n";
     out << "#include \"tracer/tracer.h\"\n";
@@ -1278,15 +1308,17 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "    if (!raw) failDpiCall(\"checkedContext\", " << cppString(config.module_name + " DPI received null context handle") << ");\n";
     out << "    return *static_cast<Context*>(raw);\n";
     out << "}\n\n";
-    out << "void writeOutputs(Context& context";
-    for (LeafIndex index : output_leaves) {
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+    const auto& group_outputs = comb_analysis.groups[group_index].output_leaves;
+    out << "void writeOutputsGroup" << group_index << "(Context& context";
+    for (LeafIndex index : group_outputs) {
         const auto& output = outputLeaf(ports, index);
         out << ",\n                  " << cppDpiType(output.type, true) << " "
             << leafIdentifier(output.leaf_name);
     }
     out << ") {\n";
     out << "    MateStatus status{};\n";
-    for (LeafIndex index : output_leaves) {
+    for (LeafIndex index : group_outputs) {
         const auto& output = outputLeaf(ports, index);
         const std::string ident = leafIdentifier(output.leaf_name);
         out << "    std::array<uint64_t, " << abiWordCount(output.type) << "> words_" << ident << "{};\n";
@@ -1301,6 +1333,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         }
     }
     out << "}\n\n";
+    }
     out << "} // namespace\n\n";
     out << "extern \"C\" {\n\n";
     out << "void* " << config.function_prefix << "_create_context() {\n";
@@ -1425,12 +1458,6 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     data_inputs.reserve(ports.async_inputs.size() + ports.sync_inputs.size());
     data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
     data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
-    const std::vector<LeafIndex> cone_inputs = coneInputLeaves(ports, comb_analysis);
-    int max_output_words = 1;
-    for (LeafIndex index : output_leaves) {
-        max_output_words = std::max(max_output_words, abiWordCount(outputLeaf(ports, index).type));
-    }
 
     auto emitPackLeaf = [&](const PortLeaf& input, std::string_view argument) {
         const std::string ident = leafIdentifier(input.leaf_name);
@@ -1485,52 +1512,62 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        logEvals(context, time_ns, \"init\");\n";
     out << "}\n\n";
 
-    // The wrapper's ONE combinational process is the only writer of every
-    // output: it calls this whenever nba_epoch, a cone input or `initialized`
-    // changes. Before the DPI model exists (time 0, `initialized` still 0, ctx
-    // possibly null) there is nothing to evaluate: every output is assigned
-    // 0 (the 2-state "reset" value; the real value is written as soon as
-    // `initialized` rises, in the same time step). After init it applies the
-    // cone inputs, releases due deferred commits (mate_sync) and evaluates only
-    // if dirty. group_id is 0: one group for now (see mate_eval_cone).
-    out << "void " << config.function_prefix << "_eval_cone(void* context_handle,\n"
-        << "                           uint64_t time_ns,\n"
-        << "                           svBit initialized,\n"
-        << "                           svBit epoch";
-    for (LeafIndex index : cone_inputs) {
-        const auto& input = inputLeaf(ports, index);
-        out << ",\n                           " << cppDpiType(input.type, false) << " "
-            << leafIdentifier(input.leaf_name);
-    }
-    for (LeafIndex index : output_leaves) {
-        const auto& output = outputLeaf(ports, index);
-        out << ",\n                           " << cppDpiType(output.type, true) << " "
-            << leafIdentifier(output.leaf_name);
-    }
-    out << ") {\n";
-    out << "        if (!initialized || !context_handle) {\n";
-    out << "            static const uint64_t zero_words[" << std::max<int>(1, max_output_words) << "] = {};\n";
-    for (LeafIndex index : output_leaves) {
-        const auto& output = outputLeaf(ports, index);
-        const std::string ident = leafIdentifier(output.leaf_name);
-        if (output.type.width == 1) {
-            out << "            unpackScalarOutput(zero_words, " << ident << ");\n";
-        } else {
-            out << "            unpackVectorOutput<" << output.type.width << ">(zero_words, " << ident << ");\n";
+    // One entry point per comb group (see WrapperOutputGroup): each is the only
+    // writer of its group's outputs and is called whenever nba_epoch, one of the
+    // group's input leaves or `initialized` changes. Before the DPI model exists
+    // (time 0, `initialized` still 0, ctx possibly null) there is nothing to
+    // evaluate: every output of the group is assigned 0 (the 2-state "reset"
+    // value; the real value is written as soon as `initialized` rises, in the
+    // same time step). After init it applies the group's inputs, releases due
+    // deferred commits (mate_sync) and evaluates only if dirty. The group id is
+    // passed through to mate_eval_cone (ignored natively: whole-design evaluation
+    // today).
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+        const auto& group = comb_analysis.groups[group_index];
+        int max_output_words = 1;
+        for (LeafIndex index : group.output_leaves) {
+            max_output_words = std::max(max_output_words, abiWordCount(outputLeaf(ports, index).type));
         }
+        out << "void " << config.function_prefix << "_eval_cone_" << group_index << "(void* context_handle,\n"
+            << "                           uint64_t time_ns,\n"
+            << "                           svBit initialized,\n"
+            << "                           svBit epoch";
+        for (LeafIndex index : group.input_leaves) {
+            const auto& input = inputLeaf(ports, index);
+            out << ",\n                           " << cppDpiType(input.type, false) << " "
+                << leafIdentifier(input.leaf_name);
+        }
+        for (LeafIndex index : group.output_leaves) {
+            const auto& output = outputLeaf(ports, index);
+            out << ",\n                           " << cppDpiType(output.type, true) << " "
+                << leafIdentifier(output.leaf_name);
+        }
+        out << ") {\n";
+        out << "        if (!initialized || !context_handle) {\n";
+        out << "            static const uint64_t zero_words[" << max_output_words << "] = {};\n";
+        for (LeafIndex index : group.output_leaves) {
+            const auto& output = outputLeaf(ports, index);
+            const std::string ident = leafIdentifier(output.leaf_name);
+            if (output.type.width == 1) {
+                out << "            unpackScalarOutput(zero_words, " << ident << ");\n";
+            } else {
+                out << "            unpackVectorOutput<" << output.type.width << ">(zero_words, " << ident << ");\n";
+            }
+        }
+        out << "            return;\n";
+        out << "        }\n";
+        out << "        auto& context = checkedContext(context_handle);\n";
+        out << "        MateStatus status{};\n";
+        emitUpdateArrayWithCount("input_updates", group.input_leaves);
+        out << "        check(mate_eval_cone(context.instance, " << group_index
+            << ", epoch ? 1 : 0, input_updates, input_updates_count, &status), status, \""
+            << config.function_prefix << "_eval_cone_" << group_index << "\");\n";
+        out << "        logEvals(context, time_ns, \"eval-cone\");\n";
+        out << "        writeOutputsGroup" << group_index << "(context";
+        for (LeafIndex index : group.output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
+        out << ");\n";
+        out << "}\n\n";
     }
-    out << "            return;\n";
-    out << "        }\n";
-    out << "        auto& context = checkedContext(context_handle);\n";
-    out << "        MateStatus status{};\n";
-    emitUpdateArrayWithCount("input_updates", cone_inputs);
-    out << "        check(mate_eval_cone(context.instance, 0, epoch ? 1 : 0, input_updates, input_updates_count, &status), status, \""
-        << config.function_prefix << "_eval_cone\");\n";
-    out << "        logEvals(context, time_ns, \"eval-cone\");\n";
-    out << "        writeOutputs(context";
-    for (LeafIndex index : output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
-    out << ");\n";
-    out << "}\n\n";
 
     // Input recording: stores input values without evaluating. This runs
     // UNCONDITIONALLY (not trace-gated): clock-edge handlers only pass their
@@ -1742,22 +1779,26 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     std::vector<LeafIndex> sync_inputs;
     sync_inputs.insert(sync_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
     sync_inputs.insert(sync_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    // The single output-writer entry point; see mate_eval_cone. Args: ctx, time,
-    // initialized, epoch, cone inputs, every output leaf.
-    out << "    import \"DPI-C\" function void " << config.function_prefix << "_eval_cone(\n";
-    out << "        input chandle ctx,\n";
-    out << "        input longint unsigned time_ns,\n";
-    out << "        input bit initialized,\n";
-    out << "        input bit epoch";
-    for (LeafIndex index : coneInputLeaves(ports, analyzeWrapperCombDependence(ports, model))) {
-        const auto& input = inputLeaf(ports, index);
-        out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
+    // One output-writer entry point per comb group; see mate_eval_cone. Args:
+    // ctx, time, initialized, epoch, the group's input leaves, the group's output leaves.
+    const WrapperCombAnalysis import_analysis = analyzeWrapperCombDependence(ports, model);
+    for (size_t group_index = 0; group_index < import_analysis.groups.size(); ++group_index) {
+        const auto& group = import_analysis.groups[group_index];
+        out << "    import \"DPI-C\" function void " << config.function_prefix << "_eval_cone_" << group_index << "(\n";
+        out << "        input chandle ctx,\n";
+        out << "        input longint unsigned time_ns,\n";
+        out << "        input bit initialized,\n";
+        out << "        input bit epoch";
+        for (LeafIndex index : group.input_leaves) {
+            const auto& input = inputLeaf(ports, index);
+            out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
+        }
+        for (LeafIndex index : group.output_leaves) {
+            const auto& output = outputLeaf(ports, index);
+            out << ",\n" << svImportArg("output", output, nextOutputLeafName(output));
+        }
+        out << "\n    );\n\n";
     }
-    for (LeafIndex index : output_leaves) {
-        const auto& output = outputLeaf(ports, index);
-        out << ",\n" << svImportArg("output", output, nextOutputLeafName(output));
-    }
-    out << "\n    );\n\n";
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_record_input_values(\n";
     out << "        input chandle ctx,\n";
@@ -2080,10 +2121,10 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "\n" << indent << ");\n";
     };
 
-    const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
-
-    // Output process: the ONLY writer of every output leaf (and every external
-    // sink net). Woken by nba_epoch (deferred flop commits become visible once
+    // Output processes: one per comb group (see WrapperOutputGroup), each the ONLY
+    // writer of its ports' leaves (and external sink nets); no process reads an
+    // input that cannot reach a port it writes, so the wrapper adds no comb loop
+    // between groups. Woken by nba_epoch (deferred flop commits become visible once
     // the NBA region of an edge's timestep has run), by any input that reaches
     // an output combinationally, and by `initialized` (the model is created in
     // the `initial` block; before that the call just assigns 0 to every output).
@@ -2098,26 +2139,30 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // therefore written after the edge's NBA region, so the external module's
     // own always_ff, triggered in the Active region of the edge, still samples
     // their pre-edge value.
-    out << "    always_comb begin\n";
-    out << "        " << config.function_prefix << "_eval_cone(\n";
-    out << "                        ctx,\n";
-    out << "                        $time,\n";
-    out << "                        initialized,\n";
-    out << "                        nba_epoch";
-    for (LeafIndex index : coneInputLeaves(ports, comb_analysis)) {
-        out << ",\n                        " << svDpiInputSignal(ports.inputs[index.port], inputLeaf(ports, index));
+    const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+        const auto& group = comb_analysis.groups[group_index];
+        out << "    always_comb begin\n";
+        out << "        " << config.function_prefix << "_eval_cone_" << group_index << "(\n";
+        out << "                        ctx,\n";
+        out << "                        $time,\n";
+        out << "                        initialized,\n";
+        out << "                        nba_epoch";
+        for (LeafIndex index : group.input_leaves) {
+            out << ",\n                        " << svDpiInputSignal(ports.inputs[index.port], inputLeaf(ports, index));
+        }
+        for (LeafIndex index : group.output_leaves) {
+            out << ",\n                        " << nextOutputLeafName(outputLeaf(ports, index));
+        }
+        out << "\n        );\n";
+        for (LeafIndex index : group.output_leaves) {
+            const auto& port = ports.outputs[index.port];
+            const auto& output = outputLeaf(ports, index);
+            out << "        " << svOutputLeafExpr(output) << " = "
+                << svOutputLeafValueExpr(port, output) << ";\n";
+        }
+        out << "    end\n\n";
     }
-    for (LeafIndex index : output_leaves) {
-        out << ",\n                        " << nextOutputLeafName(outputLeaf(ports, index));
-    }
-    out << "\n        );\n";
-    for (LeafIndex index : output_leaves) {
-        const auto& port = ports.outputs[index.port];
-        const auto& output = outputLeaf(ports, index);
-        out << "        " << svOutputLeafExpr(output) << " = "
-            << svOutputLeafValueExpr(port, output) << ";\n";
-    }
-    out << "    end\n\n";
 
     // Input recording: every data-input change is stored in the model (no
     // evaluation). Keeps instance storage fresh for edge handlers, which only

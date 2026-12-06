@@ -965,9 +965,9 @@ const RuntimeClockMetadata& runtimeClockForPortEdge(
 
 // One wrapper comb process (one always_comb, one DPI call). It is the sole
 // writer of every leaf of its output ports and is sensitive to exactly the data
-// inputs in `input_leaves` (plus nba_epoch and `initialized`). Purely
+// inputs in `input_leaves` (plus the gen vector and `initialized`). Purely
 // registered outputs have no input support: they only change when a deferred
-// commit lands, i.e. on nba_epoch. Flop boundaries need no special casing:
+// commit lands, i.e. when a gen counter changes. Flop boundaries need no special casing:
 // flop Q sources are producer-less INPUT nodes, so backward reachability from an
 // output stops there.
 struct WrapperOutputGroup {
@@ -983,7 +983,7 @@ struct WrapperCombAnalysis {
 };
 
 // Clock/reset source signals are NOT supported on the datapath: the wrapper's
-// single output process is woken by nba_epoch and the cone (data) inputs only,
+// single output process is woken by the gen counters and the cone (data) inputs only,
 // so an output that depended on a clock/reset level would never refresh when
 // that signal toggles. The frontend already rejects this; this is the second
 // line of defence and throws instead of generating a wrapper that is silently
@@ -1143,8 +1143,95 @@ WrapperCombAnalysis analyzeWrapperCombDependence(const ModelPorts& ports,
     return result;
 }
 
+// One wrapper edge process per (clock/reset signal, edge). A process that
+// commits (a clock's active edge, a reset's active edge) owns generation
+// counter gen_<gen_index>, written only by that process; the others have
+// gen_index -1. Both the C glue and the SV wrapper derive the numbering here.
+struct EdgeProcess {
+    bool is_clock = false;
+    size_t port_index = 0;
+    edge_t edge = POSEDGE;
+    bool commits = false;
+    int gen_index = -1;
+};
+
+std::vector<EdgeProcess> collectEdgeProcesses(const ModelPorts& ports, const RtlRuntimeModel& model) {
+    std::vector<EdgeProcess> result;
+    int next_gen = 0;
+    for (size_t index : ports.clocks) {
+        for (edge_t edge : {POSEDGE, NEGEDGE}) {
+            const bool commits = runtimeClockForPortEdge(model, ports.inputs[index], edge).edge == edge;
+            result.push_back({true, index, edge, commits, commits ? next_gen++ : -1});
+        }
+    }
+    for (size_t index : ports.resets) {
+        const edge_t active_edge = runtimeResetForPort(model, ports.inputs[index]).active_edge;
+        for (edge_t edge : {POSEDGE, NEGEDGE}) {
+            const bool commits = edge == active_edge;
+            result.push_back({false, index, edge, commits, commits ? next_gen++ : -1});
+        }
+    }
+    return result;
+}
+
+size_t countGens(const std::vector<EdgeProcess>& processes) {
+    size_t n = 0;
+    for (const auto& p : processes) n += p.commits ? 1 : 0;
+    return n;
+}
+
+int edgeProcessGenIndex(const std::vector<EdgeProcess>& processes, bool is_clock, size_t port_index,
+                        edge_t edge) {
+    for (const auto& p : processes) {
+        if (p.is_clock == is_clock && p.port_index == port_index && p.edge == edge) return p.gen_index;
+    }
+    throw CompilerError("mate-dpi-codegen: unknown edge process");
+}
+
+// Data-input leaves that reach no comb cone (they only feed flop D). Nothing
+// applies them between edges, so while tracing the wrapper records them itself.
+std::vector<LeafIndex> traceOnlyInputs(const WrapperCombAnalysis& analysis,
+                                       const std::vector<LeafIndex>& data_inputs) {
+    std::set<std::pair<size_t, size_t>> in_cone;
+    for (const auto& group : analysis.groups) {
+        for (LeafIndex leaf : group.input_leaves) in_cone.insert({leaf.port, leaf.leaf});
+    }
+    std::vector<LeafIndex> result;
+    for (LeafIndex leaf : data_inputs) {
+        if (!in_cone.contains({leaf.port, leaf.leaf})) result.push_back(leaf);
+    }
+    return result;
+}
+
+// C-side parameter / argument text for the generation vector. The vector
+// crosses DPI as one packed bit vector (word k = gen_k); with no committing
+// process it is omitted and the ABI gets (nullptr, 0).
+std::string cGensParam(size_t ngens) {
+    return ngens ? ",\n                           const svBitVecVal* gens" : "";
+}
+std::string cGensArgs(size_t ngens) {
+    return std::string(ngens ? "gens" : "nullptr") + ", " + std::to_string(ngens);
+}
+// SV-side: the import's formal and the concatenation passed at call sites.
+std::string svGensFormal(size_t ngens) {
+    return ngens ? std::format(",\n        input bit [{}:0] gens", ngens * 32 - 1) : "";
+}
+std::string svGensConcat(size_t ngens) {
+    std::string text = "{";
+    for (size_t i = ngens; i-- > 0;) {
+        text += "gen_" + std::to_string(i);
+        if (i) text += ", ";
+    }
+    return text + "}";
+}
+std::string svGensActual(size_t ngens) {
+    return ngens ? ", " + svGensConcat(ngens) : "";
+}
+
 std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRuntimeModel& model) {
     std::ostringstream out;
+    const auto edge_processes = collectEdgeProcesses(ports, model);
+    const size_t ngens = countGens(edge_processes);
     const auto input_leaves = allInputLeaves(ports);
     const auto output_leaves = allOutputLeaves(ports);
     const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
@@ -1251,8 +1338,8 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "    // Null unless " << config.function_prefix << "_enable_trace was called; "
         << config.function_prefix << "_trace_dump no-ops until then.\n";
     out << "    std::unique_ptr<mate::tracer::Tracer> tracer;\n";
-    out << "    // Simulation instant whose input changes have been recorded (via\n";
-    out << "    // mate_record_inputs) but not yet evaluated and traced. Flushed when a\n";
+    out << "    // Simulation instant whose input changes have been applied (by record\n";
+    out << "    // calls or eval_cone) but not yet traced. Flushed when a\n";
     out << "    // later instant arrives, or on destruction for the final instant.\n";
     out << "    std::optional<uint64_t> pending_trace_time;\n";
     out << "    // Eval log (+MATE_DPI_EVAL_LOG). Null stream unless enabled.\n";
@@ -1307,6 +1394,27 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "Context& checkedContext(void* raw) {\n";
     out << "    if (!raw) failDpiCall(\"checkedContext\", " << cppString(config.module_name + " DPI received null context handle") << ");\n";
     out << "    return *static_cast<Context*>(raw);\n";
+    out << "}\n\n";
+    // Per-instant trace batching. Every call that stores new input values calls
+    // this FIRST (before applying them) and then sets pending_trace_time: a
+    // call arriving with a later time means the pending instant is complete, so
+    // evaluate once with its settled inputs (still in storage) and trace it at
+    // its own timestamp.
+    out << "void flushPendingTraceInstant(Context& context, uint64_t time_ns, const char* function_name) {\n";
+    out << "    if (!context.tracer || !context.pending_trace_time) return;\n";
+    out << "    if (time_ns < *context.pending_trace_time) {\n";
+    out << "        failDpiCall(function_name, \"input recording time went backwards\");\n";
+    out << "    }\n";
+    out << "    if (time_ns == *context.pending_trace_time) return;\n";
+    out << "    MateStatus status{};\n";
+    out << "    check(mate_set_inputs(context.instance, nullptr, 0, &status), status, function_name);\n";
+    out << "    // This settle eval belongs to the instant being flushed, not to the one now arriving.\n";
+    out << "    logEvals(context, *context.pending_trace_time, \"settle-flush\");\n";
+    out << "    try {\n";
+    out << "        context.tracer->dump(*context.pending_trace_time);\n";
+    out << "    } catch (const std::exception& e) {\n";
+    out << "        failDpiCall(function_name, e.what());\n";
+    out << "    }\n";
     out << "}\n\n";
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
     const auto& group_outputs = comb_analysis.groups[group_index].output_leaves;
@@ -1399,15 +1507,15 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        context.eval_log_owned = true;\n";
     out << "    }\n";
     out << "}\n\n";
-    out << "void " << config.function_prefix << "_trace_dump(void* context_handle, uint64_t time_ns, svBit epoch) {\n";
+    out << "void " << config.function_prefix << "_trace_dump(void* context_handle, uint64_t time_ns" << cGensParam(ngens) << ") {\n";
     out << "    Context& context = checkedContext(context_handle);\n";
     out << "    if (!context.tracer) return;\n";
     out << "    // Make the dump order-independent against the output process: release\n";
-    out << "    // deferred commits that are due at this epoch, then force an evaluation\n";
+    out << "    // deferred commits that are due under these gens, then force an evaluation\n";
     out << "    // (aliased clock/reset slots are only refreshed by evaluating).\n";
     out << "    {\n";
     out << "        MateStatus status{};\n";
-    out << "        check(mate_sync(context.instance, epoch ? 1 : 0, &status), status, \"" << config.function_prefix << "_trace_dump\");\n";
+    out << "        check(mate_sync(context.instance, " << cGensArgs(ngens) << ", &status), status, \"" << config.function_prefix << "_trace_dump\");\n";
     out << "        check(mate_settle(context.instance, &status), status, \"" << config.function_prefix << "_trace_dump\");\n";
     out << "        logEvals(context, time_ns, \"trace\");\n";
     out << "    }\n";
@@ -1458,6 +1566,8 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     data_inputs.reserve(ports.async_inputs.size() + ports.sync_inputs.size());
     data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
     data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
+
+    const std::vector<LeafIndex> trace_only_inputs = traceOnlyInputs(comb_analysis, data_inputs);
 
     auto emitPackLeaf = [&](const PortLeaf& input, std::string_view argument) {
         const std::string ident = leafIdentifier(input.leaf_name);
@@ -1513,7 +1623,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "}\n\n";
 
     // One entry point per comb group (see WrapperOutputGroup): each is the only
-    // writer of its group's outputs and is called whenever nba_epoch, one of the
+    // writer of its group's outputs and is called whenever a gen counter, one of the
     // group's input leaves or `initialized` changes. Before the DPI model exists
     // (time 0, `initialized` still 0, ctx possibly null) there is nothing to
     // evaluate: every output of the group is assigned 0 (the 2-state "reset"
@@ -1530,8 +1640,8 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         }
         out << "void " << config.function_prefix << "_eval_cone_" << group_index << "(void* context_handle,\n"
             << "                           uint64_t time_ns,\n"
-            << "                           svBit initialized,\n"
-            << "                           svBit epoch";
+            << "                           svBit initialized";
+        out << cGensParam(ngens);
         for (LeafIndex index : group.input_leaves) {
             const auto& input = inputLeaf(ports, index);
             out << ",\n                           " << cppDpiType(input.type, false) << " "
@@ -1558,10 +1668,21 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         out << "        }\n";
         out << "        auto& context = checkedContext(context_handle);\n";
         out << "        MateStatus status{};\n";
+        // Trace batching: this call may store new input values, so flush the
+        // previous instant first and mark this one pending afterwards (only when
+        // the group has inputs; a gens-only wake-up stores nothing and is dumped
+        // by the trace process).
+        if (!group.input_leaves.empty()) {
+            out << "        flushPendingTraceInstant(context, time_ns, \"" << config.function_prefix
+                << "_eval_cone_" << group_index << "\");\n";
+        }
         emitUpdateArrayWithCount("input_updates", group.input_leaves);
         out << "        check(mate_eval_cone(context.instance, " << group_index
-            << ", epoch ? 1 : 0, input_updates, input_updates_count, &status), status, \""
+            << ", " << cGensArgs(ngens) << ", input_updates, input_updates_count, &status), status, \""
             << config.function_prefix << "_eval_cone_" << group_index << "\");\n";
+        if (!group.input_leaves.empty()) {
+            out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
+        }
         out << "        logEvals(context, time_ns, \"eval-cone\");\n";
         out << "        writeOutputsGroup" << group_index << "(context";
         for (LeafIndex index : group.output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
@@ -1569,50 +1690,36 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         out << "}\n\n";
     }
 
-    // Input recording: stores input values without evaluating. This runs
-    // UNCONDITIONALLY (not trace-gated): clock-edge handlers only pass their
-    // own domain's sync inputs, and rely on instance storage for the rest --
-    // which is how a CDC input classified in domain A gets sampled by domain
-    // B's synchronizer flops. Storage must therefore stay fresh on every
-    // input change, tracing or not.
+    // Input recording: stores input values without evaluating. Called by every
+    // edge process UNCONDITIONALLY (not trace-gated) for all data inputs:
+    // clock-edge handlers only pass their own domain's sync inputs, and rely on
+    // instance storage for the rest -- which is how a CDC input classified in
+    // domain A gets sampled by domain B's synchronizer flops. Comb cones apply
+    // their own support inputs in mate_eval_cone.
     //
-    // When tracing is enabled it additionally batches per simulation
-    // instant: a call arriving with a later time means the pending instant
-    // is complete -- evaluate once with its settled inputs (already in
-    // storage) and trace it at its own timestamp, then record the new one.
-    out << "void " << config.function_prefix << "_record_input_values(void* context_handle";
-    out << ",\n                           uint64_t time_ns";
-    for (LeafIndex index : data_inputs) {
-        const auto& input = inputLeaf(ports, index);
-        out << ",\n                           " << cppDpiType(input.type, false) << " "
-            << leafIdentifier(input.leaf_name);
-    }
-    out << ") {\n";
-    out << "        auto& context = checkedContext(context_handle);\n";
-    out << "        MateStatus status{};\n";
-    out << "        if (context.tracer) {\n";
-    out << "            if (context.pending_trace_time && time_ns < *context.pending_trace_time) {\n";
-    out << "                failDpiCall(\"" << config.function_prefix << "_record_input_values\",\n";
-    out << "                            \"input recording time went backwards\");\n";
-    out << "            }\n";
-    out << "            if (context.pending_trace_time && time_ns > *context.pending_trace_time) {\n";
-    out << "                check(mate_set_inputs(context.instance, nullptr, 0, &status), status, \""
-        << config.function_prefix << "_record_input_values\");\n";
-    out << "                // This settle eval belongs to the instant being flushed,\n";
-    out << "                // not to the one now arriving.\n";
-    out << "                logEvals(context, *context.pending_trace_time, \"settle-flush\");\n";
-    out << "                try {\n";
-    out << "                    context.tracer->dump(*context.pending_trace_time);\n";
-    out << "                } catch (const std::exception& e) {\n";
-    out << "                    failDpiCall(\"" << config.function_prefix << "_record_input_values\", e.what());\n";
-    out << "                }\n";
-    out << "            }\n";
-    out << "        }\n";
-    emitUpdateArrayWithCount("input_updates", data_inputs);
-    out << "        check(mate_record_inputs(context.instance, input_updates, input_updates_count, &status), status, \""
-        << config.function_prefix << "_record_input_values\");\n";
-    out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
-    out << "}\n\n";
+    // Per-instant trace batching (flushPendingTraceInstant) happens here too;
+    // see there. The second variant records only the inputs that reach no comb
+    // cone; the wrapper calls it from a process that only runs while tracing.
+    auto emitRecordFunction = [&](std::string_view name, const std::vector<LeafIndex>& inputs) {
+        out << "void " << config.function_prefix << "_" << name << "(void* context_handle";
+        out << ",\n                           uint64_t time_ns";
+        for (LeafIndex index : inputs) {
+            const auto& input = inputLeaf(ports, index);
+            out << ",\n                           " << cppDpiType(input.type, false) << " "
+                << leafIdentifier(input.leaf_name);
+        }
+        out << ") {\n";
+        out << "        auto& context = checkedContext(context_handle);\n";
+        out << "        MateStatus status{};\n";
+        out << "        flushPendingTraceInstant(context, time_ns, \"" << config.function_prefix << "_" << name << "\");\n";
+        emitUpdateArrayWithCount("input_updates", inputs);
+        out << "        check(mate_record_inputs(context.instance, input_updates, input_updates_count, &status), status, \""
+            << config.function_prefix << "_" << name << "\");\n";
+        out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
+        out << "}\n\n";
+    };
+    emitRecordFunction("record_input_values", data_inputs);
+    if (!trace_only_inputs.empty()) emitRecordFunction("record_trace_inputs", trace_only_inputs);
 
     for (size_t clock_index : ports.clocks) {
         const auto& clock = ports.inputs[clock_index];
@@ -1636,7 +1743,8 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
             out << "        MateStatus status{};\n";
             out << "        (void)time_ns;\n";
             out << "        check(mate_commit_clock(context.instance, context.clocks.at(kClock_"
-                << clockHandleIdentifier(model.metadata(), runtime_clock) << "), " << edgeAbiName(edge)
+                << clockHandleIdentifier(model.metadata(), runtime_clock) << "), "
+                << edgeProcessGenIndex(edge_processes, true, clock_index, edge) << ", " << edgeAbiName(edge)
                 << ", nullptr, 0, &status), status, \"" << config.function_prefix
                 << "_commit_" << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "\");\n";
             // Clock-as-data reaching a flop D: the stored level changed, so D
@@ -1660,7 +1768,8 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
             out << "        MateStatus status{};\n";
             out << "        (void)time_ns;\n";
             out << "        check(mate_commit_reset(context.instance, context.resets.at(kReset_"
-                << leafIdentifier(reset.leaves.front().leaf_name) << "), " << edgeAbiName(edge)
+                << leafIdentifier(reset.leaves.front().leaf_name) << "), "
+                << edgeProcessGenIndex(edge_processes, false, reset_index, edge) << ", " << edgeAbiName(edge)
                 << ", &status), status, \"" << config.function_prefix << "_commit_"
                 << sanitizeIdentifier(reset.name) << "_" << edgeName(edge) << "\");\n";
             if (sourceDrivesFlopD(model, resetSourceNode(model, reset))) {
@@ -1674,32 +1783,30 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
 
     // Restores the settled invariant before any commit runs, for the case where
     // an input changed earlier in this instant without triggering an evaluation
-    // (the record block never evaluates, and the comb-refresh block only fires
-    // for inputs that reach an output). No-op when nothing actually changed.
+    // (inputs recorded by edge processes or the trace-only D-input process are
+    // not evaluated when recorded). No-op when nothing actually changed.
     // Writes no outputs: the comb process is their only writer. Releases any
     // deferred commit that became visible (mate_sync) first, then settles, so
     // the pre-edge D snapshot below sees post-NBA state.
     out << "void " << config.function_prefix << "_settle_if_dirty(void* context_handle,\n"
-        << "                           uint64_t time_ns,\n"
-        << "                           svBit epoch) {\n";
+        << "                           uint64_t time_ns" << cGensParam(ngens) << ") {\n";
     out << "        auto& context = checkedContext(context_handle);\n";
     out << "        MateStatus status{};\n";
-    out << "        check(mate_sync(context.instance, epoch ? 1 : 0, &status), status, \""
+    out << "        check(mate_sync(context.instance, " << cGensArgs(ngens) << ", &status), status, \""
         << config.function_prefix << "_settle_if_dirty\");\n";
     out << "        check(mate_settle_if_dirty(context.instance, &status), status, \""
         << config.function_prefix << "_settle_if_dirty\");\n";
     out << "        logEvals(context, time_ns, \"pre-edge-settle\");\n";
     out << "}\n\n";
 
-    // Pre-edge FlopD snapshot, epoch-tagged; see mate_begin_edges.
+    // Pre-edge FlopD snapshot, keyed by the gen vector; see mate_begin_edges.
     out << "void " << config.function_prefix << "_begin_edges(void* context_handle,\n"
-        << "                           uint64_t time_ns,\n"
-        << "                           svBit epoch)";
+        << "                           uint64_t time_ns" << cGensParam(ngens) << ")";
     out << " {\n";
     out << "        auto& context = checkedContext(context_handle);\n";
     out << "        MateStatus status{};\n";
     out << "        (void)time_ns;\n";
-    out << "        check(mate_begin_edges(context.instance, epoch ? 1 : 0, &status), status, \""
+    out << "        check(mate_begin_edges(context.instance, " << cGensArgs(ngens) << ", &status), status, \""
         << config.function_prefix << "_begin_edges\");\n";
     out << "}\n\n";
 
@@ -1757,6 +1864,8 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     const auto input_leaves = allInputLeaves(ports);
     const auto output_leaves = allOutputLeaves(ports);
     const std::string pkg_name = config.module_name + "_pkg";
+    const auto sv_edge_processes = collectEdgeProcesses(ports, model);
+    const size_t sv_ngens = countGens(sv_edge_processes);
     out << "package " << pkg_name << ";\n";
     out << "    import \"DPI-C\" function chandle " << config.function_prefix << "_create_context();\n";
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_destroy(input chandle ctx);\n\n";
@@ -1770,7 +1879,8 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     out << "    import \"DPI-C\" function void " << config.function_prefix
         << "_enable_eval_log(input chandle ctx, input string path);\n";
     out << "    import \"DPI-C\" function void " << config.function_prefix
-        << "_trace_dump(input chandle ctx, input longint unsigned time_ns, input bit epoch);\n\n";
+        << "_trace_dump(\n        input chandle ctx,\n        input longint unsigned time_ns"
+        << svGensFormal(sv_ngens) << "\n    );\n\n";
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_init_values(\n";
     emitSvImportArgs(out, input_leaves, {}, ports);
@@ -1780,15 +1890,15 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     sync_inputs.insert(sync_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
     sync_inputs.insert(sync_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
     // One output-writer entry point per comb group; see mate_eval_cone. Args:
-    // ctx, time, initialized, epoch, the group's input leaves, the group's output leaves.
+    // ctx, time, initialized, gens, the group's input leaves, the group's output leaves.
     const WrapperCombAnalysis import_analysis = analyzeWrapperCombDependence(ports, model);
     for (size_t group_index = 0; group_index < import_analysis.groups.size(); ++group_index) {
         const auto& group = import_analysis.groups[group_index];
         out << "    import \"DPI-C\" function void " << config.function_prefix << "_eval_cone_" << group_index << "(\n";
         out << "        input chandle ctx,\n";
         out << "        input longint unsigned time_ns,\n";
-        out << "        input bit initialized,\n";
-        out << "        input bit epoch";
+        out << "        input bit initialized";
+        out << svGensFormal(sv_ngens);
         for (LeafIndex index : group.input_leaves) {
             const auto& input = inputLeaf(ports, index);
             out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
@@ -1808,6 +1918,17 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
         out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
     }
     out << "\n    );\n\n";
+    const auto sv_trace_only = traceOnlyInputs(import_analysis, sync_inputs);
+    if (!sv_trace_only.empty()) {
+        out << "    import \"DPI-C\" function void " << config.function_prefix << "_record_trace_inputs(\n";
+        out << "        input chandle ctx,\n";
+        out << "        input longint unsigned time_ns";
+        for (LeafIndex index : sv_trace_only) {
+            const auto& input = inputLeaf(ports, index);
+            out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
+        }
+        out << "\n    );\n\n";
+    }
 
     for (size_t clock_index : ports.clocks) {
         const auto& clock = ports.inputs[clock_index];
@@ -1839,14 +1960,12 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_settle_if_dirty(\n";
     out << "        input chandle ctx,\n";
-    out << "        input longint unsigned time_ns,\n";
-    out << "        input bit epoch\n";
+    out << "        input longint unsigned time_ns" << svGensFormal(sv_ngens) << "\n";
     out << "    );\n\n";
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_begin_edges(\n";
     out << "        input chandle ctx,\n";
-    out << "        input longint unsigned time_ns,\n";
-    out << "        input bit epoch\n";
+    out << "        input longint unsigned time_ns" << svGensFormal(sv_ngens) << "\n";
     out << "    );\n\n";
 
     out << "endpackage\n";
@@ -1912,6 +2031,8 @@ std::vector<IfacePortGroup> collectTopIfacePortGroups(const RtlRuntimeModel& mod
 
 std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRuntimeModel& model) {
     std::ostringstream out;
+    const auto edge_processes = collectEdgeProcesses(ports, model);
+    const size_t ngens = countGens(edge_processes);
     const auto input_leaves = allInputLeaves(ports);
     const auto output_leaves = allOutputLeaves(ports);
     const auto iface_groups = collectTopIfacePortGroups(model);
@@ -2019,11 +2140,12 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
 
     out << "    chandle ctx;\n";
     out << "    logic initialized;\n";
-    // Written (non-blocking) by every edge process that commits something, so
-    // it has several writers on purpose: each toggles it once per NBA region.
-    out << "    /* verilator lint_off MULTIDRIVEN */\n";
-    out << "    logic nba_epoch = 1'b0;\n";
-    out << "    /* verilator lint_on MULTIDRIVEN */\n";
+    // One generation counter per committing edge process, written (non-blocking)
+    // only by that process, so it is bumped in the NBA region of its edge. The
+    // ABI sees the whole vector; see mate_model_abi.h.
+    for (size_t i = 0; i < ngens; ++i) {
+        out << "    int unsigned gen_" << i << " = 0;\n";
+    }
     // Set when +MATE_DPI_TRACE enabled the tracer. An edge that commits nothing
     // still has to settle while tracing: a clock/reset signal is re-registered
     // as its own internal observable in every submodule scope it enters, and
@@ -2071,7 +2193,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "        );\n";
     // No output writes here: the output process below is their only writer; it
     // wakes on `initialized` rising and publishes the post-init values.
-    out << "        " << config.function_prefix << "_trace_dump(ctx, $time, nba_epoch);\n";
+    out << "        " << config.function_prefix << "_trace_dump(ctx, $time" << svGensActual(ngens) << ");\n";
     out << "        initialized = 1'b1;\n";
     out << "    end\n\n";
     out << "    final begin\n";
@@ -2124,17 +2246,17 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // Output processes: one per comb group (see WrapperOutputGroup), each the ONLY
     // writer of its ports' leaves (and external sink nets); no process reads an
     // input that cannot reach a port it writes, so the wrapper adds no comb loop
-    // between groups. Woken by nba_epoch (deferred flop commits become visible once
+    // between groups. Woken by the gen counters (deferred flop commits become visible once
     // the NBA region of an edge's timestep has run), by any input that reaches
     // an output combinationally, and by `initialized` (the model is created in
     // the `initial` block; before that the call just assigns 0 to every output).
     // It is a plain eval_cone call, so a no-op wake-up costs no evaluation.
     //
     // always_comb rather than an explicit @(...) list: the sensitivity is then
-    // exactly the variables read here (ctx, initialized, nba_epoch, cone inputs),
+    // exactly the variables read here (ctx, initialized, gens, cone inputs),
     // it needs no hand-kept list that could drift from the call arguments, and
     // Verilator schedules it as combinational logic after the NBA region that
-    // toggled nba_epoch. Consequence: blocking assigns only (Verilator rejects
+    // bumped a gen counter. Consequence: blocking assigns only (Verilator rejects
     // <= in always_comb as COMBDLY), including external sink nets; those are
     // therefore written after the edge's NBA region, so the external module's
     // own always_ff, triggered in the Active region of the edge, still samples
@@ -2146,8 +2268,8 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "        " << config.function_prefix << "_eval_cone_" << group_index << "(\n";
         out << "                        ctx,\n";
         out << "                        $time,\n";
-        out << "                        initialized,\n";
-        out << "                        nba_epoch";
+        out << "                        initialized";
+        if (ngens) out << ",\n                        " << svGensConcat(ngens);
         for (LeafIndex index : group.input_leaves) {
             out << ",\n                        " << svDpiInputSignal(ports.inputs[index.port], inputLeaf(ports, index));
         }
@@ -2164,33 +2286,43 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "    end\n\n";
     }
 
-    // Input recording: every data-input change is stored in the model (no
-    // evaluation). Keeps instance storage fresh for edge handlers, which only
-    // pass their own domain's sync inputs (a CDC input classified in another
-    // domain is sampled from storage). When tracing is on, the DPI side also
-    // batches per instant and runs one evaluation when time advances.
-    if (!data_inputs.empty()) {
+    // Edge processes record every data input at their edge (see emitEdgeProcess)
+    // and the comb cones apply their own support inputs, so there is no
+    // record-only block. Inputs that reach no cone (they only feed flop D) are
+    // not applied between edges; they matter only to the DPI-side trace, whose
+    // internal observables should follow them. While tracing, this process
+    // records them (and does the per-instant trace batching); it writes no
+    // outputs and does nothing when tracing is off.
+    const auto trace_only_inputs = traceOnlyInputs(comb_analysis, data_inputs);
+    if (!trace_only_inputs.empty()) {
         out << "    always @(";
-        emitSensitivityList(uniquePortNames(data_inputs, nullptr));
+        emitSensitivityList(uniquePortNames(trace_only_inputs, nullptr));
         out << ") begin\n";
-        out << "        if (initialized) begin\n";
-        emitRecordCall("            ");
+        out << "        if (initialized && trace_active) begin\n";
+        out << "            " << config.function_prefix << "_record_trace_inputs(\n";
+        out << "                        ctx,\n";
+        out << "                        $time";
+        for (LeafIndex index : trace_only_inputs) {
+            out << ",\n                        " << svDpiInputSignal(ports.inputs[index.port], inputLeaf(ports, index));
+        }
+        out << "\n            );\n";
         out << "        end\n";
         out << "    end\n\n";
     }
     // Edge processes: one per (clock/reset signal, edge). They write NO outputs.
     // An edge that commits (a clock's active edge, a reset's active edge) settles
-    // any due deferred commit, snapshots pre-edge D (epoch-tagged), fills the
-    // domain's pending buffer and toggles nba_epoch with a non-blocking assign,
-    // so the commit becomes visible exactly after the NBA region. Plain `always`
-    // (not always_ff): several processes write nba_epoch and call DPI.
+    // any due deferred commit, snapshots pre-edge D (keyed by the gen vector),
+    // fills the domain's pending buffer and bumps its OWN generation counter
+    // with a non-blocking assign, so the commit becomes visible exactly after
+    // the NBA region. Plain `always` (not always_ff): it calls DPI.
     // The other edge of each signal commits nothing but still has to publish the
     // signal's level (async-reset priority reads it; clock-as-data reaches D), so
     // it only stores the level and, when tracing, dumps.
     // Edge detection is the event itself (no last_* state); the level is
     // re-checked to be 2-state.
-    auto emitEdgeProcess = [&](const std::string& net, edge_t edge, const std::string& commit_fn,
-                               bool commits) {
+    auto emitEdgeProcess = [&](const std::string& net, const EdgeProcess& process,
+                               const std::string& commit_fn) {
+        const edge_t edge = process.edge;
         const char* level = edge == POSEDGE ? "1" : "0";
         out << "    always @(" << (edge == POSEDGE ? "posedge " : "negedge ") << net << ") begin\n";
         out << "        if (initialized) begin\n";
@@ -2203,45 +2335,38 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             // pending trace observation -- BEFORE this edge commits anything.
             emitRecordCall("            ");
         }
-        if (commits) {
-            out << "            " << config.function_prefix << "_settle_if_dirty(ctx, $time, nba_epoch);\n";
-            out << "            " << config.function_prefix << "_begin_edges(ctx, $time, nba_epoch);\n";
+        if (process.commits) {
+            out << "            " << config.function_prefix << "_settle_if_dirty(ctx, $time" << svGensActual(ngens) << ");\n";
+            out << "            " << config.function_prefix << "_begin_edges(ctx, $time" << svGensActual(ngens) << ");\n";
         }
         out << "            " << config.function_prefix << "_" << commit_fn << "(ctx, $time);\n";
-        if (commits) {
-            out << "            nba_epoch <= ~nba_epoch;\n";
+        if (process.commits) {
+            out << "            gen_" << process.gen_index << " <= gen_" << process.gen_index << " + 1;\n";
         } else {
             out << "            if (trace_active) " << config.function_prefix
-                << "_trace_dump(ctx, $time, nba_epoch);\n";
+                << "_trace_dump(ctx, $time" << svGensActual(ngens) << ");\n";
         }
         out << "        end\n";
         out << "    end\n\n";
     };
-    for (size_t index : ports.clocks) {
-        const auto& clock = ports.inputs[index];
-        for (edge_t edge : {POSEDGE, NEGEDGE}) {
-            const bool commits = runtimeClockForPortEdge(model, clock, edge).edge == edge;
-            emitEdgeProcess(clockNetName(clock), edge,
-                            "commit_" + sanitizeIdentifier(clock.name) + "_" + edgeName(edge), commits);
-        }
-    }
-    for (size_t index : ports.resets) {
-        const auto& reset = ports.inputs[index];
-        const edge_t active_edge = runtimeResetForPort(model, reset).active_edge;
-        for (edge_t edge : {POSEDGE, NEGEDGE}) {
-            emitEdgeProcess(reset.name, edge,
-                            "commit_" + sanitizeIdentifier(reset.name) + "_" + edgeName(edge),
-                            edge == active_edge);
-        }
+    for (const auto& process : edge_processes) {
+        const auto& port = ports.inputs[process.port_index];
+        emitEdgeProcess(process.is_clock ? clockNetName(port) : port.name, process,
+                        "commit_" + sanitizeIdentifier(port.name) + "_" + edgeName(process.edge));
     }
 
     // Trace process (writes no outputs): dumps once the NBA region of an edge
-    // has made its commits visible. trace_dump itself syncs and evaluates, so
-    // it does not depend on running after the output process.
-    out << "    always @(nba_epoch) begin\n";
-    out << "        if (initialized && trace_active) " << config.function_prefix
-        << "_trace_dump(ctx, $time, nba_epoch);\n";
-    out << "    end\n\n";
+    // has made its commits visible, i.e. when any generation counter changed.
+    // trace_dump itself syncs and evaluates, so it does not depend on running
+    // after the output processes.
+    if (ngens) {
+        out << "    always @(";
+        for (size_t i = 0; i < ngens; ++i) out << (i ? " or " : "") << "gen_" << i;
+        out << ") begin\n";
+        out << "        if (initialized && trace_active) " << config.function_prefix
+            << "_trace_dump(ctx, $time" << svGensActual(ngens) << ");\n";
+        out << "    end\n\n";
+    }
     out << "endmodule\n";
     return out.str();
 }

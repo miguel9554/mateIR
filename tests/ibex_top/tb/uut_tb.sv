@@ -61,6 +61,8 @@ initial begin
     quiet = 1'b0;
     for (int i = 0; i + 6 <= inst_name.len(); i++)
         if (inst_name.substr(i, i + 5) == "dpi_tb") quiet = 1'b1;
+    // Only mute when the RTL-side twin exists to do the printing.
+    if (!tb.INCLUDE_SOURCE_RTL) quiet = 1'b0;
     for (int i = 0; i < 262144; i++) mem[i] = 32'h0;
     prog = "../../sw/hello_test.vmem";
     void'($value$plusargs("PROG=%s", prog));

@@ -6,6 +6,7 @@
 #include "sim/runtime_model.h"
 #include "util/source_loc.h"
 
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -31,6 +32,8 @@ void printUsage(const char* progName) {
               << "                            Write inferred top-level domains YAML (infer mode only)\n"
               << "  --emit-inferred-synchronizers <dir>\n"
               << "                            Write inferred CDC synchronizer YAMLs to dir (infer mode only)\n"
+              << "  --ir <path>               Load a MateIR JSON file (from --emit-ir or debug_output/<top>/mateir.json)\n"
+              << "                            instead of compiling sources; incompatible with frontend options\n"
               << "  --emit-ir <path>          Also write the final MateIR as JSON to <path>\n"
               << "  --analyze                 Run static analysis consumer on mateir\n"
               << "  --dpi-lib                 Generate DPI glue/native model and compile them into\n"
@@ -157,6 +160,8 @@ int main(int argc, char** argv) {
     std::string emitInferredDomainsPath;
     std::string emitInferredSynchronizersDir;
     std::string emitIrPath;
+    std::string irPath;
+    std::vector<std::string> frontendOnlyFlags;  // frontend options given, an error with --ir
     std::string moduleName;
     std::string functionPrefix;
     std::string dpiOutLibStr;
@@ -180,14 +185,19 @@ int main(int argc, char** argv) {
             dpiObservables = false;
         } else if (std::strcmp(argv[i], "--infer-top-domains") == 0) {
             topDomainMode = TopDomainMode::Infer;
+            frontendOnlyFlags.push_back(argv[i]);
         } else if (std::strcmp(argv[i], "--infer-synchronizers") == 0) {
             inferSynchronizers = true;
+            frontendOnlyFlags.push_back(argv[i]);
         } else if (std::strncmp(argv[i], "--check-dfg-types=", 18) == 0) {
             checkDfgTypesStr = argv[i] + 18;
+            frontendOnlyFlags.push_back("--check-dfg-types");
         } else if (std::strcmp(argv[i], "--dump-passes") == 0) {
             dumpPasses = true;
+            frontendOnlyFlags.push_back(argv[i]);
         } else if (std::strcmp(argv[i], "--strict-flop-init") == 0) {
             strictFlopInit = true;
+            frontendOnlyFlags.push_back(argv[i]);
         } else if (std::strcmp(argv[i], "--frontend") == 0 ||
                    std::strcmp(argv[i], "--top") == 0 ||
                    std::strcmp(argv[i], "--output-dir") == 0 ||
@@ -198,6 +208,7 @@ int main(int argc, char** argv) {
                    std::strcmp(argv[i], "--emit-inferred-domains") == 0 ||
                    std::strcmp(argv[i], "--emit-inferred-synchronizers") == 0 ||
                    std::strcmp(argv[i], "--emit-ir") == 0 ||
+                   std::strcmp(argv[i], "--ir") == 0 ||
                    std::strcmp(argv[i], "--module-name") == 0 ||
                    std::strcmp(argv[i], "--function-prefix") == 0 ||
                    std::strcmp(argv[i], "--dpi-out-lib") == 0 ||
@@ -213,6 +224,10 @@ int main(int argc, char** argv) {
             }
             std::string opt = argv[i];
             std::string value = argv[++i];
+            if (opt == "--frontend" || opt == "--debug-nodes" || opt == "--params" ||
+                opt == "--emit-inferred-domains" || opt == "--emit-inferred-synchronizers") {
+                frontendOnlyFlags.push_back(opt);
+            }
             if (opt == "--frontend") frontendName = value;
             else if (opt == "--top") topModule = value;
             else if (opt == "--output-dir") outputDir = value;
@@ -223,6 +238,7 @@ int main(int argc, char** argv) {
             else if (opt == "--emit-inferred-domains") emitInferredDomainsPath = value;
             else if (opt == "--emit-inferred-synchronizers") emitInferredSynchronizersDir = value;
             else if (opt == "--emit-ir") emitIrPath = value;
+            else if (opt == "--ir") irPath = value;
             else if (opt == "--module-name") moduleName = value;
             else if (opt == "--function-prefix") functionPrefix = value;
             else if (opt == "--dpi-out-lib") dpiOutLibStr = value;
@@ -237,6 +253,7 @@ int main(int argc, char** argv) {
                 if (!arg.ends_with(".yaml") && !arg.ends_with(".yml")) break;
                 domainFiles.push_back(argv[++i]);
             }
+            frontendOnlyFlags.push_back("--domains");
             if (domainFiles.empty()) {
                 std::cerr << "ERROR: --domains requires at least one .yaml file\n";
                 printUsage(argv[0]);
@@ -252,7 +269,17 @@ int main(int argc, char** argv) {
     }
 
     try {
-        if (sourceFiles.empty()) {
+        const bool fromIr = !irPath.empty();
+        if (fromIr) {
+            // The IR is the final output of the frontend: nothing a frontend option controls can
+            // still apply, so refuse rather than silently ignore.
+            if (!sourceFiles.empty()) throw CompilerError("--ir cannot be combined with source files");
+            if (!frontendOnlyFlags.empty()) {
+                std::string list;
+                for (const auto& f : frontendOnlyFlags) list += (list.empty() ? "" : ", ") + f;
+                throw CompilerError("--ir cannot be combined with frontend-only option(s): " + list);
+            }
+        } else if (sourceFiles.empty()) {
             printUsage(argv[0]);
             return 1;
         }
@@ -260,7 +287,8 @@ int main(int argc, char** argv) {
             throw CompilerError("Multiple source files require --top <module>");
         }
         if (dpiLibMode) {
-            if (topModule.empty()) throw CompilerError("--dpi-lib requires --top <module>");
+            // With --ir the top module defaults to the IR's top (checked after loading).
+            if (topModule.empty() && !fromIr) throw CompilerError("--dpi-lib requires --top <module>");
             if (outputDir.empty()) throw CompilerError("--dpi-lib requires --output-dir <dir>");
             if (moduleName.empty()) throw CompilerError("--dpi-lib requires --module-name <name>");
             if (functionPrefix.empty()) {
@@ -284,13 +312,18 @@ int main(int argc, char** argv) {
         std::cout << "========================================\n";
         std::cout << "mate\n";
         std::cout << "========================================\n";
-        std::cout << "Frontend: " << frontendName << "\n";
-        std::cout << "Sources: ";
-        for (size_t i = 0; i < sourceFiles.size(); ++i) {
-            if (i > 0) std::cout << ", ";
-            std::cout << sourceFiles[i];
+        if (fromIr) {
+            std::cout << "IR: " << irPath << "\n";
+        } else {
+            std::cout << "Frontend: " << frontendName << "\n";
+            std::cout << "Sources: ";
+            for (size_t i = 0; i < sourceFiles.size(); ++i) {
+                if (i > 0) std::cout << ", ";
+                std::cout << sourceFiles[i];
+            }
+            std::cout << "\n";
         }
-        std::cout << "\n----------------------------------------\n";
+        std::cout << "----------------------------------------\n";
 
         FrontendOptions frontendOptions;
         frontendOptions.source_files = sourceFiles;
@@ -319,8 +352,24 @@ int main(int argc, char** argv) {
         frontendOptions.allow_flop_initial_values = !strictFlopInit;
         parseParams(paramsStr, frontendOptions.parameters);
 
-        auto frontend = makeFrontend(frontendName);
-        auto mateir = frontend->compile(frontendOptions);
+        MateIR mateir;
+        if (fromIr) {
+            std::ifstream irIn(irPath);
+            if (!irIn) throw CompilerError("--ir: cannot open " + irPath + " for reading");
+            const auto loadStart = std::chrono::steady_clock::now();
+            mateir = readMateIRJson(irIn);
+            const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - loadStart).count();
+            std::cout << "Loaded IR in " << loadMs << " ms\n";
+            if (!topModule.empty() && topModule != mateir.top.name) {
+                throw CompilerError("--top '" + topModule + "' does not match the IR's top module '" +
+                                    mateir.top.name + "'");
+            }
+            topModule = mateir.top.name;
+        } else {
+            auto frontend = makeFrontend(frontendName);
+            mateir = frontend->compile(frontendOptions);
+        }
         const size_t frontendModuleCount = mateir.frontend_module_count;
 
         if (!emitIrPath.empty()) {

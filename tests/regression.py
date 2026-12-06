@@ -20,6 +20,8 @@ MANIFEST = TESTS_DIR / "regression_tests.txt"
 DFG_API_GUARD = TESTS_DIR / "check_dfg_api_surface.py"
 MODULE_NODE_API_GUARD = TESTS_DIR / "check_module_node_api_surface.py"
 LANG_METADATA_CHECK = TESTS_DIR / "check_lang_metadata.py"
+sys.path.insert(0, str(TESTS_DIR))
+from check_ir_roundtrip import check_roundtrip  # noqa: E402
 # (summary step key, binary under build/<preset>/, display name)
 UNIT_TEST_BINARIES = [
     ("fixed_value_diff_test", "mate-fixed-value-diff-test", "FixedValue differential test"),
@@ -419,6 +421,16 @@ def run_case(case, build_target, mate_binary):
             ok, output = run_validate(
                 case["dir"], build_target, case["plusargs"], case["require"]
             )
+            if ok:
+                # The compile above wrote debug_output/<top>/mateir.json: load it with --ir,
+                # re-emit it and require byte equality (one extra mate load per test).
+                work_dir = TESTS_DIR / case["dir"] / "work" / "verilator"
+                rt_ok, rt_output = check_roundtrip(
+                    mate_binary, name, work_dir,
+                    run=lambda cmd, cwd: run_guarded(cmd, cwd=cwd),
+                )
+                ok = rt_ok
+                output += "\n=== IR round-trip check ===\n" + rt_output + "\n"
     else:
         ok, output = run_expected_failure(name, case["expected_error"], mate_binary, build_target)
     return name, ok, output

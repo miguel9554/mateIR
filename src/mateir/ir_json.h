@@ -39,4 +39,17 @@ inline constexpr int kMateIRFormatVersion = 1;
 
 void writeMateIRJson(const MateIR& ir, std::ostream& os);
 
+// Reads a file written by writeMateIRJson. Strict: throws CompilerError (message prefixed
+// "readMateIRJson: " plus the module / node it was reading) on malformed JSON, unknown or missing
+// keys, wrong types, out-of-range indices, unknown enums or ops, and a format_version or
+// mate_version different from this build's (no compatibility path).
+//
+// Nodes are created first (so every DFG index is valid), then edges, name maps and binding
+// pointers are resolved by index. debug_id and next_debug_id are restored exactly. After loading,
+// the validators the pipeline runs on its final IR are run: DFG::validate, validateNoOrphans,
+// validateStrictLiveDFG (every module with a DFG), validateModuleNodeNamespace (every module),
+// validateNoCombLoops (top), validateLangMetadata, plus clock/reset id == position checks.
+// Derived state needs no rebuild: DFGNode::input_cache_ is refilled lazily on every read.
+MateIR readMateIRJson(std::istream& is);
+
 } // namespace mate

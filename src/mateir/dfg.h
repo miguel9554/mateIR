@@ -176,6 +176,7 @@ inline Type dfgWidthType(int width) { return Type::makeInteger(width, false); }
 inline Type dfgWidthType(const Type& type) { return dfgWidthType(type.width); }
 struct DFG;     // forward declare
 struct DFGTraversal; // forward declare
+struct MateIRJsonReader; // ir_json.cpp: rebuilds nodes, debug ids and name maps from a file
 
 struct DFGOutput {
     DFGNode* node;
@@ -473,6 +474,7 @@ private:
 
     friend struct DFG;
     friend struct DFGTraversal;
+    friend struct MateIRJsonReader;
 
 public:
     std::optional<DFGOutput> driver() const {
@@ -952,6 +954,8 @@ struct DFG {
     }
 
 private:
+    friend struct MateIRJsonReader;
+
     template<typename... Args>
     std::unique_ptr<DFGNode> makeNode(Args&&... args) {
         auto node = std::make_unique<DFGNode>(DFGNode::ConstructionKey{}, std::forward<Args>(args)...);

@@ -2,18 +2,20 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <bit>
+#include <climits>
 #include <cstdint>
 #include <format>
+#include <istream>
 #include <map>
 #include <ostream>
 #include <span>
 #include <string>
 #include <unordered_map>
 
-#ifndef MATE_VERSION_STRING
-#error "MATE_VERSION_STRING must be defined by the build (see CMakeLists.txt)"
-#endif
+// Generated on every build by cmake/mate_version.cmake (defines MATE_VERSION_STRING).
+#include "mate_version.h"
 
 namespace mate {
 namespace {
@@ -552,6 +554,818 @@ void writeMateIRJson(const MateIR& ir, std::ostream& os) {
     const json root = writer.write(ir);
     os << root << '\n';
     if (!os) throw CompilerError("writeMateIRJson: output stream failed");
+}
+
+
+// ============================================================================
+// Reader
+// ============================================================================
+
+namespace {
+
+// Context chain for error messages ("module 'top.u': node 12: ...").
+thread_local std::vector<std::string> g_readCtx;
+
+struct CtxScope {
+    explicit CtxScope(std::string s) { g_readCtx.push_back(std::move(s)); }
+    ~CtxScope() { g_readCtx.pop_back(); }
+    CtxScope(const CtxScope&) = delete;
+    CtxScope& operator=(const CtxScope&) = delete;
+};
+
+[[noreturn]] void readFail(const std::string& msg) {
+    std::string full = "readMateIRJson: ";
+    for (const auto& c : g_readCtx) {
+        full += c;
+        full += ": ";
+    }
+    throw CompilerError(full + msg);
+}
+
+void checkKeys(const json& o, const char* what, const std::vector<std::string_view>& required,
+               const std::vector<std::string_view>& optional = {}) {
+    if (!o.is_object()) readFail(std::format("{}: expected an object, got {}", what, o.type_name()));
+    for (auto it = o.begin(); it != o.end(); ++it) {
+        const std::string& k = it.key();
+        const bool known = std::find(required.begin(), required.end(), k) != required.end() ||
+                           std::find(optional.begin(), optional.end(), k) != optional.end();
+        if (!known) readFail(std::format("{}: unknown key '{}'", what, k));
+    }
+    for (std::string_view r : required) {
+        if (!o.contains(std::string(r))) readFail(std::format("{}: missing key '{}'", what, r));
+    }
+}
+
+const json* findKey(const json& o, const char* key) {
+    auto it = o.find(key);
+    return it == o.end() ? nullptr : &*it;
+}
+
+const json& needKey(const json& o, const char* key) {
+    const json* v = findKey(o, key);
+    if (!v) readFail(std::format("missing key '{}'", key));
+    return *v;
+}
+
+int64_t intValue(const json& v, const char* what, int64_t lo, int64_t hi) {
+    if (!v.is_number_integer()) {
+        readFail(std::format("'{}': expected an integer, got {}", what, v.type_name()));
+    }
+    if (v.is_number_unsigned() && v.get<uint64_t>() > static_cast<uint64_t>(INT64_MAX)) {
+        readFail(std::format("'{}': integer out of range", what));
+    }
+    const int64_t x = v.get<int64_t>();
+    if (x < lo || x > hi) readFail(std::format("'{}': {} is outside [{}, {}]", what, x, lo, hi));
+    return x;
+}
+
+int64_t getInt(const json& o, const char* key, int64_t lo = INT64_MIN, int64_t hi = INT64_MAX) {
+    return intValue(needKey(o, key), key, lo, hi);
+}
+
+size_t getSize(const json& o, const char* key) {
+    return static_cast<size_t>(getInt(o, key, 0));
+}
+
+std::string strValue(const json& v, const char* what) {
+    if (!v.is_string()) readFail(std::format("'{}': expected a string, got {}", what, v.type_name()));
+    return v.get<std::string>();
+}
+
+std::string getStr(const json& o, const char* key) { return strValue(needKey(o, key), key); }
+
+bool boolValue(const json& v, const char* what) {
+    if (!v.is_boolean()) readFail(std::format("'{}': expected a boolean, got {}", what, v.type_name()));
+    return v.get<bool>();
+}
+
+bool getBool(const json& o, const char* key) { return boolValue(needKey(o, key), key); }
+
+const json& arrValue(const json& v, const char* what) {
+    if (!v.is_array()) readFail(std::format("'{}': expected an array, got {}", what, v.type_name()));
+    return v;
+}
+
+const json& getArr(const json& o, const char* key) { return arrValue(needKey(o, key), key); }
+
+// ---- value types ----
+
+uint64_t parseHexWord(std::string_view digits, const char* what) {
+    uint64_t w = 0;
+    for (char c : digits) {
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = 10 + c - 'a';
+        else readFail(std::format("'{}': '{}' is not a lowercase hex digit", what, c));
+        w = (w << 4) | static_cast<uint64_t>(d);
+    }
+    return w;
+}
+
+// The inverse of wordsHex: little-endian words, most significant word first in the text.
+std::vector<uint64_t> parseWords(const std::string& hex, const char* what) {
+    if (hex.size() % 16 != 0) {
+        readFail(std::format("'{}': hex length {} is not a multiple of 16", what, hex.size()));
+    }
+    const size_t n = hex.size() / 16;
+    std::vector<uint64_t> words(n);
+    for (size_t i = 0; i < n; ++i) {
+        words[n - 1 - i] = parseHexWord(std::string_view(hex).substr(i * 16, 16), what);
+    }
+    return words;
+}
+
+BitVectorValue readBitVector(const json& j) {
+    checkKeys(j, "bit vector", {"width", "signed"}, {"hex", "elements"});
+    const int width = static_cast<int>(getInt(j, "width", 0, INT_MAX));
+    const bool isSigned = getBool(j, "signed");
+    const json* elements = findKey(j, "elements");
+    const json* hexKey = findKey(j, "hex");
+    if ((elements == nullptr) == (hexKey == nullptr)) {
+        readFail("bit vector: exactly one of 'hex' and 'elements' is required");
+    }
+    BitVectorValue v;
+    if (elements) {
+        std::vector<BitVectorValue> elems;
+        for (const auto& e : arrValue(*elements, "elements")) elems.push_back(readBitVector(e));
+        v = BitVectorValue::aggregate(std::move(elems));
+    } else {
+        const std::string hex = strValue(*hexKey, "hex");
+        if (hex.empty()) {
+            v = BitVectorValue::zero(width, isSigned);
+        } else {
+            try {
+                v = BitVectorValue::fromHexString("0x" + hex, width, isSigned);
+            } catch (const std::exception& e) {
+                readFail(std::format("bit vector hex '{}': {}", hex, e.what()));
+            }
+        }
+        if (wordsHex(v.words()) != hex) {
+            readFail(std::format("bit vector hex '{}' is not the canonical encoding of a {}-bit value", hex, width));
+        }
+    }
+    if (v.width() != width || v.isSigned() != isSigned) {
+        readFail(std::format("bit vector: width/signed ({}/{}) do not match the value ({}/{})", width,
+                             isSigned, v.width(), v.isSigned()));
+    }
+    return v;
+}
+
+std::vector<Dimension> readDims(const json& a, const char* what) {
+    std::vector<Dimension> dims;
+    for (const auto& d : arrValue(a, what)) {
+        checkKeys(d, what, {"left", "right"});
+        dims.push_back({static_cast<int>(getInt(d, "left", INT_MIN, INT_MAX)),
+                        static_cast<int>(getInt(d, "right", INT_MIN, INT_MAX))});
+    }
+    return dims;
+}
+
+Type readType(const json& j) {
+    checkKeys(j, "type", {"kind", "width"}, {"packed_dims", "unpacked_dims", "metadata"});
+    Type t;
+    const std::string kind = getStr(j, "kind");
+    if (kind == "integer") t.kind = TypeKind::Integer;
+    else if (kind == "enum") t.kind = TypeKind::Enum;
+    else if (kind == "struct") t.kind = TypeKind::Struct;
+    else readFail(std::format("type: unknown kind '{}'", kind));
+    t.width = static_cast<int>(getInt(j, "width", 0, INT_MAX));
+    if (const json* d = findKey(j, "packed_dims")) t.packed_dims = readDims(*d, "packed_dims");
+    if (const json* d = findKey(j, "unpacked_dims")) t.unpacked_dims = readDims(*d, "unpacked_dims");
+    if (const json* m = findKey(j, "metadata")) {
+        if (!m->is_object()) readFail("type metadata: expected an object");
+        const std::string info = getStr(*m, "info");
+        if (info == "integer") {
+            checkKeys(*m, "integer metadata", {"info", "is_signed"});
+            t.metadata = IntegerInfo{getBool(*m, "is_signed")};
+        } else if (info == "enum") {
+            checkKeys(*m, "enum metadata", {"info", "type_name", "is_signed", "members"});
+            EnumInfo e;
+            e.type_name = getStr(*m, "type_name");
+            e.is_signed = getBool(*m, "is_signed");
+            for (const auto& mem : getArr(*m, "members")) {
+                checkKeys(mem, "enum member", {"name", "value"});
+                e.members.push_back({getStr(mem, "name"), readBitVector(needKey(mem, "value"))});
+            }
+            t.metadata = std::move(e);
+        } else if (info == "struct") {
+            checkKeys(*m, "struct metadata", {"info", "type_name", "type_identity", "is_packed", "fields"});
+            StructInfo s;
+            s.type_name = getStr(*m, "type_name");
+            s.type_identity = getStr(*m, "type_identity");
+            s.is_packed = getBool(*m, "is_packed");
+            for (const auto& f : getArr(*m, "fields")) {
+                checkKeys(f, "struct field", {"name", "type"});
+                const json& ft = needKey(f, "type");
+                s.fields.push_back({getStr(f, "name"),
+                                    ft.is_null() ? nullptr : std::make_shared<Type>(readType(ft))});
+            }
+            t.metadata = std::move(s);
+        } else {
+            readFail(std::format("type metadata: unknown info '{}'", info));
+        }
+    }
+    return t;
+}
+
+ConstantValue readConstantValue(const json& j) {
+    checkKeys(j, "constant value", {"type"}, {"bits", "real", "aggregate"});
+    Type type = readType(needKey(j, "type"));
+    const json* bits = findKey(j, "bits");
+    const json* real = findKey(j, "real");
+    const json* agg = findKey(j, "aggregate");
+    if ((bits != nullptr) + (real != nullptr) + (agg != nullptr) != 1) {
+        readFail("constant value: exactly one of 'bits', 'real', 'aggregate' is required");
+    }
+    if (bits) {
+        checkKeys(*bits, "constant bits", {"width", "signed", "hex"});
+        const std::string hex = getStr(*bits, "hex");
+        ConstantValue v = ConstantValue::bitWords(std::move(type), parseWords(hex, "hex"));
+        if (!v.isBits()) readFail("constant value: 'bits' payload for an aggregate type");
+        const auto& b = v.asBits();
+        if (b.width != getInt(*bits, "width") || b.is_signed != getBool(*bits, "signed") ||
+            wordsHex(b.words) != hex) {
+            readFail(std::format("constant value: bits {}/{}/'{}' do not match the type", getInt(*bits, "width"),
+                                 getBool(*bits, "signed"), hex));
+        }
+        return v;
+    }
+    if (real) {
+        const std::string hex = strValue(*real, "real");
+        if (hex.size() != 16) readFail("constant value: 'real' must be 16 hex digits");
+        return ConstantValue::real(std::move(type), std::bit_cast<double>(parseHexWord(hex, "real")));
+    }
+    std::vector<ConstantValue> elems;
+    for (const auto& e : arrValue(*agg, "aggregate")) elems.push_back(readConstantValue(e));
+    return ConstantValue::aggregate(std::move(type), std::move(elems));
+}
+
+edge_t readEdge(const json& o, const char* key) {
+    const std::string s = getStr(o, key);
+    if (s == "posedge") return POSEDGE;
+    if (s == "negedge") return NEGEDGE;
+    readFail(std::format("'{}': unknown edge '{}'", key, s));
+}
+
+HierSignalRef readHierSignalRef(const json& j) {
+    checkKeys(j, "signal ref", {"instance_path", "namespace", "name"});
+    HierSignalRef r;
+    for (const auto& e : getArr(j, "instance_path")) r.instance_path.elems.push_back(strValue(e, "instance_path"));
+    const std::string ns = getStr(j, "namespace");
+    if (ns == "input") r.ns = SignalNamespace::Input;
+    else if (ns == "output") r.ns = SignalNamespace::Output;
+    else if (ns == "internal") r.ns = SignalNamespace::Internal;
+    else if (ns == "flop_q") r.ns = SignalNamespace::FlopQ;
+    else if (ns == "flop_d") r.ns = SignalNamespace::FlopD;
+    else readFail(std::format("signal ref: unknown namespace '{}'", ns));
+    r.name = getStr(j, "name");
+    return r;
+}
+
+AggregatePath readAggregatePath(const json& a) {
+    AggregatePath path;
+    for (const auto& e : arrValue(a, "path")) {
+        const std::string kind = getStr(e, "kind");
+        AggregatePathElem el;
+        if (kind == "field") {
+            checkKeys(e, "path element", {"kind", "name"});
+            el.kind = AggregatePathElemKind::Field;
+            el.field_name = getStr(e, "name");
+        } else if (kind == "index") {
+            checkKeys(e, "path element", {"kind", "value"});
+            el.kind = AggregatePathElemKind::Index;
+            el.index = getInt(e, "value");
+        } else {
+            readFail(std::format("path element: unknown kind '{}'", kind));
+        }
+        path.push_back(std::move(el));
+    }
+    return path;
+}
+
+bool isKnownOp(int i) { return std::string_view(to_string(static_cast<DFGOp>(i))) != "UNKNOWN"; }
+
+DFGOp opFromString(const std::string& s) {
+    static const std::map<std::string, DFGOp> ops = [] {
+        std::map<std::string, DFGOp> m;
+        for (int i = 0; i <= static_cast<int>(DFGOp::REDUCTION_XNOR); ++i) {
+            if (isKnownOp(i)) m.emplace(to_string(static_cast<DFGOp>(i)), static_cast<DFGOp>(i));
+        }
+        return m;
+    }();
+    auto it = ops.find(s);
+    if (it == ops.end()) readFail(std::format("unknown op '{}'", s));
+    return it->second;
+}
+
+} // namespace
+
+struct MateIRJsonReader {
+    std::vector<std::string> locFiles;
+    std::vector<DFG*> chain;  // DFG of each module from the top to the module being read (null: none)
+    size_t clockCount = 0;
+    size_t resetCount = 0;
+
+    // ---- ids ----
+
+    ClockId clockId(const json& v, const char* what) const {
+        const int64_t x = intValue(v, what, 0, UINT32_MAX);
+        if (static_cast<uint32_t>(x) != InvalidClockId.value && static_cast<size_t>(x) >= clockCount) {
+            readFail(std::format("'{}': ClockId {} is not in the clock registry ({} clocks)", what, x, clockCount));
+        }
+        return ClockId{static_cast<uint32_t>(x)};
+    }
+
+    ResetId resetId(const json& v, const char* what) const {
+        const int64_t x = intValue(v, what, 0, UINT32_MAX);
+        if (static_cast<uint32_t>(x) != InvalidResetId.value && static_cast<size_t>(x) >= resetCount) {
+            readFail(std::format("'{}': ResetId {} is not in the reset registry ({} resets)", what, x, resetCount));
+        }
+        return ResetId{static_cast<uint32_t>(x)};
+    }
+
+    ResetDomains readResetDomains(const json& a) const {
+        ResetDomains d;
+        for (const auto& e : arrValue(a, "reset_domains")) {
+            const ResetId id = resetId(e, "reset_domains");
+            if (!d.ids.empty() && !(d.ids.back() < id)) {
+                readFail("reset_domains: ids must be strictly increasing");
+            }
+            d.ids.push_back(id);
+        }
+        return d;
+    }
+
+    SyncType readSyncType(const json& j) const {
+        const std::string kind = getStr(j, "kind");
+        if (kind == "sync") {
+            checkKeys(j, "sync_type", {"kind", "clock_domain", "reset_domains"});
+            return SyncSignal{clockId(needKey(j, "clock_domain"), "clock_domain"),
+                              readResetDomains(needKey(j, "reset_domains"))};
+        }
+        if (kind == "clock") {
+            checkKeys(j, "sync_type", {"kind", "clock_domain"});
+            return ClockSignal{clockId(needKey(j, "clock_domain"), "clock_domain")};
+        }
+        if (kind == "reset") {
+            checkKeys(j, "sync_type", {"kind", "reset_domain"});
+            return ResetSignal{resetId(needKey(j, "reset_domain"), "reset_domain")};
+        }
+        if (kind == "async") {
+            checkKeys(j, "sync_type", {"kind"});
+            return AsyncSignal{};
+        }
+        if (kind == "static") {
+            checkKeys(j, "sync_type", {"kind"});
+            return StaticSignal{};
+        }
+        readFail(std::format("sync_type: unknown kind '{}'", kind));
+    }
+
+    SourceLoc readLoc(const json& j) const {
+        checkKeys(j, "loc", {"file", "line", "column"}, {"member_path"});
+        const size_t file = getSize(j, "file");
+        if (file >= locFiles.size()) {
+            readFail(std::format("loc: file index {} out of range ({} loc_files)", file, locFiles.size()));
+        }
+        SourceLoc loc;
+        loc.file = locFiles[file];
+        loc.line = getSize(j, "line");
+        loc.column = getSize(j, "column");
+        if (const json* mp = findKey(j, "member_path")) {
+            for (const auto& e : arrValue(*mp, "member_path")) {
+                loc.member_path.push_back(static_cast<uint32_t>(intValue(e, "member_path", 0, UINT32_MAX)));
+            }
+        }
+        return loc;
+    }
+
+    // ---- node references ----
+
+    DFGNode* lookup(size_t up, size_t index, const char* what) const {
+        const size_t depth = chain.size() - 1;
+        if (up > depth) {
+            readFail(std::format("'{}': up {} exceeds the module depth {}", what, up, depth));
+        }
+        const DFG* dfg = chain[chain.size() - 1 - up];
+        if (!dfg) {
+            readFail(std::format("'{}': {} reference into a module without a DFG", what,
+                                 up == 0 ? "own-DFG" : "ancestor-DFG"));
+        }
+        if (index >= dfg->nodes.size()) {
+            readFail(std::format("'{}': node index {} out of range (DFG has {} nodes)", what, index,
+                                 dfg->nodes.size()));
+        }
+        return dfg->nodes[index].get();
+    }
+
+    // Binding reference: an index into the own DFG, or {"up": k >= 1, "node": index}.
+    DFGNode* readNodeRef(const json& v, const char* what) const {
+        if (v.is_number_integer()) return lookup(0, static_cast<size_t>(intValue(v, what, 0, INT64_MAX)), what);
+        checkKeys(v, what, {"up", "node"});
+        const size_t up = static_cast<size_t>(getInt(v, "up", 1));
+        return lookup(up, getSize(v, "node"), what);
+    }
+
+    DFGOutput readOwnEdge(const json& v, const char* what) const {
+        checkKeys(v, what, {"node", "port"});
+        return DFGOutput(lookup(0, getSize(v, "node"), what), static_cast<int>(getInt(v, "port", 0, INT_MAX)));
+    }
+
+    // Instance-input driver: {"up"?: k >= 1, "node", "port"}.
+    DFGOutput readDriver(const json& v, const char* what) const {
+        checkKeys(v, what, {"node", "port"}, {"up"});
+        size_t up = 0;
+        if (const json* u = findKey(v, "up")) up = static_cast<size_t>(intValue(*u, "up", 1, INT64_MAX));
+        return DFGOutput(lookup(up, getSize(v, "node"), what), static_cast<int>(getInt(v, "port", 0, INT_MAX)));
+    }
+
+    std::vector<DFGNode*> readNodeList(const json& a, const char* what) const {
+        std::vector<DFGNode*> out;
+        for (const auto& e : arrValue(a, what)) out.push_back(readNodeRef(e, what));
+        return out;
+    }
+
+    std::vector<AggregateLeafBinding> readLeafBindings(const json& a, const char* what, bool allowNullLeaf) const {
+        std::vector<AggregateLeafBinding> out;
+        size_t i = 0;
+        for (const auto& l : arrValue(a, what)) {
+            CtxScope scope(std::format("{} [{}]", what, i++));
+            checkKeys(l, "aggregate leaf", {"leaf", "name", "path", "type"});
+            AggregateLeafBinding b;
+            const json& leaf = needKey(l, "leaf");
+            if (leaf.is_null()) {
+                if (!allowNullLeaf) readFail("aggregate leaf: null leaf is only allowed on flops");
+            } else {
+                b.leaf = readNodeRef(leaf, "leaf");
+            }
+            b.name = getStr(l, "name");
+            b.path = readAggregatePath(needKey(l, "path"));
+            b.leaf_type = readType(needKey(l, "type"));
+            out.push_back(std::move(b));
+        }
+        return out;
+    }
+
+    // ---- DFG ----
+
+    void readNodeCommon(const json& nj, DFGNode& node) const {
+        node.debug_id = static_cast<uint64_t>(getInt(nj, "debug_id", 0));
+        if (const json* v = findKey(nj, "name")) node.name = strValue(*v, "name");
+        if (const json* v = findKey(nj, "instance_path")) node.instance_path = strValue(*v, "instance_path");
+        if (const json* v = findKey(nj, "type")) node.type = readType(*v);
+        if (const json* v = findKey(nj, "loc")) node.loc = readLoc(*v);
+    }
+
+    void readDfg(DFG& dfg, const json& dj) {
+        checkKeys(dj, "dfg", {"next_debug_id", "nodes", "inputs", "outputs", "constants"});
+        const json& nodes = getArr(dj, "nodes");
+
+        // Phase 1: create every node (op known, payload empty) so all indices resolve.
+        std::vector<DFGOp> ops;
+        ops.reserve(nodes.size());
+        dfg.nodes.reserve(nodes.size());
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            CtxScope scope(std::format("node {}", i));
+            const json& nj = nodes[i];
+            if (!nj.is_object()) readFail("expected an object");
+            ops.push_back(opFromString(getStr(nj, "op")));
+            dfg.nodes.push_back(dfg.makeNode(DFGInputPayload{}));
+            readNodeCommon(nj, *dfg.nodes.back());
+        }
+
+        // Phase 2: payloads and edges.
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            CtxScope scope(std::format("node {}", i));
+            readPayload(*dfg.nodes[i], ops[i], nodes[i]);
+        }
+
+        readNameMap(dfg.inputs, dj, "inputs");
+        readNameMap(dfg.outputs, dj, "outputs");
+        readNameMap(dfg.constants, dj, "constants");
+        dfg.next_debug_id_ = static_cast<uint64_t>(getInt(dj, "next_debug_id", 1));
+    }
+
+    void readNameMap(std::map<std::string, DFGNode*>& out, const json& dj, const char* key) const {
+        const json& m = needKey(dj, key);
+        if (!m.is_object()) readFail(std::format("'{}': expected an object", key));
+        for (auto it = m.begin(); it != m.end(); ++it) {
+            const std::string what = std::format("{} map entry '{}'", key, it.key());
+            out.emplace(it.key(), lookup(0, static_cast<size_t>(intValue(it.value(), key, 0, INT64_MAX)),
+                                         what.c_str()));
+        }
+    }
+
+    void readPayload(DFGNode& node, DFGOp op, const json& nj) const {
+        // Keys shared by every op, plus the op's own.
+        auto check = [&](std::initializer_list<std::string_view> extraRequired,
+                         std::initializer_list<std::string_view> extraOptional) {
+            std::vector<std::string_view> req = {"op", "debug_id"};
+            req.insert(req.end(), extraRequired.begin(), extraRequired.end());
+            std::vector<std::string_view> opt = {"name", "instance_path", "type", "loc"};
+            opt.insert(opt.end(), extraOptional.begin(), extraOptional.end());
+            checkKeys(nj, to_string(op), req, opt);
+        };
+        switch (op) {
+            case DFGOp::INPUT:
+                check({}, {});
+                node.payload_ = DFGInputPayload{};
+                break;
+            case DFGOp::X:
+                check({}, {});
+                node.payload_ = DFGXPayload{};
+                break;
+            case DFGOp::OUTPUT:
+            case DFGOp::SIGNAL: {
+                check({}, {"driver"});
+                std::optional<DFGOutput> driver;
+                if (const json* d = findKey(nj, "driver")) driver = readOwnEdge(*d, "driver");
+                if (op == DFGOp::OUTPUT) node.payload_ = DFGOutputPayload{driver};
+                else node.payload_ = DFGSignalPayload{driver};
+                break;
+            }
+            case DFGOp::CONST: {
+                check({"bits"}, {});
+                BitVectorValue bits = readBitVector(needKey(nj, "bits"));
+                if (bits.isAggregate()) readFail("CONST: bits must not be an aggregate");
+                node.payload_ = DFGConstPayload{std::move(bits)};
+                break;
+            }
+            case DFGOp::SLICE: {
+                check({"source", "bit_indices"}, {});
+                DFGSlicePayload p{readOwnEdge(needKey(nj, "source"), "source"), {}};
+                for (const auto& e : getArr(nj, "bit_indices")) {
+                    p.bit_indices.push_back(intValue(e, "bit_indices", INT64_MIN, INT64_MAX));
+                }
+                node.payload_ = std::move(p);
+                break;
+            }
+            case DFGOp::CONCAT: {
+                check({"parts"}, {});
+                DFGConcatPayload p;
+                for (const auto& e : getArr(nj, "parts")) p.parts.push_back(readOwnEdge(e, "part"));
+                node.payload_ = std::move(p);
+                break;
+            }
+            case DFGOp::MUX: {
+                check({"selector", "arms"}, {"default"});
+                DFGMuxPayload p{readOwnEdge(needKey(nj, "selector"), "selector"), {}, std::nullopt};
+                for (const auto& aj : getArr(nj, "arms")) {
+                    checkKeys(aj, "mux arm", {"keys", "data"});
+                    std::vector<DFGMuxKey> keysV;
+                    for (const auto& kj : getArr(aj, "keys")) {
+                        checkKeys(kj, "mux key", {"value", "mask"});
+                        keysV.push_back({readBitVector(needKey(kj, "value")), readBitVector(needKey(kj, "mask"))});
+                    }
+                    p.arms.push_back({std::move(keysV), readOwnEdge(needKey(aj, "data"), "arm data")});
+                }
+                if (const json* d = findKey(nj, "default")) p.default_data = readOwnEdge(*d, "default");
+                node.payload_ = std::move(p);
+                break;
+            }
+            default:
+                if (isUnaryDFGOp(op)) {
+                    check({"operand"}, {});
+                    node.payload_ = DFGUnaryPayload{op, readOwnEdge(needKey(nj, "operand"), "operand")};
+                } else if (isBinaryDFGOp(op)) {
+                    check({"lhs", "rhs"}, {});
+                    node.payload_ = DFGBinaryPayload{op, readOwnEdge(needKey(nj, "lhs"), "lhs"),
+                                                     readOwnEdge(needKey(nj, "rhs"), "rhs")};
+                } else {
+                    readFail(std::format("unhandled op {}", to_string(op)));
+                }
+                break;
+        }
+    }
+
+    // ---- module ----
+
+    Param readParam(const json& j) const {
+        checkKeys(j, "param", {"name", "type", "value", "dfg_node"});
+        Param p;
+        p.name = getStr(j, "name");
+        CtxScope scope("param '" + p.name + "'");
+        p.type = readType(needKey(j, "type"));
+        p.value = readConstantValue(needKey(j, "value"));
+        const json& n = needKey(j, "dfg_node");
+        p.dfg_node = n.is_null() ? nullptr : readNodeRef(n, "dfg_node");
+        return p;
+    }
+
+    ModuleNode readModuleNode(const json& j) const {
+        checkKeys(j, "module node", {"name", "type", "role", "sync_type", "aggregate_leaves", "leaves"});
+        ModuleNode n;
+        n.name = getStr(j, "name");
+        CtxScope scope("node '" + n.name + "'");
+        n.type = readType(needKey(j, "type"));
+        const std::string role = getStr(j, "role");
+        if (role == "input") n.role = ModuleNodeRole::Input;
+        else if (role == "output") n.role = ModuleNodeRole::Output;
+        else if (role == "internal") n.role = ModuleNodeRole::Internal;
+        else readFail(std::format("unknown role '{}'", role));
+        n.sync_type = readSyncType(needKey(j, "sync_type"));
+        n.binding.aggregate_leaves = readLeafBindings(needKey(j, "aggregate_leaves"), "aggregate_leaves", false);
+        n.binding.leaves = readNodeList(needKey(j, "leaves"), "leaves");
+        return n;
+    }
+
+    FlopInfo readFlop(const json& j) const {
+        checkKeys(j, "flop", {"name", "type", "flop_type", "reset_value", "initial_values", "clock_domain",
+                              "reset_domains", "aggregate_leaves", "d_leaves", "q_leaves"});
+        FlopInfo f;
+        f.name = getStr(j, "name");
+        CtxScope scope("flop '" + f.name + "'");
+        f.type = readType(needKey(j, "type"));
+        const std::string ft = getStr(j, "flop_type");
+        if (ft == "d") f.flop_type = FLOP_D;
+        else readFail(std::format("unknown flop_type '{}'", ft));
+        const json& rv = needKey(j, "reset_value");
+        if (!rv.is_null()) f.reset_value = readBitVector(rv);
+        for (const auto& v : getArr(j, "initial_values")) f.initial_values.push_back(readBitVector(v));
+        f.clock_domain = clockId(needKey(j, "clock_domain"), "clock_domain");
+        f.reset_domains = readResetDomains(needKey(j, "reset_domains"));
+        f.binding.aggregate_leaves = readLeafBindings(needKey(j, "aggregate_leaves"), "aggregate_leaves", true);
+        f.binding.d_leaves = readNodeList(needKey(j, "d_leaves"), "d_leaves");
+        f.binding.q_leaves = readNodeList(needKey(j, "q_leaves"), "q_leaves");
+        return f;
+    }
+
+    ModuleInstanceBinding readInstanceBinding(const json& j) const {
+        checkKeys(j, "instance binding", {"instance_name", "module_type", "inputs", "output_bindings"}, {"loc"});
+        ModuleInstanceBinding b;
+        b.instance_name = getStr(j, "instance_name");
+        CtxScope scope("instance '" + b.instance_name + "'");
+        b.module_type = getStr(j, "module_type");
+        for (const auto& in : getArr(j, "inputs")) {
+            checkKeys(in, "instance input", {"port_name", "leaf_name", "path", "driver"});
+            b.inputs.push_back({getStr(in, "port_name"), getStr(in, "leaf_name"),
+                                readAggregatePath(needKey(in, "path")),
+                                readDriver(needKey(in, "driver"), "driver")});
+        }
+        for (const auto& out : getArr(j, "output_bindings")) {
+            checkKeys(out, "instance output", {"port_name", "leaf_name", "path", "placeholder"});
+            b.output_bindings.push_back({getStr(out, "port_name"), getStr(out, "leaf_name"),
+                                         readAggregatePath(needKey(out, "path")),
+                                         readNodeRef(needKey(out, "placeholder"), "placeholder")});
+        }
+        if (const json* l = findKey(j, "loc")) b.loc = readLoc(*l);
+        return b;
+    }
+
+    Module readModule(const json& mj, const std::string& parentPath, bool isTop) {
+        checkKeys(mj, "module", {"name", "instance_name", "external", "parameters", "localparams", "named_types",
+                                 "nodes", "flops", "instance_bindings", "dfg", "submodules"});
+        Module m;
+        m.name = getStr(mj, "name");
+        m.instance_name = getStr(mj, "instance_name");
+        const std::string path = isTop ? m.name : parentPath + "." + m.instance_name;
+        CtxScope scope("module '" + path + "'");
+        m.external = getBool(mj, "external");
+
+        // The module's own DFG nodes exist before anything is resolved (here or in a descendant).
+        const json& dj = needKey(mj, "dfg");
+        if (!dj.is_null()) m.dfg = std::make_unique<DFG>();
+        chain.push_back(m.dfg.get());
+        struct Pop {
+            std::vector<DFG*>& c;
+            ~Pop() { c.pop_back(); }
+        } pop{chain};
+        if (m.dfg) readDfg(*m.dfg, dj);
+
+        for (const auto& p : getArr(mj, "parameters")) m.parameters.push_back(readParam(p));
+        for (const auto& p : getArr(mj, "localparams")) m.localparams.push_back(readParam(p));
+        for (const auto& t : getArr(mj, "named_types")) {
+            checkKeys(t, "named type", {"name", "type"});
+            const std::string name = getStr(t, "name");
+            if (!m.named_types.emplace(name, readType(needKey(t, "type"))).second) {
+                readFail(std::format("duplicate named type '{}'", name));
+            }
+        }
+        for (const auto& n : getArr(mj, "nodes")) {
+            ModuleNode node = readModuleNode(n);
+            const std::string name = node.name;
+            if (!m.nodes.emplace(name, std::move(node)).second) {
+                readFail(std::format("duplicate module node '{}'", name));
+            }
+        }
+        for (const auto& f : getArr(mj, "flops")) m.flops.push_back(readFlop(f));
+        for (const auto& b : getArr(mj, "instance_bindings")) m.instance_bindings.push_back(readInstanceBinding(b));
+        for (const auto& s : getArr(mj, "submodules")) m.hierarchyInstantiation.push_back(readModule(s, path, false));
+        return m;
+    }
+
+    // ---- top level ----
+
+    MateIR read(const json& root) {
+        if (!root.is_object()) readFail("the top level must be an object");
+        // Version gate first: a file from another format/build must say so, not "unknown key".
+        const json* fv = findKey(root, "format_version");
+        if (!fv || !fv->is_number_integer() || fv->get<int64_t>() != kMateIRFormatVersion) {
+            readFail(std::format("format_version {} does not match this build's {}",
+                                 fv ? fv->dump() : "(missing)", kMateIRFormatVersion));
+        }
+        const json* mv = findKey(root, "mate_version");
+        if (!mv || !mv->is_string() || mv->get<std::string>() != MATE_VERSION_STRING) {
+            readFail(std::format("mate_version {} does not match this build's \"{}\"; regenerate the IR with "
+                                 "this mate", mv ? mv->dump() : "(missing)", MATE_VERSION_STRING));
+        }
+        checkKeys(root, "mateir", {"format_version", "mate_version", "frontend_module_count", "source_files",
+                                   "loc_files", "clocks", "resets", "lang_metadata", "top"});
+        MateIR ir;
+        ir.frontend_module_count = getSize(root, "frontend_module_count");
+        for (const auto& s : getArr(root, "source_files")) ir.source_files.push_back(strValue(s, "source_files"));
+        for (const auto& s : getArr(root, "loc_files")) locFiles.push_back(strValue(s, "loc_files"));
+
+        const json& clocks = getArr(root, "clocks");
+        const json& resets = getArr(root, "resets");
+        clockCount = clocks.size();
+        resetCount = resets.size();
+        for (size_t i = 0; i < clocks.size(); ++i) {
+            CtxScope scope(std::format("clock {}", i));
+            const json& c = clocks[i];
+            checkKeys(c, "clock", {"id", "display_name", "edge", "source"}, {"derived_from"});
+            ClockDomain d;
+            d.id = ClockId{static_cast<uint32_t>(getInt(c, "id", 0, UINT32_MAX))};
+            if (d.id.value != i) readFail(std::format("clock id {} != its position {}", d.id.value, i));
+            d.display_name = getStr(c, "display_name");
+            d.edge = readEdge(c, "edge");
+            d.source = readHierSignalRef(needKey(c, "source"));
+            if (const json* df = findKey(c, "derived_from")) {
+                const ClockId id = clockId(*df, "derived_from");
+                if (id == InvalidClockId) readFail("derived_from is invalid");
+                d.derived_from = id;
+            }
+            ir.clocks.push_back(std::move(d));
+        }
+        for (size_t i = 0; i < resets.size(); ++i) {
+            CtxScope scope(std::format("reset {}", i));
+            const json& r = resets[i];
+            checkKeys(r, "reset", {"id", "display_name", "active_edge", "source"});
+            ResetDomain d;
+            d.id = ResetId{static_cast<uint32_t>(getInt(r, "id", 0, UINT32_MAX))};
+            if (d.id.value != i) readFail(std::format("reset id {} != its position {}", d.id.value, i));
+            d.display_name = getStr(r, "display_name");
+            d.active_edge = readEdge(r, "active_edge");
+            d.source = readHierSignalRef(needKey(r, "source"));
+            ir.resets.push_back(std::move(d));
+        }
+        for (size_t i = 0; i < ir.clocks.size(); ++i) rootClock(ir.clocks, ir.clocks[i].id);  // throws on a cycle
+
+        const json& lm = needKey(root, "lang_metadata");
+        checkKeys(lm, "lang_metadata", {"records"});
+        for (const auto& rj : getArr(lm, "records")) {
+            checkKeys(rj, "lang record", {"kind", "name", "attrs", "bindings"});
+            LangMetaRecord rec;
+            rec.kind = getStr(rj, "kind");
+            rec.name = getStr(rj, "name");
+            const json& attrs = needKey(rj, "attrs");
+            if (!attrs.is_object()) readFail("lang record: attrs must be an object");
+            for (auto it = attrs.begin(); it != attrs.end(); ++it) rec.attrs[it.key()] = strValue(it.value(), "attrs");
+            for (const auto& bj : getArr(rj, "bindings")) {
+                checkKeys(bj, "lang binding", {"role", "anchor"});
+                const json& aj = needKey(bj, "anchor");
+                checkKeys(aj, "lang anchor", {"module_path", "entity", "name"});
+                rec.bindings.push_back({getStr(bj, "role"),
+                                        {getStr(aj, "module_path"), getStr(aj, "entity"), getStr(aj, "name")}});
+            }
+            ir.lang_metadata.records.push_back(std::move(rec));
+        }
+
+        ir.top = readModule(needKey(root, "top"), "", true);
+        return ir;
+    }
+};
+
+namespace {
+
+void validateLoaded(const Module& m) {
+    CtxScope scope("module '" + m.name + "' (" + m.instance_name + ")");
+    validateModuleNodeNamespace(m);
+    if (m.dfg) {
+        m.dfg->validate();
+        m.dfg->validateNoOrphans();
+        m.dfg->validateStrictLiveDFG();
+    }
+    for (const auto& s : m.hierarchyInstantiation) validateLoaded(s);
+}
+
+} // namespace
+
+MateIR readMateIRJson(std::istream& is) {
+    json root;
+    try {
+        root = json::parse(is);
+    } catch (const json::exception& e) {
+        throw CompilerError(std::string("readMateIRJson: malformed JSON: ") + e.what());
+    }
+    g_readCtx.clear();
+    MateIRJsonReader reader;
+    MateIR ir = reader.read(root);
+    // The same checks the pipeline runs on its final IR.
+    validateLoaded(ir.top);
+    validateNoCombLoops(ir.top);
+    validateLangMetadata(ir.lang_metadata, ir.top);
+    return ir;
 }
 
 } // namespace mate

@@ -434,3 +434,4 @@ param_override_header_localparam_inherit_fail FAIL is a localparam, which cannot
 dpi_async_reset_same_pass PASS
 dpi_comb_group_feedback PASS
 dpi_comb_struct_port PASS
+dpi_comb_post_nba_visibility PASS

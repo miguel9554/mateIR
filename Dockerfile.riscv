@@ -1,0 +1,21 @@
+# RISC-V toolchain image for building the checked-in Ibex test programs
+# (tests/ibex_top/sw). Independent of mate-dev; build with scripts/build_riscv_image.sh.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils make python3 srecord \
+    && rm -rf /var/lib/apt/lists/*
+
+# lowRISC prebuilt GCC rv32imcb toolchain, pinned release (releases after 20251111 are clang-only).
+ARG TC_RELEASE=20250710-1
+ARG TC_SHA256=7da91ebcef42d60324d58d7b099855debac6c99172244df49d06bf4d9f461f5f
+RUN curl -fsSL -o /tmp/tc.tar.xz \
+      https://github.com/lowRISC/lowrisc-toolchains/releases/download/${TC_RELEASE}/lowrisc-toolchain-gcc-rv32imcb-x86_64-${TC_RELEASE}.tar.xz \
+    && echo "${TC_SHA256}  /tmp/tc.tar.xz" | sha256sum -c - \
+    && mkdir -p /opt/lowrisc-toolchain \
+    && tar -xJf /tmp/tc.tar.xz -C /opt/lowrisc-toolchain --strip-components=1 \
+    && rm /tmp/tc.tar.xz
+
+ENV PATH=/opt/lowrisc-toolchain/bin:$PATH
+CMD ["bash"]

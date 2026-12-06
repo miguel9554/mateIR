@@ -1,0 +1,2 @@
+# hl_ext has a header localparam; the DPI wrapper must not override it.
+module_name: hl_ext

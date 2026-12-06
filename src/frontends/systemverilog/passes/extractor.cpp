@@ -97,6 +97,12 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
     UnresolvedInterface iface;
     iface.name = std::move(headerInfo.name);
     iface.parameters = std::move(headerInfo.parameters);
+    // Interfaces keep header localparams in the parameter list (header order preserved).
+    for (auto& lp : headerInfo.localparams) iface.parameters.push_back(std::move(lp));
+    std::stable_sort(iface.parameters.begin(), iface.parameters.end(),
+                     [](const UnresolvedParam& a, const UnresolvedParam& b) {
+                         return a.header_order < b.header_order;
+                     });
     iface.input_ports = std::move(headerInfo.inputs);
 
     if (!headerInfo.outputs.empty()) {
@@ -335,6 +341,7 @@ public:
         module->fileScopeEnumTypedefs = fileScopeEnumTypedefs;
         module->fileScopeStructTypedefs = fileScopeStructTypedefs;
         module->parameters = std::move(headerInfo.parameters);
+        module->localparams = std::move(headerInfo.localparams);
         module->inputs = std::move(headerInfo.inputs);
         module->outputs = std::move(headerInfo.outputs);
         module->interfacePorts = std::move(headerInfo.interfacePorts);

@@ -117,8 +117,12 @@ probe tests (details: `skills/verify-change/SKILL.md`).
 Heavy runs (build, regression, fuzz, dfg_diff, perf, probes) go to the LAN build server, not the
 local machine: prefix the command with `scripts/remote.sh` (syncs the tree incl. uncommitted
 changes, runs it there under bash; `--no-sync`, `--sync-only`, `--fetch <path>` to copy results
-back). Put probe snippets in `build/snippets/` (the only synced part of `build/`). See `build_server.md`. One agent at a time on the server (every call re-syncs with
-`--delete`). The server's `build/` is its own: fuzz refs and `build/ref/` caches live there.
+back). Put probe snippets in `build/snippets/` (the only synced part of `build/`). See `build_server.md`. Each agent/checkout gets its own server workspace (`<base>/ws/<name>`; `MATE_REMOTE_WS=<name>` to
+choose, default = checkout dirname + path hash), so several agents may use the server at once. A sync
+is refused while a detached job runs in the same workspace (use `--no-sync`/`--wait`). Shared by all
+workspaces (`MATE_SHARED_DIR`): `ref/<hash>/` caches, fuzz `ref_*.txt`, ccache. `--workspaces`,
+`--rm-workspace <name>`, `--jobs --all`, `--migrate-shared` (one-shot copy from the legacy
+`/mnt/ssd/build/mateir`); see `build_server.md`.
 Example: `scripts/remote.sh scripts/docker-run.sh python3 tests/regression.py`.
 Long runs (regression, fuzz, full acceptance) are jobs, not foreground commands, and agents never
 poll: `scripts/remote.sh --job <name> <cmd...>` syncs once and starts `<cmd>` detached (logs in the

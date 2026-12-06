@@ -4210,7 +4210,28 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     };
 
     // Resolve header parameters before body imports and body-local typedefs.
-    for (const auto& param : unresolved.parameters) {
+    // Header localparams are interleaved with header parameters in declaration order.
+    std::vector<std::pair<const UnresolvedParam*, bool>> headerParams;
+    for (const auto& param : unresolved.parameters) headerParams.push_back({&param, false});
+    for (const auto& param : unresolved.localparams) {
+        if (param.header_order >= 0) headerParams.push_back({&param, true});
+    }
+    std::stable_sort(headerParams.begin(), headerParams.end(), [](const auto& x, const auto& y) {
+        return x.first->header_order < y.first->header_order;
+    });
+    for (const auto& [paramPtr, isLocalParam] : headerParams) {
+        const auto& param = *paramPtr;
+        if (isLocalParam) {
+            if (!param.defaultValue) {
+                throw CompilerError("localparam '" + param.name + "' has no value");
+            }
+            resolved.localparams.push_back(resolveParameter(
+                param, topCtx, *localCtx, true, modScope, &pkgRegistry, &sourceManager));
+            const Param& declared = resolved.localparams.back();
+            symbolTable.declare(moduleScope, declared.name, SymKind::Localparam, declared.type,
+                                ParamRef{declared.name}, paramLoc(param));
+            continue;
+        }
         resolved.parameters.push_back(resolveParameter(
             param, topCtx, *localCtx, false, modScope, &pkgRegistry, &sourceManager,
             overrideSites));
@@ -4457,6 +4478,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Resolve localparams (cannot be overridden by instantiation context)
     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
     for (const auto& param : unresolved.localparams) {
+        if (param.header_order >= 0) continue;  // resolved with the header parameters
         if (!param.defaultValue) {
             throw CompilerError("localparam '" + param.name + "' has no value");
         }

@@ -1,0 +1,42 @@
+#pragma once
+
+// Lossless, deterministic JSON serialization of a MateIR (format_version 1).
+//
+// Determinism: nodes in dfg->nodes order, std::map key order, no pointer values.
+//
+// Top level (keys in this order):
+//   format_version, mate_version, frontend_module_count, source_files, loc_files,
+//   clocks, resets, lang_metadata, top
+//
+// Conventions:
+//  - A DFG edge is {"node": <index in that module's dfg->nodes>, "port": <int>}.
+//    Bare node pointers in bindings (leaves, placeholders, Param::dfg_node) are the index only.
+//    After dfg_inline a submodule has no DFG (dfg is null) and its bindings point into an
+//    ancestor's DFG: such a reference is {"up": k, "node": index}, k >= 1 levels up the module
+//    hierarchy (1 = parent). A reference into the module's own DFG never has "up".
+//    A pointer that is null or not owned by its module's DFG throws, except a flop's
+//    aggregate_leaves[].leaf, which is null by design (the flop's d_leaves/q_leaves are the bound
+//    nodes) and is written as null.
+//  - Bit vectors (BitVectorValue, ConstantBitVector) are {"width", "signed", "hex"} where hex is
+//    the little-endian 64-bit words written most-significant word first, 16 lowercase hex digits
+//    per word (never a JSON number). An aggregate BitVectorValue has "elements" instead of "hex".
+//    A ConstantReal is its IEEE-754 bit pattern as 16 hex digits.
+//  - SourceLoc {"file": <index into top-level loc_files>, "line", "column", "member_path"
+//    (omitted when empty)}.
+//  - DFG node "name", "instance_path", "loc" and "type" are omitted when empty / unset.
+//  - The DFG name maps (inputs, outputs, constants) are written explicitly as key -> node index:
+//    they are not rebuildable from the nodes (a key can point at a replacement node whose own
+//    instance_path/name differ, and unnamed or pruned entries have no marker on the node).
+//  - Derived state (DFGNode::input_cache_, runtime metadata) is not written.
+
+#include "mateir/mateir.h"
+
+#include <iosfwd>
+
+namespace mate {
+
+inline constexpr int kMateIRFormatVersion = 1;
+
+void writeMateIRJson(const MateIR& ir, std::ostream& os);
+
+} // namespace mate

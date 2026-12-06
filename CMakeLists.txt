@@ -102,6 +102,7 @@ set(MATEIR_SOURCES
     src/mateir/dfg.cpp
     src/mateir/dfg_eval.cpp
     src/mateir/dfg_types.cpp
+    src/mateir/ir_json.cpp
     src/mateir/lang_metadata.cpp
     src/mateir/module.cpp
     src/mateir/types.cpp
@@ -165,8 +166,42 @@ set(TRACER_SOURCES
     src/tracer/vcd_backend.cpp
 )
 
+# mate_version recorded in the serialized MateIR (src/mateir/ir_json.cpp). Priority: -DMATE_VERSION=...,
+# then $MATE_VERSION, then the git hash, then (git unavailable, e.g. a worktree inside the docker
+# image or a synced tree without .git) a hash of src/ taken at configure time.
+if(NOT MATE_VERSION AND DEFINED ENV{MATE_VERSION})
+    set(MATE_VERSION "$ENV{MATE_VERSION}")
+endif()
+if(NOT MATE_VERSION)
+    execute_process(
+        COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR} rev-parse --short=12 HEAD
+        OUTPUT_VARIABLE MATE_GIT_HASH
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE MATE_GIT_RESULT
+        ERROR_QUIET)
+    if(MATE_GIT_RESULT EQUAL 0 AND MATE_GIT_HASH)
+        set(MATE_VERSION "git-${MATE_GIT_HASH}")
+    endif()
+endif()
+if(NOT MATE_VERSION)
+    file(GLOB_RECURSE MATE_SRC_FILES ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h)
+    list(SORT MATE_SRC_FILES)
+    set(MATE_SRC_HASHES "")
+    foreach(f IN LISTS MATE_SRC_FILES)
+        file(SHA256 ${f} h)
+        string(APPEND MATE_SRC_HASHES "${h}\n")
+    endforeach()
+    string(SHA256 MATE_SRC_HASH "${MATE_SRC_HASHES}")
+    string(SUBSTRING "${MATE_SRC_HASH}" 0 12 MATE_SRC_HASH)
+    set(MATE_VERSION "src-${MATE_SRC_HASH}")
+endif()
+message(STATUS "  mate_version: ${MATE_VERSION}")
+
 add_library(mate-mateir STATIC ${MATEIR_SOURCES})
 target_include_directories(mate-mateir PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(mate-mateir SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external/nlohmann)
+set_source_files_properties(src/mateir/ir_json.cpp PROPERTIES
+    COMPILE_DEFINITIONS "MATE_VERSION_STRING=\"${MATE_VERSION}\"")
 target_link_libraries(mate-mateir PUBLIC mate-bit-vector-value PRIVATE slang::slang)
 mate_configure_project_target(mate-mateir)
 

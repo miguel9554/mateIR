@@ -2,10 +2,12 @@
 #include "dpi_codegen/dpi_codegen.h"
 #include "dpi_codegen/dpi_lib_link.h"
 #include "frontends/systemverilog/systemverilog_frontend.h"
+#include "mateir/ir_json.h"
 #include "sim/runtime_model.h"
 #include "util/source_loc.h"
 
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -29,6 +31,7 @@ void printUsage(const char* progName) {
               << "                            Write inferred top-level domains YAML (infer mode only)\n"
               << "  --emit-inferred-synchronizers <dir>\n"
               << "                            Write inferred CDC synchronizer YAMLs to dir (infer mode only)\n"
+              << "  --emit-ir <path>          Also write the final MateIR as JSON to <path>\n"
               << "  --analyze                 Run static analysis consumer on mateir\n"
               << "  --dpi-lib                 Generate DPI glue/native model and compile them into\n"
               << "                            a single static library any SV simulator can link\n"
@@ -153,6 +156,7 @@ int main(int argc, char** argv) {
     std::string checkDfgTypesStr;
     std::string emitInferredDomainsPath;
     std::string emitInferredSynchronizersDir;
+    std::string emitIrPath;
     std::string moduleName;
     std::string functionPrefix;
     std::string dpiOutLibStr;
@@ -193,6 +197,7 @@ int main(int argc, char** argv) {
                    std::strcmp(argv[i], "--params") == 0 ||
                    std::strcmp(argv[i], "--emit-inferred-domains") == 0 ||
                    std::strcmp(argv[i], "--emit-inferred-synchronizers") == 0 ||
+                   std::strcmp(argv[i], "--emit-ir") == 0 ||
                    std::strcmp(argv[i], "--module-name") == 0 ||
                    std::strcmp(argv[i], "--function-prefix") == 0 ||
                    std::strcmp(argv[i], "--dpi-out-lib") == 0 ||
@@ -217,6 +222,7 @@ int main(int argc, char** argv) {
             else if (opt == "--params") paramsStr = value;
             else if (opt == "--emit-inferred-domains") emitInferredDomainsPath = value;
             else if (opt == "--emit-inferred-synchronizers") emitInferredSynchronizersDir = value;
+            else if (opt == "--emit-ir") emitIrPath = value;
             else if (opt == "--module-name") moduleName = value;
             else if (opt == "--function-prefix") functionPrefix = value;
             else if (opt == "--dpi-out-lib") dpiOutLibStr = value;
@@ -316,6 +322,12 @@ int main(int argc, char** argv) {
         auto frontend = makeFrontend(frontendName);
         auto mateir = frontend->compile(frontendOptions);
         const size_t frontendModuleCount = mateir.frontend_module_count;
+
+        if (!emitIrPath.empty()) {
+            std::ofstream irOut(emitIrPath);
+            if (!irOut) throw CompilerError("--emit-ir: cannot open " + emitIrPath + " for writing");
+            writeMateIRJson(mateir, irOut);
+        }
 
         if (!dpiLibMode) {
             std::cout << "----------------------------------------\n";

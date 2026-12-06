@@ -522,6 +522,10 @@ public:
         return bits.resized(type->width, false);
     }
 
+    // The CONST payload's raw stored bits (>= 64 wide, zero-extended), not narrowed to the node's
+    // width like constValue(). Used by serialization, which must keep the payload exactly.
+    const BitVectorValue& constBits() const { return std::get<DFGConstPayload>(payload_).bits; }
+
     int num_outputs() const { return 1; }
 
     DFGOutput output(int port = 0) { return {this, port}; }
@@ -905,6 +909,9 @@ struct DFG {
     void adoptGraphOutput(DFGNode* node) {
         outputs[nodeKey(node->instance_path, node->name)] = node;
     }
+
+    // The debug_id the next created node gets (serialized with the graph).
+    uint64_t nextDebugId() const { return next_debug_id_; }
 
     // Positions in `nodes` are the stable node identity: debug_id restarts per
     // DFG and survives inlining, so it is not unique in a flattened graph, and

@@ -99,16 +99,27 @@ using GeneratedCombinationalEvaluateFn = void (*)(
 // Applies reset values to a single reset domain's FlopQ storage slots.
 using GeneratedResetApplyFn = void (*)(std::span<NativeWordSlot> storage);
 
-// Commits FlopD -> FlopQ storage for a single clock domain, honoring async
-// reset priority (a flop is skipped if any of its reset domains is currently
-// at its active level, read from `inputs`).
-// FlopD values are read from `flopd` (indexed like `storage`), not from
-// `storage`: the caller passes either the live storage or the pre-edge
-// snapshot taken by beginEdges (abi_native_internal.h).
-using GeneratedClockCommitFn = void (*)(
+// Copies every FlopD slot (flopd_storage_indices order) into the contiguous
+// pre-edge snapshot buffer of flopd_snapshot_words words (beginEdges,
+// abi_native_internal.h).
+using GeneratedFlopDSnapshotFn = void (*)(
+    std::span<const NativeWordSlot> storage,
+    uint64_t* snapshot);
+
+// Fills a clock domain's pending block (its FlopQ slots only, in
+// clock_pending_storage_indices order): each entry is the flop's value from the
+// FlopD snapshot when none of its async resets reads at its active level (read
+// live from `inputs`), else the live Q value. Live storage is not written.
+using GeneratedClockPendFn = void (*)(
     std::span<const NativeWordSlot> inputs,
-    std::span<NativeWordSlot> storage,
-    std::span<const NativeWordSlot> flopd);
+    std::span<const NativeWordSlot> storage,
+    const uint64_t* flopd_snapshot,
+    uint64_t* pending);
+
+// Copies a clock domain's whole pending block into its FlopQ slots.
+using GeneratedClockApplyFn = void (*)(
+    std::span<const NativeWordSlot> storage,
+    const uint64_t* pending);
 
 // Applies FlopsInitial to every flop Q leaf in the design, in generated
 // (flop-declaration) order. When use_initial_values is true, flops with a
@@ -148,12 +159,21 @@ struct GeneratedModelMetadata {
     // Parallel to reset_apply: the exact FlopQ storage indices each reset_apply
     // writes. A deferred reset commit pends exactly these slots.
     std::vector<std::vector<size_t>> reset_written_storage_indices;
-    std::vector<GeneratedClockCommitFn> clock_commit;
+    // One entry per `clocks` entry: pend / apply functions over the domain's
+    // pending block, the block's FlopQ storage indices (block order; disjoint
+    // across domains) and its word count.
+    std::vector<GeneratedClockPendFn> clock_pend;
+    std::vector<GeneratedClockApplyFn> clock_apply;
+    std::vector<std::vector<size_t>> clock_pending_storage_indices;
+    std::vector<size_t> clock_pending_words;
     // Set alongside evaluate_combinational for native models.
     GeneratedFlopsInitFn flops_init = nullptr;
-    // Storage (observable) indices of every FlopD leaf slot, unique. The ABI
-    // keeps an epoch-tagged pre-edge copy of exactly these slots.
+    // Storage (observable) indices of every FlopD leaf slot, unique, in
+    // snapshot-buffer order. The ABI keeps a gen-tagged pre-edge copy of
+    // exactly these slots (flopd_snapshot_words words, filled by flopd_snapshot).
     std::vector<size_t> flopd_storage_indices;
+    size_t flopd_snapshot_words = 0;
+    GeneratedFlopDSnapshotFn flopd_snapshot = nullptr;
 };
 
 } // namespace mate::abi

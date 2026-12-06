@@ -3236,17 +3236,31 @@ struct NativeFlopCommitCode {
     // Parallel to model.metadata().resets / .clocks, one generated function
     // name per domain.
     std::vector<std::string> reset_apply_fn_names;
-    std::vector<std::string> clock_commit_fn_names;
+    std::vector<std::string> clock_pend_fn_names;
+    std::vector<std::string> clock_apply_fn_names;
     std::string flops_init_fn_name;
+    std::string flopd_snapshot_fn_name;
+    // FlopD storage slots in snapshot-buffer order, and the buffer's word count.
     std::vector<size_t> flopd_storage_indices;
+    size_t flopd_snapshot_words = 0;
     // Parallel to reset_apply_fn_names: FlopQ storage slots each reset writes.
     std::vector<std::vector<size_t>> reset_written_storage_indices;
+    // Parallel to clock_pend_fn_names: the FlopQ storage slots of the domain's
+    // pending block, in block order, and the block's word count.
+    std::vector<std::vector<size_t>> clock_pending_storage_indices;
+    std::vector<size_t> clock_pending_words;
 };
 
-// Emits, per clock/reset domain, native FlopD->FlopQ commit and reset-apply
-// functions. A clock domain's commit skips any flop for which one of its reset
-// domains currently reads at its active level (async reset priority), and a
-// reset domain broadcasts the flop's reset value to every Q leaf.
+// Emits, per reset domain, a native reset-apply function (writes the reset
+// value of every flop the reset owns into live FlopQ), and per clock domain a
+// pend / apply pair over the domain's PENDING BLOCK (the domain's FlopQ slots
+// only, contiguous, constant offsets):
+// - pendClockDomainN fills every block entry: the pre-edge FlopD snapshot
+//   value when the flop's guard passes (none of its async resets reads at its
+//   active level, read live from `inputs`), else the live Q value.
+// - applyClockDomainN copies the whole block into the domain's Q slots.
+// Also emits snapshotFlopD, copying every FlopD slot into the contiguous
+// snapshot buffer the pend functions read.
 NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
     const auto& rt = model.metadata();
     std::ostringstream out;
@@ -3276,15 +3290,45 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
             "mate-dpi-codegen: reset domain {} has no runtime metadata", id.value));
     };
 
+    auto storageSlotWidth = [&](size_t storage_index) -> int {
+        const RuntimeObservableId owner = rt.storage_slot_owner.at(storage_index);
+        return rt.observables.at(owner.value).type.width;
+    };
+    auto wordsForWidth = [](int width) -> size_t {
+        if (width <= 0) {
+            throw CompilerError(std::format("mate-dpi-codegen: invalid storage width {}", width));
+        }
+        return static_cast<size_t>((width + 63) / 64);
+    };
+    auto topMaskLiteral = [](int width) {
+        return std::format("0x{:x}ULL", (uint64_t{1} << (width % 64)) - 1);
+    };
+
+    // FlopD snapshot buffer: every FlopD slot, ascending, at a constant offset.
+    std::map<size_t, size_t> flopd_offset;
     {
         std::set<size_t> flopd_indices;
         for (const auto& flop : rt.flops) {
             for (const auto& leaf : flop.leaves) flopd_indices.insert(flopDStorageIndex(leaf.d_node));
         }
         result.flopd_storage_indices.assign(flopd_indices.begin(), flopd_indices.end());
+        for (size_t idx : result.flopd_storage_indices) {
+            flopd_offset[idx] = result.flopd_snapshot_words;
+            result.flopd_snapshot_words += wordsForWidth(storageSlotWidth(idx));
+        }
     }
 
     out << "namespace {\n\n";
+
+    result.flopd_snapshot_fn_name = "snapshotFlopD";
+    out << "void " << result.flopd_snapshot_fn_name
+        << "(std::span<const mate::abi::NativeWordSlot> storage, uint64_t* snapshot) {\n";
+    for (size_t idx : result.flopd_storage_indices) {
+        const size_t n = wordsForWidth(storageSlotWidth(idx));
+        out << "    std::memcpy(snapshot + " << flopd_offset.at(idx) << ", storage[" << idx
+            << "].words, " << n * 8 << ");\n";
+    }
+    out << "}\n\n";
 
     for (size_t reset_index = 0; reset_index < rt.resets.size(); ++reset_index) {
         const auto& reset_meta = rt.resets[reset_index];
@@ -3315,13 +3359,54 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         result.reset_written_storage_indices.emplace_back(written_slots.begin(), written_slots.end());
     }
 
+    // Clock domains own disjoint FlopQ slots: a pending block is applied
+    // unconditionally, so a slot in two blocks would let one domain's commit
+    // clobber the other's.
+    std::set<size_t> clock_owned_q;
     for (size_t clock_index = 0; clock_index < rt.clocks.size(); ++clock_index) {
         const auto& clock_meta = rt.clocks[clock_index];
-        const std::string fn_name = std::format("applyClockDomain{}", clock_index);
-        result.clock_commit_fn_names.push_back(fn_name);
-        out << "void " << fn_name
-            << "(std::span<const mate::abi::NativeWordSlot> inputs, std::span<mate::abi::NativeWordSlot> storage, std::span<const mate::abi::NativeWordSlot> flopd) {\n";
+        const std::string pend_name = std::format("pendClockDomain{}", clock_index);
+        const std::string apply_name = std::format("applyClockDomain{}", clock_index);
+        result.clock_pend_fn_names.push_back(pend_name);
+        result.clock_apply_fn_names.push_back(apply_name);
+
+        // Block layout: the domain's Q slots, ascending, at constant offsets.
+        std::map<size_t, size_t> q_offset;
         auto flop_it = rt.flops_by_clock.find(clock_meta.domain_id);
+        if (flop_it != rt.flops_by_clock.end()) {
+            for (RuntimeFlopId flop_id : flop_it->second) {
+                const auto& flop = rt.flops.at(flop_id.value);
+                for (const auto& leaf : flop.leaves) {
+                    const size_t q = flopQStorageIndex(leaf.q_node);
+                    if (!clock_owned_q.insert(q).second) {
+                        throw CompilerError(std::format(
+                            "mate-dpi-codegen: flop Q slot {} ('{}') is written by more than one "
+                            "clock-domain leaf; clock-domain pending blocks must be disjoint",
+                            q, leaf.q_node->str()));
+                    }
+                    if (storageSlotWidth(q) != leaf.type.width) {
+                        throw CompilerError(std::format(
+                            "mate-dpi-codegen: flop Q leaf '{}' has width {} but its storage slot "
+                            "has width {}", leaf.q_node->str(), leaf.type.width, storageSlotWidth(q)));
+                    }
+                    q_offset[q] = 0;
+                }
+            }
+        }
+        size_t block_words = 0;
+        std::vector<size_t> block_indices;
+        for (auto& [q, offset] : q_offset) {
+            offset = block_words;
+            block_words += wordsForWidth(storageSlotWidth(q));
+            block_indices.push_back(q);
+        }
+        result.clock_pending_storage_indices.push_back(block_indices);
+        result.clock_pending_words.push_back(block_words);
+
+        out << "void " << pend_name
+            << "(std::span<const mate::abi::NativeWordSlot> inputs, "
+               "std::span<const mate::abi::NativeWordSlot> storage, const uint64_t* flopd, "
+               "uint64_t* pending) {\n";
         if (flop_it != rt.flops_by_clock.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
                 const auto& flop = rt.flops.at(flop_id.value);
@@ -3340,13 +3425,54 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                 if (!guard_expr.empty()) out << "if (!(" << guard_expr << ")) ";
                 out << "{\n";
                 for (const auto& leaf : flop.leaves) {
-                    out << "        mate::wordops::copyBits(storage[" << flopQStorageIndex(leaf.q_node)
-                        << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords, "
-                        << leaf.type.width << ", 0, flopd[" << flopDStorageIndex(leaf.d_node)
-                        << "].words, flopd[" << flopDStorageIndex(leaf.d_node) << "].nwords, "
-                        << leaf.type.width << ", 0, " << leaf.type.width << ");\n";
+                    const size_t q = flopQStorageIndex(leaf.q_node);
+                    const size_t d = flopDStorageIndex(leaf.d_node);
+                    const size_t n = wordsForWidth(leaf.type.width);
+                    const size_t qo = q_offset.at(q);
+                    const size_t dof = flopd_offset.at(d);
+                    if (storageSlotWidth(d) == leaf.type.width) {
+                        // Whole words, the top word masked to the leaf width (as
+                        // copyBits of `width` bits into a clean entry).
+                        const size_t full = leaf.type.width % 64 == 0 ? n : n - 1;
+                        if (full > 0) {
+                            out << "        std::memcpy(pending + " << qo << ", flopd + " << dof
+                                << ", " << full * 8 << ");\n";
+                        }
+                        if (full < n) {
+                            out << "        pending[" << qo + n - 1 << "] = flopd[" << dof + n - 1
+                                << "] & " << topMaskLiteral(leaf.type.width) << ";\n";
+                        }
+                    } else {
+                        out << "        mate::wordops::copyBits(pending + " << qo << ", " << n << ", "
+                            << leaf.type.width << ", 0, flopd + " << dof << ", "
+                            << wordsForWidth(storageSlotWidth(d)) << ", " << leaf.type.width
+                            << ", 0, " << leaf.type.width << ");\n";
+                    }
                 }
                 out << "    }\n";
+                if (!guard_expr.empty()) {
+                    // Held by an active async reset: the entry keeps live Q.
+                    out << "    else {\n";
+                    for (const auto& leaf : flop.leaves) {
+                        const size_t q = flopQStorageIndex(leaf.q_node);
+                        out << "        std::memcpy(pending + " << q_offset.at(q) << ", storage[" << q
+                            << "].words, " << wordsForWidth(leaf.type.width) * 8 << ");\n";
+                    }
+                    out << "    }\n";
+                }
+            }
+        }
+        out << "}\n\n";
+
+        out << "void " << apply_name
+            << "(std::span<const mate::abi::NativeWordSlot> storage, const uint64_t* pending) {\n";
+        for (const auto& [q, offset] : q_offset) {
+            const size_t n = wordsForWidth(storageSlotWidth(q));
+            if (n == 1) {
+                out << "    storage[" << q << "].words[0] = pending[" << offset << "];\n";
+            } else {
+                out << "    std::memcpy(storage[" << q << "].words, pending + " << offset << ", "
+                    << n * 8 << ");\n";
             }
         }
         out << "}\n\n";
@@ -3435,6 +3561,7 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     out << "#include \"abi/abi_native.h\"\n\n";
     out << "#include \"sim/fixed_value.h\"\n";
     out << "#include \"util/word_ops.h\"\n\n";
+    out << "#include <cstring>\n";
     out << "#include <random>\n";
     out << "#include <span>\n";
     out << "#include <stdexcept>\n";
@@ -3574,19 +3701,39 @@ NativeModelCode makeNativeModelCpp(const Config& config,
         out << "}";
     }
     out << "};\n";
-    out << "    metadata.clock_commit = {";
-    for (size_t i = 0; i < flop_commit_code.clock_commit_fn_names.size(); ++i) {
+    auto emitFnList = [&](const char* field, const std::vector<std::string>& names) {
+        out << "    metadata." << field << " = {";
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i) out << ", ";
+            out << "&" << names[i];
+        }
+        out << "};\n";
+    };
+    auto emitIndexList = [&](const std::vector<size_t>& values) {
+        out << "{";
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (i) out << ", ";
+            out << values[i];
+        }
+        out << "}";
+    };
+    emitFnList("clock_pend", flop_commit_code.clock_pend_fn_names);
+    emitFnList("clock_apply", flop_commit_code.clock_apply_fn_names);
+    out << "    metadata.clock_pending_storage_indices = {";
+    for (size_t i = 0; i < flop_commit_code.clock_pending_storage_indices.size(); ++i) {
         if (i) out << ", ";
-        out << "&" << flop_commit_code.clock_commit_fn_names[i];
+        emitIndexList(flop_commit_code.clock_pending_storage_indices[i]);
     }
     out << "};\n";
+    out << "    metadata.clock_pending_words = ";
+    emitIndexList(flop_commit_code.clock_pending_words);
+    out << ";\n";
     out << "    metadata.flops_init = &" << flop_commit_code.flops_init_fn_name << ";\n";
-    out << "    metadata.flopd_storage_indices = {";
-    for (size_t i = 0; i < flop_commit_code.flopd_storage_indices.size(); ++i) {
-        if (i) out << ", ";
-        out << flop_commit_code.flopd_storage_indices[i];
-    }
-    out << "};\n";
+    out << "    metadata.flopd_storage_indices = ";
+    emitIndexList(flop_commit_code.flopd_storage_indices);
+    out << ";\n";
+    out << "    metadata.flopd_snapshot_words = " << flop_commit_code.flopd_snapshot_words << ";\n";
+    out << "    metadata.flopd_snapshot = &" << flop_commit_code.flopd_snapshot_fn_name << ";\n";
     out << "\n";
     out << "    return mate::abi::createNativeModel(metadata, out_model, status);\n";
     out << "}\n";

@@ -27,7 +27,11 @@
 //
 // sync(gens) applies every DUE pending: clock pendings first, then reset
 // pendings (a reset dominates a clock commit due at the same time, as an async
-// reset does in RTL), and marks the instance dirty if it applied anything. A
+// reset does in RTL), and marks the instance dirty if it applied anything.
+// A clock pending is the domain's whole pending block (D, or live Q for a flop
+// held by an active async reset), applied unconditionally; a due reset pending
+// whose flops are also in a still-outstanding clock pending throws (that block
+// would later overwrite the reset values). A
 // call with the same gens as the previous sync is a no-op (due-ness is a pure
 // function of gens and the pending tags, and a commit since then is tagged with
 // these same gens). A reset pending belongs to the reset signal, so every flop
@@ -164,14 +168,20 @@ struct MateModel {
     size_t spill_words_count = 0;
     mate::abi::GeneratedCombinationalEvaluateFn evaluate_combinational = nullptr;
     std::vector<mate::abi::GeneratedResetApplyFn> reset_apply;
-    // Per reset: positions into flopq_storage_indices of the slots it writes.
-    std::vector<std::vector<size_t>> reset_written_flopq_positions;
-    std::vector<mate::abi::GeneratedClockCommitFn> clock_commit;
+    // Per reset: the clock domains whose pending block holds a slot the reset
+    // writes (syncApply refuses to release the reset before such a pending).
+    std::vector<std::vector<size_t>> reset_overlapping_clocks;
+    // Per clock domain (see GeneratedModelMetadata): pend / apply functions,
+    // the pending block's FlopQ storage indices (block order), each one's word
+    // offset in the block, and the block's word count.
+    std::vector<mate::abi::GeneratedClockPendFn> clock_pend;
+    std::vector<mate::abi::GeneratedClockApplyFn> clock_apply;
+    std::vector<std::vector<size_t>> clock_pending_storage_indices;
+    std::vector<std::vector<size_t>> clock_pending_offsets;
+    std::vector<size_t> clock_pending_words;
     mate::abi::GeneratedFlopsInitFn flops_init = nullptr;
-    std::vector<size_t> flopd_storage_indices;
-    // Storage (observable) indices of every FlopQ leaf slot, unique. The
-    // deferred-commit pending buffers cover exactly these slots.
-    std::vector<size_t> flopq_storage_indices;
+    mate::abi::GeneratedFlopDSnapshotFn flopd_snapshot = nullptr;
+    size_t flopd_snapshot_words = 0;
 };
 
 struct MateInstance {
@@ -195,12 +205,11 @@ struct MateInstance {
     // invariant that the commit-only edge path depends on: flop D is only
     // trustworthy as a pre-edge snapshot while this is false.
     bool inputs_dirty = false;
-    // Pre-edge FlopD snapshot (beginEdges): slots parallel to observable_slots,
-    // only the model's FlopD indices are backed by words. snapshot_gens is the
-    // generation vector the snapshot was taken under; snapshot_valid is false
-    // until the first beginEdges after init.
+    // Pre-edge FlopD snapshot (beginEdges): one contiguous buffer laid out by
+    // the generated snapshot function. snapshot_gens is the generation vector
+    // the snapshot was taken under; snapshot_valid is false until the first
+    // beginEdges after init.
     std::vector<uint64_t> flopd_snapshot_words;
-    std::vector<mate::abi::NativeWordSlot> flopd_snapshot_slots;
     bool snapshot_valid = false;
     std::vector<uint32_t> snapshot_gens;
     // Gen vector of the last sync (synced_valid false until the first sync
@@ -209,9 +218,10 @@ struct MateInstance {
     bool synced_valid = false;
 
     // Deferred (post-NBA) flop commits; see the model description at the top of
-    // this header. One pending per clock domain and per reset domain. A pending
-    // holds the new values of only the FlopQ slots its commit changed (mask),
-    // parallel to model->flopq_storage_indices.
+    // this header. One pending per clock domain and per reset domain. A clock
+    // pending's `words` is the domain's pending block (every FlopQ slot of the
+    // domain, applied whole). A reset pending has no words: its values are the
+    // constant reset values, written by reset_apply when it is applied.
     struct PendingCommit {
         bool valid = false;
         // Owning wrapper process (index into the gen vector) and the value its
@@ -219,16 +229,13 @@ struct MateInstance {
         // differs from gen_tag.
         int32_t gen_index = -1;
         uint32_t gen_tag = 0;
-        std::vector<uint8_t> mask;
         std::vector<uint64_t> words;
-        std::vector<mate::abi::NativeWordSlot> slots;  // parallel to observable_slots; only FlopQ backed
     };
     std::vector<PendingCommit> clock_pending;
     std::vector<PendingCommit> reset_pending;
-    // Scratch FlopQ-parallel slots a commit function writes into before the
-    // changed slots are moved to a pending.
-    std::vector<uint64_t> commit_scratch_words;
-    std::vector<mate::abi::NativeWordSlot> commit_scratch_slots;
+    // Cold path only: a second commit by the same process into its still
+    // outstanding clock pending is first pended here, then merged (clockEdge).
+    std::vector<uint64_t> merge_scratch_words;
 };
 
 namespace mate::abi::detail {

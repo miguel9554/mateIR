@@ -51,37 +51,11 @@ bool pendingDue(const MateInstance::PendingCommit& p, const uint32_t* gens) {
     return p.valid && gens[p.gen_index] != p.gen_tag;
 }
 
-void applyPending(MateInstance& instance, MateInstance::PendingCommit& pending) {
-    const auto& q_indices = instance.model->flopq_storage_indices;
-    for (size_t k = 0; k < q_indices.size(); ++k) {
-        if (!pending.mask[k]) continue;
-        const size_t idx = q_indices[k];
-        const NativeWordSlot& src = pending.slots[idx];
-        const NativeWordSlot& live = instance.observable_slots[idx];
-        std::copy(src.words, src.words + src.nwords, live.words);
-        pending.mask[k] = 0;
-    }
-    pending.valid = false;
-}
-
-// Runs a commit/reset-apply function against scratch copies of the live FlopQ
-// slots, then moves every slot whose value changed into `pending` (tagged with
-// the owning process's gen value in the last beginEdges snapshot). Live Q
-// state is untouched. A second commit by the same process into a
-// still-outstanding pending merges (later values win); both read the same
-// pre-edge snapshot, so they agree. Clock domains own disjoint flops, so clock
-// pendings never overlap each other.
-//
-// `reset_positions` (reset pendings): positions into flopq_storage_indices of
-// exactly the slots the reset writes (emitted at codegen time). Those slots are
-// pended with the value `fn` produced even when it equals live Q: a clock
-// pending of the same generation may hold a different value for that slot, and an
-// unmasked reset would lose to it at sync. Reset pendings are applied
-// after clock pendings, so reset dominates regardless of process order.
-template <typename Fn>
-void commitToPending(MateInstance& instance, MateInstance::PendingCommit& pending,
-                     int32_t gen_index, Fn&& fn,
-                     const std::vector<size_t>* reset_positions = nullptr) {
+// Checks the pending ownership/order invariants for a commit by process
+// `gen_index` into `pending` and returns the gen tag the commit gets (the
+// process's gen value in the last beginEdges snapshot).
+uint32_t commitTag(const MateInstance& instance, const MateInstance::PendingCommit& pending,
+                   int32_t gen_index) {
     if (!instance.snapshot_valid) {
         throw mate::CompilerError(
             "Mate ABI: deferred commit without a pre-edge snapshot "
@@ -103,28 +77,10 @@ void commitToPending(MateInstance& instance, MateInstance::PendingCommit& pendin
             "Mate ABI: deferred commit while a pending from an earlier generation is unapplied "
             "(sync was not called after the gen changed)");
     }
-    const auto& q_indices = instance.model->flopq_storage_indices;
-    for (size_t idx : q_indices) {
-        const NativeWordSlot& live = instance.observable_slots[idx];
-        std::copy(live.words, live.words + live.nwords, instance.commit_scratch_slots[idx].words);
-    }
-    fn(std::span<NativeWordSlot>(instance.commit_scratch_slots));
-    std::vector<uint8_t> forced;
-    if (reset_positions) {
-        forced.assign(q_indices.size(), uint8_t{0});
-        for (size_t k : *reset_positions) forced.at(k) = 1;
-    }
-    for (size_t k = 0; k < q_indices.size(); ++k) {
-        const size_t idx = q_indices[k];
-        const NativeWordSlot& live = instance.observable_slots[idx];
-        const NativeWordSlot& scratch = instance.commit_scratch_slots[idx];
-        if (reset_positions ? !forced[k]
-                            : std::equal(live.words, live.words + live.nwords, scratch.words)) {
-            continue;
-        }
-        std::copy(scratch.words, scratch.words + scratch.nwords, pending.slots[idx].words);
-        pending.mask[k] = 1;
-    }
+    return tag;
+}
+
+void markPending(MateInstance::PendingCommit& pending, int32_t gen_index, uint32_t tag) {
     pending.valid = true;
     pending.gen_index = gen_index;
     pending.gen_tag = tag;
@@ -142,14 +98,37 @@ void storeEdgeLevel(MateInstance& instance, size_t input_index, MateEdge edge) {
 
 } // namespace
 
+// A clock pending block holds every FlopQ slot of its domain and is applied
+// whole, so an entry must equal the value the slot should have after the
+// apply: D (guard passed) or the live Q at commit time (held by an async
+// reset). Between commit and apply only reset pendings write live Q, and a
+// reset pending is applied after the clock pendings of the same sync (reset
+// dominates); a reset released in an EARLIER sync than an overlapping clock
+// pending would be overwritten by that block, so that order throws.
 void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
+    const MateModel& model = *instance.model;
     bool applied = false;
-    for (auto* list : {&instance.clock_pending, &instance.reset_pending}) {
-        for (auto& p : *list) {
-            if (!pendingDue(p, gens)) continue;
-            applyPending(instance, p);
-            applied = true;
+    for (size_t c = 0; c < instance.clock_pending.size(); ++c) {
+        auto& p = instance.clock_pending[c];
+        if (!pendingDue(p, gens)) continue;
+        model.clock_apply[c](instance.observable_slots, p.words.data());
+        p.valid = false;
+        applied = true;
+    }
+    for (size_t r = 0; r < instance.reset_pending.size(); ++r) {
+        auto& p = instance.reset_pending[r];
+        if (!pendingDue(p, gens)) continue;
+        for (size_t c : model.reset_overlapping_clocks[r]) {
+            if (instance.clock_pending[c].valid) {
+                throw mate::CompilerError(std::format(
+                    "Mate ABI: reset '{}' released while an outstanding commit of clock '{}' "
+                    "(not yet due) would overwrite the flops it resets",
+                    model.resets[r].display_name, model.clocks[c].display_name));
+            }
         }
+        model.reset_apply[r](instance.observable_slots);
+        p.valid = false;
+        applied = true;
     }
     if (applied) instance.inputs_dirty = true;
     instance.synced_gens.assign(gens, gens + ngens);
@@ -170,34 +149,51 @@ void beginEdges(MateInstance& instance, const uint32_t* gens, size_t ngens) {
             }
         }
     }
-    for (size_t idx : instance.model->flopd_storage_indices) {
-        const NativeWordSlot& src = instance.observable_slots[idx];
-        const NativeWordSlot& dst = instance.flopd_snapshot_slots[idx];
-        std::copy(src.words, src.words + src.nwords, dst.words);
-    }
+    instance.model->flopd_snapshot(instance.observable_slots, instance.flopd_snapshot_words.data());
     instance.snapshot_gens.assign(gens, gens + ngens);
     instance.snapshot_valid = true;
 }
 
+// A second commit by the same process into its still-outstanding pending
+// (same tag) merges: an entry is replaced only where the new commit changes
+// the slot against live Q (as the first commit's untouched entries must
+// survive a commit that leaves them alone, e.g. one now held by a reset).
 void clockEdge(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t gen_index) {
-    const AbiClock& clock = instance.model->clocks[clock_id];
+    const MateModel& model = *instance.model;
+    const AbiClock& clock = model.clocks[clock_id];
     storeEdgeLevel(instance, clock.source_storage_index, edge);
     if (edge != clock.active_edge) return;
-    commitToPending(instance, instance.clock_pending[clock_id], gen_index,
-                    [&](std::span<NativeWordSlot> scratch) {
-        instance.model->clock_commit[clock_id](instance.input_slots, scratch,
-                                               instance.flopd_snapshot_slots);
-    });
+    MateInstance::PendingCommit& pending = instance.clock_pending[clock_id];
+    const uint32_t tag = commitTag(instance, pending, gen_index);
+    if (!pending.valid) {
+        model.clock_pend[clock_id](instance.input_slots, instance.observable_slots,
+                                   instance.flopd_snapshot_words.data(), pending.words.data());
+    } else {
+        uint64_t* scratch = instance.merge_scratch_words.data();
+        model.clock_pend[clock_id](instance.input_slots, instance.observable_slots,
+                                   instance.flopd_snapshot_words.data(), scratch);
+        const auto& indices = model.clock_pending_storage_indices[clock_id];
+        const auto& offsets = model.clock_pending_offsets[clock_id];
+        for (size_t k = 0; k < indices.size(); ++k) {
+            const NativeWordSlot& live = instance.observable_slots[indices[k]];
+            const uint64_t* fresh = scratch + offsets[k];
+            if (std::equal(live.words, live.words + live.nwords, fresh)) continue;
+            std::copy(fresh, fresh + live.nwords, pending.words.data() + offsets[k]);
+        }
+    }
+    markPending(pending, gen_index, tag);
 }
 
+// The reset values are constants, so a reset pending is only a tag: applying
+// it runs reset_apply, which writes every slot the reset owns (even one whose
+// live value already equals the reset value: a clock pending of the same sync
+// may hold a different value for it).
 void resetEdge(MateInstance& instance, size_t reset_id, MateEdge edge, int32_t gen_index) {
     const AbiReset& reset = instance.model->resets[reset_id];
     storeEdgeLevel(instance, reset.source_storage_index, edge);
     if (edge != reset.active_edge) return;
-    commitToPending(instance, instance.reset_pending[reset_id], gen_index,
-                    [&](std::span<NativeWordSlot> scratch) {
-        instance.model->reset_apply[reset_id](scratch);
-    }, &instance.model->reset_written_flopq_positions[reset_id]);
+    MateInstance::PendingCommit& pending = instance.reset_pending[reset_id];
+    markPending(pending, gen_index, commitTag(instance, pending, gen_index));
 }
 
 } // namespace mate::abi::detail
@@ -395,10 +391,7 @@ std::vector<NativeWordSlot> makeWordSlots(FlatWordStorage& storage) {
 
 void clearPendings(MateInstance& instance) {
     for (auto* list : {&instance.clock_pending, &instance.reset_pending}) {
-        for (auto& p : *list) {
-            p.valid = false;
-            std::fill(p.mask.begin(), p.mask.end(), uint8_t{0});
-        }
+        for (auto& p : *list) p.valid = false;
     }
 }
 
@@ -688,53 +681,93 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
     model.spill_words_count = generated_metadata.spill_words_count;
     model.evaluate_combinational = generated_metadata.evaluate_combinational;
     model.reset_apply = generated_metadata.reset_apply;
-    model.clock_commit = generated_metadata.clock_commit;
+    model.clock_pend = generated_metadata.clock_pend;
+    model.clock_apply = generated_metadata.clock_apply;
+    model.clock_pending_storage_indices = generated_metadata.clock_pending_storage_indices;
+    model.clock_pending_words = generated_metadata.clock_pending_words;
     model.flops_init = generated_metadata.flops_init;
-    model.flopd_storage_indices = generated_metadata.flopd_storage_indices;
-    for (size_t i = 0; i < generated_metadata.storage.size(); ++i) {
-        if (generated_metadata.storage[i].kind == GeneratedStorageKind::FlopQ) {
-            model.flopq_storage_indices.push_back(i);
-        }
+    model.flopd_snapshot = generated_metadata.flopd_snapshot;
+    model.flopd_snapshot_words = generated_metadata.flopd_snapshot_words;
+    if (!model.flopd_snapshot) {
+        throw mate::CompilerError("Mate ABI: native model requires a generated FlopD snapshot function");
     }
-    for (size_t idx : model.flopd_storage_indices) {
-        if (idx >= model.observable_storage.size()) {
+    auto requireStorageKind = [&](size_t idx, GeneratedStorageKind kind, const char* what) {
+        if (idx >= generated_metadata.storage.size() || generated_metadata.storage[idx].kind != kind) {
             throw mate::CompilerError(std::format(
-                "Mate ABI: FlopD storage index {} out of range", idx));
+                "Mate ABI: {} storage index {} is out of range or not a {} slot", what, idx, what));
         }
+        return static_cast<size_t>(wordCount(generated_metadata.storage[idx].width));
+    };
+    size_t flopd_words = 0;
+    for (size_t idx : generated_metadata.flopd_storage_indices) {
+        flopd_words += requireStorageKind(idx, GeneratedStorageKind::FlopD, "FlopD");
+    }
+    if (flopd_words != model.flopd_snapshot_words) {
+        throw mate::CompilerError(std::format(
+            "Mate ABI: FlopD snapshot has {} words, its slots need {}",
+            model.flopd_snapshot_words, flopd_words));
     }
     if (model.reset_apply.size() != model.resets.size()) {
         throw mate::CompilerError(std::format(
             "Mate ABI: generated model has {} reset-apply functions but {} reset domains",
             model.reset_apply.size(), model.resets.size()));
     }
-    if (model.clock_commit.size() != model.clocks.size()) {
+    if (model.clock_pend.size() != model.clocks.size() ||
+        model.clock_apply.size() != model.clocks.size() ||
+        model.clock_pending_storage_indices.size() != model.clocks.size() ||
+        model.clock_pending_words.size() != model.clocks.size()) {
         throw mate::CompilerError(std::format(
-            "Mate ABI: generated model has {} clock-commit functions but {} clock domains",
-            model.clock_commit.size(), model.clocks.size()));
+            "Mate ABI: generated model clock pend/apply/block tables do not all have one "
+            "entry per clock domain ({})", model.clocks.size()));
     }
     if (generated_metadata.reset_written_storage_indices.size() != model.resets.size()) {
         throw mate::CompilerError(std::format(
             "Mate ABI: generated model has {} reset slot lists but {} reset domains",
             generated_metadata.reset_written_storage_indices.size(), model.resets.size()));
     }
-    for (const auto& slots : generated_metadata.reset_written_storage_indices) {
-        std::vector<size_t> positions;
-        for (size_t idx : slots) {
-            auto it = std::find(model.flopq_storage_indices.begin(),
-                                model.flopq_storage_indices.end(), idx);
-            if (it == model.flopq_storage_indices.end()) {
+    // Clock pending blocks: FlopQ slots, disjoint across domains, offsets
+    // matching the generated layout.
+    std::vector<int32_t> clock_of_q(generated_metadata.storage.size(), -1);
+    for (size_t c = 0; c < model.clocks.size(); ++c) {
+        std::vector<size_t> offsets;
+        size_t offset = 0;
+        for (size_t idx : model.clock_pending_storage_indices[c]) {
+            const size_t n = requireStorageKind(idx, GeneratedStorageKind::FlopQ, "FlopQ");
+            if (clock_of_q[idx] != -1) {
                 throw mate::CompilerError(std::format(
-                    "Mate ABI: reset writes storage slot {} which is not a FlopQ slot", idx));
+                    "Mate ABI: FlopQ storage slot {} is in the pending blocks of clock domains {} and {}",
+                    idx, clock_of_q[idx], c));
             }
-            positions.push_back(static_cast<size_t>(it - model.flopq_storage_indices.begin()));
+            clock_of_q[idx] = static_cast<int32_t>(c);
+            offsets.push_back(offset);
+            offset += n;
         }
-        model.reset_written_flopq_positions.push_back(std::move(positions));
+        if (offset != model.clock_pending_words[c]) {
+            throw mate::CompilerError(std::format(
+                "Mate ABI: clock domain {} pending block has {} words, its slots need {}",
+                c, model.clock_pending_words[c], offset));
+        }
+        model.clock_pending_offsets.push_back(std::move(offsets));
+    }
+    for (const auto& slots : generated_metadata.reset_written_storage_indices) {
+        std::vector<size_t> overlapping;
+        for (size_t idx : slots) {
+            requireStorageKind(idx, GeneratedStorageKind::FlopQ, "FlopQ");
+            const int32_t c = clock_of_q[idx];
+            if (c != -1 && std::find(overlapping.begin(), overlapping.end(),
+                                     static_cast<size_t>(c)) == overlapping.end()) {
+                overlapping.push_back(static_cast<size_t>(c));
+            }
+        }
+        model.reset_overlapping_clocks.push_back(std::move(overlapping));
     }
     for (const auto& fn : model.reset_apply) {
         if (!fn) throw mate::CompilerError("Mate ABI: generated model has a null reset-apply function");
     }
-    for (const auto& fn : model.clock_commit) {
-        if (!fn) throw mate::CompilerError("Mate ABI: generated model has a null clock-commit function");
+    for (size_t c = 0; c < model.clocks.size(); ++c) {
+        if (!model.clock_pend[c] || !model.clock_apply[c]) {
+            throw mate::CompilerError("Mate ABI: generated model has a null clock pend/apply function");
+        }
     }
 }
 
@@ -782,47 +815,18 @@ MateStatusCode mate_instance_create(const MateModel* model,
         instance->output_slots = makeWordSlots(instance->output_words);
         instance->observable_slots = makeWordSlots(instance->observable_words);
         {
+            // FlopD snapshot and deferred-commit buffers, laid out by the
+            // generated snapshot / pend / apply functions.
             MateInstance& inst = *instance;
-            inst.flopd_snapshot_slots.assign(inst.observable_slots.size(), NativeWordSlot{});
-            size_t total = 0;
-            for (size_t idx : checked_model.flopd_storage_indices) {
-                total += static_cast<size_t>(inst.observable_slots.at(idx).nwords);
-            }
-            inst.flopd_snapshot_words.assign(total, 0);
-            size_t offset = 0;
-            for (size_t idx : checked_model.flopd_storage_indices) {
-                const int32_t n = inst.observable_slots.at(idx).nwords;
-                inst.flopd_snapshot_slots.at(idx) =
-                    NativeWordSlot{inst.flopd_snapshot_words.data() + offset, n};
-                offset += static_cast<size_t>(n);
-            }
-        }
-        {
-            // Deferred-commit buffers: FlopQ-parallel sparse slot tables.
-            MateInstance& inst = *instance;
-            size_t total = 0;
-            for (size_t idx : checked_model.flopq_storage_indices) {
-                total += static_cast<size_t>(inst.observable_slots.at(idx).nwords);
-            }
-            auto layout = [&](std::vector<uint64_t>& words, std::vector<NativeWordSlot>& slots) {
-                words.assign(total, 0);
-                slots.assign(inst.observable_slots.size(), NativeWordSlot{});
-                size_t offset = 0;
-                for (size_t idx : checked_model.flopq_storage_indices) {
-                    const int32_t n = inst.observable_slots.at(idx).nwords;
-                    slots.at(idx) = NativeWordSlot{words.data() + offset, n};
-                    offset += static_cast<size_t>(n);
-                }
-            };
-            layout(inst.commit_scratch_words, inst.commit_scratch_slots);
+            inst.flopd_snapshot_words.assign(checked_model.flopd_snapshot_words, 0);
             inst.clock_pending.resize(checked_model.clocks.size());
             inst.reset_pending.resize(checked_model.resets.size());
-            for (auto* list : {&inst.clock_pending, &inst.reset_pending}) {
-                for (auto& pending : *list) {
-                    layout(pending.words, pending.slots);
-                    pending.mask.assign(checked_model.flopq_storage_indices.size(), 0);
-                }
+            size_t max_block = 0;
+            for (size_t c = 0; c < checked_model.clocks.size(); ++c) {
+                inst.clock_pending[c].words.assign(checked_model.clock_pending_words[c], 0);
+                max_block = std::max(max_block, checked_model.clock_pending_words[c]);
             }
+            inst.merge_scratch_words.assign(max_block, 0);
         }
         *out_instance = instance.release();
     });

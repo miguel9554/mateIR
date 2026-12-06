@@ -1,7 +1,11 @@
 # One test per line:
-#   <test-name> PASS
+#   <test-name> PASS [dir=<test dir>] [require=<sentinel>] [plusargs=<a,b,...>]
 #   <test-name> FAIL <expected error substring>
 #
+# PASS options (space separated key=value): dir= runs the test in tests/<dir>
+# (default: the name), so several entries can share one dir (run serially);
+# require= is an extra string that must appear in the sim output; plusargs=
+# is a comma-separated list passed to the sim as PLUSARGS.
 # Comment out a line to skip that test.
 
 apb_gpio PASS
@@ -167,6 +171,8 @@ assign_width_conversion PASS
 assign_context_width PASS
 shift_operator_matrix PASS
 ibex_core PASS
+ibex_top PASS require=IBEX_HALT
+ibex_top:coremark PASS dir=ibex_top require=IBEX_HALT plusargs=+PROG=../../sw/coremark.vmem,+MAX_CYCLES=1000000
 iface_params PASS
 iface_top_port PASS
 iface_task_fail FAIL unsupported interface member

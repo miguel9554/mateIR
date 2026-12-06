@@ -8,6 +8,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -37,7 +39,10 @@ def load_test_cases():
 
     Manifest format:
       - blank lines and lines starting with '#' are ignored
-      - PASS entries: <test-name> PASS
+      - PASS entries: <test-name> PASS [key=value ...]
+        keys: dir=<test dir> (default: the name; lets several entries share
+        one test dir), require=<stdout sentinel> (must appear in the sim
+        output), plusargs=<a,b,...> (comma-separated, passed as PLUSARGS)
       - FAIL entries: <test-name> FAIL <expected-substring>
     """
     if not MANIFEST.exists():
@@ -52,6 +57,19 @@ def load_test_cases():
             continue
 
         parts = line.split(maxsplit=2)
+        options = {}
+        if len(parts) >= 2 and parts[1] == "PASS" and len(parts) == 3:
+            for field in parts[2].split():
+                key, sep, value = field.partition("=")
+                if not sep or not value or key not in {"dir", "require", "plusargs"}:
+                    raise RuntimeError(
+                        f"{MANIFEST}:{lineno}: invalid PASS option '{field}', "
+                        f"expected dir=, require= or plusargs="
+                    )
+                if key in options:
+                    raise RuntimeError(f"{MANIFEST}:{lineno}: duplicate option '{key}'")
+                options[key] = value
+            parts = parts[:2]
         if len(parts) < 2:
             raise RuntimeError(
                 f"{MANIFEST}:{lineno}: expected '<test-name> PASS' or "
@@ -59,25 +77,32 @@ def load_test_cases():
             )
 
         name, expected = parts[0], parts[1]
-        test_dir = TESTS_DIR / name
+        dir_name = options.get("dir", name)
+        test_dir = TESTS_DIR / dir_name
 
         if name in seen:
             raise RuntimeError(f"{MANIFEST}:{lineno}: duplicate test entry for '{name}'")
         if not test_dir.is_dir():
-            raise RuntimeError(f"{MANIFEST}:{lineno}: unknown test directory '{name}'")
+            raise RuntimeError(f"{MANIFEST}:{lineno}: unknown test directory '{dir_name}'")
         if expected not in {"PASS", "FAIL"}:
             raise RuntimeError(
                 f"{MANIFEST}:{lineno}: invalid expected result '{expected}', expected PASS or FAIL"
             )
 
         if expected == "PASS":
-            if len(parts) != 2:
-                raise RuntimeError(f"{MANIFEST}:{lineno}: PASS entries cannot include extra fields")
             if not (test_dir / "work" / "verilator" / "Makefile").exists():
                 raise RuntimeError(
-                    f"{MANIFEST}:{lineno}: PASS test '{name}' is missing work/verilator/Makefile"
+                    f"{MANIFEST}:{lineno}: PASS test '{dir_name}' is missing work/verilator/Makefile"
                 )
-            cases.append({"name": name, "kind": "simulate"})
+            cases.append(
+                {
+                    "name": name,
+                    "dir": dir_name,
+                    "kind": "simulate",
+                    "require": options.get("require"),
+                    "plusargs": options.get("plusargs", "").replace(",", " "),
+                }
+            )
         else:
             if len(parts) != 3 or not parts[2].strip():
                 raise RuntimeError(
@@ -86,6 +111,7 @@ def load_test_cases():
             cases.append(
                 {
                     "name": name,
+                    "dir": name,
                     "kind": "expected_failure",
                     "expected_error": parts[2].strip(),
                 }
@@ -220,7 +246,7 @@ def run_static_check(name, build_target):
     return result.returncode == 0, output
 
 
-def run_simulate(name, build_target):
+def run_simulate(name, build_target, plusargs="", require=None):
     """Run the Verilator-vs-DPI simulation recipe for a PASS test."""
     work_dir = TESTS_DIR / name / "work" / "verilator"
     # DPI_BUILD_TARGET=noop prevents each per-test sub-make from re-invoking
@@ -234,6 +260,7 @@ def run_simulate(name, build_target):
             "DPI=1",
             "DPI_BUILD_TARGET=noop",
             f"DPI_BUILD_PRESET={build_target}",
+            *([f"PLUSARGS={plusargs}"] if plusargs else []),
         ],
         cwd=work_dir,
     )
@@ -251,10 +278,15 @@ def run_simulate(name, build_target):
             "\n[regression] DPI checker PASS sentinel not found; "
             "treating as failure.\n"
         )
+    if require and require not in output:
+        return False, output + (
+            f"\n[regression] required sentinel '{require}' not found; "
+            "treating as failure.\n"
+        )
     return True, output
 
 
-def run_validate(name, build_target):
+def run_validate(name, build_target, plusargs="", require=None):
     """Run a PASS test's full validation.
 
     The pass condition is: (static check, if the test has one) AND (the
@@ -268,7 +300,7 @@ def run_validate(name, build_target):
         if not static_ok:
             return False, "=== static check (work/static/regression.sh) ===\n" + static_output
 
-    sim_ok, sim_output = run_simulate(name, build_target)
+    sim_ok, sim_output = run_simulate(name, build_target, plusargs, require)
     if static_result is not None:
         output = (
             "=== static check (work/static/regression.sh) ===\n" + static_output +
@@ -374,12 +406,19 @@ def run_expected_failure(name, expected, mate_binary, build_target):
     return ok, output
 
 
+DIR_LOCKS = defaultdict(threading.Lock)
+
+
 def run_case(case, build_target, mate_binary):
     """Run a single test case. Returns (name, ok, output)."""
     name = case["name"]
     if case["kind"] == "simulate":
-        run_clean(name)
-        ok, output = run_validate(name, build_target)
+        # Entries sharing a test dir share its work/ dirs: run them one at a time.
+        with DIR_LOCKS[case["dir"]]:
+            run_clean(case["dir"])
+            ok, output = run_validate(
+                case["dir"], build_target, case["plusargs"], case["require"]
+            )
     else:
         ok, output = run_expected_failure(name, case["expected_error"], mate_binary, build_target)
     return name, ok, output

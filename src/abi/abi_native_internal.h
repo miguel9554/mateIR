@@ -266,9 +266,13 @@ void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens);
 // would be a no-op; see the header comment). `ngens` is fixed per design by
 // the codegen.
 inline void sync(MateInstance& instance, const uint32_t* gens, size_t ngens) {
-    if (instance.synced_valid &&
-        std::equal(gens, gens + ngens, instance.synced_gens.begin())) {
-        return;
+    if (instance.synced_valid) {
+        // Plain loop (not std::equal -> memcmp call): ngens is a codegen
+        // constant, so the glue gets an unrolled compare.
+        const uint32_t* synced = instance.synced_gens.data();
+        uint32_t diff = 0;
+        for (size_t i = 0; i < ngens; ++i) diff |= gens[i] ^ synced[i];
+        if (diff == 0) return;
     }
     syncApply(instance, gens, ngens);
 }

@@ -415,6 +415,7 @@ int main(int argc, char** argv) {
             std::cout << "Compiling into " << dpiOutLibStr << "...\n";
             DpiLibLinkConfig linkConfig;
             linkConfig.sources.push_back(codegenOutput.dpi_cpp);
+            linkConfig.o2_sources.push_back(codegenOutput.dpi_cpp);
             linkConfig.sources.insert(linkConfig.sources.end(),
                                       codegenOutput.model_cpps.begin(),
                                       codegenOutput.model_cpps.end());

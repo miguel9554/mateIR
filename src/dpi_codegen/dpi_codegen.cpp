@@ -1188,21 +1188,27 @@ std::vector<LeafIndex> traceOnlyInputs(const WrapperCombAnalysis& analysis,
 }
 
 
-// Packed-lane layout of a list of leaves crossing DPI as ONE packed vector:
-// leaf j occupies its own 64-bit-aligned lane starting at 64-bit word word[j]
-// (bit 64*word[j]) and spanning abiWordCount(type) words. Lanes are
-// contiguous, so the vector is 64*total_words bits and every word belongs to
-// exactly one leaf; a leaf's unused top bits are zero padding.
+// Packed-lane layout of a list of leaves crossing DPI as ONE packed vector,
+// densely bit-packed: leaf j occupies bits [bit[j], bit[j] + width) (leaf 0 at
+// bit 0, no padding), so the vector is exactly total_bits wide and every bit
+// belongs to exactly one leaf. Dense packing keeps most groups at <= 64 bits,
+// which Verilator passes as a scalar instead of a wide-vector temp copy.
 struct LaneLayout {
-    std::vector<int> word;
-    int total_words = 0;
+    std::vector<int> bit;
+    int total_bits = 0;
+    // 32-bit svBitVecVal / svLogicVecVal words of the vector.
+    int dpiWords() const { return (total_bits + 31) / 32; }
 };
 
 LaneLayout laneLayout(const std::vector<const PortLeaf*>& leaves) {
     LaneLayout layout;
     for (const PortLeaf* leaf : leaves) {
-        layout.word.push_back(layout.total_words);
-        layout.total_words += abiWordCount(leaf->type);
+        if (leaf->type.width <= 0) {
+            throw CompilerError(std::format("mate-dpi-codegen: DPI leaf '{}' has invalid width {}",
+                                            leaf->leaf_name, leaf->type.width));
+        }
+        layout.bit.push_back(layout.total_bits);
+        layout.total_bits += leaf->type.width;
     }
     return layout;
 }
@@ -1219,24 +1225,28 @@ std::vector<const PortLeaf*> outputLeafPtrs(const ModelPorts& ports, const std::
     return leaves;
 }
 
-// Mask of the valid bits of a leaf's top word.
-std::string topWordMask(const Type& type) {
-    const int used = type.width % 64;
-    if (used == 0) return "~uint64_t{0}";
-    return std::format("0x{:x}ULL", (uint64_t{1} << used) - 1);
+// Mask of the valid bits of the top 32-bit DPI word of a total_bits-wide vector.
+std::string topDpiWordMask(int total_bits) {
+    const int used = total_bits % 32;
+    if (used == 0) return "0xffffffffU";
+    return std::format("0x{:x}U", (uint32_t{1} << used) - 1);
+}
+
+// Mask of the low n (1..64) bits of a 64-bit word.
+std::string lowBitsMask(int n) {
+    if (n >= 64) return "~uint64_t{0}";
+    return std::format("0x{:x}ULL", (uint64_t{1} << n) - 1);
 }
 
 // SV packed-lane vector for input leaves: one concatenation, MSB lane first,
-// each leaf zero-padded to its lane.
+// densely packed (see LaneLayout).
 std::string svLaneConcat(const ModelPorts& ports, const std::vector<LeafIndex>& indices,
                          std::string_view indent) {
     std::string text = "{";
     for (size_t i = indices.size(); i-- > 0;) {
         const auto& port = ports.inputs[indices[i].port];
         const auto& leaf = inputLeaf(ports, indices[i]);
-        const int pad = abiWordCount(leaf.type) * 64 - leaf.type.width;
         text += "\n" + std::string(indent) + "    ";
-        if (pad) text += std::format("{}'b0, ", pad);
         text += svDpiInputSignal(port, leaf);
         if (i) text += ",";
     }
@@ -1365,89 +1375,136 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        }\n";
     out << "    }\n";
     out << "}\n\n";
-    // Packed-lane marshalling (see LaneLayout in the generator): one table per
-    // packed DPI vector, each entry naming the leaf (index into in_words /
-    // out_words), its first 64-bit lane word, word count and top-word mask.
-    // svBitVecVal / svLogicVecVal words are 32 bits, so lane word w is DPI
-    // words 2w (low) and 2w+1 (high).
-    out << "struct Lane {\n";
-    out << "    uint32_t leaf;\n";
-    out << "    uint32_t word;\n";
-    out << "    uint32_t nwords;\n";
-    out << "    uint64_t top_mask;\n";
-    out << "};\n\n";
-    out << "// Stores every lane into its leaf's input storage; returns nonzero iff any\n";
-    out << "// stored word changed.\n";
-    out << "template <typename Vec, size_t N>\n";
-    out << "inline uint64_t applyLanes(uint64_t* const* in_words, const Vec* v, const Lane (&lanes)[N]) {\n";
-    out << "    uint64_t diff = 0;\n";
-    out << "    for (const Lane& lane : lanes) {\n";
-    out << "        uint64_t* dst = in_words[lane.leaf];\n";
-    out << "        for (uint32_t k = 0; k < lane.nwords; ++k) {\n";
-    out << "            const uint32_t w = lane.word + k;\n";
-    out << "            uint64_t x;\n";
-    out << "            if constexpr (std::is_same_v<Vec, svLogicVecVal>) {\n";
-    out << "                x = uint64_t{v[2 * w].aval} | (uint64_t{v[2 * w + 1].aval} << 32);\n";
-    out << "            } else {\n";
-    out << "                x = uint64_t{v[2 * w]} | (uint64_t{v[2 * w + 1]} << 32);\n";
-    out << "            }\n";
-    out << "            if (k + 1 == lane.nwords) x &= lane.top_mask;\n";
-    out << "            diff |= dst[k] ^ x;\n";
-    out << "            dst[k] = x;\n";
-    out << "        }\n";
-    out << "    }\n";
-    out << "    return diff;\n";
-    out << "}\n\n";
-    out << "template <typename Vec, size_t N>\n";
-    out << "inline void gatherLanes(const uint64_t* const* out_words, Vec* v, const Lane (&lanes)[N]) {\n";
-    out << "    for (const Lane& lane : lanes) {\n";
-    out << "        const uint64_t* src = out_words[lane.leaf];\n";
-    out << "        for (uint32_t k = 0; k < lane.nwords; ++k) {\n";
-    out << "            const uint32_t w = lane.word + k;\n";
-    out << "            if constexpr (std::is_same_v<Vec, svLogicVecVal>) {\n";
-    out << "                v[2 * w].aval = static_cast<uint32_t>(src[k]);\n";
-    out << "                v[2 * w].bval = 0;\n";
-    out << "                v[2 * w + 1].aval = static_cast<uint32_t>(src[k] >> 32);\n";
-    out << "                v[2 * w + 1].bval = 0;\n";
-    out << "            } else {\n";
-    out << "                v[2 * w] = static_cast<uint32_t>(src[k]);\n";
-    out << "                v[2 * w + 1] = static_cast<uint32_t>(src[k] >> 32);\n";
-    out << "            }\n";
-    out << "        }\n";
-    out << "    }\n";
-    out << "}\n\n";
-    out << "// 4-state inputs (non-Verilator simulators, debug path): one OR over every\n";
-    out << "// bval word; the cold path names the first offending leaf and aborts (never X -> 0).\n";
-    out << "template <size_t N>\n";
-    out << "void checkKnownLanes(const svLogicVecVal* v, const Lane (&lanes)[N], const char* function_name) {\n";
-    out << "    uint32_t any = 0;\n";
-    out << "    for (const Lane& lane : lanes) {\n";
-    out << "        for (uint32_t i = 2 * lane.word; i < 2 * (lane.word + lane.nwords); ++i) any |= v[i].bval;\n";
-    out << "    }\n";
-    out << "    if (any == 0) return;\n";
-    out << "    for (const Lane& lane : lanes) {\n";
-    out << "        for (uint32_t i = 2 * lane.word; i < 2 * (lane.word + lane.nwords); ++i) {\n";
-    out << "            if (v[i].bval == 0) continue;\n";
-    out << "            std::fprintf(stderr, \"Mate DPI fatal in %s: input '%s' received unsupported 4-state (X/Z) bits\\n\",\n";
-    out << "                         function_name, kInputName[lane.leaf]);\n";
-    out << "            std::fflush(stderr);\n";
-    out << "            std::abort();\n";
-    out << "        }\n";
-    out << "    }\n";
-    out << "}\n\n";
+    // Packed-lane marshalling (see LaneLayout in the generator): every packed
+    // DPI vector is densely bit-packed, one lane per leaf. Per vector the glue
+    // gets straight-line generated code with compile-time bit offsets (apply_*
+    // for inputs, gather_* for outputs) built on the helpers below, plus a Lane
+    // table (leaf, first bit, width) that only the cold 4-state check reads.
+    out << R"MATE(struct Lane {
+    uint32_t leaf;
+    uint32_t bit;
+    uint32_t width;
+};
 
-    // Lane tables: per comb group (inputs, outputs), the data inputs recorded by
-    // every edge process, and the trace-only (D-only) inputs.
-    auto emitLaneTable = [&](const std::string& name, std::string_view kind,
-                             const std::vector<const PortLeaf*>& leaves) {
+inline uint32_t dpiWord(const svBitVecVal* v, unsigned i) { return v[i]; }
+inline uint32_t dpiWord(const svLogicVecVal* v, unsigned i) { return v[i].aval; }
+inline void putDpiWord(svBitVecVal* v, unsigned i, uint32_t x) { v[i] = x; }
+inline void putDpiWord(svLogicVecVal* v, unsigned i, uint32_t x) {
+    v[i].aval = x;
+    v[i].bval = 0;
+}
+
+// Bits [Lo, Lo + N) (1 <= N <= 64) of a packed DPI vector, zero-extended.
+template <unsigned Lo, unsigned N, typename Vec>
+inline uint64_t dpiBits(const Vec* v) {
+    static_assert(N >= 1 && N <= 64);
+    constexpr unsigned w = Lo / 32;
+    constexpr unsigned s = Lo % 32;
+    uint64_t x = uint64_t{dpiWord(v, w)} >> s;
+    if constexpr (s + N > 32) x |= uint64_t{dpiWord(v, w + 1)} << (32 - s);
+    if constexpr (s + N > 64) x |= uint64_t{dpiWord(v, w + 2)} << (64 - s);
+    if constexpr (N < 64) x &= (uint64_t{1} << N) - 1;
+    return x;
+}
+
+// 4-state inputs (non-Verilator simulators, debug path): one OR over every
+// bval word (top word masked to the vector width); the cold path names the
+// first offending leaf and aborts (never X -> 0).
+template <size_t N>
+void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask, const Lane (&lanes)[N],
+                     const char* function_name) {
+    uint32_t any = 0;
+    for (unsigned i = 0; i + 1 < nwords; ++i) any |= v[i].bval;
+    any |= v[nwords - 1].bval & top_mask;
+    if (any == 0) return;
+    for (const Lane& lane : lanes) {
+        for (uint32_t b = lane.bit; b < lane.bit + lane.width; ++b) {
+            if (((v[b / 32].bval >> (b % 32)) & 1U) == 0) continue;
+            std::fprintf(stderr, "Mate DPI fatal in %s: input '%s' received unsupported 4-state (X/Z) bits\n",
+                         function_name, kInputName[lane.leaf]);
+            std::fflush(stderr);
+            std::abort();
+        }
+    }
+    std::fprintf(stderr, "Mate DPI fatal in %s: 4-state bits outside every input lane\n", function_name);
+    std::fflush(stderr);
+    std::abort();
+}
+
+)MATE";
+
+    // Per packed input vector: the Lane table (cold 4-state check), its DPI word
+    // count / top-word mask, and apply_<name>: stores every leaf's storage words
+    // from constant bit offsets and returns nonzero iff any stored word changed.
+    auto emitInputLanes = [&](const std::string& name, const std::vector<const PortLeaf*>& leaves) {
         const LaneLayout layout = laneLayout(leaves);
         out << "constexpr Lane " << name << "[] = {\n";
         for (size_t j = 0; j < leaves.size(); ++j) {
-            out << "    {k" << kind << "_" << leafIdentifier(leaves[j]->leaf_name) << ", "
-                << layout.word[j] << ", " << abiWordCount(leaves[j]->type) << ", "
-                << topWordMask(leaves[j]->type) << "},\n";
+            out << "    {kInput_" << leafIdentifier(leaves[j]->leaf_name) << ", " << layout.bit[j] << ", "
+                << leaves[j]->type.width << "},\n";
         }
         out << "};\n";
+        out << "constexpr unsigned " << name << "Words = " << layout.dpiWords() << ";\n";
+        out << "constexpr uint32_t " << name << "TopMask = " << topDpiWordMask(layout.total_bits) << ";\n";
+        out << "template <typename Vec>\n";
+        out << "inline uint64_t apply_" << name << "(uint64_t* const* iw, const Vec* v) {\n";
+        out << "    uint64_t diff = 0;\n";
+        for (size_t j = 0; j < leaves.size(); ++j) {
+            const int width = leaves[j]->type.width;
+            out << "    {\n";
+            out << "        uint64_t* d = iw[kInput_" << leafIdentifier(leaves[j]->leaf_name) << "];\n";
+            for (int k = 0; 64 * k < width; ++k) {
+                out << "        const uint64_t x" << k << " = dpiBits<" << layout.bit[j] + 64 * k << ", "
+                    << std::min(64, width - 64 * k) << ">(v);\n";
+                out << "        diff |= d[" << k << "] ^ x" << k << ";\n";
+                out << "        d[" << k << "] = x" << k << ";\n";
+            }
+            out << "    }\n";
+        }
+        out << "    return diff;\n";
+        out << "}\n";
+    };
+    // Per packed output vector: gather_<name> writes EVERY DPI word of the
+    // vector (bval 0 for logic vectors), each the OR of the masked leaf storage
+    // words overlapping it, from constant offsets.
+    auto emitOutputLanes = [&](const std::string& name, const std::vector<const PortLeaf*>& leaves) {
+        const LaneLayout layout = laneLayout(leaves);
+        struct Piece {
+            std::string var;
+            int lo;
+            int n;
+        };
+        std::vector<Piece> pieces;
+        out << "template <typename Vec>\n";
+        out << "inline void gather_" << name << "(const uint64_t* const* ow, Vec* v) {\n";
+        for (size_t j = 0; j < leaves.size(); ++j) {
+            const int width = leaves[j]->type.width;
+            for (int k = 0; 64 * k < width; ++k) {
+                const int n = std::min(64, width - 64 * k);
+                const std::string var = std::format("s{}", pieces.size());
+                out << "    const uint64_t " << var << " = ow[kOutput_" << leafIdentifier(leaves[j]->leaf_name)
+                    << "][" << k << "] & " << lowBitsMask(n) << ";\n";
+                pieces.push_back({var, layout.bit[j] + 64 * k, n});
+            }
+        }
+        for (int w = 0; w < layout.dpiWords(); ++w) {
+            std::string expr;
+            for (const Piece& piece : pieces) {
+                if (piece.lo >= 32 * (w + 1) || piece.lo + piece.n <= 32 * w) continue;
+                if (!expr.empty()) expr += " | ";
+                if (piece.lo >= 32 * w) {
+                    expr += std::format("({} << {})", piece.var, piece.lo - 32 * w);
+                } else {
+                    expr += std::format("({} >> {})", piece.var, 32 * w - piece.lo);
+                }
+            }
+            if (expr.empty()) {
+                throw CompilerError(
+                    std::format("mate-dpi-codegen: output lane word {} of {} has no leaf bits", w, name));
+            }
+            out << "    putDpiWord(v, " << w << ", static_cast<uint32_t>(" << expr << "));\n";
+        }
+        out << "}\n";
     };
     std::vector<LeafIndex> data_inputs;
     data_inputs.reserve(ports.async_inputs.size() + ports.sync_inputs.size());
@@ -1457,12 +1514,12 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
         const auto& group = comb_analysis.groups[group_index];
         if (!group.input_leaves.empty()) {
-            emitLaneTable(std::format("kCone{}In", group_index), "Input", inputLeafPtrs(ports, group.input_leaves));
+            emitInputLanes(std::format("kCone{}In", group_index), inputLeafPtrs(ports, group.input_leaves));
         }
-        emitLaneTable(std::format("kCone{}Out", group_index), "Output", outputLeafPtrs(ports, group.output_leaves));
+        emitOutputLanes(std::format("kCone{}Out", group_index), outputLeafPtrs(ports, group.output_leaves));
     }
-    if (!data_inputs.empty()) emitLaneTable("kDataIn", "Input", inputLeafPtrs(ports, data_inputs));
-    if (!trace_only_inputs.empty()) emitLaneTable("kTraceOnlyIn", "Input", inputLeafPtrs(ports, trace_only_inputs));
+    if (!data_inputs.empty()) emitInputLanes("kDataIn", inputLeafPtrs(ports, data_inputs));
+    if (!trace_only_inputs.empty()) emitInputLanes("kTraceOnlyIn", inputLeafPtrs(ports, trace_only_inputs));
     out << "\n";
 
     // No static mutable state: everything per instance lives here (several
@@ -1748,7 +1805,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
         const auto& group = comb_analysis.groups[group_index];
         const bool has_inputs = !group.input_leaves.empty();
-        const int out_words = laneLayout(outputLeafPtrs(ports, group.output_leaves)).total_words;
+        const int out_words = laneLayout(outputLeafPtrs(ports, group.output_leaves)).dpiWords();
         for (bool full : {false, true}) {
             const std::string name = std::format("{}_cone_{}{}", prefix, group_index, full ? "_full" : "");
             const char* vec = full ? "svLogicVecVal" : "svBitVecVal";
@@ -1757,7 +1814,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
             if (has_inputs) out << ", const " << vec << "* in";
             out << ", " << vec << "* out) {\n";
             out << "    if (!initialized || !context_handle) {\n";
-            out << "        std::memset(out, 0, sizeof(" << vec << ") * " << 2 * out_words << ");\n";
+            out << "        std::memset(out, 0, sizeof(" << vec << ") * " << out_words << ");\n";
             out << "        return;\n";
             out << "    }\n";
             out << "    Context& context = *static_cast<Context*>(context_handle);\n";
@@ -1766,11 +1823,12 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
             out << cGensArray(ngens);
             if (has_inputs) {
                 if (full) {
-                    out << "        checkKnownLanes(in, kCone" << group_index << "In, \"" << name << "\");\n";
+                    out << "        checkKnownLanes(in, kCone" << group_index << "InWords, kCone" << group_index
+                        << "InTopMask, kCone" << group_index << "In, \"" << name << "\");\n";
                     out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
                 }
-                out << "        if (applyLanes(context.in_words.data(), in, kCone" << group_index
-                    << "In) != 0) m.inputs_dirty = true;\n";
+                out << "        if (apply_kCone" << group_index
+                    << "In(context.in_words.data(), in) != 0) m.inputs_dirty = true;\n";
             }
             out << "        detail::sync(m, gens, kGens);\n";
             out << "        detail::settleIfDirty(m);\n";
@@ -1778,7 +1836,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
                 if (has_inputs) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
                 out << "        logEvals(context, time_ns, \"eval-cone\");\n";
             }
-            out << "        gatherLanes(context.out_words.data(), out, kCone" << group_index << "Out);\n";
+            out << "        gather_kCone" << group_index << "Out(context.out_words.data(), out);\n";
             out << "    } catch (const std::exception& e) {\n";
             out << "        failDpiCall(\"" << name << "\", e.what());\n";
             out << "    }\n";
@@ -1824,10 +1882,10 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
             out << "    try {\n";
             if (!data_inputs.empty()) {
                 if (full) {
-                    out << "        checkKnownLanes(in, kDataIn, \"" << name << "\");\n";
+                    out << "        checkKnownLanes(in, kDataInWords, kDataInTopMask, kDataIn, \"" << name << "\");\n";
                     out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
                 }
-                out << "        if (applyLanes(context.in_words.data(), in, kDataIn) != 0) m.inputs_dirty = true;\n";
+                out << "        if (apply_kDataIn(context.in_words.data(), in) != 0) m.inputs_dirty = true;\n";
                 if (full) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
             }
             if (process.commits) {
@@ -1860,9 +1918,9 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         const std::string name = prefix + "_record_trace_inputs";
         out << "void " << name << "(void* context_handle, uint64_t time_ns, const svLogicVecVal* in) {\n";
         out << "    Context& context = checkedContext(context_handle);\n";
-        out << "    checkKnownLanes(in, kTraceOnlyIn, \"" << name << "\");\n";
+        out << "    checkKnownLanes(in, kTraceOnlyInWords, kTraceOnlyInTopMask, kTraceOnlyIn, \"" << name << "\");\n";
         out << "    flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
-        out << "    if (applyLanes(context.in_words.data(), in, kTraceOnlyIn) != 0) context.instance->inputs_dirty = true;\n";
+        out << "    if (apply_kTraceOnlyIn(context.in_words.data(), in) != 0) context.instance->inputs_dirty = true;\n";
         out << "    if (context.tracer) context.pending_trace_time = time_ns;\n";
         out << "}\n\n";
     }
@@ -1945,7 +2003,7 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     std::vector<LeafIndex> data_inputs;
     data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
     data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    const int data_words = laneLayout(inputLeafPtrs(ports, data_inputs)).total_words;
+    const int data_bits = laneLayout(inputLeafPtrs(ports, data_inputs)).total_bits;
     // Every hot entry point comes in two variants (see makeCpp): <name> with
     // bit-typed packed vectors and no time, imported only for Verilator (a
     // 2-state simulator), and <name>_full with logic-typed vectors (bval checked
@@ -1981,17 +2039,17 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
         std::string lanes;
         if (!group.input_leaves.empty()) {
             lanes += std::format(",\n        input @TYPE@ [{}:0] in_lanes",
-                                 64 * laneLayout(inputLeafPtrs(ports, group.input_leaves)).total_words - 1);
+                                 laneLayout(inputLeafPtrs(ports, group.input_leaves)).total_bits - 1);
         }
         lanes += std::format(",\n        output @TYPE@ [{}:0] out_lanes",
-                             64 * laneLayout(outputLeafPtrs(ports, group.output_leaves)).total_words - 1);
+                             laneLayout(outputLeafPtrs(ports, group.output_leaves)).total_bits - 1);
         emitImportPair(std::format("cone_{}", group_index),
                        ",\n        input bit initialized" + svGensFormals(sv_ngens), lanes);
     }
     // One fused entry point per edge process: ctx, [time,] the gens (committing
     // edges only) and every data input's lane.
     const std::string data_lanes =
-        data_inputs.empty() ? "" : std::format(",\n        input @TYPE@ [{}:0] in_lanes", 64 * data_words - 1);
+        data_inputs.empty() ? "" : std::format(",\n        input @TYPE@ [{}:0] in_lanes", data_bits - 1);
     for (const auto& process : sv_edge_processes) {
         emitImportPair(edgeFunctionStem(ports, process), process.commits ? svGensFormals(sv_ngens) : "",
                        data_lanes);
@@ -2001,7 +2059,7 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
         out << "    import \"DPI-C\" function void " << config.function_prefix << "_record_trace_inputs(\n";
         out << "        input chandle ctx,\n";
         out << "        input longint unsigned time_ns,\n";
-        out << "        input logic [" << 64 * laneLayout(inputLeafPtrs(ports, sv_trace_only)).total_words - 1
+        out << "        input logic [" << laneLayout(inputLeafPtrs(ports, sv_trace_only)).total_bits - 1
             << ":0] in_lanes\n";
         out << "    );\n\n";
     }
@@ -2110,8 +2168,8 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // Per comb group: the packed output-lane vector its DPI call writes (see
     // LaneLayout); the group's process unpacks it per leaf with part-selects.
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
-        const int words = laneLayout(outputLeafPtrs(ports, comb_analysis.groups[group_index].output_leaves)).total_words;
-        out << "    logic [" << 64 * words - 1 << ":0] mate_cone_" << group_index << "_out;\n";
+        const int bits = laneLayout(outputLeafPtrs(ports, comb_analysis.groups[group_index].output_leaves)).total_bits;
+        out << "    logic [" << bits - 1 << ":0] mate_cone_" << group_index << "_out;\n";
     }
     for (LeafIndex index : input_leaves) {
         const auto& input = ports.inputs[index.port];
@@ -2323,7 +2381,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             const LeafIndex index = group.output_leaves[j];
             const auto& port = ports.outputs[index.port];
             const auto& output = outputLeaf(ports, index);
-            const int low = 64 * out_layout.word[j];
+            const int low = out_layout.bit[j];
             const std::string lane = std::format("{}[{}:{}]", out_vec, low + output.type.width - 1, low);
             out << "        " << svOutputLeafExpr(output) << " = "
                 << svOutputLeafValueExpr(port, output, lane) << ";\n";

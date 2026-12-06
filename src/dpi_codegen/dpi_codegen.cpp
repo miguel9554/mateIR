@@ -3315,7 +3315,8 @@ struct NativeFlopCommitCode {
 // only, contiguous, constant offsets):
 // - pendClockDomainN fills every block entry: the pre-edge FlopD snapshot
 //   value when the flop's guard passes (none of its async resets reads at its
-//   active level, read live from `inputs`), else the live Q value.
+//   active level, read live from `inputs`), else the live Q value. Each
+//   distinct guard is evaluated once per call (flops grouped by guard).
 // - applyClockDomainN copies the whole block into the domain's Q slots.
 // Also emits snapshotFlopD, copying every FlopD slot into the contiguous
 // snapshot buffer the pend functions read.
@@ -3465,24 +3466,41 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
             << "(std::span<const mate::abi::NativeWordSlot> inputs, "
                "std::span<const mate::abi::NativeWordSlot> storage, const uint64_t* flopd, "
                "uint64_t* pending) {\n";
+        // Flops grouped by their async-reset guard (the set of (reset level
+        // input, active level) pairs they are held by): each distinct guard is
+        // evaluated once per call, then straight-line copies per group. The
+        // pending entries are disjoint, so emission order is irrelevant.
+        using GuardKey = std::set<std::pair<size_t, bool>>;
+        std::map<GuardKey, std::vector<const RuntimeFlopMetadata*>> flops_by_guard;
         if (flop_it != rt.flops_by_clock.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
                 const auto& flop = rt.flops.at(flop_id.value);
-                std::string guard_expr;
+                GuardKey key;
                 for (ResetId reset_id : flop.reset_domains.ids) {
                     const auto& reset_meta = resetMetadataForDomain(reset_id);
-                    const bool active_level_is_one = (reset_meta.active_edge == POSEDGE);
-                    const std::string term = std::format(
-                        "(((inputs[{}].nwords > 0 && (inputs[{}].words[0] & 1ULL) != 0)) == {})",
-                        reset_meta.source_input.value,
-                        reset_meta.source_input.value,
-                        active_level_is_one ? "true" : "false");
-                    guard_expr += guard_expr.empty() ? term : (" || " + term);
+                    key.insert({reset_meta.source_input.value, reset_meta.active_edge == POSEDGE});
                 }
-                out << "    ";
-                if (!guard_expr.empty()) out << "if (!(" << guard_expr << ")) ";
-                out << "{\n";
-                for (const auto& leaf : flop.leaves) {
+                flops_by_guard[key].push_back(&flop);
+            }
+        }
+        size_t guard_index = 0;
+        for (const auto& [key, flops] : flops_by_guard) {
+            std::string guard_expr;
+            for (const auto& [input, active_level_is_one] : key) {
+                const std::string term = std::format(
+                    "(((inputs[{}].nwords > 0 && (inputs[{}].words[0] & 1ULL) != 0)) == {})",
+                    input, input, active_level_is_one ? "true" : "false");
+                guard_expr += guard_expr.empty() ? term : (" || " + term);
+            }
+            std::string indent = "    ";
+            if (!guard_expr.empty()) {
+                const std::string held = std::format("held{}", guard_index++);
+                out << "    const bool " << held << " = " << guard_expr << ";\n";
+                out << "    if (!" << held << ") {\n";
+                indent = "        ";
+            }
+            for (const RuntimeFlopMetadata* flop : flops) {
+                for (const auto& leaf : flop->leaves) {
                     const size_t q = flopQStorageIndex(leaf.q_node);
                     const size_t d = flopDStorageIndex(leaf.d_node);
                     const size_t n = wordsForWidth(leaf.type.width);
@@ -3493,31 +3511,32 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                         // copyBits of `width` bits into a clean entry).
                         const size_t full = leaf.type.width % 64 == 0 ? n : n - 1;
                         if (full > 0) {
-                            out << "        std::memcpy(pending + " << qo << ", flopd + " << dof
+                            out << indent << "std::memcpy(pending + " << qo << ", flopd + " << dof
                                 << ", " << full * 8 << ");\n";
                         }
                         if (full < n) {
-                            out << "        pending[" << qo + n - 1 << "] = flopd[" << dof + n - 1
+                            out << indent << "pending[" << qo + n - 1 << "] = flopd[" << dof + n - 1
                                 << "] & " << topMaskLiteral(leaf.type.width) << ";\n";
                         }
                     } else {
-                        out << "        mate::wordops::copyBits(pending + " << qo << ", " << n << ", "
+                        out << indent << "mate::wordops::copyBits(pending + " << qo << ", " << n << ", "
                             << leaf.type.width << ", 0, flopd + " << dof << ", "
                             << wordsForWidth(storageSlotWidth(d)) << ", " << leaf.type.width
                             << ", 0, " << leaf.type.width << ");\n";
                     }
                 }
-                out << "    }\n";
-                if (!guard_expr.empty()) {
-                    // Held by an active async reset: the entry keeps live Q.
-                    out << "    else {\n";
-                    for (const auto& leaf : flop.leaves) {
+            }
+            if (!guard_expr.empty()) {
+                // Held by an active async reset: the entries keep live Q.
+                out << "    } else {\n";
+                for (const RuntimeFlopMetadata* flop : flops) {
+                    for (const auto& leaf : flop->leaves) {
                         const size_t q = flopQStorageIndex(leaf.q_node);
                         out << "        std::memcpy(pending + " << q_offset.at(q) << ", storage[" << q
                             << "].words, " << wordsForWidth(leaf.type.width) * 8 << ");\n";
                     }
-                    out << "    }\n";
                 }
+                out << "    }\n";
             }
         }
         out << "}\n\n";

@@ -120,9 +120,14 @@ struct MateModel {
     size_t spill_words_count = 0;
     mate::abi::GeneratedCombinationalEvaluateFn evaluate_combinational = nullptr;
     std::vector<mate::abi::GeneratedResetApplyFn> reset_apply;
+    // Per reset: positions into flopq_storage_indices of the slots it writes.
+    std::vector<std::vector<size_t>> reset_written_flopq_positions;
     std::vector<mate::abi::GeneratedClockCommitFn> clock_commit;
     mate::abi::GeneratedFlopsInitFn flops_init = nullptr;
     std::vector<size_t> flopd_storage_indices;
+    // Storage (observable) indices of every FlopQ leaf slot, unique. The
+    // deferred-commit pending buffers cover exactly these slots.
+    std::vector<size_t> flopq_storage_indices;
 };
 
 // One contiguous word buffer for a list of storage slots, with a static
@@ -170,6 +175,24 @@ struct MateInstance {
     std::vector<uint64_t> flopd_snapshot_words;
     std::vector<NativeWordSlot> flopd_snapshot_slots;
     int32_t snapshot_epoch = -1;
+
+    // Deferred (post-NBA) flop commits; see the "Deferred commit model" block in
+    // mate_model_abi.h. One pending per clock domain and per reset domain. A
+    // pending holds the new values of only the FlopQ slots its commit changed
+    // (mask), parallel to model->flopq_storage_indices.
+    struct PendingCommit {
+        bool valid = false;
+        int32_t epoch = 0;
+        std::vector<uint8_t> mask;
+        std::vector<uint64_t> words;
+        std::vector<NativeWordSlot> slots;  // parallel to observable_slots; only FlopQ backed
+    };
+    std::vector<PendingCommit> clock_pending;
+    std::vector<PendingCommit> reset_pending;
+    // Scratch FlopQ-parallel slots a commit function writes into before the
+    // changed slots are moved to a pending.
+    std::vector<uint64_t> commit_scratch_words;
+    std::vector<NativeWordSlot> commit_scratch_slots;
 };
 
 namespace {
@@ -385,6 +408,104 @@ void evaluateAndPublish(MateInstance& instance) {
                                            instance.observable_slots, instance.spill_words);
 }
 
+bool anyPending(const MateInstance& instance) {
+    for (const auto& p : instance.clock_pending) if (p.valid) return true;
+    for (const auto& p : instance.reset_pending) if (p.valid) return true;
+    return false;
+}
+
+void clearPendings(MateInstance& instance) {
+    for (auto* list : {&instance.clock_pending, &instance.reset_pending}) {
+        for (auto& p : *list) {
+            p.valid = false;
+            std::fill(p.mask.begin(), p.mask.end(), uint8_t{0});
+        }
+    }
+}
+
+// Runs a commit/reset-apply function against scratch copies of the live FlopQ
+// slots, then moves every slot whose value changed into `pending` (tagged with
+// the epoch of the last mate_begin_edges). Live Q state is untouched. A second
+// commit into a still-outstanding pending of the same epoch merges (later
+// values win); both read the same pre-edge snapshot, so they agree. Clock
+// domains own disjoint flops, so clock pendings never overlap each other.
+//
+// `reset_positions` (reset pendings): positions into flopq_storage_indices of
+// exactly the slots the reset writes (emitted at codegen time). Those slots are
+// pended with the value `fn` produced even when it equals live Q: a clock
+// pending of the same epoch may hold a different value for that slot, and an
+// unmasked reset would lose to it at mate_sync. Reset pendings are applied
+// after clock pendings, so reset dominates regardless of process order.
+template <typename Fn>
+void commitToPending(MateInstance& instance, MateInstance::PendingCommit& pending, Fn&& fn,
+                     const std::vector<size_t>* reset_positions = nullptr) {
+    if (instance.snapshot_epoch < 0) {
+        throw mate::CompilerError(
+            "Mate ABI: deferred commit without a pre-edge snapshot "
+            "(mate_begin_edges was not called since init)");
+    }
+    if (pending.valid && pending.epoch != instance.snapshot_epoch) {
+        throw mate::CompilerError(
+            "Mate ABI: deferred commit while a pending from an earlier epoch is unapplied "
+            "(mate_sync was not called after the epoch changed)");
+    }
+    const auto& q_indices = instance.model->flopq_storage_indices;
+    for (size_t idx : q_indices) {
+        const NativeWordSlot& live = instance.observable_slots[idx];
+        std::copy(live.words, live.words + live.nwords, instance.commit_scratch_slots[idx].words);
+    }
+    fn(std::span<NativeWordSlot>(instance.commit_scratch_slots));
+    std::vector<uint8_t> forced;
+    if (reset_positions) {
+        forced.assign(q_indices.size(), uint8_t{0});
+        for (size_t k : *reset_positions) forced.at(k) = 1;
+    }
+    for (size_t k = 0; k < q_indices.size(); ++k) {
+        const size_t idx = q_indices[k];
+        const NativeWordSlot& live = instance.observable_slots[idx];
+        const NativeWordSlot& scratch = instance.commit_scratch_slots[idx];
+        if (reset_positions ? !forced[k]
+                            : std::equal(live.words, live.words + live.nwords, scratch.words)) {
+            continue;
+        }
+        std::copy(scratch.words, scratch.words + scratch.nwords, pending.slots[idx].words);
+        pending.mask[k] = 1;
+    }
+    pending.valid = true;
+    pending.epoch = instance.snapshot_epoch;
+}
+
+void applyPending(MateInstance& instance, MateInstance::PendingCommit& pending) {
+    const auto& q_indices = instance.model->flopq_storage_indices;
+    for (size_t k = 0; k < q_indices.size(); ++k) {
+        if (!pending.mask[k]) continue;
+        const size_t idx = q_indices[k];
+        const NativeWordSlot& src = pending.slots[idx];
+        const NativeWordSlot& live = instance.observable_slots[idx];
+        std::copy(src.words, src.words + src.nwords, live.words);
+        pending.mask[k] = 0;
+    }
+    pending.valid = false;
+}
+
+// Applies every pending whose epoch tag differs from `epoch` (clock pendings,
+// then reset pendings: reset dominates). Marks the instance dirty if any was
+// applied. Idempotent.
+void syncPendings(MateInstance& instance, int32_t epoch) {
+    if (epoch != 0 && epoch != 1) {
+        throw mate::CompilerError(std::format("Mate ABI: invalid edge epoch {}", epoch));
+    }
+    bool applied = false;
+    for (auto* list : {&instance.clock_pending, &instance.reset_pending}) {
+        for (auto& p : *list) {
+            if (!p.valid || p.epoch == epoch) continue;
+            applyPending(instance, p);
+            applied = true;
+        }
+    }
+    if (applied) instance.inputs_dirty = true;
+}
+
 // Drive the clock source signal, apply sync-input updates on the active edge
 // only, re-evaluate combinational logic so the flop commit sees fresh D
 // values, commit FlopD -> FlopQ for this clock domain, then re-evaluate once
@@ -447,26 +568,33 @@ void commitClockEdge(MateInstance& instance,
             instance.model->clock_commit.at(clock_id)(instance.input_slots, instance.observable_slots,
                                                       instance.observable_slots);
         } else {
-            if (instance.snapshot_epoch < 0) {
-                throw mate::CompilerError(
-                    "Mate ABI: mate_commit_clock without a pre-edge snapshot "
-                    "(mate_begin_edges was not called since init)");
-            }
-            instance.model->clock_commit.at(clock_id)(instance.input_slots, instance.observable_slots,
-                                                      instance.flopd_snapshot_slots);
+            // Deferred: write the domain's pending, not live Q (see mate_sync).
+            commitToPending(instance, instance.clock_pending.at(clock_id),
+                            [&](std::span<NativeWordSlot> scratch) {
+                instance.model->clock_commit.at(clock_id)(instance.input_slots, scratch,
+                                                          instance.flopd_snapshot_slots);
+            });
         }
     }
 }
 
 // Drive the reset source signal and, on the active edge, apply reset values to
 // this domain's FlopQ storage.
-void commitResetEdge(MateInstance& instance, size_t reset_id, const AbiReset& reset, MateEdge edge) {
+void commitResetEdge(MateInstance& instance, size_t reset_id, const AbiReset& reset, MateEdge edge,
+                     bool deferred) {
     const AbiInput& source = instance.model->inputs.at(reset.source_storage_index);
     setStorageFromEdge(instance.model->input_storage.at(source.storage_index), edge,
                        instance.input_words.dataAt(source.storage_index),
                        instance.input_words.countAt(source.storage_index));
     if (edge == reset.active_edge) {
-        instance.model->reset_apply.at(reset_id)(instance.observable_slots);
+        if (deferred) {
+            commitToPending(instance, instance.reset_pending.at(reset_id),
+                            [&](std::span<NativeWordSlot> scratch) {
+                instance.model->reset_apply.at(reset_id)(scratch);
+            }, &instance.model->reset_written_flopq_positions.at(reset_id));
+        } else {
+            instance.model->reset_apply.at(reset_id)(instance.observable_slots);
+        }
     }
 }
 
@@ -759,6 +887,11 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
     model.clock_commit = generated_metadata.clock_commit;
     model.flops_init = generated_metadata.flops_init;
     model.flopd_storage_indices = generated_metadata.flopd_storage_indices;
+    for (size_t i = 0; i < generated_metadata.storage.size(); ++i) {
+        if (generated_metadata.storage[i].kind == GeneratedStorageKind::FlopQ) {
+            model.flopq_storage_indices.push_back(i);
+        }
+    }
     for (size_t idx : model.flopd_storage_indices) {
         if (idx >= model.observable_storage.size()) {
             throw mate::CompilerError(std::format(
@@ -774,6 +907,24 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
         throw mate::CompilerError(std::format(
             "Mate ABI: generated model has {} clock-commit functions but {} clock domains",
             model.clock_commit.size(), model.clocks.size()));
+    }
+    if (generated_metadata.reset_written_storage_indices.size() != model.resets.size()) {
+        throw mate::CompilerError(std::format(
+            "Mate ABI: generated model has {} reset slot lists but {} reset domains",
+            generated_metadata.reset_written_storage_indices.size(), model.resets.size()));
+    }
+    for (const auto& slots : generated_metadata.reset_written_storage_indices) {
+        std::vector<size_t> positions;
+        for (size_t idx : slots) {
+            auto it = std::find(model.flopq_storage_indices.begin(),
+                                model.flopq_storage_indices.end(), idx);
+            if (it == model.flopq_storage_indices.end()) {
+                throw mate::CompilerError(std::format(
+                    "Mate ABI: reset writes storage slot {} which is not a FlopQ slot", idx));
+            }
+            positions.push_back(static_cast<size_t>(it - model.flopq_storage_indices.begin()));
+        }
+        model.reset_written_flopq_positions.push_back(std::move(positions));
     }
     for (const auto& fn : model.reset_apply) {
         if (!fn) throw mate::CompilerError("Mate ABI: generated model has a null reset-apply function");
@@ -842,6 +993,33 @@ MateStatusCode mate_instance_create(const MateModel* model,
                 offset += static_cast<size_t>(n);
             }
         }
+        {
+            // Deferred-commit buffers: FlopQ-parallel sparse slot tables.
+            MateInstance& inst = *instance;
+            size_t total = 0;
+            for (size_t idx : checked_model.flopq_storage_indices) {
+                total += static_cast<size_t>(inst.observable_slots.at(idx).nwords);
+            }
+            auto layout = [&](std::vector<uint64_t>& words, std::vector<NativeWordSlot>& slots) {
+                words.assign(total, 0);
+                slots.assign(inst.observable_slots.size(), NativeWordSlot{});
+                size_t offset = 0;
+                for (size_t idx : checked_model.flopq_storage_indices) {
+                    const int32_t n = inst.observable_slots.at(idx).nwords;
+                    slots.at(idx) = NativeWordSlot{words.data() + offset, n};
+                    offset += static_cast<size_t>(n);
+                }
+            };
+            layout(inst.commit_scratch_words, inst.commit_scratch_slots);
+            inst.clock_pending.resize(checked_model.clocks.size());
+            inst.reset_pending.resize(checked_model.resets.size());
+            for (auto* list : {&inst.clock_pending, &inst.reset_pending}) {
+                for (auto& pending : *list) {
+                    layout(pending.words, pending.slots);
+                    pending.mask.assign(checked_model.flopq_storage_indices.size(), 0);
+                }
+            }
+        }
         *out_instance = instance.release();
     });
 }
@@ -865,6 +1043,7 @@ MateStatusCode mate_instance_init(MateInstance* instance,
         MateInstance& checked = checkedInstance(instance);
         std::mt19937_64 rng(seed);
         checked.snapshot_epoch = -1;
+        clearPendings(checked);
         checked.model->flops_init(checked.observable_slots, flops_initial,
                                   use_initial_values != 0, rng);
         applyRawInputUpdates(checked, async_inputs, async_count);
@@ -1210,7 +1389,7 @@ MateStatusCode mate_commit_reset(MateInstance* instance,
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
         commitResetEdge(checked, static_cast<size_t>(reset_id),
-                        checkedReset(checked, reset_id), edge);
+                        checkedReset(checked, reset_id), edge, /*deferred=*/true);
     });
 }
 
@@ -1221,12 +1400,44 @@ MateStatusCode mate_begin_edges(MateInstance* instance, int32_t epoch, MateStatu
             throw mate::CompilerError(std::format("Mate ABI: invalid edge epoch {}", epoch));
         }
         if (checked.snapshot_epoch == epoch) return;
+        // A due pending must already be applied AND settled: the snapshot copies
+        // live D, which is only current after mate_sync + mate_settle_if_dirty.
+        for (const auto* list : {&checked.clock_pending, &checked.reset_pending}) {
+            for (const auto& p : *list) {
+                if (p.valid && p.epoch != epoch) {
+                    throw mate::CompilerError(
+                        "Mate ABI: mate_begin_edges with an unapplied pending from an earlier "
+                        "epoch (call mate_sync and mate_settle_if_dirty first)");
+                }
+            }
+        }
         for (size_t idx : checked.model->flopd_storage_indices) {
             const NativeWordSlot& src = checked.observable_slots[idx];
             const NativeWordSlot& dst = checked.flopd_snapshot_slots[idx];
             std::copy(src.words, src.words + src.nwords, dst.words);
         }
         checked.snapshot_epoch = epoch;
+    });
+}
+
+MateStatusCode mate_sync(MateInstance* instance, int32_t epoch, MateStatus* status) {
+    return guard(status, [&]() {
+        syncPendings(checkedInstance(instance), epoch);
+    });
+}
+
+MateStatusCode mate_eval_cone(MateInstance* instance,
+                              int32_t group_id,
+                              int32_t epoch,
+                              const MateInputUpdate* updates,
+                              int32_t update_count,
+                              MateStatus* status) {
+    return guard(status, [&]() {
+        MateInstance& checked = checkedInstance(instance);
+        (void)group_id;  // reserved: whole-design evaluation today, see mate_model_abi.h
+        applyRawInputUpdates(checked, updates, update_count);
+        syncPendings(checked, epoch);
+        if (checked.inputs_dirty) evaluateAndPublish(checked);
     });
 }
 
@@ -1251,6 +1462,10 @@ MateStatusCode mate_apply_clock(MateInstance* instance,
                                 MateStatus* status) {
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
+        if (anyPending(checked)) {
+            throw mate::CompilerError(
+                "Mate ABI: mate_apply_clock with outstanding deferred commits (mate_sync first)");
+        }
         commitClockEdge(checked, static_cast<size_t>(clock_id),
                         checkedClock(checked, clock_id), edge,
                         updates_before_edge, update_count,
@@ -1265,8 +1480,12 @@ MateStatusCode mate_apply_reset(MateInstance* instance,
                                 MateStatus* status) {
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
+        if (anyPending(checked)) {
+            throw mate::CompilerError(
+                "Mate ABI: mate_apply_reset with outstanding deferred commits (mate_sync first)");
+        }
         commitResetEdge(checked, static_cast<size_t>(reset_id),
-                        checkedReset(checked, reset_id), edge);
+                        checkedReset(checked, reset_id), edge, /*deferred=*/false);
         evaluateAndPublish(checked);
     });
 }

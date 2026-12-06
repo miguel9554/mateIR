@@ -924,7 +924,7 @@ const RuntimeResetMetadata& runtimeResetForPort(const RtlRuntimeModel& model, co
 }
 
 // DFG node backing a clock/reset port's source signal, for reachability
-// questions about the signal itself (see sourceSignalDrivesLogic).
+// questions about the signal itself (see sourceDrivesFlopD).
 const DFGNode* clockSourceNode(const RtlRuntimeModel& model, const Port& port) {
     const auto clocks = runtimeClocksForPort(model, port);
     if (clocks.empty()) {
@@ -963,10 +963,191 @@ const RuntimeClockMetadata& runtimeClockForPortEdge(
         "mate-dpi-codegen: clock '{}' has no runtime clock domain", port.name));
 }
 
+// One wrapper comb process (one always_comb, one DPI call). It is the sole
+// writer of every leaf of its output ports and is sensitive to exactly the data
+// inputs in `input_leaves` (plus nba_epoch and `initialized`). Purely
+// registered outputs have no input support: they only change when a deferred
+// commit lands, i.e. on nba_epoch. Flop boundaries need no special casing:
+// flop Q sources are producer-less INPUT nodes, so backward reachability from an
+// output stops there.
+struct WrapperOutputGroup {
+    std::vector<size_t> output_ports;      // indices into ModelPorts::outputs
+    std::vector<LeafIndex> output_leaves;  // every leaf of those ports
+    std::vector<LeafIndex> input_leaves;   // data-input leaves reaching any of them
+};
+
+// Output PORTS (never split: an always_comb variable has one writer) grouped by
+// identical data-input support. External-instance sink nets are ports too.
+struct WrapperCombAnalysis {
+    std::vector<WrapperOutputGroup> groups;
+};
+
+// Clock/reset source signals are NOT supported on the datapath: the wrapper's
+// single output process is woken by nba_epoch and the cone (data) inputs only,
+// so an output that depended on a clock/reset level would never refresh when
+// that signal toggles. The frontend already rejects this; this is the second
+// line of defence and throws instead of generating a wrapper that is silently
+// wrong.
+using DfgUserMap = std::map<const DFGNode*, std::vector<const DFGNode*>>;
+
+DfgUserMap buildDfgUserMap(const RtlRuntimeModel& model) {
+    if (!model.top().dfg) {
+        throw CompilerError("mate-dpi-codegen: top module has no DFG");
+    }
+    DfgUserMap users;
+    for (const auto& node : model.top().dfg->nodes) {
+        DFGTraversal::forEachInput(node.get(), [&](size_t, const DFGOutput& input) {
+            users[input.node].push_back(node.get());
+        });
+    }
+    return users;
+}
+
+// Every node forward-reachable from `source` (including it).
+std::set<const DFGNode*> forwardReachable(const DfgUserMap& users, const DFGNode* source) {
+    std::set<const DFGNode*> seen;
+    std::vector<const DFGNode*> stack{source};
+    while (!stack.empty()) {
+        const DFGNode* node = stack.back();
+        stack.pop_back();
+        if (!seen.insert(node).second) continue;
+        if (auto it = users.find(node); it != users.end()) {
+            for (const DFGNode* user : it->second) stack.push_back(user);
+        }
+    }
+    return seen;
+}
+
+// Whether a clock/reset source signal feeds a flop D sink. An edge's only
+// effect on the model is its own stored signal word; if that word is read by
+// logic reaching a flop D, the wrapper must re-evaluate after storing it.
+// (Reset levels are also read directly by the generated clock-commit code for
+// async-reset priority, but that reads input storage, not an evaluated value.)
+bool sourceDrivesFlopD(const RtlRuntimeModel& model, const DFGNode* source) {
+    if (!source) return false;
+    const auto reach = forwardReachable(buildDfgUserMap(model), source);
+    for (const auto& flop : model.metadata().flops) {
+        for (const auto& leaf : flop.leaves) {
+            if (leaf.d_node && leaf.d_node != source && reach.contains(leaf.d_node)) return true;
+        }
+    }
+    return false;
+}
+
+void rejectClockResetReachingOutput(const ModelPorts& ports, const RtlRuntimeModel& model) {
+    const auto users = buildDfgUserMap(model);
+    auto check = [&](const Port& port, const DFGNode* source, const char* kind) {
+        if (!source) return;
+        const auto reach = forwardReachable(users, source);
+        for (const auto& output : model.metadata().output_leaves) {
+            if (output.node && reach.contains(output.node)) {
+                throw CompilerError(std::format(
+                    "mate-dpi-codegen: {} '{}' reaches output leaf '{}' combinationally; "
+                    "clock/reset signals on the datapath are not supported by the DPI wrapper",
+                    kind, port.name, output.leaf_name));
+            }
+        }
+    };
+    for (size_t index : ports.clocks) {
+        check(ports.inputs[index], clockSourceNode(model, ports.inputs[index]), "clock");
+    }
+    for (size_t index : ports.resets) {
+        check(ports.inputs[index], resetSourceNode(model, ports.inputs[index]), "reset");
+    }
+}
+
+WrapperCombAnalysis analyzeWrapperCombDependence(const ModelPorts& ports,
+                                                 const RtlRuntimeModel& model) {
+    if (!model.top().dfg) {
+        throw CompilerError("mate-dpi-codegen: top module has no DFG");
+    }
+
+    std::vector<LeafIndex> data_inputs;
+    data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
+    data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
+    std::map<const DFGNode*, size_t> data_input_by_node;  // node -> position in data_inputs
+    for (size_t pos = 0; pos < data_inputs.size(); ++pos) {
+        const auto& leaf = inputLeaf(ports, data_inputs[pos]);
+        const auto* input = model.metadata().findInput(leaf.leaf_name);
+        if (!input || !input->node) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: data input leaf '{}' has no runtime input node",
+                leaf.leaf_name));
+        }
+        if (!data_input_by_node.emplace(input->node, pos).second) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: data input leaf '{}' shares its runtime input node with "
+                "another data input leaf", leaf.leaf_name));
+        }
+    }
+
+    WrapperCombAnalysis result;
+    std::map<std::vector<size_t>, size_t> group_by_support;
+    for (size_t port_index = 0; port_index < ports.outputs.size(); ++port_index) {
+        const auto& port = ports.outputs[port_index];
+        // Backward reachability from every leaf of the port, jointly.
+        std::set<size_t> support;
+        std::set<const DFGNode*> seen;
+        std::vector<const DFGNode*> stack;
+        for (const auto& leaf : port.leaves) {
+            const auto* output = model.metadata().findOutput(leaf.leaf_name);
+            if (!output) {
+                throw CompilerError(std::format(
+                    "mate-dpi-codegen: output leaf '{}' has no runtime metadata", leaf.leaf_name));
+            }
+            if (!output->node) {
+                throw CompilerError(std::format(
+                    "mate-dpi-codegen: output leaf '{}' has no DFG node", leaf.leaf_name));
+            }
+            stack.push_back(output->node);
+        }
+        while (!stack.empty()) {
+            const DFGNode* node = stack.back();
+            stack.pop_back();
+            if (!seen.insert(node).second) continue;
+            if (auto it = data_input_by_node.find(node); it != data_input_by_node.end()) {
+                support.insert(it->second);
+            }
+            DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
+                stack.push_back(input.node);
+            });
+        }
+        const std::vector<size_t> key(support.begin(), support.end());
+        auto [it, inserted] = group_by_support.try_emplace(key, result.groups.size());
+        if (inserted) {
+            WrapperOutputGroup group;
+            for (size_t pos : key) group.input_leaves.push_back(data_inputs[pos]);
+            result.groups.push_back(std::move(group));
+        }
+        auto& group = result.groups[it->second];
+        group.output_ports.push_back(port_index);
+        for (size_t leaf = 0; leaf < port.leaves.size(); ++leaf) {
+            group.output_leaves.push_back(LeafIndex{.port = port_index, .leaf = leaf});
+        }
+    }
+
+    // Every output leaf is written by exactly one group.
+    std::set<std::pair<size_t, size_t>> assigned;
+    for (const auto& group : result.groups) {
+        for (LeafIndex leaf : group.output_leaves) {
+            if (!assigned.insert({leaf.port, leaf.leaf}).second) {
+                throw CompilerError(std::format(
+                    "mate-dpi-codegen: output leaf '{}' assigned to two comb groups",
+                    outputLeaf(ports, leaf).leaf_name));
+            }
+        }
+    }
+    if (assigned.size() != allOutputLeaves(ports).size()) {
+        throw CompilerError("mate-dpi-codegen: an output leaf is in no comb group");
+    }
+    return result;
+}
+
 std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRuntimeModel& model) {
     std::ostringstream out;
     const auto input_leaves = allInputLeaves(ports);
     const auto output_leaves = allOutputLeaves(ports);
+    const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
     out << "#include \"abi/mate_model_abi.h\"\n";
     out << "#include \"svdpi.h\"\n";
     out << "#include \"tracer/tracer.h\"\n";
@@ -1127,15 +1308,17 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "    if (!raw) failDpiCall(\"checkedContext\", " << cppString(config.module_name + " DPI received null context handle") << ");\n";
     out << "    return *static_cast<Context*>(raw);\n";
     out << "}\n\n";
-    out << "void writeOutputs(Context& context";
-    for (LeafIndex index : output_leaves) {
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+    const auto& group_outputs = comb_analysis.groups[group_index].output_leaves;
+    out << "void writeOutputsGroup" << group_index << "(Context& context";
+    for (LeafIndex index : group_outputs) {
         const auto& output = outputLeaf(ports, index);
         out << ",\n                  " << cppDpiType(output.type, true) << " "
             << leafIdentifier(output.leaf_name);
     }
     out << ") {\n";
     out << "    MateStatus status{};\n";
-    for (LeafIndex index : output_leaves) {
+    for (LeafIndex index : group_outputs) {
         const auto& output = outputLeaf(ports, index);
         const std::string ident = leafIdentifier(output.leaf_name);
         out << "    std::array<uint64_t, " << abiWordCount(output.type) << "> words_" << ident << "{};\n";
@@ -1150,6 +1333,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         }
     }
     out << "}\n\n";
+    }
     out << "} // namespace\n\n";
     out << "extern \"C\" {\n\n";
     out << "void* " << config.function_prefix << "_create_context() {\n";
@@ -1215,9 +1399,18 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        context.eval_log_owned = true;\n";
     out << "    }\n";
     out << "}\n\n";
-    out << "void " << config.function_prefix << "_trace_dump(void* context_handle, uint64_t time_ns) {\n";
+    out << "void " << config.function_prefix << "_trace_dump(void* context_handle, uint64_t time_ns, svBit epoch) {\n";
     out << "    Context& context = checkedContext(context_handle);\n";
     out << "    if (!context.tracer) return;\n";
+    out << "    // Make the dump order-independent against the output process: release\n";
+    out << "    // deferred commits that are due at this epoch, then force an evaluation\n";
+    out << "    // (aliased clock/reset slots are only refreshed by evaluating).\n";
+    out << "    {\n";
+    out << "        MateStatus status{};\n";
+    out << "        check(mate_sync(context.instance, epoch ? 1 : 0, &status), status, \"" << config.function_prefix << "_trace_dump\");\n";
+    out << "        check(mate_settle(context.instance, &status), status, \"" << config.function_prefix << "_trace_dump\");\n";
+    out << "        logEvals(context, time_ns, \"trace\");\n";
+    out << "    }\n";
     out << "    if (context.pending_trace_time) {\n";
     out << "        // The wrapper's edge block starts with a record call at the\n";
     out << "        // current instant, so by the time a dump runs, any older pending\n";
@@ -1299,7 +1492,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         out << "        const int32_t " << name << "_count = static_cast<int32_t>(sizeof(" << name << ") / sizeof(" << name << "[0]));\n";
     };
 
-    emitFunctionHeader("init_values", input_leaves, true);
+    emitFunctionHeader("init_values", input_leaves, false);
     out << " {\n";
     out << "        auto& context = checkedContext(context_handle);\n";
     out << "        MateStatus status{};\n";
@@ -1317,23 +1510,64 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     emitUpdateArrayWithCount("sync_updates", ports.sync_inputs);
     out << "        check(mate_instance_init(context.instance, MATE_FLOPS_INITIAL_ZERO, 1, 0, async_updates, async_updates_count, sync_updates, sync_updates_count, &status), status, \"" << config.function_prefix << "_init_values\");\n";
     out << "        logEvals(context, time_ns, \"init\");\n";
-    out << "        writeOutputs(context";
-    for (LeafIndex index : output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
-    out << ");\n";
     out << "}\n\n";
 
-    emitFunctionHeader("set_input_values", data_inputs, true);
-    out << " {\n";
-    out << "        auto& context = checkedContext(context_handle);\n";
-    out << "        MateStatus status{};\n";
-    emitUpdateArrayWithCount("input_updates", data_inputs);
-    out << "        check(mate_set_inputs(context.instance, input_updates, input_updates_count, &status), status, \""
-        << config.function_prefix << "_set_input_values\");\n";
-    out << "        logEvals(context, time_ns, \"input-change\");\n";
-    out << "        writeOutputs(context";
-    for (LeafIndex index : output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
-    out << ");\n";
-    out << "}\n\n";
+    // One entry point per comb group (see WrapperOutputGroup): each is the only
+    // writer of its group's outputs and is called whenever nba_epoch, one of the
+    // group's input leaves or `initialized` changes. Before the DPI model exists
+    // (time 0, `initialized` still 0, ctx possibly null) there is nothing to
+    // evaluate: every output of the group is assigned 0 (the 2-state "reset"
+    // value; the real value is written as soon as `initialized` rises, in the
+    // same time step). After init it applies the group's inputs, releases due
+    // deferred commits (mate_sync) and evaluates only if dirty. The group id is
+    // passed through to mate_eval_cone (ignored natively: whole-design evaluation
+    // today).
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+        const auto& group = comb_analysis.groups[group_index];
+        int max_output_words = 1;
+        for (LeafIndex index : group.output_leaves) {
+            max_output_words = std::max(max_output_words, abiWordCount(outputLeaf(ports, index).type));
+        }
+        out << "void " << config.function_prefix << "_eval_cone_" << group_index << "(void* context_handle,\n"
+            << "                           uint64_t time_ns,\n"
+            << "                           svBit initialized,\n"
+            << "                           svBit epoch";
+        for (LeafIndex index : group.input_leaves) {
+            const auto& input = inputLeaf(ports, index);
+            out << ",\n                           " << cppDpiType(input.type, false) << " "
+                << leafIdentifier(input.leaf_name);
+        }
+        for (LeafIndex index : group.output_leaves) {
+            const auto& output = outputLeaf(ports, index);
+            out << ",\n                           " << cppDpiType(output.type, true) << " "
+                << leafIdentifier(output.leaf_name);
+        }
+        out << ") {\n";
+        out << "        if (!initialized || !context_handle) {\n";
+        out << "            static const uint64_t zero_words[" << max_output_words << "] = {};\n";
+        for (LeafIndex index : group.output_leaves) {
+            const auto& output = outputLeaf(ports, index);
+            const std::string ident = leafIdentifier(output.leaf_name);
+            if (output.type.width == 1) {
+                out << "            unpackScalarOutput(zero_words, " << ident << ");\n";
+            } else {
+                out << "            unpackVectorOutput<" << output.type.width << ">(zero_words, " << ident << ");\n";
+            }
+        }
+        out << "            return;\n";
+        out << "        }\n";
+        out << "        auto& context = checkedContext(context_handle);\n";
+        out << "        MateStatus status{};\n";
+        emitUpdateArrayWithCount("input_updates", group.input_leaves);
+        out << "        check(mate_eval_cone(context.instance, " << group_index
+            << ", epoch ? 1 : 0, input_updates, input_updates_count, &status), status, \""
+            << config.function_prefix << "_eval_cone_" << group_index << "\");\n";
+        out << "        logEvals(context, time_ns, \"eval-cone\");\n";
+        out << "        writeOutputsGroup" << group_index << "(context";
+        for (LeafIndex index : group.output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
+        out << ");\n";
+        out << "}\n\n";
+    }
 
     // Input recording: stores input values without evaluating. This runs
     // UNCONDITIONALLY (not trace-gated): clock-edge handlers only pass their
@@ -1405,6 +1639,13 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
                 << clockHandleIdentifier(model.metadata(), runtime_clock) << "), " << edgeAbiName(edge)
                 << ", nullptr, 0, &status), status, \"" << config.function_prefix
                 << "_commit_" << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "\");\n";
+            // Clock-as-data reaching a flop D: the stored level changed, so D
+            // must be re-derived before the next edge snapshots it.
+            if (sourceDrivesFlopD(model, clockSourceNode(model, clock))) {
+                out << "        check(mate_settle(context.instance, &status), status, \"" << config.function_prefix
+                    << "_commit_" << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "\");\n";
+                out << "        logEvals(context, time_ns, \"clock-level-settle\");\n";
+            }
             out << "}\n\n";
         }
     }
@@ -1422,6 +1663,11 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
                 << leafIdentifier(reset.leaves.front().leaf_name) << "), " << edgeAbiName(edge)
                 << ", &status), status, \"" << config.function_prefix << "_commit_"
                 << sanitizeIdentifier(reset.name) << "_" << edgeName(edge) << "\");\n";
+            if (sourceDrivesFlopD(model, resetSourceNode(model, reset))) {
+                out << "        check(mate_settle(context.instance, &status), status, \"" << config.function_prefix
+                    << "_commit_" << sanitizeIdentifier(reset.name) << "_" << edgeName(edge) << "\");\n";
+                out << "        logEvals(context, time_ns, \"reset-level-settle\");\n";
+            }
             out << "}\n\n";
         }
     }
@@ -1430,16 +1676,19 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     // an input changed earlier in this instant without triggering an evaluation
     // (the record block never evaluates, and the comb-refresh block only fires
     // for inputs that reach an output). No-op when nothing actually changed.
-    emitFunctionHeader("settle_if_dirty", {}, true);
-    out << " {\n";
+    // Writes no outputs: the comb process is their only writer. Releases any
+    // deferred commit that became visible (mate_sync) first, then settles, so
+    // the pre-edge D snapshot below sees post-NBA state.
+    out << "void " << config.function_prefix << "_settle_if_dirty(void* context_handle,\n"
+        << "                           uint64_t time_ns,\n"
+        << "                           svBit epoch) {\n";
     out << "        auto& context = checkedContext(context_handle);\n";
     out << "        MateStatus status{};\n";
+    out << "        check(mate_sync(context.instance, epoch ? 1 : 0, &status), status, \""
+        << config.function_prefix << "_settle_if_dirty\");\n";
     out << "        check(mate_settle_if_dirty(context.instance, &status), status, \""
         << config.function_prefix << "_settle_if_dirty\");\n";
     out << "        logEvals(context, time_ns, \"pre-edge-settle\");\n";
-    out << "        writeOutputs(context";
-    for (LeafIndex index : output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
-    out << ");\n";
     out << "}\n\n";
 
     // Pre-edge FlopD snapshot, epoch-tagged; see mate_begin_edges.
@@ -1454,20 +1703,6 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         << config.function_prefix << "_begin_edges\");\n";
     out << "}\n\n";
 
-    // One settle for every edge that landed in this simulation instant. Kept
-    // separate from the commits above so all of them read the same pre-edge
-    // flop D snapshot; see mate_commit_clock's contract.
-    emitFunctionHeader("settle", {}, true);
-    out << " {\n";
-    out << "        auto& context = checkedContext(context_handle);\n";
-    out << "        MateStatus status{};\n";
-    out << "        check(mate_settle(context.instance, &status), status, \""
-        << config.function_prefix << "_settle\");\n";
-    out << "        logEvals(context, time_ns, \"settle\");\n";
-    out << "        writeOutputs(context";
-    for (LeafIndex index : output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
-    out << ");\n";
-    out << "}\n\n";
 
     out << "} // extern \"C\"\n";
     return out.str();
@@ -1517,134 +1752,6 @@ void emitSvCallArgs(std::ostringstream& out,
     out << "\n";
 }
 
-// Output leaves with a combinational dependence on a top data input, plus the
-// input ports appearing in any such cone. This shapes the generated wrapper:
-// a comb-dependent output must refresh on (cone) input changes between
-// edges, while a purely registered output only ever changes at clock/reset
-// edges -- so for a fully registered design the input-change evaluation block
-// disappears entirely. Flop boundaries need no special casing in either
-// direction: flop Q sources are producer-less INPUT nodes (backward
-// reachability stops there) and flop D drivers have no DFG users past the D
-// sink (forward reachability stops there).
-struct WrapperCombAnalysis {
-    std::set<std::string> comb_output_leaf_names;
-    std::set<std::string> cone_input_port_names;
-};
-
-// Whether a clock/reset source signal is itself readable by the design --
-// clock-as-data, clock gating, a reset level feeding logic. An edge that does
-// NOT commit anything (the inactive edge of a clock, either edge of a reset
-// that is not its active one) changes exactly one thing: that signal's own
-// stored word. If the signal cannot reach an output leaf or a flop D sink,
-// nothing downstream can differ, and the wrapper skips the settle entirely.
-// Reset levels are additionally read directly by the generated clock-commit
-// code for async-reset priority, but that reads input storage, not an
-// evaluated value, so it does not need a settle either.
-bool sourceSignalDrivesLogic(const RtlRuntimeModel& model, const DFGNode* source) {
-    if (!source) return false;
-    if (!model.top().dfg) {
-        throw CompilerError("mate-dpi-codegen: top module has no DFG");
-    }
-    std::map<const DFGNode*, std::vector<const DFGNode*>> users;
-    for (const auto& node : model.top().dfg->nodes) {
-        DFGTraversal::forEachInput(node.get(), [&](size_t, const DFGOutput& input) {
-            users[input.node].push_back(node.get());
-        });
-    }
-    std::set<const DFGNode*> targets;
-    for (const auto& output : model.metadata().output_leaves) {
-        if (output.node) targets.insert(output.node);
-    }
-    for (const auto& flop : model.metadata().flops) {
-        for (const auto& leaf : flop.leaves) {
-            if (leaf.d_node) targets.insert(leaf.d_node);
-        }
-    }
-    std::set<const DFGNode*> seen;
-    std::vector<const DFGNode*> stack{source};
-    while (!stack.empty()) {
-        const DFGNode* node = stack.back();
-        stack.pop_back();
-        if (!seen.insert(node).second) continue;
-        if (node != source && targets.contains(node)) return true;
-        if (auto it = users.find(node); it != users.end()) {
-            for (const DFGNode* user : it->second) stack.push_back(user);
-        }
-    }
-    return false;
-}
-
-WrapperCombAnalysis analyzeWrapperCombDependence(const ModelPorts& ports,
-                                                 const RtlRuntimeModel& model) {
-    WrapperCombAnalysis result;
-    if (!model.top().dfg) {
-        throw CompilerError("mate-dpi-codegen: top module has no DFG");
-    }
-
-    std::map<const DFGNode*, size_t> port_by_data_input_node;
-    std::vector<LeafIndex> data_inputs;
-    data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
-    data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    for (LeafIndex index : data_inputs) {
-        const auto& leaf = inputLeaf(ports, index);
-        const auto* input = model.metadata().findInput(leaf.leaf_name);
-        if (!input || !input->node) {
-            throw CompilerError(std::format(
-                "mate-dpi-codegen: data input leaf '{}' has no runtime input node",
-                leaf.leaf_name));
-        }
-        port_by_data_input_node[input->node] = index.port;
-    }
-
-    std::map<const DFGNode*, bool> reaches_data_input;
-    std::function<bool(const DFGNode*)> reachesDataInput = [&](const DFGNode* node) -> bool {
-        auto it = reaches_data_input.find(node);
-        if (it != reaches_data_input.end()) return it->second;
-        reaches_data_input[node] = false;
-        bool reaches = port_by_data_input_node.contains(node);
-        DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
-            if (!reaches && reachesDataInput(input.node)) reaches = true;
-        });
-        return reaches_data_input[node] = reaches;
-    };
-    for (const auto& output : model.metadata().output_leaves) {
-        if (output.node && reachesDataInput(output.node)) {
-            result.comb_output_leaf_names.insert(output.leaf_name);
-        }
-    }
-
-    std::map<const DFGNode*, std::vector<const DFGNode*>> users;
-    for (const auto& node : model.top().dfg->nodes) {
-        DFGTraversal::forEachInput(node.get(), [&](size_t, const DFGOutput& input) {
-            users[input.node].push_back(node.get());
-        });
-    }
-    std::set<const DFGNode*> output_nodes;
-    for (const auto& output : model.metadata().output_leaves) {
-        if (output.node) output_nodes.insert(output.node);
-    }
-    std::map<const DFGNode*, bool> reaches_output;
-    std::function<bool(const DFGNode*)> reachesOutput = [&](const DFGNode* node) -> bool {
-        auto it = reaches_output.find(node);
-        if (it != reaches_output.end()) return it->second;
-        reaches_output[node] = false;
-        bool reaches = output_nodes.contains(node);
-        if (auto users_it = users.find(node); users_it != users.end()) {
-            for (const DFGNode* user : users_it->second) {
-                if (reaches) break;
-                if (reachesOutput(user)) reaches = true;
-            }
-        }
-        return reaches_output[node] = reaches;
-    };
-    for (const auto& [node, port_index] : port_by_data_input_node) {
-        if (reachesOutput(node)) {
-            result.cone_input_port_names.insert(ports.inputs[port_index].name);
-        }
-    }
-    return result;
-}
-
 std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRuntimeModel& model) {
     std::ostringstream out;
     const auto input_leaves = allInputLeaves(ports);
@@ -1663,18 +1770,35 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     out << "    import \"DPI-C\" function void " << config.function_prefix
         << "_enable_eval_log(input chandle ctx, input string path);\n";
     out << "    import \"DPI-C\" function void " << config.function_prefix
-        << "_trace_dump(input chandle ctx, input longint unsigned time_ns);\n\n";
+        << "_trace_dump(input chandle ctx, input longint unsigned time_ns, input bit epoch);\n\n";
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_init_values(\n";
-    emitSvImportArgs(out, input_leaves, output_leaves, ports);
+    emitSvImportArgs(out, input_leaves, {}, ports);
     out << "    );\n\n";
 
     std::vector<LeafIndex> sync_inputs;
     sync_inputs.insert(sync_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
     sync_inputs.insert(sync_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    out << "    import \"DPI-C\" function void " << config.function_prefix << "_set_input_values(\n";
-    emitSvImportArgs(out, sync_inputs, output_leaves, ports);
-    out << "    );\n\n";
+    // One output-writer entry point per comb group; see mate_eval_cone. Args:
+    // ctx, time, initialized, epoch, the group's input leaves, the group's output leaves.
+    const WrapperCombAnalysis import_analysis = analyzeWrapperCombDependence(ports, model);
+    for (size_t group_index = 0; group_index < import_analysis.groups.size(); ++group_index) {
+        const auto& group = import_analysis.groups[group_index];
+        out << "    import \"DPI-C\" function void " << config.function_prefix << "_eval_cone_" << group_index << "(\n";
+        out << "        input chandle ctx,\n";
+        out << "        input longint unsigned time_ns,\n";
+        out << "        input bit initialized,\n";
+        out << "        input bit epoch";
+        for (LeafIndex index : group.input_leaves) {
+            const auto& input = inputLeaf(ports, index);
+            out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
+        }
+        for (LeafIndex index : group.output_leaves) {
+            const auto& output = outputLeaf(ports, index);
+            out << ",\n" << svImportArg("output", output, nextOutputLeafName(output));
+        }
+        out << "\n    );\n\n";
+    }
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_record_input_values(\n";
     out << "        input chandle ctx,\n";
@@ -1714,17 +1838,15 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     }
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_settle_if_dirty(\n";
-    emitSvImportArgs(out, {}, output_leaves, ports);
+    out << "        input chandle ctx,\n";
+    out << "        input longint unsigned time_ns,\n";
+    out << "        input bit epoch\n";
     out << "    );\n\n";
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_begin_edges(\n";
     out << "        input chandle ctx,\n";
     out << "        input longint unsigned time_ns,\n";
     out << "        input bit epoch\n";
-    out << "    );\n\n";
-
-    out << "    import \"DPI-C\" function void " << config.function_prefix << "_settle(\n";
-    emitSvImportArgs(out, {}, output_leaves, ports);
     out << "    );\n\n";
 
     out << "endpackage\n";
@@ -1842,16 +1964,9 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // instantiates it and wires it to the model boundary: sinks are driven from
     // the DPI, sources feed back in, and clock/reset pass through untouched.
     for (const auto& instance : ports.external_instances) {
-        // A sink net is refreshed by the unclocked combinational block and
-        // committed again by the clocked edge block -- the same two-writer
-        // pattern the wrapper already uses for every output leaf, and
-        // intentional here. Verilator reports that as MULTIDRIVEN, so waive it
-        // on these wrapper-internal nets only.
-        out << "    /* verilator lint_off MULTIDRIVEN */\n";
         for (const auto& net : instance.ports) {
             out << "    logic " << svRange(net.type) << net.net_name << ";\n";
         }
-        out << "    /* verilator lint_on MULTIDRIVEN */\n";
         // Packed-struct ports: one packed net per port, connected to the
         // instance; each field leaf net maps to its bit range.
         std::set<std::string> declared_bundles;
@@ -1904,7 +2019,11 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
 
     out << "    chandle ctx;\n";
     out << "    logic initialized;\n";
+    // Written (non-blocking) by every edge process that commits something, so
+    // it has several writers on purpose: each toggles it once per NBA region.
+    out << "    /* verilator lint_off MULTIDRIVEN */\n";
     out << "    logic nba_epoch = 1'b0;\n";
+    out << "    /* verilator lint_on MULTIDRIVEN */\n";
     // Set when +MATE_DPI_TRACE enabled the tracer. An edge that commits nothing
     // still has to settle while tracing: a clock/reset signal is re-registered
     // as its own internal observable in every submodule scope it enters, and
@@ -1912,8 +2031,6 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // settle would leave them stale in the waveform even though no simulation
     // state depends on them.
     out << "    logic trace_active;\n";
-    for (size_t index : ports.clocks) out << "    logic last_" << clockNetName(ports.inputs[index]) << ";\n";
-    for (size_t index : ports.resets) out << "    logic last_" << ports.inputs[index].name << ";\n";
     out << "\n";
     out << "    initial begin\n";
     for (const auto& group : iface_groups) {
@@ -1948,25 +2065,13 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "            end\n";
     out << "        end\n";
     out << "        initialized = 1'b0;\n";
-    for (size_t index : ports.clocks) {
-        const auto& clock = ports.inputs[index];
-        out << "        last_" << clockNetName(clock) << " = " << clockNetName(clock) << ";\n";
-    }
-    for (size_t index : ports.resets) {
-        const auto& reset = ports.inputs[index];
-        out << "        last_" << reset.name << " = " << reset.name << ";\n";
-    }
     out << "        #0;\n";
     out << "        " << config.function_prefix << "_init_values(\n";
-    emitSvCallArgs(out, input_leaves, output_leaves, ports);
+    emitSvCallArgs(out, input_leaves, {}, ports);
     out << "        );\n";
-    for (LeafIndex index : output_leaves) {
-        const auto& port = ports.outputs[index.port];
-        const auto& output = outputLeaf(ports, index);
-        out << "        " << svOutputLeafExpr(output) << " = "
-            << svOutputLeafValueExpr(port, output) << ";\n";
-    }
-    out << "        " << config.function_prefix << "_trace_dump(ctx, $time);\n";
+    // No output writes here: the output process below is their only writer; it
+    // wakes on `initialized` rising and publishes the post-init values.
+    out << "        " << config.function_prefix << "_trace_dump(ctx, $time, nba_epoch);\n";
     out << "        initialized = 1'b1;\n";
     out << "    end\n\n";
     out << "    final begin\n";
@@ -2016,43 +2121,46 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "\n" << indent << ");\n";
     };
 
+    // Output processes: one per comb group (see WrapperOutputGroup), each the ONLY
+    // writer of its ports' leaves (and external sink nets); no process reads an
+    // input that cannot reach a port it writes, so the wrapper adds no comb loop
+    // between groups. Woken by nba_epoch (deferred flop commits become visible once
+    // the NBA region of an edge's timestep has run), by any input that reaches
+    // an output combinationally, and by `initialized` (the model is created in
+    // the `initial` block; before that the call just assigns 0 to every output).
+    // It is a plain eval_cone call, so a no-op wake-up costs no evaluation.
+    //
+    // always_comb rather than an explicit @(...) list: the sensitivity is then
+    // exactly the variables read here (ctx, initialized, nba_epoch, cone inputs),
+    // it needs no hand-kept list that could drift from the call arguments, and
+    // Verilator schedules it as combinational logic after the NBA region that
+    // toggled nba_epoch. Consequence: blocking assigns only (Verilator rejects
+    // <= in always_comb as COMBDLY), including external sink nets; those are
+    // therefore written after the edge's NBA region, so the external module's
+    // own always_ff, triggered in the Active region of the edge, still samples
+    // their pre-edge value.
     const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
-    std::vector<LeafIndex> comb_output_leaves;
-    for (LeafIndex index : output_leaves) {
-        if (comb_analysis.comb_output_leaf_names.contains(outputLeaf(ports, index).leaf_name)) {
-            comb_output_leaves.push_back(index);
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+        const auto& group = comb_analysis.groups[group_index];
+        out << "    always_comb begin\n";
+        out << "        " << config.function_prefix << "_eval_cone_" << group_index << "(\n";
+        out << "                        ctx,\n";
+        out << "                        $time,\n";
+        out << "                        initialized,\n";
+        out << "                        nba_epoch";
+        for (LeafIndex index : group.input_leaves) {
+            out << ",\n                        " << svDpiInputSignal(ports.inputs[index.port], inputLeaf(ports, index));
         }
-    }
-
-    // Combinational-output refresh: only outputs with a comb dependence on a
-    // data input, fired only by the inputs in some such cone. Purely
-    // registered outputs are written exclusively by the edge block below, so
-    // a fully registered design gets no between-edge evaluation at all --
-    // safe because edge handlers re-send every input and re-evaluate
-    // internally before committing flops.
-    if (!comb_output_leaves.empty()) {
-        out << "    always @(";
-        emitSensitivityList(uniquePortNames(data_inputs, &comb_analysis.cone_input_port_names));
-        out << ") begin\n";
-        out << "        if (initialized) begin\n";
-        out << "            " << config.function_prefix << "_set_input_values(\n";
-        emitSvCallArgs(out, data_inputs, output_leaves, ports);
-        out << "            );\n";
-        for (LeafIndex index : comb_output_leaves) {
+        for (LeafIndex index : group.output_leaves) {
+            out << ",\n                        " << nextOutputLeafName(outputLeaf(ports, index));
+        }
+        out << "\n        );\n";
+        for (LeafIndex index : group.output_leaves) {
             const auto& port = ports.outputs[index.port];
             const auto& output = outputLeaf(ports, index);
-            // External sinks use a non-blocking assign so the external module
-            // always samples their PRE-edge values. Both this block and the
-            // external module's own always_ff can trigger on the same clock
-            // edge in unspecified order; a blocking write here would let the
-            // external module commit post-edge data. NBA lands strictly after
-            // every active-region always_ff, which is what RTL does. Top
-            // outputs keep blocking assigns so their behaviour is unchanged.
-            const char* assign_op = output.external ? "<=" : "=";
-            out << "            " << svOutputLeafExpr(output) << " " << assign_op << " "
+            out << "        " << svOutputLeafExpr(output) << " = "
                 << svOutputLeafValueExpr(port, output) << ";\n";
         }
-        out << "        end\n";
         out << "    end\n\n";
     }
 
@@ -2070,154 +2178,69 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "        end\n";
         out << "    end\n\n";
     }
-    out << "    always @(";
-    bool first_event = true;
-    for (size_t index : ports.clocks) {
-        if (!first_event) out << " or ";
-        first_event = false;
-        out << clockNetName(ports.inputs[index]);
-    }
-    for (size_t index : ports.resets) {
-        if (!first_event) out << " or ";
-        first_event = false;
-        out << ports.inputs[index].name;
-    }
-    out << ") begin\n";
-    for (size_t index : ports.clocks) {
-        const auto& clock = ports.inputs[index];
-        out << "        logic " << clockNetName(clock) << "_changed;\n";
-    }
-    for (size_t index : ports.resets) {
-        const auto& reset = ports.inputs[index];
-        out << "        logic " << reset.name << "_changed;\n";
-    }
-    out << "        logic need_settle;\n";
-    out << "\n";
-    for (size_t index : ports.clocks) {
-        const auto& clock = ports.inputs[index];
-        const std::string net = clockNetName(clock);
-        out << "        " << net << "_changed = (" << net << " !== last_" << net << ");\n";
-    }
-    for (size_t index : ports.resets) {
-        const auto& reset = ports.inputs[index];
-        out << "        " << reset.name << "_changed = (" << reset.name << " !== last_" << reset.name << ");\n";
-    }
-    out << "\n";
-    out << "        if (!initialized) begin\n";
-    for (size_t index : ports.clocks) {
-        const auto& clock = ports.inputs[index];
-        const std::string net = clockNetName(clock);
-        out << "            if (" << net << "_changed) last_" << net << " = " << net << ";\n";
-    }
-    for (size_t index : ports.resets) {
-        const auto& reset = ports.inputs[index];
-        out << "            if (" << reset.name << "_changed) last_" << reset.name << " = " << reset.name << ";\n";
-    }
-    out << "        end else begin\n";
-    if (!data_inputs.empty()) {
-        // Record the current inputs -- and flush the previous instant's
-        // pending observation -- BEFORE any edge processing commits flops.
-        // This makes trace correctness independent of SV event ordering
-        // between this block and the recording block at a new instant.
-        emitRecordCall("            ");
-    }
-
-    auto emitCommitOutputs = [&]() {
-        for (LeafIndex index : output_leaves) {
-            const auto& port = ports.outputs[index.port];
-            const auto& output = outputLeaf(ports, index);
-            out << "                " << svOutputLeafExpr(output) << " <= "
-                << svOutputLeafValueExpr(port, output) << ";\n";
-        }
-    };
-
-    // Every edge seen by this run commits first; the single settle below then
-    // evaluates once. All commits read the pre-edge flop D snapshot taken by
-    // _begin_edges under the current nba_epoch, which changes only in the NBA
-    // region: a clock edge that reaches this block in a later run of the same
-    // scheduler pass (e.g. an external clock output a delta late) still reads
-    // pre-edge D. That is what RTL non-blocking semantics require for
-    // coincident edges in different domains, and it makes the commit order
-    // unobservable.
-    //
-    // need_settle is accumulated rather than assumed: an edge that commits
-    // nothing (a clock's inactive edge, a reset's non-active edge) changes only
-    // that signal's own stored word, so it needs a settle only if the design
-    // actually reads that signal (sourceSignalDrivesLogic).
-    out << "            " << config.function_prefix << "_settle_if_dirty(\n";
-    emitSvCallArgs(out, {}, output_leaves, ports);
-    out << "            );\n";
-    out << "            " << config.function_prefix << "_begin_edges(ctx, $time, nba_epoch);\n";
-    out << "            nba_epoch <= ~nba_epoch;\n";
-    out << "            need_settle = trace_active;\n";
-    for (size_t clock_index : ports.clocks) {
-        const auto& clock = ports.inputs[clock_index];
-        const bool clock_drives_logic =
-            sourceSignalDrivesLogic(model, clockSourceNode(model, clock));
-        const std::string net = clockNetName(clock);
-        out << "            if (" << net << "_changed) begin\n";
-        out << "                last_" << net << " = " << net << ";\n";
-        for (edge_t edge : {POSEDGE, NEGEDGE}) {
-            const auto& runtime_clock = runtimeClockForPortEdge(model, clock, edge);
-            const bool active_edge = runtime_clock.edge == edge;
-            out << (edge == POSEDGE ? "                if" : "                else if")
-                << " (" << net << " === 1'b" << (edge == POSEDGE ? "1" : "0") << ") begin\n";
-            out << "                    " << config.function_prefix << "_commit_"
-                << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "(\n";
-            emitSvCallArgs(out, {}, {}, ports);
-            out << "                    );\n";
-            if (active_edge || clock_drives_logic) {
-                out << "                    need_settle = 1'b1;\n";
-            } else {
-                out << "                    // inactive edge and " << net
-                    << " drives no logic: nothing can have changed\n";
-            }
-            out << "                end\n";
-        }
-        out << "                else begin\n";
-        out << "                    $fatal(1, \"" << config.module_name
+    // Edge processes: one per (clock/reset signal, edge). They write NO outputs.
+    // An edge that commits (a clock's active edge, a reset's active edge) settles
+    // any due deferred commit, snapshots pre-edge D (epoch-tagged), fills the
+    // domain's pending buffer and toggles nba_epoch with a non-blocking assign,
+    // so the commit becomes visible exactly after the NBA region. Plain `always`
+    // (not always_ff): several processes write nba_epoch and call DPI.
+    // The other edge of each signal commits nothing but still has to publish the
+    // signal's level (async-reset priority reads it; clock-as-data reaches D), so
+    // it only stores the level and, when tracing, dumps.
+    // Edge detection is the event itself (no last_* state); the level is
+    // re-checked to be 2-state.
+    auto emitEdgeProcess = [&](const std::string& net, edge_t edge, const std::string& commit_fn,
+                               bool commits) {
+        const char* level = edge == POSEDGE ? "1" : "0";
+        out << "    always @(" << (edge == POSEDGE ? "posedge " : "negedge ") << net << ") begin\n";
+        out << "        if (initialized) begin\n";
+        out << "            if (" << net << " !== 1'b" << level << ") begin\n";
+        out << "                $fatal(1, \"" << config.module_name
             << " only accepts 2-state " << net << " values\");\n";
-        out << "                end\n";
-        out << "            end\n\n";
-    }
-
-    for (size_t reset_index : ports.resets) {
-        const auto& reset = ports.inputs[reset_index];
-        const bool reset_drives_logic =
-            sourceSignalDrivesLogic(model, resetSourceNode(model, reset));
-        const edge_t reset_active_edge = runtimeResetForPort(model, reset).active_edge;
-        out << "            if (" << reset.name << "_changed) begin\n";
-        out << "                last_" << reset.name << " = " << reset.name << ";\n";
-        for (edge_t edge : {POSEDGE, NEGEDGE}) {
-            out << (edge == POSEDGE ? "                if" : "                else if")
-                << " (" << reset.name << " === 1'b" << (edge == POSEDGE ? "1" : "0") << ") begin\n";
-            out << "                    " << config.function_prefix << "_commit_"
-                << sanitizeIdentifier(reset.name) << "_" << edgeName(edge) << "(\n";
-            emitSvCallArgs(out, {}, {}, ports);
-            out << "                    );\n";
-            if (edge == reset_active_edge || reset_drives_logic) {
-                out << "                    need_settle = 1'b1;\n";
-            } else {
-                out << "                    // reset release and " << reset.name
-                    << " drives no logic: nothing can have changed\n";
-            }
-            out << "                end\n";
+        out << "            end\n";
+        if (!data_inputs.empty()) {
+            // Record the current inputs -- and flush the previous instant's
+            // pending trace observation -- BEFORE this edge commits anything.
+            emitRecordCall("            ");
         }
-        out << "                else begin\n";
-        out << "                    $fatal(1, \"" << config.module_name
-            << " only accepts 2-state " << reset.name << " values\");\n";
-        out << "                end\n";
-        out << "            end\n\n";
+        if (commits) {
+            out << "            " << config.function_prefix << "_settle_if_dirty(ctx, $time, nba_epoch);\n";
+            out << "            " << config.function_prefix << "_begin_edges(ctx, $time, nba_epoch);\n";
+        }
+        out << "            " << config.function_prefix << "_" << commit_fn << "(ctx, $time);\n";
+        if (commits) {
+            out << "            nba_epoch <= ~nba_epoch;\n";
+        } else {
+            out << "            if (trace_active) " << config.function_prefix
+                << "_trace_dump(ctx, $time, nba_epoch);\n";
+        }
+        out << "        end\n";
+        out << "    end\n\n";
+    };
+    for (size_t index : ports.clocks) {
+        const auto& clock = ports.inputs[index];
+        for (edge_t edge : {POSEDGE, NEGEDGE}) {
+            const bool commits = runtimeClockForPortEdge(model, clock, edge).edge == edge;
+            emitEdgeProcess(clockNetName(clock), edge,
+                            "commit_" + sanitizeIdentifier(clock.name) + "_" + edgeName(edge), commits);
+        }
+    }
+    for (size_t index : ports.resets) {
+        const auto& reset = ports.inputs[index];
+        const edge_t active_edge = runtimeResetForPort(model, reset).active_edge;
+        for (edge_t edge : {POSEDGE, NEGEDGE}) {
+            emitEdgeProcess(reset.name, edge,
+                            "commit_" + sanitizeIdentifier(reset.name) + "_" + edgeName(edge),
+                            edge == active_edge);
+        }
     }
 
-    out << "            if (need_settle) begin\n";
-    out << "                " << config.function_prefix << "_settle(\n";
-    emitSvCallArgs(out, {}, output_leaves, ports);
-    out << "                );\n";
-    out << "            end\n";
-    out << "            " << config.function_prefix << "_trace_dump(ctx, $time);\n";
-    emitCommitOutputs();
-    out << "        end\n";
+    // Trace process (writes no outputs): dumps once the NBA region of an edge
+    // has made its commits visible. trace_dump itself syncs and evaluates, so
+    // it does not depend on running after the output process.
+    out << "    always @(nba_epoch) begin\n";
+    out << "        if (initialized && trace_active) " << config.function_prefix
+        << "_trace_dump(ctx, $time, nba_epoch);\n";
     out << "    end\n\n";
     out << "endmodule\n";
     return out.str();
@@ -3058,6 +3081,8 @@ struct NativeFlopCommitCode {
     std::vector<std::string> clock_commit_fn_names;
     std::string flops_init_fn_name;
     std::vector<size_t> flopd_storage_indices;
+    // Parallel to reset_apply_fn_names: FlopQ storage slots each reset writes.
+    std::vector<std::vector<size_t>> reset_written_storage_indices;
 };
 
 // Emits, per clock/reset domain, native FlopD->FlopQ commit and reset-apply
@@ -3107,6 +3132,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         const auto& reset_meta = rt.resets[reset_index];
         const std::string fn_name = std::format("applyResetDomain{}", reset_index);
         result.reset_apply_fn_names.push_back(fn_name);
+        std::set<size_t> written_slots;
         out << "void " << fn_name << "(std::span<mate::abi::NativeWordSlot> storage) {\n";
         auto flop_it = rt.flops_by_reset.find(reset_meta.domain_id);
         if (flop_it != rt.flops_by_reset.end()) {
@@ -3120,6 +3146,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                     const auto leaf_reset = reset_value
                         .resized(leaf.type.width, reset_value.isSigned())
                         .resized(leaf.type.width, leaf.type.isSigned());
+                    written_slots.insert(flopQStorageIndex(leaf.q_node));
                     out << "    " << fixedValueFromTypeExpr(leaf_reset, leaf.type)
                         << ".copyToWords(storage[" << flopQStorageIndex(leaf.q_node)
                         << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords);\n";
@@ -3127,6 +3154,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
             }
         }
         out << "}\n\n";
+        result.reset_written_storage_indices.emplace_back(written_slots.begin(), written_slots.end());
     }
 
     for (size_t clock_index = 0; clock_index < rt.clocks.size(); ++clock_index) {
@@ -3376,6 +3404,18 @@ NativeModelCode makeNativeModelCpp(const Config& config,
         out << "&" << flop_commit_code.reset_apply_fn_names[i];
     }
     out << "};\n";
+    out << "    metadata.reset_written_storage_indices = {";
+    for (size_t i = 0; i < flop_commit_code.reset_written_storage_indices.size(); ++i) {
+        if (i) out << ", ";
+        out << "{";
+        const auto& slots = flop_commit_code.reset_written_storage_indices[i];
+        for (size_t j = 0; j < slots.size(); ++j) {
+            if (j) out << ", ";
+            out << slots[j];
+        }
+        out << "}";
+    }
+    out << "};\n";
     out << "    metadata.clock_commit = {";
     for (size_t i = 0; i < flop_commit_code.clock_commit_fn_names.size(); ++i) {
         if (i) out << ", ";
@@ -3410,6 +3450,7 @@ namespace mate {
 
 DpiCodegenOutput generateDpiCodegen(const DpiCodegenConfig& config, const RtlRuntimeModel& model) {
     ModelPorts ports = collectPorts(model, collectPortTypeNames(model));
+    rejectClockResetReachingOutput(ports, model);
 
     std::filesystem::create_directories(config.out_dir);
 

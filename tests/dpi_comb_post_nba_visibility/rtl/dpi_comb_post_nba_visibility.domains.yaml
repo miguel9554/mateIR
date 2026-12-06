@@ -1,0 +1,16 @@
+module_name: dpi_comb_post_nba_visibility
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - obs_in
+    - gpio
+    - cnt_o
+    - obs_o

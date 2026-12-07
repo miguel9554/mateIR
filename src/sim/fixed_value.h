@@ -519,6 +519,20 @@ struct FixedValue {
         }
     }
 
+    // A two-way MUX (generated for a MUX with one case-label group plus a default).
+    // Single-word values select branch-free with a mask; both arms are already
+    // evaluated (generated arms are eager), so nothing is lost by reading both.
+    static FixedValue select(bool cond, const FixedValue& if_true, const FixedValue& if_false) {
+        if constexpr (kWords == 1) {
+            const uint64_t pick = uint64_t{0} - static_cast<uint64_t>(cond);
+            FixedValue result;
+            result.w[0] = (if_true.w[0] & pick) | (if_false.w[0] & ~pick);
+            return result;
+        } else {
+            return cond ? if_true : if_false;
+        }
+    }
+
     template <int TotalWidth, typename Part>
     static void appendConcatPart(FixedValue<TotalWidth, false>& result,
                                  int& dst,

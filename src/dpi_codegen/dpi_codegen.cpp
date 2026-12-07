@@ -3137,6 +3137,37 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                         return sameWidthExpr(nodeValue(arm), arm, type, node);
                     };
                     auto emitted = [&](size_t g) { return !(plan.default_group && *plan.default_group == g); };
+                    // Two-way MUX: one emitted group of exact keys (a few labels) plus the
+                    // default -> FixedValue::select on an equality test, no lambda/switch.
+                    // Exact-key equality on the zero-extended selector word is the same
+                    // whatever the label signedness (the switch path's int64/uint64 choice).
+                    if (key_width <= 64) {
+                        std::optional<size_t> only_group;
+                        size_t emitted_groups = 0;
+                        for (size_t g = 0; g < plan.groups.size(); ++g) {
+                            if (!emitted(g)) continue;
+                            ++emitted_groups;
+                            only_group = g;
+                        }
+                        constexpr size_t kMaxTwoWayKeys = 4;
+                        if (emitted_groups == 1) {
+                            const auto& keys = plan.groups[*only_group].keys;
+                            bool all_exact = !keys.empty() && keys.size() <= kMaxTwoWayKeys;
+                            for (const DFGMuxKey& key : keys) all_exact &= key.isExact();
+                            if (all_exact) {
+                                const std::string sel = nodeValue(node->muxSelector().node);
+                                std::string cond;
+                                for (const DFGMuxKey& key : keys) {
+                                    if (!cond.empty()) cond += " | ";
+                                    cond += std::format("({}.lowU64() == 0x{:x}ULL)", sel, key.value.lowU64());
+                                }
+                                expr = std::format("{}::select({}, {}, {})", fixedValueType(type), cond,
+                                                   groupData(plan.groups[*only_group]),
+                                                   sameWidthExpr(nodeValue(default_data), default_data, type, node));
+                                break;
+                            }
+                        }
+                    }
                     expr = std::format("[&]() -> {} {{\n", fixedValueType(type));
                     if (key_width <= 64) {
                         // Masks in first-appearance order; labels >= 2^63 need an unsigned switch.
@@ -3300,6 +3331,28 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                 }
 
                 case DFGOp::CONCAT: {
+                    if (type.width <= 64) {
+                        // Single word: one OR of the part words at generator-computed shifts.
+                        // Every FixedValue is zero above its width (fromWords/fromU64 mask,
+                        // op fast paths preserve it), so the parts need no masking.
+                        int total = 0;
+                        for (const auto& part : node->concatParts()) total += checkedType(part.node).width;
+                        if (total != type.width) {
+                            throw CompilerError(std::format(
+                                "[BUG] mate-dpi-codegen: {} parts total {} bits, expected {}",
+                                node->str(), total, type.width));
+                        }
+                        std::string words;
+                        int dst = total;
+                        for (const auto& part : node->concatParts()) {
+                            dst -= checkedType(part.node).width;
+                            if (!words.empty()) words += " | ";
+                            words += dst == 0 ? std::format("{}.lowU64()", nodeValue(part.node))
+                                              : std::format("({}.lowU64() << {})", nodeValue(part.node), dst);
+                        }
+                        expr = std::format("mate::FixedValue<{}, false>::fromU64({})", type.width, words);
+                        break;
+                    }
                     std::vector<std::string> parts;
                     for (const auto& part : node->concatParts()) {
                         parts.push_back(nodeValue(part.node));

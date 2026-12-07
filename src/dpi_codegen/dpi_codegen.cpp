@@ -306,6 +306,78 @@ std::string fixedValueType(const Type& type) {
                        type.isSigned() ? "true" : "false");
 }
 
+// Lowering of a SLICE whose indices are not affine (sliceAffinePattern
+// failed). Returns the member call to apply to the source FixedValue.
+//
+// Indices are split greedily into maximal segments: a repeat (two or more
+// equal indices: one source bit replicated, e.g. sign extension or {N{x[k]}})
+// or an ascending run (consecutive source bits to consecutive output bits).
+// Cost model (number of emitted operations):
+// - single-word source and result: gatherTerms, one shift+mask term per
+//   repeat segment and per distinct shift (src - dst) over the remaining bits
+//   (runs and leftover permutation bits that share a shift share a term).
+//   Terms <= output bits, so this always beats the per-bit gatherBits loop.
+// - otherwise: gatherSegments costs ~kSegmentCost bit-ops per segment
+//   (one wordops copy / fill), gatherBits one per output bit; pick the lower.
+std::string sliceGatherCall(const std::vector<int64_t>& indices, int src_width,
+                            const DFGNode* node) {
+    const int64_t n = static_cast<int64_t>(indices.size());
+    if (n == 0) throw CompilerError("mate-dpi-codegen: SLICE with no indices", node);
+    for (const int64_t idx : indices) {
+        if (idx < 0 || idx >= src_width) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: SLICE reads bit {} outside source width {}", idx, src_width),
+                node);
+        }
+    }
+    struct Segment {
+        bool repeat;
+        int64_t src;
+        int64_t dst;
+        int64_t len;
+    };
+    std::vector<Segment> segments;
+    for (int64_t j = 0; j < n;) {
+        int64_t len = 1;
+        const bool repeat = j + 1 < n && indices[j + 1] == indices[j];
+        while (j + len < n && indices[j + len] == indices[j] + (repeat ? 0 : len)) ++len;
+        segments.push_back(Segment{repeat, indices[j], j, len});
+        j += len;
+    }
+
+    if (src_width <= 64 && n <= 64) {
+        std::vector<std::string> terms;
+        std::map<int64_t, uint64_t> shift_masks;  // src - dst -> output bits
+        for (const auto& seg : segments) {
+            const uint64_t mask = wordops::lowMask(static_cast<int>(seg.len)) << seg.dst;
+            if (seg.repeat) {
+                terms.push_back(std::format("mate::gatherBroadcast({}, {:#x}ull)", seg.src, mask));
+            } else {
+                shift_masks[seg.src - seg.dst] |= mask;
+            }
+        }
+        for (const auto& [shift, mask] : shift_masks) {
+            terms.push_back(std::format("mate::gatherShift({}, {:#x}ull)", shift, mask));
+        }
+        std::string list;
+        for (const auto& term : terms) list += ", " + term;
+        return std::format(".gatherTerms<{}{}>()", n, list);
+    }
+
+    constexpr int64_t kSegmentCost = 8;
+    if (kSegmentCost * static_cast<int64_t>(segments.size()) <= n) {
+        std::string list;
+        for (const auto& seg : segments) {
+            list += std::format(", mate::{}({}, {}, {})", seg.repeat ? "gatherRepeat" : "gatherRun",
+                                seg.src, seg.dst, seg.len);
+        }
+        return std::format(".gatherSegments<{}{}>()", n, list);
+    }
+    std::string list;
+    for (const int64_t idx : indices) list += std::format(", {}", idx);
+    return std::format(".gatherBits<{}{}>()", n, list);
+}
+
 std::string fixedValueFromTypeExpr(int64_t value, const Type& type) {
     return std::format("{}::fromI64({})", fixedValueType(type), value);
 }
@@ -3220,17 +3292,9 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                                            pattern->lane_width,
                                            pattern->lane_count);
                     } else {
-                        std::string index_list;
-                        for (size_t j = 0; j < indices.size(); ++j) {
-                            if (j) index_list += ", ";
-                            index_list += std::to_string(indices[j]);
-                        }
-                        expr = std::format(
-                            "{}.gatherBits<{}>(std::array<int32_t, {}>{{{{{}}}}})",
-                            nodeValue(node->sliceSource().node),
-                            indices.size(),
-                            indices.size(),
-                            index_list);
+                        const DFGNode* source = node->sliceSource().node;
+                        expr = nodeValue(source) +
+                               sliceGatherCall(indices, checkedType(source).width, node);
                     }
                     break;
                 }

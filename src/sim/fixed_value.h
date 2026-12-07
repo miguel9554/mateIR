@@ -38,6 +38,48 @@ constexpr uint64_t constLowMask(int bits) {
     return (uint64_t{1} << bits) - 1;
 }
 
+// One OR-term of a single-word bit gather (FixedValue::gatherTerms), a
+// compile-time constant chosen by the codegen. A shift term contributes
+// ((src >> rsh) << lsh) & mask (one of rsh/lsh is zero): every output bit in
+// mask reads the source bit at the same distance. A broadcast term
+// contributes (0 - ((src >> rsh) & 1)) & mask: one source bit replicated over
+// mask (sign extension, {N{x[k]}}). Fields are plain values so the fold in
+// gatherTerms constant-folds to shift/and/or instructions.
+struct GatherTerm {
+    bool broadcast = false;
+    int rsh = 0;
+    int lsh = 0;
+    uint64_t mask = 0;
+};
+
+// Output bits in mask read source bit (bit - shift); shift may be negative.
+constexpr GatherTerm gatherShift(int shift, uint64_t mask) {
+    return GatherTerm{false, shift > 0 ? shift : 0, shift < 0 ? -shift : 0, mask};
+}
+
+// Output bits in mask all read source bit src_bit.
+constexpr GatherTerm gatherBroadcast(int src_bit, uint64_t mask) {
+    return GatherTerm{true, src_bit, 0, mask};
+}
+
+// One segment of a multi-word bit gather (FixedValue::gatherSegments): output
+// bits [dst, dst+len) read source bits [src, src+len) (run), or all read source
+// bit src (broadcast).
+struct GatherSegment {
+    bool broadcast = false;
+    int src = 0;
+    int dst = 0;
+    int len = 0;
+};
+
+constexpr GatherSegment gatherRun(int src, int dst, int len) {
+    return GatherSegment{false, src, dst, len};
+}
+
+constexpr GatherSegment gatherRepeat(int src_bit, int dst, int len) {
+    return GatherSegment{true, src_bit, dst, len};
+}
+
 template <int Width, bool Signed = false>
 struct FixedValue {
     static_assert(Width > 0, "FixedValue width must be positive");
@@ -179,14 +221,77 @@ struct FixedValue {
         return result;
     }
 
-    // Arbitrary bit gather: result bit j = source bit indices[j].
-    template <int OutWidth, size_t N>
-    FixedValue<OutWidth, false> gatherBits(const std::array<int32_t, N>& indices) const {
-        static_assert(static_cast<size_t>(OutWidth) == N,
+    // Single-word bit gather as an OR of constant shift/broadcast terms (see
+    // GatherTerm). One branch-free expression, so -O1 inlines and folds it.
+    template <int OutWidth, GatherTerm... Terms>
+    FixedValue<OutWidth, false> gatherTerms() const {
+        using Result = FixedValue<OutWidth, false>;
+        static_assert(kWords == 1 && Result::kWords == 1,
+                      "gatherTerms: single-word source and result only");
+        static_assert(((Terms.rsh >= 0 && Terms.rsh < 64 && Terms.lsh >= 0 && Terms.lsh < 64 &&
+                        (Terms.mask & ~Result::kTopWordMask) == 0) && ...),
+                      "gatherTerms: term out of range");
+        const uint64_t v = w[0];
+        Result result;
+        result.w[0] = (((Terms.broadcast ? (0 - ((v >> Terms.rsh) & 1))
+                                         : ((v >> Terms.rsh) << Terms.lsh)) &
+                        Terms.mask) |
+                       ... | uint64_t{0});
+        return result;
+    }
+
+    // Multi-word bit gather by segments (see GatherSegment); correct across
+    // word boundaries via wordops, not a fast path.
+    template <int OutWidth, GatherSegment... Segs>
+    FixedValue<OutWidth, false> gatherSegments() const {
+        using Result = FixedValue<OutWidth, false>;
+        // Array loops, not folds: clang caps fold expressions at 256 arguments.
+        static constexpr GatherSegment kSegs[] = {Segs...};
+        static_assert(
+            [] {
+                for (const GatherSegment& seg : kSegs) {
+                    if (!(seg.len > 0 && seg.src >= 0 && seg.dst >= 0 &&
+                          seg.dst + seg.len <= OutWidth &&
+                          (seg.broadcast ? seg.src < Width : seg.src + seg.len <= Width))) {
+                        return false;
+                    }
+                }
+                return true;
+            }(),
+            "gatherSegments: segment out of range");
+        Result result;
+        for (const GatherSegment& seg : kSegs) {
+            if (seg.broadcast) {
+                if (getBit(seg.src)) {
+                    wordops::setRangeOnes(result.w, Result::kWords, OutWidth, seg.dst,
+                                          seg.dst + seg.len);
+                }
+            } else {
+                wordops::copyBits(result.w, Result::kWords, OutWidth, seg.dst, w, kWords,
+                                  Width, seg.src, seg.len);
+            }
+        }
+        return result;
+    }
+
+    // Arbitrary bit gather: result bit j = source bit Indices[j].
+    template <int OutWidth, int... Indices>
+    FixedValue<OutWidth, false> gatherBits() const {
+        static_assert(static_cast<size_t>(OutWidth) == sizeof...(Indices),
                       "gatherBits: output width must equal index count");
+        static constexpr int kIndices[] = {Indices...};
+        // Array loop, not a fold: clang caps fold expressions at 256 arguments.
+        static_assert(
+            [] {
+                for (const int index : kIndices) {
+                    if (index < 0 || index >= Width) return false;
+                }
+                return true;
+            }(),
+            "gatherBits: index outside source width");
         FixedValue<OutWidth, false> result;
-        for (size_t j = 0; j < N; ++j) {
-            const size_t bit = static_cast<size_t>(indices[j]);
+        for (size_t j = 0; j < sizeof...(Indices); ++j) {
+            const size_t bit = static_cast<size_t>(kIndices[j]);
             const uint64_t value = (w[bit / 64] >> (bit % 64)) & 1;
             result.w[j / 64] |= value << (j % 64);
         }

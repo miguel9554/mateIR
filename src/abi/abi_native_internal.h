@@ -187,6 +187,14 @@ struct MateModel {
 };
 
 struct MateInstance {
+    MateInstance() = default;
+    // The FlatWordStorage views alias `words`; a copy or move would leave them
+    // pointing at the source's buffer.
+    MateInstance(const MateInstance&) = delete;
+    MateInstance& operator=(const MateInstance&) = delete;
+    MateInstance(MateInstance&&) = delete;
+    MateInstance& operator=(MateInstance&&) = delete;
+
     const MateModel* model = nullptr;
     // The instance word buffer: inputs | outputs | storage | spill, addressed by
     // the generated code at compile-time offsets (GeneratedWordLayout). The

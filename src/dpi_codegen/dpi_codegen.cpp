@@ -7,6 +7,7 @@
 #include "util/source_loc.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -487,6 +488,87 @@ std::optional<size_t> storageIndexForObservable(const RtlRuntimeModel& model,
             observable->full_path));
     }
     return observable->storage_slot;
+}
+
+// Observable seeds: an internal observable bound to a source node (INPUT or
+// CONST) is never computed by a node statement, so the evaluator copies its
+// source into its storage slot on every run of the seed's region. Only emitted
+// with observables on.
+bool isSeedObservable(const RuntimeObservableMetadata& observable) {
+    if (observable.kind != RuntimeObservableKind::Internal) return false;
+    const DFGNode* node = observable.node;
+    return node && (node->kind() == DFGOp::INPUT || node->kind() == DFGOp::CONST);
+}
+
+// Two-region evaluation (abi_native_internal.h, TWO-REGION EVALUATION). The
+// OUTPUT region is the backward closure of every top output leaf node (through
+// top inputs and flop Q, which are producer-less INPUT nodes), so it never
+// reads a D-region value; the D region is every other node. A seed belongs to
+// the OUTPUT region iff its source node does. Per runtime input id, which
+// regions read it: the OUTPUT region directly (it is closed under
+// predecessors); the D region TRANSITIVELY from its live results only -- its
+// FlopD stores, and with observables on its internal observable stores and
+// seeds (a D value reading an OUTPUT-region value is stale once an input of
+// that value changes; a dead D node, e.g. an unobserved alias of a clock,
+// changes nothing anyone reads). Both the evaluator
+// (region split) and the glue (which input stores / level stores dirty which
+// region) are generated from this one analysis.
+struct EvalRegions {
+    std::set<const DFGNode*> output_nodes;
+    std::vector<bool> input_read_by_outputs;  // by RuntimeInputId
+    std::vector<bool> input_read_by_d;
+};
+
+EvalRegions computeEvalRegions(const RtlRuntimeModel& model, bool emit_observables) {
+    if (!model.top().dfg) {
+        throw CompilerError("mate-dpi-codegen: top module has no DFG");
+    }
+    const auto& rt = model.metadata();
+    auto closeBackward = [](std::vector<const DFGNode*> stack, std::set<const DFGNode*>& seen) {
+        while (!stack.empty()) {
+            const DFGNode* node = stack.back();
+            stack.pop_back();
+            if (!seen.insert(node).second) continue;
+            DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
+                stack.push_back(input.node);
+            });
+        }
+    };
+    EvalRegions regions;
+    std::vector<const DFGNode*> roots;
+    for (const auto& output : rt.output_leaves) {
+        if (!output.node) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: output leaf '{}' has no DFG node", output.leaf_name));
+        }
+        roots.push_back(output.node);
+    }
+    closeBackward(std::move(roots), regions.output_nodes);
+
+    // Everything the D region's live results read: its FlopD-bound nodes and,
+    // with observables on, its internal-observable-bound nodes (computed or
+    // seeds), closed backward (through OUTPUT-region nodes).
+    roots.clear();
+    for (const auto& node : model.top().dfg->nodes) {
+        if (regions.output_nodes.contains(node.get())) continue;
+        if (storageIndexForObservable(model, node.get(), RuntimeObservableKind::FlopD) ||
+            (emit_observables && storageIndexForObservable(model, node.get(), RuntimeObservableKind::Internal))) {
+            roots.push_back(node.get());
+        }
+    }
+    std::set<const DFGNode*> d_reads;
+    closeBackward(std::move(roots), d_reads);
+
+    auto markInputs = [&](const std::set<const DFGNode*>& nodes, std::vector<bool>& read) {
+        read.assign(rt.input_leaves.size(), false);
+        for (const DFGNode* node : nodes) {
+            if (node->kind() != DFGOp::INPUT) continue;
+            if (const auto* input = findInputForNode(rt, node)) read.at(input->id.value) = true;
+        }
+    };
+    markInputs(regions.output_nodes, regions.input_read_by_outputs);
+    markInputs(d_reads, regions.input_read_by_d);
+    return regions;
 }
 
 void validateDpiSupportedPort(const ModuleNode& node) {
@@ -988,7 +1070,7 @@ const RuntimeResetMetadata& runtimeResetForPort(const RtlRuntimeModel& model, co
 }
 
 // DFG node backing a clock/reset port's source signal, for reachability
-// questions about the signal itself (see sourceDrivesFlopD).
+// questions about the signal itself (see rejectClockResetReachingOutput).
 const DFGNode* clockSourceNode(const RtlRuntimeModel& model, const Port& port) {
     const auto clocks = runtimeClocksForPort(model, port);
     if (clocks.empty()) {
@@ -1080,22 +1162,6 @@ std::set<const DFGNode*> forwardReachable(const DfgUserMap& users, const DFGNode
         }
     }
     return seen;
-}
-
-// Whether a clock/reset source signal feeds a flop D sink. An edge's only
-// effect on the model is its own stored signal word; if that word is read by
-// logic reaching a flop D, the wrapper must re-evaluate after storing it.
-// (Reset levels are also read directly by the generated clock-commit code for
-// async-reset priority, but that reads input storage, not an evaluated value.)
-bool sourceDrivesFlopD(const RtlRuntimeModel& model, const DFGNode* source) {
-    if (!source) return false;
-    const auto reach = forwardReachable(buildDfgUserMap(model), source);
-    for (const auto& flop : model.metadata().flops) {
-        for (const auto& leaf : flop.leaves) {
-            if (leaf.d_node && leaf.d_node != source && reach.contains(leaf.d_node)) return true;
-        }
-    }
-    return false;
 }
 
 void rejectClockResetReachingOutput(const ModelPorts& ports, const RtlRuntimeModel& model) {
@@ -1441,6 +1507,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     const auto output_leaves = allOutputLeaves(ports);
     const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
     const NativeWordLayout word_layout = nativeWordLayout(ports, model);
+    const EvalRegions regions = computeEvalRegions(model, config.emit_observables);
     const std::string& prefix = config.function_prefix;
     out << "#include \"abi/abi_native_internal.h\"\n";
     out << "#include \"abi/mate_model_abi.h\"\n";
@@ -1602,7 +1669,9 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
 
     // Per packed input vector: the Lane table (cold 4-state check), its DPI word
     // count / top-word mask, and apply_<name>: stores every leaf's storage words
-    // from constant bit offsets and returns nonzero iff any stored word changed.
+    // from constant bit offsets and returns the detail::kDirty* bits of the
+    // evaluation regions that read a leaf whose stored words changed (a leaf no
+    // region reads is stored without dirtying anything).
     auto emitInputLanes = [&](const std::string& name, const std::vector<const PortLeaf*>& leaves) {
         const LaneLayout layout = laneLayout(leaves);
         out << "constexpr Lane " << name << "[] = {\n";
@@ -1614,21 +1683,29 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "constexpr unsigned " << name << "Words = " << layout.dpiWords() << ";\n";
         out << "constexpr uint32_t " << name << "TopMask = " << topDpiWordMask(layout.total_bits) << ";\n";
         out << "template <typename Vec>\n";
-        out << "inline uint64_t apply_" << name << "(uint64_t* m, const Vec* v) {\n";
-        out << "    uint64_t diff = 0;\n";
+        out << "inline unsigned apply_" << name << "(uint64_t* m, const Vec* v) {\n";
+        out << "    uint64_t diff_out = 0;\n";
+        out << "    uint64_t diff_d = 0;\n";
         for (size_t j = 0; j < leaves.size(); ++j) {
             const int width = leaves[j]->type.width;
+            const auto* input = model.metadata().findInput(leaves[j]->leaf_name);
+            if (!input) {
+                throw CompilerError(std::format("mate-dpi-codegen: no runtime input '{}'", leaves[j]->leaf_name));
+            }
+            const bool read_out = regions.input_read_by_outputs.at(input->id.value);
+            const bool read_d = regions.input_read_by_d.at(input->id.value);
             out << "    {\n";
             out << "        uint64_t* d = m + kInputWord_" << leafIdentifier(leaves[j]->leaf_name) << ";\n";
             for (int k = 0; 64 * k < width; ++k) {
                 out << "        const uint64_t x" << k << " = dpiBits<" << layout.bit[j] + 64 * k << ", "
                     << std::min(64, width - 64 * k) << ">(v);\n";
-                out << "        diff |= d[" << k << "] ^ x" << k << ";\n";
+                if (read_out) out << "        diff_out |= d[" << k << "] ^ x" << k << ";\n";
+                if (read_d) out << "        diff_d |= d[" << k << "] ^ x" << k << ";\n";
                 out << "        d[" << k << "] = x" << k << ";\n";
             }
             out << "    }\n";
         }
-        out << "    return diff;\n";
+        out << "    return (diff_out != 0 ? detail::kDirtyOutputs : 0U) | (diff_d != 0 ? detail::kDirtyD : 0U);\n";
         out << "}\n";
     };
     // Per packed output vector: gather_<name> writes EVERY DPI word of the
@@ -1714,9 +1791,10 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "    // the raw event stream; everything else is a parsing question.\n";
     out << "    std::FILE* eval_log = nullptr;\n";
     out << "    bool eval_log_owned = false;\n";
-    out << "    // Eval count as of the last line written, so the next check knows\n";
-    out << "    // how many evaluations to emit.\n";
-    out << "    uint64_t eval_log_reported = 0;\n";
+    out << "    // Per-region eval counts as of the last lines written, so the next\n";
+    out << "    // check knows how many evaluations of each region to emit.\n";
+    out << "    uint64_t eval_log_reported_outputs = 0;\n";
+    out << "    uint64_t eval_log_reported_d = 0;\n";
     out << "\n";
     out << "    ~Context() {\n";
     out << "        MateStatus status{};\n";
@@ -1726,7 +1804,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "        // the trace is best-effort at teardown.\n";
     out << "        if (tracer && pending_trace_time && instance) {\n";
     out << "            try {\n";
-    out << "                detail::evaluate(*instance);\n";
+    out << "                detail::settleAll(*instance);\n";
     out << "                tracer->dump(*pending_trace_time);\n";
     out << "            } catch (...) {}\n";
     out << "        }\n";
@@ -1745,14 +1823,22 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     // repeated lines are the point, not a bug: the log stays a raw event stream
     // and all counting happens at parse time. Only the _full (debug) entry
     // points call it; the wrapper uses them whenever the log is on.
+    // Line format: "<time>: eval <site> <region>", region "out" (OUTPUT
+    // region) or "d" (D region); within one call the OUTPUT-region lines come
+    // first (the order a settle runs them in).
     out << "void logEvals(Context& context, uint64_t time_ns, const char* site) {\n";
     out << "    if (!context.eval_log) return;\n";
-    out << "    const uint64_t total = context.instance->evaluate_count;\n";
-    out << "    for (uint64_t i = context.eval_log_reported; i < total; ++i) {\n";
-    out << "        std::fprintf(context.eval_log, \"%llu: eval %s\\n\",\n";
+    out << "    const MateInstance& m = *context.instance;\n";
+    out << "    for (uint64_t i = context.eval_log_reported_outputs; i < m.evaluate_outputs_count; ++i) {\n";
+    out << "        std::fprintf(context.eval_log, \"%llu: eval %s out\\n\",\n";
     out << "                     (unsigned long long)time_ns, site);\n";
     out << "    }\n";
-    out << "    context.eval_log_reported = total;\n";
+    out << "    for (uint64_t i = context.eval_log_reported_d; i < m.evaluate_d_count; ++i) {\n";
+    out << "        std::fprintf(context.eval_log, \"%llu: eval %s d\\n\",\n";
+    out << "                     (unsigned long long)time_ns, site);\n";
+    out << "    }\n";
+    out << "    context.eval_log_reported_outputs = m.evaluate_outputs_count;\n";
+    out << "    context.eval_log_reported_d = m.evaluate_d_count;\n";
     out << "}\n\n";
     out << "Context& checkedContext(void* raw) {\n";
     out << "    if (!raw) failDpiCall(\"checkedContext\", " << cppString(config.module_name + " DPI received null context handle") << ");\n";
@@ -1762,14 +1848,15 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     // this FIRST (before applying them) and then sets pending_trace_time: a
     // call arriving with a later time means the pending instant is complete, so
     // evaluate once with its settled inputs (still in storage) and trace it at
-    // its own timestamp.
+    // its own timestamp. Only dirty regions are evaluated: every source of a
+    // stale observable word (input, FlopQ, clock/reset level) marks its readers.
     out << "void flushPendingTraceInstant(Context& context, uint64_t time_ns, const char* function_name) {\n";
     out << "    if (!context.tracer || !context.pending_trace_time) return;\n";
     out << "    if (time_ns < *context.pending_trace_time) {\n";
     out << "        failDpiCall(function_name, \"input recording time went backwards\");\n";
     out << "    }\n";
     out << "    if (time_ns == *context.pending_trace_time) return;\n";
-    out << "    detail::evaluate(*context.instance);\n";
+    out << "    detail::settleAll(*context.instance);\n";
     out << "    // This settle eval belongs to the instant being flushed, not to the one now arriving.\n";
     out << "    logEvals(context, *context.pending_trace_time, \"settle-flush\");\n";
     out << "    try {\n";
@@ -1863,19 +1950,20 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "    Context& context = checkedContext(context_handle);\n";
     out << "    if (!context.tracer) return;\n";
     out << "    // Make the dump order-independent against the output processes: release\n";
-    out << "    // deferred commits that are due under these gens, then force an evaluation\n";
-    out << "    // (aliased clock/reset slots are only refreshed by evaluating). Same\n";
-    out << "    // sync / evaluate helpers as the hot entry points.\n";
+    out << "    // deferred commits that are due under these gens, then settle both\n";
+    out << "    // regions (dirty only: a clock/reset level store dirties the regions that\n";
+    out << "    // read it, aliased observable seeds included). Same sync / settle\n";
+    out << "    // helpers as the hot entry points.\n";
     out << cGensArray(ngens);
     out << "    detail::sync(*context.instance, gens, kGens);\n";
-    out << "    detail::evaluate(*context.instance);\n";
+    out << "    detail::settleAll(*context.instance);\n";
     out << "    logEvals(context, time_ns, \"trace\");\n";
     out << "    if (context.pending_trace_time) {\n";
     out << "        // The wrapper's edge block starts with a record of the current\n";
     out << "        // instant, so by the time a dump runs, any older pending\n";
     out << "        // instant has already been flushed and the pending instant must be\n";
     out << "        // this one. This dump supersedes the pending settle observation:\n";
-    out << "        // the caller just fully evaluated at this same instant.\n";
+    out << "        // the caller just settled at this same instant.\n";
     out << "        if (*context.pending_trace_time != time_ns) {\n";
     out << "            failDpiCall(\"" << prefix << "_trace_dump\",\n";
     out << "                        \"pending recorded instant was never flushed (wrapper event-ordering bug)\");\n";
@@ -1966,11 +2054,12 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     // exists (time 0, 'initialized' still 0, ctx possibly null) there is nothing
     // to evaluate: every output lane is 0 (the 2-state "reset" value; the real
     // value is written as soon as 'initialized' rises, in the same time step).
-    // After init it stores the group's input lanes (marking the instance dirty
-    // only when a word changed), releases due deferred commits (sync: a no-op
-    // while the gens are unchanged) and evaluates only if dirty. Outputs are
-    // ALWAYS gathered from the instance output storage (the simulator may pass
-    // an uninitialised output buffer). Whole-design evaluation today.
+    // After init it stores the group's input lanes (dirtying the regions that
+    // read a changed word), releases due deferred commits (sync: a no-op
+    // while the gens are unchanged) and evaluates the OUTPUT region only if it
+    // is dirty (the D region is left dirty for the next edge / trace). Outputs
+    // are ALWAYS gathered from the instance output storage (the simulator may
+    // pass an uninitialised output buffer).
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
         const auto& group = comb_analysis.groups[group_index];
         const bool has_inputs = !group.input_leaves.empty();
@@ -1996,11 +2085,10 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
                         << "InTopMask, kCone" << group_index << "In, \"" << name << "\");\n";
                     out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
                 }
-                out << "        if (apply_kCone" << group_index
-                    << "In(context.words, in) != 0) m.inputs_dirty = true;\n";
+                out << "        detail::markDirty(m, apply_kCone" << group_index << "In(context.words, in));\n";
             }
             out << "        detail::sync(m, gens, kGens);\n";
-            out << "        detail::settleIfDirty(m);\n";
+            out << "        detail::settleOutputs(m);\n";
             if (full) {
                 if (has_inputs) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
                 out << "        logEvals(context, time_ns, \"eval-cone\");\n";
@@ -2017,17 +2105,22 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     // EVERY data input (cone and D-only: same-instant input+clock race, and a
     // CDC input classified in domain A is sampled by domain B's synchronizer
     // flops from instance storage). A committing edge then releases due
-    // deferred commits, settles if dirty (the pre-edge D snapshot must see
-    // settled state), takes the gen-keyed snapshot and commits its domain into
-    // the pending buffer owned by its gen counter (visible after the wrapper's
-    // gen_k <= gen_k + 1). A non-committing edge only stores the signal level.
-    // Either way, when the clock/reset level is read as data reaching a flop D,
-    // the level changed, so D is re-derived before the next edge snapshots it.
-    // Writes no outputs: the comb processes are their only writers.
+    // deferred commits, settles both regions if dirty (the pre-edge D snapshot
+    // must see settled state), takes the gen-keyed snapshot and commits its
+    // domain into the pending buffer owned by its gen counter (visible after
+    // the wrapper's gen_k <= gen_k + 1). A non-committing edge only stores the
+    // signal level, and evaluates nothing. Either way, when the clock/reset
+    // level is read as data, the regions reading it are marked dirty (settled
+    // before the next edge snapshot or trace read). Writes no outputs: the comb
+    // processes are their only writers.
     for (const auto& process : edge_processes) {
         const auto& port = ports.inputs[process.port_index];
-        const DFGNode* source = process.is_clock ? clockSourceNode(model, port) : resetSourceNode(model, port);
-        const bool level_settle = sourceDrivesFlopD(model, source);
+        const size_t level_input = process.is_clock
+            ? runtimeClockForPortEdge(model, port, process.edge).source_input.value
+            : runtimeResetForPort(model, port).source_input.value;
+        std::string level_dirty;
+        if (regions.input_read_by_outputs.at(level_input)) level_dirty += " | detail::kDirtyOutputs";
+        if (regions.input_read_by_d.at(level_input)) level_dirty += " | detail::kDirtyD";
         std::string commit_call;
         if (process.is_clock) {
             const auto& runtime_clock = runtimeClockForPortEdge(model, port, process.edge);
@@ -2054,23 +2147,19 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
                     out << "        checkKnownLanes(in, kDataInWords, kDataInTopMask, kDataIn, \"" << name << "\");\n";
                     out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
                 }
-                out << "        if (apply_kDataIn(context.words, in) != 0) m.inputs_dirty = true;\n";
+                out << "        detail::markDirty(m, apply_kDataIn(context.words, in));\n";
                 if (full) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
             }
             if (process.commits) {
                 out << cGensArray(ngens);
                 out << "        detail::sync(m, gens, kGens);\n";
-                out << "        detail::settleIfDirty(m);\n";
+                out << "        detail::settleAll(m);\n";
                 if (full) out << "        logEvals(context, time_ns, \"pre-edge-settle\");\n";
                 out << "        detail::beginEdges(m, gens, kGens);\n";
             }
             out << "        " << commit_call << "\n";
-            if (level_settle) {
-                out << "        detail::evaluate(m);\n";
-                if (full) {
-                    out << "        logEvals(context, time_ns, \"" << (process.is_clock ? "clock" : "reset")
-                        << "-level-settle\");\n";
-                }
+            if (!level_dirty.empty()) {
+                out << "        detail::markDirty(m, 0U" << level_dirty << ");\n";
             }
             out << "    } catch (const std::exception& e) {\n";
             out << "        failDpiCall(\"" << name << "\", e.what());\n";
@@ -2089,7 +2178,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "    Context& context = checkedContext(context_handle);\n";
         out << "    checkKnownLanes(in, kTraceOnlyInWords, kTraceOnlyInTopMask, kTraceOnlyIn, \"" << name << "\");\n";
         out << "    flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
-        out << "    if (apply_kTraceOnlyIn(context.words, in) != 0) context.instance->inputs_dirty = true;\n";
+        out << "    detail::markDirty(*context.instance, apply_kTraceOnlyIn(context.words, in));\n";
         out << "    if (context.tracer) context.pending_trace_time = time_ns;\n";
         out << "}\n\n";
     }
@@ -2666,7 +2755,7 @@ struct NativeCombinationalCode {
     // extern prototypes for every evaluateCombinationalChunkN, to embed in
     // the main model.cpp so the dispatcher can call them.
     std::string chunk_declarations;
-    // The small evaluateCombinational() dispatcher to embed in model.cpp.
+    // The small evaluateOutputs() / evaluateD() dispatchers to embed in model.cpp.
     std::string dispatcher_text;
     // Total word count of the contiguous cross-chunk spill buffer; per-value
     // offsets are baked into the generated chunk code as constants.
@@ -2792,7 +2881,24 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         throw CompilerError("mate-dpi-codegen: top module has no DFG");
     }
 
-    const auto order = topoOrder(*model.top().dfg);
+    // OUTPUT region first, then the D region, each in DFS topo order. The
+    // concatenation is a valid topo order: the OUTPUT region is closed under
+    // predecessors. Values crossing regions are spilled like any value crossing
+    // chunks (chunks never span the region boundary).
+    const EvalRegions regions = computeEvalRegions(model, emit_observables);
+    std::vector<const DFGNode*> order;
+    size_t output_region_size = 0;
+    {
+        const auto dfs_order = topoOrder(*model.top().dfg);
+        order.reserve(dfs_order.size());
+        for (const DFGNode* node : dfs_order) {
+            if (regions.output_nodes.contains(node)) order.push_back(node);
+        }
+        output_region_size = order.size();
+        for (const DFGNode* node : dfs_order) {
+            if (!regions.output_nodes.contains(node)) order.push_back(node);
+        }
+    }
 
     auto checkedType = [&](const DFGNode* node) -> const Type& {
         if (!node || !node->type || node->type->width <= 0) {
@@ -2828,22 +2934,35 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
     // DFS order provides. Revisit only with a real (multilevel, cut-
     // minimizing, acyclic) partitioner, and only after DFG re-vectorization
     // changes the graph's granularity.
+    // Each region is chunked on its own: chunks [0, output_chunk_count) are the
+    // OUTPUT region, the rest the D region.
     std::vector<std::pair<size_t, size_t>> chunk_ranges;
-    {
-        size_t begin = 0;
+    std::array<size_t, 2> region_cost{};
+    std::array<size_t, 2> region_computed{};
+    auto chunkRegion = [&](size_t region_begin, size_t region_end, size_t region) {
+        size_t begin = region_begin;
         size_t running_cost = 0;
-        for (size_t i = 0; i < order.size(); ++i) {
-            running_cost += combinationalNodeCost(order[i]);
+        for (size_t i = region_begin; i < region_end; ++i) {
+            const size_t cost = combinationalNodeCost(order[i]);
+            const DFGOp kind = order[i]->kind();
+            if (kind != DFGOp::INPUT && kind != DFGOp::CONST && kind != DFGOp::X) {
+                region_cost[region] += cost;
+                ++region_computed[region];
+            }
+            running_cost += cost;
             if (running_cost >= kCombinationalChunkCostBudget) {
                 chunk_ranges.emplace_back(begin, i + 1);
                 begin = i + 1;
                 running_cost = 0;
             }
         }
-        if (begin < order.size()) {
-            chunk_ranges.emplace_back(begin, order.size());
+        if (begin < region_end) {
+            chunk_ranges.emplace_back(begin, region_end);
         }
-    }
+    };
+    chunkRegion(0, output_region_size, 0);
+    const size_t output_chunk_count = chunk_ranges.size();
+    chunkRegion(output_region_size, order.size(), 1);
     const size_t chunk_count = chunk_ranges.size();
     auto chunkFnName = [](size_t chunk_index) {
         return std::format("evaluateCombinationalChunk{}", chunk_index);
@@ -3444,18 +3563,18 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
     // value is only ever read on demand via nodeValue(), never written
     // anywhere -- so any storage slot backed by one would otherwise stay
     // permanently unwritten (garbage/zero-initialized). Seed those slots
-    // explicitly, once per evaluate_combinational call (the underlying
+    // explicitly, once per run of the seed's region (the underlying
     // input can change every call), independent of chunk boundaries.
     // Skipped entirely when observables are off -- these slots are only ever
     // read by the tracer / mate_get_observable, which a compute-only model
     // refuses to serve.
-    std::ostringstream seed_out;
+    // Each seed runs in its source node's region (see computeEvalRegions).
+    std::array<std::ostringstream, 2> seed_out;
     for (RuntimeObservableId owner_id : model.metadata().storage_slot_owner) {
         if (!emit_observables) break;
         const auto& observable = model.metadata().observables.at(owner_id.value);
-        if (observable.kind != RuntimeObservableKind::Internal) continue;
+        if (!isSeedObservable(observable)) continue;
         const DFGNode* node = observable.node;
-        if (!node || (node->kind() != DFGOp::INPUT && node->kind() != DFGOp::CONST)) continue;
         if (!observable.storage_slot.has_value()) {
             throw CompilerError(std::format(
                 "mate-dpi-codegen: observable '{}' has no assigned storage slot",
@@ -3478,18 +3597,28 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         } else {
             value_expr = fixedValueFromTypeExpr(node->constValue(), type);
         }
-        seed_out << "    " << value_expr << storageStore(*observable.storage_slot);
+        seed_out[regions.output_nodes.contains(node) ? 0 : 1]
+            << "    " << value_expr << storageStore(*observable.storage_slot);
     }
 
     std::ostringstream dispatcher_out;
+    dispatcher_out << std::format(
+        "// Eval regions: OUTPUT {} computed nodes (cost {}, {} chunks), D {} computed nodes "
+        "(cost {}, {} chunks); {} spill words.\n",
+        region_computed[0], region_cost[0], output_chunk_count, region_computed[1], region_cost[1],
+        chunk_count - output_chunk_count, spill_words_count);
     dispatcher_out << "namespace {\n\n";
-    dispatcher_out << "void evaluateCombinational(" << kChunkParams << ") {\n";
-    dispatcher_out << seed_out.str();
-    for (size_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
-        dispatcher_out << "    " << chunkFnName(chunk_index)
-                       << "(m);\n";
-    }
-    dispatcher_out << "}\n\n";
+    auto emitRegionDispatcher = [&](const char* name, size_t region, size_t chunk_begin, size_t chunk_end) {
+        dispatcher_out << "void " << name << "(" << kChunkParams << ") {\n";
+        dispatcher_out << "    (void)m;\n";
+        dispatcher_out << seed_out[region].str();
+        for (size_t chunk_index = chunk_begin; chunk_index < chunk_end; ++chunk_index) {
+            dispatcher_out << "    " << chunkFnName(chunk_index) << "(m);\n";
+        }
+        dispatcher_out << "}\n\n";
+    };
+    emitRegionDispatcher("evaluateOutputs", 0, 0, output_chunk_count);
+    emitRegionDispatcher("evaluateD", 1, output_chunk_count, chunk_count);
     dispatcher_out << "} // namespace\n\n";
 
     NativeCombinationalCode result;
@@ -3998,7 +4127,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     out << "    metadata.word_layout = mate::abi::GeneratedWordLayout{" << word_layout.output_base << ", "
         << word_layout.storage_base << ", " << word_layout.spill_base << ", "
         << word_layout.spill_base + native_code.spill_words_count << "};\n";
-    out << "    metadata.evaluate_combinational = &evaluateCombinational;\n";
+    out << "    metadata.evaluate_outputs = &evaluateOutputs;\n";
+    out << "    metadata.evaluate_d = &evaluateD;\n";
     out << "    metadata.reset_apply = {";
     for (size_t i = 0; i < flop_commit_code.reset_apply_fn_names.size(); ++i) {
         if (i) out << ", ";

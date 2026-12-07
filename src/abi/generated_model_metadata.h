@@ -144,7 +144,12 @@ struct GeneratedModelMetadata {
     // compute path itself needs them -- but internal slots are never written,
     // so every observable *read* must fail rather than hand back stale words.
     bool observables_enabled = true;
-    GeneratedCombinationalEvaluateFn evaluate_combinational = nullptr;
+    // The two evaluation regions (abi_native_internal.h, TWO-REGION
+    // EVALUATION): the backward closure of every top output leaf, and every
+    // other node. evaluate_d may read values evaluate_outputs produced, never
+    // the reverse; either may be an empty function.
+    GeneratedCombinationalEvaluateFn evaluate_outputs = nullptr;
+    GeneratedCombinationalEvaluateFn evaluate_d = nullptr;
     // Word count of the contiguous scratch buffer for values crossing
     // generated combinational chunk boundaries. The generated code knows each
     // value's offset/width statically; the runtime only allocates the buffer.
@@ -153,7 +158,7 @@ struct GeneratedModelMetadata {
     // Region bases of the instance word buffer the generated functions assume.
     GeneratedWordLayout word_layout;
     // One entry per `resets`/`clocks` entry, same order, when
-    // `evaluate_combinational` is set. Empty when the model has no native
+    // the region evaluators are set. Empty when the model has no native
     // combinational evaluator (interpreter-only fallback).
     std::vector<GeneratedResetApplyFn> reset_apply;
     // Parallel to reset_apply: the exact FlopQ storage indices each reset_apply
@@ -166,7 +171,7 @@ struct GeneratedModelMetadata {
     std::vector<GeneratedClockApplyFn> clock_apply;
     std::vector<std::vector<size_t>> clock_pending_storage_indices;
     std::vector<size_t> clock_pending_words;
-    // Set alongside evaluate_combinational for native models.
+    // Set alongside the region evaluators for native models.
     GeneratedFlopsInitFn flops_init = nullptr;
     // Storage (observable) indices of every FlopD leaf slot, unique, in
     // snapshot-buffer order. The ABI keeps a gen-tagged pre-edge copy of

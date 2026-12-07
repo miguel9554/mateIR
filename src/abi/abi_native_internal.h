@@ -43,7 +43,20 @@
 // number of edge processes), retaken once any gen differs. clockEdge reads flop
 // D from the snapshot, never from live storage, so every commit in one
 // scheduler pass reads the same pre-edge D values. The snapshot copies live D,
-// so the instance must be settled (sync + settleIfDirty) before it.
+// so the instance must be settled (sync + settleAll) before it; beginEdges
+// throws if either region is dirty.
+//
+// TWO-REGION EVALUATION. The generated evaluator is split into the OUTPUT region
+// (the backward closure of every top output leaf, through top inputs and flop Q)
+// and the D region (every other node: logic that only feeds flop D, internal
+// observables, or nothing). evaluateOutputs never reads a D-region value;
+// evaluateD may read OUTPUT-region values, so the OUTPUT region always runs
+// first. Each region has its own dirty flag: an input word change dirties the
+// region(s) that read that input (the codegen knows which; D reads
+// transitively), a FlopQ change from a pending apply dirties both, a
+// clock/reset level store dirties the region(s) reading the level as data.
+// The comb (cone) calls settle only the OUTPUT region; the D region is settled
+// before an edge snapshot and before every observable read (trace).
 //
 // mate_instance_init discards all pendings, the snapshot and the last-synced
 // gens.
@@ -168,7 +181,8 @@ struct MateModel {
     // Region bases the generated code was emitted for; checked against the
     // layout of the metadata widths at instance creation.
     mate::abi::GeneratedWordLayout word_layout;
-    mate::abi::GeneratedCombinationalEvaluateFn evaluate_combinational = nullptr;
+    mate::abi::GeneratedCombinationalEvaluateFn evaluate_outputs = nullptr;
+    mate::abi::GeneratedCombinationalEvaluateFn evaluate_d = nullptr;
     std::vector<mate::abi::GeneratedResetApplyFn> reset_apply;
     // Per reset: the clock domains whose pending block holds a slot the reset
     // writes (syncApply refuses to release the reset before such a pending).
@@ -204,16 +218,20 @@ struct MateInstance {
     mate::abi::detail::FlatWordStorage input_words;
     mate::abi::detail::FlatWordStorage output_words;
     mate::abi::detail::FlatWordStorage observable_words;
-    // Monotonic count of full combinational evaluations run on this instance,
-    // for `mate_evaluate_count`. Every eval is a dense sweep of the whole
-    // design (there is no activity scheduling), so this is the single number
-    // that says how much redundant work a simulation instant is doing.
+    // Monotonic count of region evaluations run on this instance (OUTPUT and D
+    // region runs, each counted once), for `mate_evaluate_count`; the two
+    // per-region counts below sum to it. Every region eval is a dense sweep of
+    // that region (no activity scheduling inside a region).
     uint64_t evaluate_count = 0;
-    // Set when an input write or an applied pending actually changes a stored
-    // value (input or FlopQ word), cleared by every evaluation. Guards the settled-instance
-    // invariant that the commit-only edge path depends on: flop D is only
-    // trustworthy as a pre-edge snapshot while this is false.
-    bool inputs_dirty = false;
+    uint64_t evaluate_outputs_count = 0;
+    uint64_t evaluate_d_count = 0;
+    // Per-region dirty flags (see TWO-REGION EVALUATION above): set when a
+    // stored word the region reads actually changes (input, FlopQ) or a
+    // clock/reset level it reads as data is stored, cleared by that region's
+    // evaluation. Flop D is only trustworthy as a pre-edge snapshot, and
+    // observables are only readable, while both are false.
+    bool out_dirty = false;
+    bool d_dirty = false;
     // Pre-edge FlopD snapshot (beginEdges): one contiguous buffer laid out by
     // the generated snapshot function. snapshot_gens is the generation vector
     // the snapshot was taken under; snapshot_valid is false until the first
@@ -249,19 +267,44 @@ struct MateInstance {
 
 namespace mate::abi::detail {
 
-// The single funnel for running the generated combinational evaluator, so
-// `evaluate_count` cannot drift from reality: every eval goes through here.
-inline void evaluate(MateInstance& instance) {
+// The single funnels for running the generated region evaluators, so the
+// eval counts cannot drift from reality: every eval goes through here.
+inline void evaluateOutputs(MateInstance& instance) {
     ++instance.evaluate_count;
-    instance.inputs_dirty = false;
-    instance.model->evaluate_combinational(instance.words.data());
+    ++instance.evaluate_outputs_count;
+    instance.out_dirty = false;
+    instance.model->evaluate_outputs(instance.words.data());
+}
+
+inline void evaluateD(MateInstance& instance) {
+    ++instance.evaluate_count;
+    ++instance.evaluate_d_count;
+    instance.d_dirty = false;
+    instance.model->evaluate_d(instance.words.data());
 }
 
 // The instance word buffer, for the glue's constant-offset input/output access.
 inline uint64_t* instanceWords(MateInstance& instance) { return instance.words.data(); }
 
-inline void settleIfDirty(MateInstance& instance) {
-    if (instance.inputs_dirty) evaluate(instance);
+// Region bits returned by the generated input-lane stores (apply_*): which
+// regions read a changed input word.
+inline constexpr unsigned kDirtyOutputs = 1U;
+inline constexpr unsigned kDirtyD = 2U;
+
+inline void markDirty(MateInstance& instance, unsigned regions) {
+    if (regions & kDirtyOutputs) instance.out_dirty = true;
+    if (regions & kDirtyD) instance.d_dirty = true;
+}
+
+// Settles the OUTPUT region only (comb calls): the top outputs are current.
+inline void settleOutputs(MateInstance& instance) {
+    if (instance.out_dirty) evaluateOutputs(instance);
+}
+
+// Settles both regions, OUTPUT first (the D region reads OUTPUT-region values).
+inline void settleAll(MateInstance& instance) {
+    if (instance.out_dirty) evaluateOutputs(instance);
+    if (instance.d_dirty) evaluateD(instance);
 }
 
 // Heavy per-edge work lives out of line in abi_native.cpp (compiled with the
@@ -269,7 +312,7 @@ inline void settleIfDirty(MateInstance& instance) {
 // the FlopD snapshot and the commits.
 
 // Applies every pending due under `gens` (clock pendings, then reset pendings:
-// reset dominates), marks the instance dirty if any FlopQ word changed and records
+// reset dominates), marks both regions dirty if any FlopQ word changed and records
 // `gens` as the last-synced vector.
 void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens);
 
@@ -289,15 +332,14 @@ inline void sync(MateInstance& instance, const uint32_t* gens, size_t ngens) {
 }
 
 // Pre-edge FlopD snapshot keyed by the gen vector; see the header comment.
-// Throws if a pending is already due under `gens` (sync and settleIfDirty must
-// run first).
+// Throws if a region is dirty or a pending is already due under `gens` (sync
+// and settleAll must run first).
 void beginEdges(MateInstance& instance, const uint32_t* gens, size_t ngens);
 
 // A clock edge: stores the clock level and, on the domain's active edge, fills
 // the domain's pending from the pre-edge FlopD snapshot (owned by process
-// `gen_index`). An inactive edge only stores the level, which does not mark
-// the instance dirty: the wrapper re-evaluates explicitly when the level is
-// read as data (clock reaching flop D).
+// `gen_index`). Storing the level does not mark anything dirty: the wrapper
+// marks the regions that read the level as data (codegen-known).
 void clockEdge(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t gen_index);
 
 // A reset edge: stores the reset level and, on the active edge, pends every

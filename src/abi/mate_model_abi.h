@@ -165,15 +165,20 @@ MateStatusCode mate_observable_info(const MateModel* model,
  * abi/abi_native_internal.h (deferred post-NBA commit model documented there).
  */
 /*
- * Number of full combinational evaluations run on this instance since it was
- * created. Every evaluation sweeps the entire design (there is no activity
- * scheduling), so the delta across a simulation instant is the honest measure
- * of how much redundant work that instant cost. Always available -- unlike
+ * Number of region evaluations run on this instance since it was created: each
+ * run of the OUTPUT region or the D region counts once (two-region evaluation,
+ * abi/abi_native_internal.h). Each sweeps its whole region (no activity
+ * scheduling inside a region), so the delta across a simulation instant is the
+ * honest measure of how much work that instant cost. Always available -- unlike
  * observables, this is not affected by --dpi-no-observables.
  */
 MateStatusCode mate_evaluate_count(const MateInstance* instance,
                                    uint64_t* out_count,
                                    MateStatus* status);
+/*
+ * Observable reads (this and mate_get_all_observables) fail while the instance
+ * has unevaluated changes (a dirty region): the driver settles first.
+ */
 MateStatusCode mate_get_observable(const MateInstance* instance,
                                    int32_t observable_id,
                                    uint64_t* words,

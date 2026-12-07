@@ -86,8 +86,8 @@ void markPending(MateInstance::PendingCommit& pending, int32_t gen_index, uint32
 }
 
 // Stores a clock/reset source signal's level for `edge` (1 after a posedge, 0
-// after a negedge). Does not mark the instance dirty: the wrapper re-evaluates
-// explicitly when the level is read as data (clock/reset reaching flop D).
+// after a negedge). Does not mark anything dirty: the wrapper marks the regions
+// that read the level as data.
 void storeEdgeLevel(MateInstance& instance, size_t input_index, MateEdge edge) {
     const size_t index = instance.model->inputs[input_index].storage_index;
     uint64_t* words = instance.input_words.dataAt(index);
@@ -105,7 +105,7 @@ void storeEdgeLevel(MateInstance& instance, size_t input_index, MateEdge edge) {
 // dominates); a reset released in an EARLIER sync than an overlapping clock
 // pending would be overwritten by that block, so that order throws.
 //
-// Only a FlopQ word that actually changes dirties the instance: applying a
+// Only a FlopQ word that actually changes dirties the regions: applying a
 // pending that leaves every Q as it was (e.g. a flop re-committing its own
 // value, or a clock-only step) cannot change any evaluated value.
 void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
@@ -131,12 +131,16 @@ void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
         changed |= model.reset_apply[r](instance.words.data());
         p.valid = false;
     }
-    if (changed) instance.inputs_dirty = true;
+    if (changed) markDirty(instance, kDirtyOutputs | kDirtyD);
     instance.synced_gens.assign(gens, gens + ngens);
     instance.synced_valid = true;
 }
 
 void beginEdges(MateInstance& instance, const uint32_t* gens, size_t ngens) {
+    if (instance.out_dirty || instance.d_dirty) {
+        throw mate::CompilerError(
+            "Mate ABI: begin-edges on an unsettled instance (settle both regions first)");
+    }
     if (instance.snapshot_valid &&
         std::equal(gens, gens + ngens, instance.snapshot_gens.begin())) {
         return;
@@ -266,6 +270,17 @@ void requireObservables(const MateModel& model, const char* entry_point) {
         entry_point));
 }
 
+// Observable reads see the instance word buffer as is. With a dirty region
+// (lazy two-region evaluation, abi_native_internal.h) some of those words are
+// stale, so reads refuse instead: callers settle both regions first (the DPI
+// glue's trace paths do).
+void requireSettled(const MateInstance& instance, const char* entry_point) {
+    if (!instance.out_dirty && !instance.d_dirty) return;
+    throw mate::CompilerError(std::format(
+        "Mate ABI: {} on an instance with unevaluated changes (a region is dirty); "
+        "settle both regions before reading observables", entry_point));
+}
+
 void validateWords(const char* role,
                    const char* leaf_name,
                    const uint64_t* words,
@@ -291,7 +306,7 @@ void validateWords(const char* role,
 }
 
 // Returns whether the stored value actually changed. Callers writing *input*
-// storage use that to maintain MateInstance::inputs_dirty: a harness re-sending
+// storage use that to maintain the region dirty flags: a harness re-sending
 // an unchanged value (which the DPI wrapper does at every clock edge) must not
 // be mistaken for a reason to re-evaluate.
 bool copyWordsToStorage(const char* role,
@@ -412,7 +427,7 @@ void applyRawInputUpdates(MateInstance& instance, const MateInputUpdate* updates
         if (copyWordsToStorage("input", input.leaf_name, input.width, update.words, update.nwords,
                                instance.input_words.dataAt(input.storage_index),
                                instance.input_words.countAt(input.storage_index))) {
-            instance.inputs_dirty = true;
+            mate::abi::detail::markDirty(instance, mate::abi::detail::kDirtyOutputs | mate::abi::detail::kDirtyD);
         }
     }
 }
@@ -628,9 +643,9 @@ std::vector<AbiParam> buildParams(const GeneratedModelMetadata& generated_metada
 }
 
 void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& generated_metadata) {
-    if (!generated_metadata.evaluate_combinational) {
+    if (!generated_metadata.evaluate_outputs || !generated_metadata.evaluate_d) {
         throw mate::CompilerError(
-            "Mate ABI: native model requires a generated evaluate_combinational function");
+            "Mate ABI: native model requires generated evaluate_outputs and evaluate_d functions");
     }
     if (!generated_metadata.flops_init) {
         throw mate::CompilerError(
@@ -671,7 +686,8 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
     model.observables_enabled = generated_metadata.observables_enabled;
     model.spill_words_count = generated_metadata.spill_words_count;
     model.word_layout = generated_metadata.word_layout;
-    model.evaluate_combinational = generated_metadata.evaluate_combinational;
+    model.evaluate_outputs = generated_metadata.evaluate_outputs;
+    model.evaluate_d = generated_metadata.evaluate_d;
     model.reset_apply = generated_metadata.reset_apply;
     model.clock_pend = generated_metadata.clock_pend;
     model.clock_apply = generated_metadata.clock_apply;
@@ -878,7 +894,9 @@ MateStatusCode mate_instance_init(MateInstance* instance,
                 (void)checked.model->reset_apply.at(i)(checked.words.data());
             }
         }
-        mate::abi::detail::evaluate(checked);
+        // Init evaluates both regions unconditionally.
+        mate::abi::detail::evaluateOutputs(checked);
+        mate::abi::detail::evaluateD(checked);
     });
 }
 
@@ -1154,6 +1172,7 @@ MateStatusCode mate_get_observable(const MateInstance* instance,
     return guard(status, [&]() {
         const MateInstance& checked = checkedInstance(instance);
         requireObservables(*checked.model, "mate_get_observable");
+        requireSettled(checked, "mate_get_observable");
         if (observable_id < 0 || static_cast<size_t>(observable_id) >= checked.model->observables.size()) {
             throw mate::CompilerError(std::format("Mate ABI: invalid observable handle {}", observable_id));
         }
@@ -1194,6 +1213,7 @@ MateStatusCode mate_get_all_observables(const MateInstance* instance,
     return guard(status, [&]() {
         const MateInstance& checked = checkedInstance(instance);
         requireObservables(*checked.model, "mate_get_all_observables");
+        requireSettled(checked, "mate_get_all_observables");
         const size_t total = checked.model->observable_snapshot_words_total;
         if (nwords < 0 || static_cast<size_t>(nwords) != total) {
             throw mate::CompilerError(std::format(

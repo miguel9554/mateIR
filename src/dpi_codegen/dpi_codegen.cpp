@@ -1283,6 +1283,84 @@ std::string edgeFunctionStem(const ModelPorts& ports, const EdgeProcess& process
     return "edge_" + sanitizeIdentifier(ports.inputs[process.port_index].name) + "_" + edgeName(process.edge);
 }
 
+// The per-instance word buffer every generated function addresses at constant
+// word offsets off one base pointer `m`: inputs | outputs | storage (observable,
+// FlopD and FlopQ slots) | spill. Each region holds its slots in id / slot-index
+// order, ceil(width / 64) words each. The ABI lays out the same buffer from the
+// runtime metadata widths (mate_instance_create) and throws unless the region
+// bases emitted here (metadata.word_layout) match.
+struct NativeWordLayout {
+    std::vector<size_t> input_offset;    // by RuntimeInputId
+    std::vector<size_t> input_words;
+    std::vector<size_t> output_offset;   // by RuntimeOutputId
+    std::vector<size_t> output_words;
+    std::vector<size_t> storage_offset;  // by storage slot index
+    std::vector<size_t> storage_words;
+    size_t output_base = 0;
+    size_t storage_base = 0;
+    size_t spill_base = 0;
+
+    static std::string ptr(size_t offset) { return std::format("m + {}", offset); }
+    std::string inputAt(size_t id) const { return ptr(input_offset.at(id)); }
+    std::string outputAt(size_t id) const { return ptr(output_offset.at(id)); }
+    std::string storageAt(size_t index) const { return ptr(storage_offset.at(index)); }
+    std::string spillAt(size_t offset) const { return ptr(spill_base + offset); }
+};
+
+NativeWordLayout nativeWordLayout(const ModelPorts& ports, const RtlRuntimeModel& model) {
+    const auto& rt = model.metadata();
+    NativeWordLayout layout;
+    size_t next = 0;
+    auto place = [&](int width, std::vector<size_t>& offsets, std::vector<size_t>& words) {
+        if (width <= 0) {
+            throw CompilerError(std::format("mate-dpi-codegen: invalid slot width {} in the word layout", width));
+        }
+        const size_t n = static_cast<size_t>(wordops::wordCount(width));
+        offsets.push_back(next);
+        words.push_back(n);
+        next += n;
+    };
+    // metadata.inputs / .outputs are emitted in allInputLeaves / allOutputLeaves
+    // order while generated code indexes them by runtime id: the two must agree.
+    const auto port_inputs = allInputLeaves(ports);
+    if (port_inputs.size() != rt.input_leaves.size()) {
+        throw CompilerError(std::format("[BUG] mate-dpi-codegen: {} input port leaves vs {} runtime inputs",
+                                        port_inputs.size(), rt.input_leaves.size()));
+    }
+    for (size_t i = 0; i < rt.input_leaves.size(); ++i) {
+        const auto& leaf = inputLeaf(ports, port_inputs[i]);
+        const auto& input = rt.input_leaves[i];
+        if (input.id.value != i || input.leaf_name != leaf.leaf_name || input.type.width != leaf.type.width) {
+            throw CompilerError(std::format(
+                "[BUG] mate-dpi-codegen: runtime input {} ('{}') does not match input port leaf '{}'",
+                i, input.leaf_name, leaf.leaf_name));
+        }
+        place(input.type.width, layout.input_offset, layout.input_words);
+    }
+    layout.output_base = next;
+    const auto port_outputs = allOutputLeaves(ports);
+    if (port_outputs.size() != rt.output_leaves.size()) {
+        throw CompilerError(std::format("[BUG] mate-dpi-codegen: {} output port leaves vs {} runtime outputs",
+                                        port_outputs.size(), rt.output_leaves.size()));
+    }
+    for (size_t i = 0; i < rt.output_leaves.size(); ++i) {
+        const auto& leaf = outputLeaf(ports, port_outputs[i]);
+        const auto& output = rt.output_leaves[i];
+        if (output.id.value != i || output.leaf_name != leaf.leaf_name || output.type.width != leaf.type.width) {
+            throw CompilerError(std::format(
+                "[BUG] mate-dpi-codegen: runtime output {} ('{}') does not match output port leaf '{}'",
+                i, output.leaf_name, leaf.leaf_name));
+        }
+        place(output.type.width, layout.output_offset, layout.output_words);
+    }
+    layout.storage_base = next;
+    for (RuntimeObservableId owner_id : rt.storage_slot_owner) {
+        place(rt.observables.at(owner_id.value).type.width, layout.storage_offset, layout.storage_words);
+    }
+    layout.spill_base = next;
+    return layout;
+}
+
 std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRuntimeModel& model) {
     std::ostringstream out;
     const auto edge_processes = collectEdgeProcesses(ports, model);
@@ -1290,6 +1368,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     const auto input_leaves = allInputLeaves(ports);
     const auto output_leaves = allOutputLeaves(ports);
     const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
+    const NativeWordLayout word_layout = nativeWordLayout(ports, model);
     const std::string& prefix = config.function_prefix;
     out << "#include \"abi/abi_native_internal.h\"\n";
     out << "#include \"abi/mate_model_abi.h\"\n";
@@ -1317,6 +1396,22 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         const auto& leaf = outputLeaf(ports, output_leaves[i]);
         out << "constexpr size_t kOutput_" << leafIdentifier(leaf.leaf_name)
             << " = " << i << ";\n";
+    }
+    // Word offsets of the input / output leaves in the instance word buffer
+    // (NativeWordLayout), checked against the instance at context creation.
+    for (LeafIndex index : input_leaves) {
+        const auto& leaf = inputLeaf(ports, index);
+        const auto* input = model.metadata().findInput(leaf.leaf_name);
+        if (!input) throw CompilerError(std::format("mate-dpi-codegen: no runtime input '{}'", leaf.leaf_name));
+        out << "constexpr size_t kInputWord_" << leafIdentifier(leaf.leaf_name)
+            << " = " << word_layout.input_offset.at(input->id.value) << ";\n";
+    }
+    for (LeafIndex index : output_leaves) {
+        const auto& leaf = outputLeaf(ports, index);
+        const auto* output = model.metadata().findOutput(leaf.leaf_name);
+        if (!output) throw CompilerError(std::format("mate-dpi-codegen: no runtime output '{}'", leaf.leaf_name));
+        out << "constexpr size_t kOutputWord_" << leafIdentifier(leaf.leaf_name)
+            << " = " << word_layout.output_offset.at(output->id.value) << ";\n";
     }
     for (const auto& clock : model.metadata().clocks) {
         out << "constexpr size_t kClock_" << clockHandleIdentifier(model.metadata(), clock)
@@ -1447,12 +1542,12 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "constexpr unsigned " << name << "Words = " << layout.dpiWords() << ";\n";
         out << "constexpr uint32_t " << name << "TopMask = " << topDpiWordMask(layout.total_bits) << ";\n";
         out << "template <typename Vec>\n";
-        out << "inline uint64_t apply_" << name << "(uint64_t* const* iw, const Vec* v) {\n";
+        out << "inline uint64_t apply_" << name << "(uint64_t* m, const Vec* v) {\n";
         out << "    uint64_t diff = 0;\n";
         for (size_t j = 0; j < leaves.size(); ++j) {
             const int width = leaves[j]->type.width;
             out << "    {\n";
-            out << "        uint64_t* d = iw[kInput_" << leafIdentifier(leaves[j]->leaf_name) << "];\n";
+            out << "        uint64_t* d = m + kInputWord_" << leafIdentifier(leaves[j]->leaf_name) << ";\n";
             for (int k = 0; 64 * k < width; ++k) {
                 out << "        const uint64_t x" << k << " = dpiBits<" << layout.bit[j] + 64 * k << ", "
                     << std::min(64, width - 64 * k) << ">(v);\n";
@@ -1476,14 +1571,14 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         };
         std::vector<Piece> pieces;
         out << "template <typename Vec>\n";
-        out << "inline void gather_" << name << "(const uint64_t* const* ow, Vec* v) {\n";
+        out << "inline void gather_" << name << "(const uint64_t* m, Vec* v) {\n";
         for (size_t j = 0; j < leaves.size(); ++j) {
             const int width = leaves[j]->type.width;
             for (int k = 0; 64 * k < width; ++k) {
                 const int n = std::min(64, width - 64 * k);
                 const std::string var = std::format("s{}", pieces.size());
-                out << "    const uint64_t " << var << " = ow[kOutput_" << leafIdentifier(leaves[j]->leaf_name)
-                    << "][" << k << "] & " << lowBitsMask(n) << ";\n";
+                out << "    const uint64_t " << var << " = m[kOutputWord_" << leafIdentifier(leaves[j]->leaf_name)
+                    << " + " << k << "] & " << lowBitsMask(n) << ";\n";
                 pieces.push_back({var, layout.bit[j] + 64 * k, n});
             }
         }
@@ -1528,10 +1623,9 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "    const MateModel* model = nullptr;\n";
     out << "    MateInstance* instance = nullptr;\n";
     out << "    std::array<int32_t, " << input_leaves.size() << "> inputs{};\n";
-    out << "    // Instance storage of every input / output leaf, resolved (and width-checked)\n";
-    out << "    // once at context creation; the hot path indexes these directly.\n";
-    out << "    std::array<uint64_t*, " << input_leaves.size() << "> in_words{};\n";
-    out << "    std::array<const uint64_t*, " << output_leaves.size() << "> out_words{};\n";
+    out << "    // The instance word buffer; the hot path addresses input / output leaves at\n";
+    out << "    // the constant kInputWord_ / kOutputWord_ offsets (checked at context creation).\n";
+    out << "    uint64_t* words = nullptr;\n";
     out << "    std::array<int32_t, " << model.metadata().clocks.size() << "> clocks{};\n";
     out << "    std::array<int32_t, " << ports.resets.size() << "> resets{};\n";
     out << "    // Null unless " << prefix << "_enable_trace was called; "
@@ -1622,20 +1716,23 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         << ", &context->instance, &status), status, \"" << prefix << "_create_context\");\n";
     out << "    try {\n";
     out << "        MateInstance& m = *context->instance;\n";
+    out << "        context->words = detail::instanceWords(m);\n";
     for (LeafIndex index : input_leaves) {
         const auto& input = inputLeaf(ports, index);
         const std::string ident = leafIdentifier(input.leaf_name);
         out << "        context->inputs[kInput_" << ident << "] = checkedHandle(mate_input_id(context->model, "
             << cppString(input.leaf_name) << "), \"input\", " << cppString(input.leaf_name) << ");\n";
-        out << "        context->in_words[kInput_" << ident << "] = detail::inputWords(m, context->inputs[kInput_"
-            << ident << "], " << input.type.width << ");\n";
+        out << "        if (detail::inputWords(m, context->inputs[kInput_" << ident << "], " << input.type.width
+            << ") != context->words + kInputWord_" << ident << ") failDpiCall(\"" << prefix
+            << "_create_context\", " << cppString("word layout mismatch for input '" + input.leaf_name + "'") << ");\n";
     }
     for (LeafIndex index : output_leaves) {
         const auto& output = outputLeaf(ports, index);
         const std::string ident = leafIdentifier(output.leaf_name);
-        out << "        context->out_words[kOutput_" << ident << "] = detail::outputWords(m, checkedHandle(mate_output_id(context->model, "
+        out << "        if (detail::outputWords(m, checkedHandle(mate_output_id(context->model, "
             << cppString(output.leaf_name) << "), \"output\", " << cppString(output.leaf_name) << "), "
-            << output.type.width << ");\n";
+            << output.type.width << ") != context->words + kOutputWord_" << ident << ") failDpiCall(\"" << prefix
+            << "_create_context\", " << cppString("word layout mismatch for output '" + output.leaf_name + "'") << ");\n";
     }
     for (const auto& clock : model.metadata().clocks) {
         out << "        context->clocks[kClock_" << clockHandleIdentifier(model.metadata(), clock)
@@ -1828,7 +1925,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
                     out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
                 }
                 out << "        if (apply_kCone" << group_index
-                    << "In(context.in_words.data(), in) != 0) m.inputs_dirty = true;\n";
+                    << "In(context.words, in) != 0) m.inputs_dirty = true;\n";
             }
             out << "        detail::sync(m, gens, kGens);\n";
             out << "        detail::settleIfDirty(m);\n";
@@ -1836,7 +1933,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
                 if (has_inputs) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
                 out << "        logEvals(context, time_ns, \"eval-cone\");\n";
             }
-            out << "        gather_kCone" << group_index << "Out(context.out_words.data(), out);\n";
+            out << "        gather_kCone" << group_index << "Out(context.words, out);\n";
             out << "    } catch (const std::exception& e) {\n";
             out << "        failDpiCall(\"" << name << "\", e.what());\n";
             out << "    }\n";
@@ -1885,7 +1982,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
                     out << "        checkKnownLanes(in, kDataInWords, kDataInTopMask, kDataIn, \"" << name << "\");\n";
                     out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
                 }
-                out << "        if (apply_kDataIn(context.in_words.data(), in) != 0) m.inputs_dirty = true;\n";
+                out << "        if (apply_kDataIn(context.words, in) != 0) m.inputs_dirty = true;\n";
                 if (full) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
             }
             if (process.commits) {
@@ -1920,7 +2017,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "    Context& context = checkedContext(context_handle);\n";
         out << "    checkKnownLanes(in, kTraceOnlyInWords, kTraceOnlyInTopMask, kTraceOnlyIn, \"" << name << "\");\n";
         out << "    flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
-        out << "    if (apply_kTraceOnlyIn(context.in_words.data(), in) != 0) context.instance->inputs_dirty = true;\n";
+        out << "    if (apply_kTraceOnlyIn(context.words, in) != 0) context.instance->inputs_dirty = true;\n";
         out << "    if (context.tracer) context.pending_trace_time = time_ns;\n";
         out << "}\n\n";
     }
@@ -2617,7 +2714,8 @@ size_t nativeCombinationalFileCount(size_t chunk_count) {
 }
 
 NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
-                                                   bool emit_observables) {
+                                                   bool emit_observables,
+                                                   const NativeWordLayout& layout) {
     if (!model.top().dfg) {
         throw CompilerError("mate-dpi-codegen: top module has no DFG");
     }
@@ -2639,11 +2737,9 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         return *node->type;
     };
 
-    constexpr std::string_view kChunkParams =
-        "std::span<const mate::abi::NativeWordSlot> inputs,\n"
-        "                           std::span<mate::abi::NativeWordSlot> outputs,\n"
-        "                           std::span<mate::abi::NativeWordSlot> storage,\n"
-        "                           std::span<uint64_t> spills";
+    // The instance word buffer (NativeWordLayout): every input, output, storage
+    // and spill access is a constant offset off `m`.
+    constexpr std::string_view kChunkParams = "uint64_t* m";
 
     // Chunk boundaries: walk the topo order accumulating combinationalNodeCost,
     // closing a chunk once accumulated cost reaches the budget. A single node
@@ -2740,19 +2836,22 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         return expr;
     };
 
-    auto loadExpr = [&](std::string_view slots_name, size_t index, const Type& type) {
-        return std::format("{}::fromWords({}[{}].words, {}[{}].nwords)",
-                           fixedValueType(type),
-                           slots_name,
-                           index,
-                           slots_name,
-                           index);
+    auto inputLoadExpr = [&](size_t input_id, const Type& type) {
+        return std::format("{}::fromWords({}, {})", fixedValueType(type), layout.inputAt(input_id),
+                           layout.input_words.at(input_id));
+    };
+    auto storageLoadExpr = [&](size_t index, const Type& type) {
+        return std::format("{}::fromWords({}, {})", fixedValueType(type), layout.storageAt(index),
+                           layout.storage_words.at(index));
+    };
+    auto storageStore = [&](size_t index) {
+        return std::format(".copyToWords({}, {});\n", layout.storageAt(index), layout.storage_words.at(index));
     };
 
     auto spillLoadExpr = [&](size_t offset, const Type& type) {
-        return std::format("{}::fromWords(spills.data() + {}, {})",
+        return std::format("{}::fromWords({}, {})",
                            fixedValueType(type),
-                           offset,
+                           layout.spillAt(offset),
                            wordops::wordCount(type.width));
     };
 
@@ -2779,11 +2878,11 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             const auto& type = checkedType(node);
             if (node->kind() == DFGOp::INPUT) {
                 if (const auto* input = findInputForNode(model.metadata(), node)) {
-                    return loadExpr("inputs", input->id.value, type);
+                    return inputLoadExpr(input->id.value, type);
                 }
                 if (auto storage_index = storageIndexForObservable(
                         model, node, RuntimeObservableKind::FlopQ)) {
-                    return loadExpr("storage", *storage_index, type);
+                    return storageLoadExpr(*storage_index, type);
                 }
             }
             if (node->kind() == DFGOp::CONST) {
@@ -3169,8 +3268,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             if (emit_observables) {
                 if (auto storage_index = storageIndexForObservable(
                         model, node, RuntimeObservableKind::Internal)) {
-                    out << "    " << var << ".copyToWords(storage[" << *storage_index
-                        << "].words, storage[" << *storage_index << "].nwords);\n";
+                    out << "    " << var << storageStore(*storage_index);
                 }
             }
             // FlopD, by contrast, is load-bearing: the generated clock-commit
@@ -3178,18 +3276,17 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             // regardless of observability.
             if (auto storage_index = storageIndexForObservable(
                     model, node, RuntimeObservableKind::FlopD)) {
-                out << "    " << var << ".copyToWords(storage[" << *storage_index
-                    << "].words, storage[" << *storage_index << "].nwords);\n";
+                out << "    " << var << storageStore(*storage_index);
             }
             if (auto output_it = output_indices_for_node.find(node);
                 output_it != output_indices_for_node.end()) {
                 for (size_t output_index : output_it->second) {
-                    out << "    " << var << ".copyToWords(outputs[" << output_index
-                        << "].words, outputs[" << output_index << "].nwords);\n";
+                    out << "    " << var << ".copyToWords(" << layout.outputAt(output_index) << ", "
+                        << layout.output_words.at(output_index) << ");\n";
                 }
             }
             if (auto spill_it = spill_offset_for_node.find(node); spill_it != spill_offset_for_node.end()) {
-                out << "    " << var << ".copyToWords(spills.data() + " << spill_it->second
+                out << "    " << var << ".copyToWords(" << layout.spillAt(spill_it->second)
                     << ", " << wordops::wordCount(type.width) << ");\n";
             }
         }
@@ -3251,10 +3348,10 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         std::string value_expr;
         if (node->kind() == DFGOp::INPUT) {
             if (const auto* input = findInputForNode(model.metadata(), node)) {
-                value_expr = loadExpr("inputs", input->id.value, type);
+                value_expr = inputLoadExpr(input->id.value, type);
             } else if (auto q_index = storageIndexForObservable(
                            model, node, RuntimeObservableKind::FlopQ)) {
-                value_expr = loadExpr("storage", *q_index, type);
+                value_expr = storageLoadExpr(*q_index, type);
             } else {
                 throw CompilerError(std::format(
                     "mate-dpi-codegen: internal observable '{}' is bound to INPUT node '{}' "
@@ -3264,8 +3361,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         } else {
             value_expr = fixedValueFromTypeExpr(node->constValue(), type);
         }
-        seed_out << "    " << value_expr << ".copyToWords(storage[" << *observable.storage_slot
-                 << "].words, storage[" << *observable.storage_slot << "].nwords);\n";
+        seed_out << "    " << value_expr << storageStore(*observable.storage_slot);
     }
 
     std::ostringstream dispatcher_out;
@@ -3274,7 +3370,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
     dispatcher_out << seed_out.str();
     for (size_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
         dispatcher_out << "    " << chunkFnName(chunk_index)
-                       << "(inputs, outputs, storage, spills);\n";
+                       << "(m);\n";
     }
     dispatcher_out << "}\n\n";
     dispatcher_out << "} // namespace\n\n";
@@ -3320,7 +3416,7 @@ struct NativeFlopCommitCode {
 // - applyClockDomainN copies the whole block into the domain's Q slots.
 // Also emits snapshotFlopD, copying every FlopD slot into the contiguous
 // snapshot buffer the pend functions read.
-NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
+NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const NativeWordLayout& layout) {
     const auto& rt = model.metadata();
     std::ostringstream out;
     NativeFlopCommitCode result;
@@ -3359,6 +3455,9 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         }
         return static_cast<size_t>((width + 63) / 64);
     };
+    auto storageStore = [&](size_t index) {
+        return std::format(".copyToWords({}, {});\n", layout.storageAt(index), layout.storage_words.at(index));
+    };
     auto topMaskLiteral = [](int width) {
         return std::format("0x{:x}ULL", (uint64_t{1} << (width % 64)) - 1);
     };
@@ -3381,11 +3480,11 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
 
     result.flopd_snapshot_fn_name = "snapshotFlopD";
     out << "void " << result.flopd_snapshot_fn_name
-        << "(std::span<const mate::abi::NativeWordSlot> storage, uint64_t* snapshot) {\n";
+        << "(const uint64_t* m, uint64_t* snapshot) {\n";
     for (size_t idx : result.flopd_storage_indices) {
         const size_t n = wordsForWidth(storageSlotWidth(idx));
-        out << "    std::memcpy(snapshot + " << flopd_offset.at(idx) << ", storage[" << idx
-            << "].words, " << n * 8 << ");\n";
+        out << "    std::memcpy(snapshot + " << flopd_offset.at(idx) << ", " << layout.storageAt(idx)
+            << ", " << n * 8 << ");\n";
     }
     out << "}\n\n";
 
@@ -3394,7 +3493,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         const std::string fn_name = std::format("applyResetDomain{}", reset_index);
         result.reset_apply_fn_names.push_back(fn_name);
         std::set<size_t> written_slots;
-        out << "void " << fn_name << "(std::span<mate::abi::NativeWordSlot> storage) {\n";
+        out << "void " << fn_name << "(uint64_t* m) {\n";
         auto flop_it = rt.flops_by_reset.find(reset_meta.domain_id);
         if (flop_it != rt.flops_by_reset.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
@@ -3409,8 +3508,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                         .resized(leaf.type.width, leaf.type.isSigned());
                     written_slots.insert(flopQStorageIndex(leaf.q_node));
                     out << "    " << fixedValueFromTypeExpr(leaf_reset, leaf.type)
-                        << ".copyToWords(storage[" << flopQStorageIndex(leaf.q_node)
-                        << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords);\n";
+                        << storageStore(flopQStorageIndex(leaf.q_node));
                 }
             }
         }
@@ -3463,9 +3561,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         result.clock_pending_words.push_back(block_words);
 
         out << "void " << pend_name
-            << "(std::span<const mate::abi::NativeWordSlot> inputs, "
-               "std::span<const mate::abi::NativeWordSlot> storage, const uint64_t* flopd, "
-               "uint64_t* pending) {\n";
+            << "(const uint64_t* m, const uint64_t* flopd, uint64_t* pending) {\n";
         // Flops grouped by their async-reset guard (the set of (reset level
         // input, active level) pairs they are held by): each distinct guard is
         // evaluated once per call, then straight-line copies per group. The
@@ -3488,8 +3584,8 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
             std::string guard_expr;
             for (const auto& [input, active_level_is_one] : key) {
                 const std::string term = std::format(
-                    "(((inputs[{}].nwords > 0 && (inputs[{}].words[0] & 1ULL) != 0)) == {})",
-                    input, input, active_level_is_one ? "true" : "false");
+                    "(((m[{}] & 1ULL) != 0) == {})",
+                    layout.input_offset.at(input), active_level_is_one ? "true" : "false");
                 guard_expr += guard_expr.empty() ? term : (" || " + term);
             }
             std::string indent = "    ";
@@ -3532,8 +3628,8 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                 for (const RuntimeFlopMetadata* flop : flops) {
                     for (const auto& leaf : flop->leaves) {
                         const size_t q = flopQStorageIndex(leaf.q_node);
-                        out << "        std::memcpy(pending + " << q_offset.at(q) << ", storage[" << q
-                            << "].words, " << wordsForWidth(leaf.type.width) * 8 << ");\n";
+                        out << "        std::memcpy(pending + " << q_offset.at(q) << ", " << layout.storageAt(q)
+                            << ", " << wordsForWidth(leaf.type.width) * 8 << ");\n";
                     }
                 }
                 out << "    }\n";
@@ -3542,13 +3638,13 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
         out << "}\n\n";
 
         out << "void " << apply_name
-            << "(std::span<const mate::abi::NativeWordSlot> storage, const uint64_t* pending) {\n";
+            << "(uint64_t* m, const uint64_t* pending) {\n";
         for (const auto& [q, offset] : q_offset) {
             const size_t n = wordsForWidth(storageSlotWidth(q));
             if (n == 1) {
-                out << "    storage[" << q << "].words[0] = pending[" << offset << "];\n";
+                out << "    m[" << layout.storage_offset.at(q) << "] = pending[" << offset << "];\n";
             } else {
-                out << "    std::memcpy(storage[" << q << "].words, pending + " << offset << ", "
+                out << "    std::memcpy(" << layout.storageAt(q) << ", pending + " << offset << ", "
                     << n * 8 << ");\n";
             }
         }
@@ -3560,35 +3656,34 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
     // use_initial_values is set.
     result.flops_init_fn_name = "initFlops";
     out << "void " << result.flops_init_fn_name
-        << "(std::span<mate::abi::NativeWordSlot> storage, MateFlopsInitial mode, bool use_initial_values, std::mt19937_64& rng) {\n";
+        << "(uint64_t* m, MateFlopsInitial mode, bool use_initial_values, std::mt19937_64& rng) {\n";
     out << "    switch (mode) {\n";
     out << "        case MATE_FLOPS_INITIAL_RANDOM:\n";
     for (const auto& flop : rt.flops) {
         for (const auto& leaf : flop.leaves) {
-            out << "            for (int32_t i = 0; i < storage[" << flopQStorageIndex(leaf.q_node)
-                << "].nwords; ++i) storage[" << flopQStorageIndex(leaf.q_node)
-                << "].words[i] = rng();\n";
-            out << "            mate::wordops::maskTopWord(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].words, static_cast<size_t>(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].nwords), " << leaf.type.width << ");\n";
+            const size_t q = flopQStorageIndex(leaf.q_node);
+            out << "            for (size_t i = 0; i < " << layout.storage_words.at(q) << "; ++i) m["
+                << layout.storage_offset.at(q) << " + i] = rng();\n";
+            out << "            mate::wordops::maskTopWord(" << layout.storageAt(q) << ", "
+                << layout.storage_words.at(q) << ", " << leaf.type.width << ");\n";
         }
     }
     out << "            break;\n";
     out << "        case MATE_FLOPS_INITIAL_ZERO:\n";
     for (const auto& flop : rt.flops) {
         for (const auto& leaf : flop.leaves) {
-            out << "            mate::wordops::clear(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].words, static_cast<size_t>(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].nwords));\n";
+            const size_t q = flopQStorageIndex(leaf.q_node);
+            out << "            mate::wordops::clear(" << layout.storageAt(q) << ", "
+                << layout.storage_words.at(q) << ");\n";
         }
     }
     out << "            break;\n";
     out << "        case MATE_FLOPS_INITIAL_ONE:\n";
     for (const auto& flop : rt.flops) {
         for (const auto& leaf : flop.leaves) {
-            out << "            mate::wordops::fillOnes(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].words, static_cast<size_t>(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].nwords), " << leaf.type.width << ");\n";
+            const size_t q = flopQStorageIndex(leaf.q_node);
+            out << "            mate::wordops::fillOnes(" << layout.storageAt(q) << ", "
+                << layout.storage_words.at(q) << ", " << leaf.type.width << ");\n";
         }
     }
     out << "            break;\n";
@@ -3611,8 +3706,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                 const auto leaf_initial = initial.resized(leaf.type.width, initial.isSigned())
                                               .resized(leaf.type.width, leaf.type.isSigned());
                 out << "        " << fixedValueFromTypeExpr(leaf_initial, leaf.type)
-                    << ".copyToWords(storage[" << flopQStorageIndex(leaf.q_node)
-                    << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords);\n";
+                    << storageStore(flopQStorageIndex(leaf.q_node));
             }
         }
         out << "    }\n";
@@ -3643,12 +3737,13 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     out << "#include <span>\n";
     out << "#include <stdexcept>\n";
     out << "#include <vector>\n\n";
+    const NativeWordLayout word_layout = nativeWordLayout(ports, model);
     const NativeCombinationalCode native_code =
-        makeNativeCombinationalCpp(model, config.emit_observables);
+        makeNativeCombinationalCpp(model, config.emit_observables, word_layout);
     out << native_code.chunk_declarations;
     out << "\n";
     out << native_code.dispatcher_text;
-    const NativeFlopCommitCode flop_commit_code = makeNativeFlopCommitCpp(model);
+    const NativeFlopCommitCode flop_commit_code = makeNativeFlopCommitCpp(model, word_layout);
     out << flop_commit_code.cpp_text;
     out << "extern \"C\" MateStatusCode mate_model_create(const MateModel** out_model, MateStatus* status) {\n";
     out << "    mate::abi::GeneratedModelMetadata metadata;\n";
@@ -3759,6 +3854,9 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     out << "    };\n";
     out << "    metadata.observables_enabled = " << boolLiteral(config.emit_observables) << ";\n";
     out << "    metadata.spill_words_count = " << native_code.spill_words_count << ";\n";
+    out << "    metadata.word_layout = mate::abi::GeneratedWordLayout{" << word_layout.output_base << ", "
+        << word_layout.storage_base << ", " << word_layout.spill_base << ", "
+        << word_layout.spill_base + native_code.spill_words_count << "};\n";
     out << "    metadata.evaluate_combinational = &evaluateCombinational;\n";
     out << "    metadata.reset_apply = {";
     for (size_t i = 0; i < flop_commit_code.reset_apply_fn_names.size(); ++i) {

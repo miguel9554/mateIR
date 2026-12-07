@@ -124,21 +124,20 @@ struct AbiParam {
     std::vector<uint64_t> words;
 };
 
-// One contiguous word buffer for a list of storage slots, with a static
-// per-slot word offset (same shape as the generated spill buffer). Avoids a
-// separate heap allocation per signal, which matters both for the
-// unconditional per-node observable writes the generated code already does
-// and for bulk-reading every slot back out for a waveform snapshot.
+// One region (inputs, outputs or storage) of the instance word buffer
+// (MateInstance::words, layout in generated_model_metadata.h): the region's
+// first word and each slot's word offset within the region.
 struct FlatWordStorage {
-    std::vector<uint64_t> words;
+    uint64_t* base = nullptr;
     std::vector<size_t> offsets;
     std::vector<int32_t> counts;
+    size_t total = 0;
 
-    uint64_t* dataAt(size_t index) { return words.data() + offsets.at(index); }
-    const uint64_t* dataAt(size_t index) const { return words.data() + offsets.at(index); }
+    uint64_t* dataAt(size_t index) { return base + offsets.at(index); }
+    const uint64_t* dataAt(size_t index) const { return base + offsets.at(index); }
     int32_t countAt(size_t index) const { return counts.at(index); }
     size_t offsetAt(size_t index) const { return offsets.at(index); }
-    size_t totalWords() const { return words.size(); }
+    size_t totalWords() const { return total; }
     size_t slotCount() const { return offsets.size(); }
 };
 
@@ -156,7 +155,7 @@ struct MateModel {
     std::vector<mate::abi::detail::AbiParam> params;
     // Parallel to `observables`: each entry's word offset within the
     // mate_get_all_observables buffer (input words, then output words, then
-    // storage words — the same order allocateStorage lays out per instance).
+    // storage words — the prefix of the instance word buffer, MateInstance::words).
     // Aliased observables share the same offset.
     std::vector<size_t> observable_snapshot_offset;
     size_t observable_snapshot_words_total = 0;
@@ -166,6 +165,9 @@ struct MateModel {
     // instead.
     bool observables_enabled = true;
     size_t spill_words_count = 0;
+    // Region bases the generated code was emitted for; checked against the
+    // layout of the metadata widths at instance creation.
+    mate::abi::GeneratedWordLayout word_layout;
     mate::abi::GeneratedCombinationalEvaluateFn evaluate_combinational = nullptr;
     std::vector<mate::abi::GeneratedResetApplyFn> reset_apply;
     // Per reset: the clock domains whose pending block holds a slot the reset
@@ -186,15 +188,14 @@ struct MateModel {
 
 struct MateInstance {
     const MateModel* model = nullptr;
+    // The instance word buffer: inputs | outputs | storage | spill, addressed by
+    // the generated code at compile-time offsets (GeneratedWordLayout). The
+    // three views below are its first three regions; the spill region is only
+    // touched by the generated code. Never resized after creation.
+    std::vector<uint64_t> words;
     mate::abi::detail::FlatWordStorage input_words;
     mate::abi::detail::FlatWordStorage output_words;
     mate::abi::detail::FlatWordStorage observable_words;
-    // Contiguous cross-chunk scratch buffer; the generated code addresses it
-    // with compile-time offsets.
-    std::vector<uint64_t> spill_words;
-    std::vector<mate::abi::NativeWordSlot> input_slots;
-    std::vector<mate::abi::NativeWordSlot> output_slots;
-    std::vector<mate::abi::NativeWordSlot> observable_slots;
     // Monotonic count of full combinational evaluations run on this instance,
     // for `mate_evaluate_count`. Every eval is a dense sweep of the whole
     // design (there is no activity scheduling), so this is the single number
@@ -245,9 +246,11 @@ namespace mate::abi::detail {
 inline void evaluate(MateInstance& instance) {
     ++instance.evaluate_count;
     instance.inputs_dirty = false;
-    instance.model->evaluate_combinational(instance.input_slots, instance.output_slots,
-                                           instance.observable_slots, instance.spill_words);
+    instance.model->evaluate_combinational(instance.words.data());
 }
+
+// The instance word buffer, for the glue's constant-offset input/output access.
+inline uint64_t* instanceWords(MateInstance& instance) { return instance.words.data(); }
 
 inline void settleIfDirty(MateInstance& instance) {
     if (instance.inputs_dirty) evaluate(instance);
@@ -306,7 +309,7 @@ inline uint64_t* inputWords(MateInstance& instance, int32_t input_id, int32_t wi
             "Mate ABI: input '{}' has width {}, the DPI glue expects {}",
             input.leaf_name, input.width, width));
     }
-    return instance.input_slots.at(input.storage_index).words;
+    return instance.input_words.dataAt(input.storage_index);
 }
 
 inline const uint64_t* outputWords(const MateInstance& instance, int32_t output_id, int32_t width) {
@@ -319,7 +322,7 @@ inline const uint64_t* outputWords(const MateInstance& instance, int32_t output_
             "Mate ABI: output '{}' has width {}, the DPI glue expects {}",
             output.leaf_name, output.width, width));
     }
-    return instance.output_slots.at(output.storage_index).words;
+    return instance.output_words.dataAt(output.storage_index);
 }
 
 } // namespace mate::abi::detail

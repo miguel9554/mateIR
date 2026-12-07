@@ -29,7 +29,6 @@ using mate::abi::GeneratedOutputMetadata;
 using mate::abi::GeneratedResetMetadata;
 using mate::abi::GeneratedStorageKind;
 using mate::abi::GeneratedStorageMetadata;
-using mate::abi::NativeWordSlot;
 using mate::abi::detail::AbiClock;
 using mate::abi::detail::AbiInput;
 using mate::abi::detail::AbiObservable;
@@ -90,10 +89,10 @@ void markPending(MateInstance::PendingCommit& pending, int32_t gen_index, uint32
 // after a negedge). Does not mark the instance dirty: the wrapper re-evaluates
 // explicitly when the level is read as data (clock/reset reaching flop D).
 void storeEdgeLevel(MateInstance& instance, size_t input_index, MateEdge edge) {
-    const NativeWordSlot& slot =
-        instance.input_slots[instance.model->inputs[input_index].storage_index];
-    std::fill(slot.words, slot.words + slot.nwords, uint64_t{0});
-    if (edge == MATE_EDGE_POSEDGE) slot.words[0] = 1;
+    const size_t index = instance.model->inputs[input_index].storage_index;
+    uint64_t* words = instance.input_words.dataAt(index);
+    std::fill(words, words + instance.input_words.countAt(index), uint64_t{0});
+    if (edge == MATE_EDGE_POSEDGE) words[0] = 1;
 }
 
 } // namespace
@@ -111,7 +110,7 @@ void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
     for (size_t c = 0; c < instance.clock_pending.size(); ++c) {
         auto& p = instance.clock_pending[c];
         if (!pendingDue(p, gens)) continue;
-        model.clock_apply[c](instance.observable_slots, p.words.data());
+        model.clock_apply[c](instance.words.data(), p.words.data());
         p.valid = false;
         applied = true;
     }
@@ -126,7 +125,7 @@ void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
                     model.resets[r].display_name, model.clocks[c].display_name));
             }
         }
-        model.reset_apply[r](instance.observable_slots);
+        model.reset_apply[r](instance.words.data());
         p.valid = false;
         applied = true;
     }
@@ -149,7 +148,7 @@ void beginEdges(MateInstance& instance, const uint32_t* gens, size_t ngens) {
             }
         }
     }
-    instance.model->flopd_snapshot(instance.observable_slots, instance.flopd_snapshot_words.data());
+    instance.model->flopd_snapshot(instance.words.data(), instance.flopd_snapshot_words.data());
     instance.snapshot_gens.assign(gens, gens + ngens);
     instance.snapshot_valid = true;
 }
@@ -166,19 +165,19 @@ void clockEdge(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t g
     MateInstance::PendingCommit& pending = instance.clock_pending[clock_id];
     const uint32_t tag = commitTag(instance, pending, gen_index);
     if (!pending.valid) {
-        model.clock_pend[clock_id](instance.input_slots, instance.observable_slots,
-                                   instance.flopd_snapshot_words.data(), pending.words.data());
+        model.clock_pend[clock_id](instance.words.data(), instance.flopd_snapshot_words.data(),
+                                   pending.words.data());
     } else {
         uint64_t* scratch = instance.merge_scratch_words.data();
-        model.clock_pend[clock_id](instance.input_slots, instance.observable_slots,
-                                   instance.flopd_snapshot_words.data(), scratch);
+        model.clock_pend[clock_id](instance.words.data(), instance.flopd_snapshot_words.data(), scratch);
         const auto& indices = model.clock_pending_storage_indices[clock_id];
         const auto& offsets = model.clock_pending_offsets[clock_id];
         for (size_t k = 0; k < indices.size(); ++k) {
-            const NativeWordSlot& live = instance.observable_slots[indices[k]];
+            const uint64_t* live = instance.observable_words.dataAt(indices[k]);
+            const int32_t live_words = instance.observable_words.countAt(indices[k]);
             const uint64_t* fresh = scratch + offsets[k];
-            if (std::equal(live.words, live.words + live.nwords, fresh)) continue;
-            std::copy(fresh, fresh + live.nwords, pending.words.data() + offsets[k]);
+            if (std::equal(live, live + live_words, fresh)) continue;
+            std::copy(fresh, fresh + live_words, pending.words.data() + offsets[k]);
         }
     }
     markPending(pending, gen_index, tag);
@@ -346,7 +345,7 @@ bool storageActiveLevel(const uint64_t* storage, int32_t storage_words, const Ab
 // Per-slot word offset starting at `base`, plus the total word count consumed
 // (base + sum of slot widths). Used to lay out the mate_get_all_observables
 // snapshot buffer (inputs, then outputs, then storage, chained) with the same
-// per-slot arithmetic allocateStorage uses for the matching instance buffers,
+// per-slot arithmetic layoutRegion uses for the matching instance regions,
 // so the two stay consistent by construction rather than by convention.
 std::vector<size_t> cumulativeWordOffsets(const std::vector<AbiStorageSlot>& slots,
                                           size_t base,
@@ -362,7 +361,9 @@ std::vector<size_t> cumulativeWordOffsets(const std::vector<AbiStorageSlot>& slo
     return offsets;
 }
 
-FlatWordStorage allocateStorage(const std::vector<AbiStorageSlot>& slots) {
+// One region's slot offsets (relative to the region) and word counts; base is
+// set once the instance word buffer exists.
+FlatWordStorage layoutRegion(const std::vector<AbiStorageSlot>& slots) {
     FlatWordStorage storage;
     storage.offsets.reserve(slots.size());
     storage.counts.reserve(slots.size());
@@ -373,20 +374,8 @@ FlatWordStorage allocateStorage(const std::vector<AbiStorageSlot>& slots) {
         storage.counts.push_back(count);
         offset += static_cast<size_t>(count);
     }
-    storage.words.assign(offset, uint64_t{0});
+    storage.total = offset;
     return storage;
-}
-
-std::vector<NativeWordSlot> makeWordSlots(FlatWordStorage& storage) {
-    std::vector<NativeWordSlot> slots;
-    slots.reserve(storage.slotCount());
-    for (size_t i = 0; i < storage.slotCount(); ++i) {
-        slots.push_back(NativeWordSlot{
-            .words = storage.dataAt(i),
-            .nwords = storage.countAt(i),
-        });
-    }
-    return slots;
 }
 
 void clearPendings(MateInstance& instance) {
@@ -679,6 +668,7 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
 
     model.observables_enabled = generated_metadata.observables_enabled;
     model.spill_words_count = generated_metadata.spill_words_count;
+    model.word_layout = generated_metadata.word_layout;
     model.evaluate_combinational = generated_metadata.evaluate_combinational;
     model.reset_apply = generated_metadata.reset_apply;
     model.clock_pend = generated_metadata.clock_pend;
@@ -807,13 +797,30 @@ MateStatusCode mate_instance_create(const MateModel* model,
         }
         auto instance = std::make_unique<MateInstance>();
         instance->model = &checked_model;
-        instance->input_words = allocateStorage(checked_model.input_storage);
-        instance->output_words = allocateStorage(checked_model.output_storage);
-        instance->observable_words = allocateStorage(checked_model.observable_storage);
-        instance->spill_words.assign(checked_model.spill_words_count, 0);
-        instance->input_slots = makeWordSlots(instance->input_words);
-        instance->output_slots = makeWordSlots(instance->output_words);
-        instance->observable_slots = makeWordSlots(instance->observable_words);
+        // The instance word buffer (inputs | outputs | storage | spill), laid out
+        // from the metadata widths; the generated code addresses it at the
+        // offsets it was emitted for, so the two layouts must agree.
+        instance->input_words = layoutRegion(checked_model.input_storage);
+        instance->output_words = layoutRegion(checked_model.output_storage);
+        instance->observable_words = layoutRegion(checked_model.observable_storage);
+        const size_t output_base = instance->input_words.totalWords();
+        const size_t storage_base = output_base + instance->output_words.totalWords();
+        const size_t spill_base = storage_base + instance->observable_words.totalWords();
+        const size_t total_words = spill_base + checked_model.spill_words_count;
+        const mate::abi::GeneratedWordLayout& generated = checked_model.word_layout;
+        if (generated.output_base != output_base || generated.storage_base != storage_base ||
+            generated.spill_base != spill_base || generated.total_words != total_words ||
+            checked_model.observable_snapshot_words_total != spill_base) {
+            throw mate::CompilerError(std::format(
+                "Mate ABI: generated word layout (outputs@{}, storage@{}, spill@{}, {} words) does not "
+                "match the metadata widths (outputs@{}, storage@{}, spill@{}, {} words)",
+                generated.output_base, generated.storage_base, generated.spill_base, generated.total_words,
+                output_base, storage_base, spill_base, total_words));
+        }
+        instance->words.assign(total_words, 0);
+        instance->input_words.base = instance->words.data();
+        instance->output_words.base = instance->words.data() + output_base;
+        instance->observable_words.base = instance->words.data() + storage_base;
         {
             // FlopD snapshot and deferred-commit buffers, laid out by the
             // generated snapshot / pend / apply functions.
@@ -855,7 +862,7 @@ MateStatusCode mate_instance_init(MateInstance* instance,
         checked.synced_valid = false;
         checked.synced_gens.clear();
         clearPendings(checked);
-        checked.model->flops_init(checked.observable_slots, flops_initial,
+        checked.model->flops_init(checked.words.data(), flops_initial,
                                   use_initial_values != 0, rng);
         applyRawInputUpdates(checked, async_inputs, async_count);
         applyRawInputUpdates(checked, sync_inputs, sync_count);
@@ -865,7 +872,7 @@ MateStatusCode mate_instance_init(MateInstance* instance,
         for (size_t i = 0; i < checked.model->resets.size(); ++i) {
             const AbiReset& reset = checked.model->resets.at(i);
             if (resetDomainActive(checked, reset)) {
-                checked.model->reset_apply.at(i)(checked.observable_slots);
+                checked.model->reset_apply.at(i)(checked.words.data());
             }
         }
         mate::abi::detail::evaluate(checked);
@@ -1192,12 +1199,9 @@ MateStatusCode mate_get_all_observables(const MateInstance* instance,
         if (!words) {
             throw mate::CompilerError("Mate ABI: snapshot word pointer is null");
         }
-        uint64_t* dst = words;
-        std::copy(checked.input_words.words.begin(), checked.input_words.words.end(), dst);
-        dst += checked.input_words.words.size();
-        std::copy(checked.output_words.words.begin(), checked.output_words.words.end(), dst);
-        dst += checked.output_words.words.size();
-        std::copy(checked.observable_words.words.begin(), checked.observable_words.words.end(), dst);
+        // The snapshot layout (inputs | outputs | storage) is the prefix of the
+        // instance word buffer (checked at instance creation).
+        std::copy(checked.words.begin(), checked.words.begin() + static_cast<std::ptrdiff_t>(total), words);
     });
 }
 

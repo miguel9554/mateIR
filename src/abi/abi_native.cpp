@@ -104,15 +104,18 @@ void storeEdgeLevel(MateInstance& instance, size_t input_index, MateEdge edge) {
 // reset pending is applied after the clock pendings of the same sync (reset
 // dominates); a reset released in an EARLIER sync than an overlapping clock
 // pending would be overwritten by that block, so that order throws.
+//
+// Only a FlopQ word that actually changes dirties the instance: applying a
+// pending that leaves every Q as it was (e.g. a flop re-committing its own
+// value, or a clock-only step) cannot change any evaluated value.
 void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
     const MateModel& model = *instance.model;
-    bool applied = false;
+    bool changed = false;
     for (size_t c = 0; c < instance.clock_pending.size(); ++c) {
         auto& p = instance.clock_pending[c];
         if (!pendingDue(p, gens)) continue;
-        model.clock_apply[c](instance.words.data(), p.words.data());
+        changed |= model.clock_apply[c](instance.words.data(), p.words.data());
         p.valid = false;
-        applied = true;
     }
     for (size_t r = 0; r < instance.reset_pending.size(); ++r) {
         auto& p = instance.reset_pending[r];
@@ -125,11 +128,10 @@ void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
                     model.resets[r].display_name, model.clocks[c].display_name));
             }
         }
-        model.reset_apply[r](instance.words.data());
+        changed |= model.reset_apply[r](instance.words.data());
         p.valid = false;
-        applied = true;
     }
-    if (applied) instance.inputs_dirty = true;
+    if (changed) instance.inputs_dirty = true;
     instance.synced_gens.assign(gens, gens + ngens);
     instance.synced_valid = true;
 }
@@ -872,7 +874,8 @@ MateStatusCode mate_instance_init(MateInstance* instance,
         for (size_t i = 0; i < checked.model->resets.size(); ++i) {
             const AbiReset& reset = checked.model->resets.at(i);
             if (resetDomainActive(checked, reset)) {
-                checked.model->reset_apply.at(i)(checked.words.data());
+                // Change report unused: init always evaluates below.
+                (void)checked.model->reset_apply.at(i)(checked.words.data());
             }
         }
         mate::abi::detail::evaluate(checked);

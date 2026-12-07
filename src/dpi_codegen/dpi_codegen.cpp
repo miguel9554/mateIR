@@ -3523,14 +3523,16 @@ struct NativeFlopCommitCode {
 };
 
 // Emits, per reset domain, a native reset-apply function (writes the reset
-// value of every flop the reset owns into live FlopQ), and per clock domain a
+// value of every flop the reset owns into live FlopQ and returns whether any
+// Q word changed), and per clock domain a
 // pend / apply pair over the domain's PENDING BLOCK (the domain's FlopQ slots
 // only, contiguous, constant offsets):
 // - pendClockDomainN fills every block entry: the pre-edge FlopD snapshot
 //   value when the flop's guard passes (none of its async resets reads at its
 //   active level, read live from `inputs`), else the live Q value. Each
 //   distinct guard is evaluated once per call (flops grouped by guard).
-// - applyClockDomainN copies the whole block into the domain's Q slots.
+// - applyClockDomainN copies the whole block into the domain's Q slots and
+//   returns whether any Q word changed (compare-and-copy, branch-free).
 // Also emits snapshotFlopD, copying every FlopD slot into the contiguous
 // snapshot buffer the pend functions read.
 NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const NativeWordLayout& layout) {
@@ -3610,7 +3612,8 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
         const std::string fn_name = std::format("applyResetDomain{}", reset_index);
         result.reset_apply_fn_names.push_back(fn_name);
         std::set<size_t> written_slots;
-        out << "void " << fn_name << "(uint64_t* m) {\n";
+        out << "bool " << fn_name << "(uint64_t* m) {\n";
+        out << "    uint64_t diff = 0;\n";
         auto flop_it = rt.flops_by_reset.find(reset_meta.domain_id);
         if (flop_it != rt.flops_by_reset.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
@@ -3623,12 +3626,27 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                     const auto leaf_reset = reset_value
                         .resized(leaf.type.width, reset_value.isSigned())
                         .resized(leaf.type.width, leaf.type.isSigned());
-                    written_slots.insert(flopQStorageIndex(leaf.q_node));
-                    out << "    " << fixedValueFromTypeExpr(leaf_reset, leaf.type)
-                        << storageStore(flopQStorageIndex(leaf.q_node));
+                    const size_t q = flopQStorageIndex(leaf.q_node);
+                    written_slots.insert(q);
+                    // Constant words (top word masked to the leaf width; storage
+                    // words past the leaf's are zero, as copyToWords wrote them),
+                    // compared against live Q before the store.
+                    const size_t leaf_words = wordsForWidth(leaf.type.width);
+                    for (size_t i = 0; i < layout.storage_words.at(q); ++i) {
+                        uint64_t word = 0;
+                        if (i < leaf_words) {
+                            const int low = static_cast<int>(64 * i);
+                            const int high = std::min(low + 63, leaf.type.width - 1);
+                            word = leaf_reset.slice(high, low).lowU64();
+                        }
+                        const size_t at = layout.storage_offset.at(q) + i;
+                        out << "    diff |= m[" << at << "] ^ 0x" << std::format("{:x}", word) << "ULL;\n";
+                        out << "    m[" << at << "] = 0x" << std::format("{:x}", word) << "ULL;\n";
+                    }
                 }
             }
         }
+        out << "    return diff != 0;\n";
         out << "}\n\n";
         result.reset_written_storage_indices.emplace_back(written_slots.begin(), written_slots.end());
     }
@@ -3754,17 +3772,23 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
         }
         out << "}\n\n";
 
-        out << "void " << apply_name
+        out << "bool " << apply_name
             << "(uint64_t* m, const uint64_t* pending) {\n";
+        out << "    uint64_t diff = 0;\n";
         for (const auto& [q, offset] : q_offset) {
             const size_t n = wordsForWidth(storageSlotWidth(q));
+            const size_t at = layout.storage_offset.at(q);
             if (n == 1) {
-                out << "    m[" << layout.storage_offset.at(q) << "] = pending[" << offset << "];\n";
+                out << "    diff |= m[" << at << "] ^ pending[" << offset << "];\n";
+                out << "    m[" << at << "] = pending[" << offset << "];\n";
             } else {
-                out << "    std::memcpy(" << layout.storageAt(q) << ", pending + " << offset << ", "
-                    << n * 8 << ");\n";
+                out << "    for (size_t i = 0; i < " << n << "; ++i) {\n";
+                out << "        diff |= m[" << at << " + i] ^ pending[" << offset << " + i];\n";
+                out << "        m[" << at << " + i] = pending[" << offset << " + i];\n";
+                out << "    }\n";
             }
         }
+        out << "    return diff != 0;\n";
         out << "}\n\n";
     }
 

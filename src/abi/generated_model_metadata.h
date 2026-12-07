@@ -98,7 +98,8 @@ struct GeneratedWordLayout {
 using GeneratedCombinationalEvaluateFn = void (*)(uint64_t* m);
 
 // Applies reset values to a single reset domain's FlopQ storage slots.
-using GeneratedResetApplyFn = void (*)(uint64_t* m);
+// Returns whether any FlopQ word changed.
+using GeneratedResetApplyFn = bool (*)(uint64_t* m);
 
 // Copies every FlopD slot (flopd_storage_indices order) into the contiguous
 // pre-edge snapshot buffer of flopd_snapshot_words words (beginEdges,
@@ -114,8 +115,9 @@ using GeneratedClockPendFn = void (*)(
     const uint64_t* flopd_snapshot,
     uint64_t* pending);
 
-// Copies a clock domain's whole pending block into its FlopQ slots.
-using GeneratedClockApplyFn = void (*)(uint64_t* m, const uint64_t* pending);
+// Copies a clock domain's whole pending block into its FlopQ slots. Returns
+// whether any FlopQ word changed.
+using GeneratedClockApplyFn = bool (*)(uint64_t* m, const uint64_t* pending);
 
 // Applies FlopsInitial to every flop Q leaf in the design, in generated
 // (flop-declaration) order. When use_initial_values is true, flops with a

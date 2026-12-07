@@ -27,7 +27,7 @@
 //
 // sync(gens) applies every DUE pending: clock pendings first, then reset
 // pendings (a reset dominates a clock commit due at the same time, as an async
-// reset does in RTL), and marks the instance dirty if it applied anything.
+// reset does in RTL), and marks the instance dirty if any FlopQ word changed.
 // A clock pending is the domain's whole pending block (D, or live Q for a flop
 // held by an active async reset), applied unconditionally; a due reset pending
 // whose flops are also in a still-outstanding clock pending throws (that block
@@ -209,8 +209,8 @@ struct MateInstance {
     // design (there is no activity scheduling), so this is the single number
     // that says how much redundant work a simulation instant is doing.
     uint64_t evaluate_count = 0;
-    // Set when an input write actually changes a stored value or a pending is
-    // applied, cleared by every evaluation. Guards the settled-instance
+    // Set when an input write or an applied pending actually changes a stored
+    // value (input or FlopQ word), cleared by every evaluation. Guards the settled-instance
     // invariant that the commit-only edge path depends on: flop D is only
     // trustworthy as a pre-edge snapshot while this is false.
     bool inputs_dirty = false;
@@ -269,7 +269,7 @@ inline void settleIfDirty(MateInstance& instance) {
 // the FlopD snapshot and the commits.
 
 // Applies every pending due under `gens` (clock pendings, then reset pendings:
-// reset dominates), marks the instance dirty if any was applied and records
+// reset dominates), marks the instance dirty if any FlopQ word changed and records
 // `gens` as the last-synced vector.
 void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens);
 

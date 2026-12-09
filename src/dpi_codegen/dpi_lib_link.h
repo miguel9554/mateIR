@@ -16,6 +16,10 @@ struct DpiLibLinkConfig {
     // per-chunk translation units). Compiled concurrently, one compiler
     // process per file, since they're independent translation units.
     std::vector<std::filesystem::path> sources;
+    // Subset of `sources` compiled at -O2 instead of -O1: the small per-call
+    // DPI glue, which runs on every DPI call (the large model translation
+    // units stay at -O1 for compile time).
+    std::vector<std::filesystem::path> o2_sources;
     std::filesystem::path out_lib;
     std::vector<std::filesystem::path> include_dirs;
     // Static libraries whose object members get folded into out_lib

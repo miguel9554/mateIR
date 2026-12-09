@@ -7,6 +7,7 @@
 #include "util/source_loc.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -246,14 +247,16 @@ std::string svDpiInputSignal(const Port& port, const PortLeaf& leaf) {
     return svDpiInputWireName(leaf);
 }
 
-std::string svOutputLeafValueExpr(const Port& port, const PortLeaf& leaf) {
-    if (!port.sv_type_name) return nextOutputLeafName(leaf);
+// Value assigned to an output leaf from `bits` (its lane of the group's packed
+// output vector).
+std::string svOutputLeafValueExpr(const Port& port, const PortLeaf& leaf, const std::string& bits) {
+    if (!port.sv_type_name) return bits;
     // A packed array of enums is one vector of the elements' enum type, which
     // cannot be a cast target; it takes the raw bits.
     if (leaf.path.empty() && port.type.packed_dims.empty()) {
-        return std::format("{}'({})", *port.sv_type_name, nextOutputLeafName(leaf));
+        return std::format("{}'({})", *port.sv_type_name, bits);
     }
-    return nextOutputLeafName(leaf);
+    return bits;
 }
 
 std::string cppDpiType(const Type& type, bool output) {
@@ -302,6 +305,78 @@ std::string fixedValueType(const Type& type) {
     return std::format("mate::FixedValue<{}, {}>",
                        type.width,
                        type.isSigned() ? "true" : "false");
+}
+
+// Lowering of a SLICE whose indices are not affine (sliceAffinePattern
+// failed). Returns the member call to apply to the source FixedValue.
+//
+// Indices are split greedily into maximal segments: a repeat (two or more
+// equal indices: one source bit replicated, e.g. sign extension or {N{x[k]}})
+// or an ascending run (consecutive source bits to consecutive output bits).
+// Cost model (number of emitted operations):
+// - single-word source and result: gatherTerms, one shift+mask term per
+//   repeat segment and per distinct shift (src - dst) over the remaining bits
+//   (runs and leftover permutation bits that share a shift share a term).
+//   Terms <= output bits, so this always beats the per-bit gatherBits loop.
+// - otherwise: gatherSegments costs ~kSegmentCost bit-ops per segment
+//   (one wordops copy / fill), gatherBits one per output bit; pick the lower.
+std::string sliceGatherCall(const std::vector<int64_t>& indices, int src_width,
+                            const DFGNode* node) {
+    const int64_t n = static_cast<int64_t>(indices.size());
+    if (n == 0) throw CompilerError("mate-dpi-codegen: SLICE with no indices", node);
+    for (const int64_t idx : indices) {
+        if (idx < 0 || idx >= src_width) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: SLICE reads bit {} outside source width {}", idx, src_width),
+                node);
+        }
+    }
+    struct Segment {
+        bool repeat;
+        int64_t src;
+        int64_t dst;
+        int64_t len;
+    };
+    std::vector<Segment> segments;
+    for (int64_t j = 0; j < n;) {
+        int64_t len = 1;
+        const bool repeat = j + 1 < n && indices[j + 1] == indices[j];
+        while (j + len < n && indices[j + len] == indices[j] + (repeat ? 0 : len)) ++len;
+        segments.push_back(Segment{repeat, indices[j], j, len});
+        j += len;
+    }
+
+    if (src_width <= 64 && n <= 64) {
+        std::vector<std::string> terms;
+        std::map<int64_t, uint64_t> shift_masks;  // src - dst -> output bits
+        for (const auto& seg : segments) {
+            const uint64_t mask = wordops::lowMask(static_cast<int>(seg.len)) << seg.dst;
+            if (seg.repeat) {
+                terms.push_back(std::format("mate::gatherBroadcast({}, {:#x}ull)", seg.src, mask));
+            } else {
+                shift_masks[seg.src - seg.dst] |= mask;
+            }
+        }
+        for (const auto& [shift, mask] : shift_masks) {
+            terms.push_back(std::format("mate::gatherShift({}, {:#x}ull)", shift, mask));
+        }
+        std::string list;
+        for (const auto& term : terms) list += ", " + term;
+        return std::format(".gatherTerms<{}{}>()", n, list);
+    }
+
+    constexpr int64_t kSegmentCost = 8;
+    if (kSegmentCost * static_cast<int64_t>(segments.size()) <= n) {
+        std::string list;
+        for (const auto& seg : segments) {
+            list += std::format(", mate::{}({}, {}, {})", seg.repeat ? "gatherRepeat" : "gatherRun",
+                                seg.src, seg.dst, seg.len);
+        }
+        return std::format(".gatherSegments<{}{}>()", n, list);
+    }
+    std::string list;
+    for (const int64_t idx : indices) list += std::format(", {}", idx);
+    return std::format(".gatherBits<{}{}>()", n, list);
 }
 
 std::string fixedValueFromTypeExpr(int64_t value, const Type& type) {
@@ -413,6 +488,87 @@ std::optional<size_t> storageIndexForObservable(const RtlRuntimeModel& model,
             observable->full_path));
     }
     return observable->storage_slot;
+}
+
+// Observable seeds: an internal observable bound to a source node (INPUT or
+// CONST) is never computed by a node statement, so the evaluator copies its
+// source into its storage slot on every run of the seed's region. Only emitted
+// with observables on.
+bool isSeedObservable(const RuntimeObservableMetadata& observable) {
+    if (observable.kind != RuntimeObservableKind::Internal) return false;
+    const DFGNode* node = observable.node;
+    return node && (node->kind() == DFGOp::INPUT || node->kind() == DFGOp::CONST);
+}
+
+// Two-region evaluation (abi_native_internal.h, TWO-REGION EVALUATION). The
+// OUTPUT region is the backward closure of every top output leaf node (through
+// top inputs and flop Q, which are producer-less INPUT nodes), so it never
+// reads a D-region value; the D region is every other node. A seed belongs to
+// the OUTPUT region iff its source node does. Per runtime input id, which
+// regions read it: the OUTPUT region directly (it is closed under
+// predecessors); the D region TRANSITIVELY from its live results only -- its
+// FlopD stores, and with observables on its internal observable stores and
+// seeds (a D value reading an OUTPUT-region value is stale once an input of
+// that value changes; a dead D node, e.g. an unobserved alias of a clock,
+// changes nothing anyone reads). Both the evaluator
+// (region split) and the glue (which input stores / level stores dirty which
+// region) are generated from this one analysis.
+struct EvalRegions {
+    std::set<const DFGNode*> output_nodes;
+    std::vector<bool> input_read_by_outputs;  // by RuntimeInputId
+    std::vector<bool> input_read_by_d;
+};
+
+EvalRegions computeEvalRegions(const RtlRuntimeModel& model, bool emit_observables) {
+    if (!model.top().dfg) {
+        throw CompilerError("mate-dpi-codegen: top module has no DFG");
+    }
+    const auto& rt = model.metadata();
+    auto closeBackward = [](std::vector<const DFGNode*> stack, std::set<const DFGNode*>& seen) {
+        while (!stack.empty()) {
+            const DFGNode* node = stack.back();
+            stack.pop_back();
+            if (!seen.insert(node).second) continue;
+            DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
+                stack.push_back(input.node);
+            });
+        }
+    };
+    EvalRegions regions;
+    std::vector<const DFGNode*> roots;
+    for (const auto& output : rt.output_leaves) {
+        if (!output.node) {
+            throw CompilerError(std::format(
+                "mate-dpi-codegen: output leaf '{}' has no DFG node", output.leaf_name));
+        }
+        roots.push_back(output.node);
+    }
+    closeBackward(std::move(roots), regions.output_nodes);
+
+    // Everything the D region's live results read: its FlopD-bound nodes and,
+    // with observables on, its internal-observable-bound nodes (computed or
+    // seeds), closed backward (through OUTPUT-region nodes).
+    roots.clear();
+    for (const auto& node : model.top().dfg->nodes) {
+        if (regions.output_nodes.contains(node.get())) continue;
+        if (storageIndexForObservable(model, node.get(), RuntimeObservableKind::FlopD) ||
+            (emit_observables && storageIndexForObservable(model, node.get(), RuntimeObservableKind::Internal))) {
+            roots.push_back(node.get());
+        }
+    }
+    std::set<const DFGNode*> d_reads;
+    closeBackward(std::move(roots), d_reads);
+
+    auto markInputs = [&](const std::set<const DFGNode*>& nodes, std::vector<bool>& read) {
+        read.assign(rt.input_leaves.size(), false);
+        for (const DFGNode* node : nodes) {
+            if (node->kind() != DFGOp::INPUT) continue;
+            if (const auto* input = findInputForNode(rt, node)) read.at(input->id.value) = true;
+        }
+    };
+    markInputs(regions.output_nodes, regions.input_read_by_outputs);
+    markInputs(d_reads, regions.input_read_by_d);
+    return regions;
 }
 
 void validateDpiSupportedPort(const ModuleNode& node) {
@@ -877,16 +1033,6 @@ std::vector<LeafIndex> allOutputLeaves(const ModelPorts& ports) {
     return result;
 }
 
-std::vector<LeafIndex> syncInputsForClockDomain(const ModelPorts& ports, ClockId clock_domain) {
-    std::vector<LeafIndex> result;
-    for (LeafIndex index : ports.sync_inputs) {
-        if (inputLeaf(ports, index).clock_domain == clock_domain) {
-            result.push_back(index);
-        }
-    }
-    return result;
-}
-
 std::string edgeName(edge_t edge) {
     return edge == POSEDGE ? "posedge" : "negedge";
 }
@@ -924,7 +1070,7 @@ const RuntimeResetMetadata& runtimeResetForPort(const RtlRuntimeModel& model, co
 }
 
 // DFG node backing a clock/reset port's source signal, for reachability
-// questions about the signal itself (see sourceDrivesFlopD).
+// questions about the signal itself (see rejectClockResetReachingOutput).
 const DFGNode* clockSourceNode(const RtlRuntimeModel& model, const Port& port) {
     const auto clocks = runtimeClocksForPort(model, port);
     if (clocks.empty()) {
@@ -1016,22 +1162,6 @@ std::set<const DFGNode*> forwardReachable(const DfgUserMap& users, const DFGNode
         }
     }
     return seen;
-}
-
-// Whether a clock/reset source signal feeds a flop D sink. An edge's only
-// effect on the model is its own stored signal word; if that word is read by
-// logic reaching a flop D, the wrapper must re-evaluate after storing it.
-// (Reset levels are also read directly by the generated clock-commit code for
-// async-reset priority, but that reads input storage, not an evaluated value.)
-bool sourceDrivesFlopD(const RtlRuntimeModel& model, const DFGNode* source) {
-    if (!source) return false;
-    const auto reach = forwardReachable(buildDfgUserMap(model), source);
-    for (const auto& flop : model.metadata().flops) {
-        for (const auto& leaf : flop.leaves) {
-            if (leaf.d_node && leaf.d_node != source && reach.contains(leaf.d_node)) return true;
-        }
-    }
-    return false;
 }
 
 void rejectClockResetReachingOutput(const ModelPorts& ports, const RtlRuntimeModel& model) {
@@ -1180,14 +1310,6 @@ size_t countGens(const std::vector<EdgeProcess>& processes) {
     return n;
 }
 
-int edgeProcessGenIndex(const std::vector<EdgeProcess>& processes, bool is_clock, size_t port_index,
-                        edge_t edge) {
-    for (const auto& p : processes) {
-        if (p.is_clock == is_clock && p.port_index == port_index && p.edge == edge) return p.gen_index;
-    }
-    throw CompilerError("mate-dpi-codegen: unknown edge process");
-}
-
 // Data-input leaves that reach no comb cone (they only feed flop D). Nothing
 // applies them between edges, so while tracing the wrapper records them itself.
 std::vector<LeafIndex> traceOnlyInputs(const WrapperCombAnalysis& analysis,
@@ -1203,29 +1325,178 @@ std::vector<LeafIndex> traceOnlyInputs(const WrapperCombAnalysis& analysis,
     return result;
 }
 
-// C-side parameter / argument text for the generation vector. The vector
-// crosses DPI as one packed bit vector (word k = gen_k); with no committing
-// process it is omitted and the ABI gets (nullptr, 0).
-std::string cGensParam(size_t ngens) {
-    return ngens ? ",\n                           const svBitVecVal* gens" : "";
+
+// Packed-lane layout of a list of leaves crossing DPI as ONE packed vector,
+// densely bit-packed: leaf j occupies bits [bit[j], bit[j] + width) (leaf 0 at
+// bit 0, no padding), so the vector is exactly total_bits wide and every bit
+// belongs to exactly one leaf. Dense packing keeps most groups at <= 64 bits,
+// which Verilator passes as a scalar instead of a wide-vector temp copy.
+struct LaneLayout {
+    std::vector<int> bit;
+    int total_bits = 0;
+    // 32-bit svBitVecVal / svLogicVecVal words of the vector.
+    int dpiWords() const { return (total_bits + 31) / 32; }
+};
+
+LaneLayout laneLayout(const std::vector<const PortLeaf*>& leaves) {
+    LaneLayout layout;
+    for (const PortLeaf* leaf : leaves) {
+        if (leaf->type.width <= 0) {
+            throw CompilerError(std::format("mate-dpi-codegen: DPI leaf '{}' has invalid width {}",
+                                            leaf->leaf_name, leaf->type.width));
+        }
+        layout.bit.push_back(layout.total_bits);
+        layout.total_bits += leaf->type.width;
+    }
+    return layout;
 }
-std::string cGensArgs(size_t ngens) {
-    return std::string(ngens ? "gens" : "nullptr") + ", " + std::to_string(ngens);
+
+std::vector<const PortLeaf*> inputLeafPtrs(const ModelPorts& ports, const std::vector<LeafIndex>& indices) {
+    std::vector<const PortLeaf*> leaves;
+    for (LeafIndex index : indices) leaves.push_back(&inputLeaf(ports, index));
+    return leaves;
 }
-// SV-side: the import's formal and the concatenation passed at call sites.
-std::string svGensFormal(size_t ngens) {
-    return ngens ? std::format(",\n        input bit [{}:0] gens", ngens * 32 - 1) : "";
+
+std::vector<const PortLeaf*> outputLeafPtrs(const ModelPorts& ports, const std::vector<LeafIndex>& indices) {
+    std::vector<const PortLeaf*> leaves;
+    for (LeafIndex index : indices) leaves.push_back(&outputLeaf(ports, index));
+    return leaves;
 }
-std::string svGensConcat(size_t ngens) {
+
+// Mask of the valid bits of the top 32-bit DPI word of a total_bits-wide vector.
+std::string topDpiWordMask(int total_bits) {
+    const int used = total_bits % 32;
+    if (used == 0) return "0xffffffffU";
+    return std::format("0x{:x}U", (uint32_t{1} << used) - 1);
+}
+
+// Mask of the low n (1..64) bits of a 64-bit word.
+std::string lowBitsMask(int n) {
+    if (n >= 64) return "~uint64_t{0}";
+    return std::format("0x{:x}ULL", (uint64_t{1} << n) - 1);
+}
+
+// SV packed-lane vector for input leaves: one concatenation, MSB lane first,
+// densely packed (see LaneLayout).
+std::string svLaneConcat(const ModelPorts& ports, const std::vector<LeafIndex>& indices,
+                         std::string_view indent) {
     std::string text = "{";
-    for (size_t i = ngens; i-- > 0;) {
-        text += "gen_" + std::to_string(i);
-        if (i) text += ", ";
+    for (size_t i = indices.size(); i-- > 0;) {
+        const auto& port = ports.inputs[indices[i].port];
+        const auto& leaf = inputLeaf(ports, indices[i]);
+        text += "\n" + std::string(indent) + "    ";
+        text += svDpiInputSignal(port, leaf);
+        if (i) text += ",";
     }
     return text + "}";
 }
-std::string svGensActual(size_t ngens) {
-    return ngens ? ", " + svGensConcat(ngens) : "";
+
+// C-side parameters / gen array for the generation counters, which cross DPI
+// as separate int unsigned scalars gen_0..gen_{n-1}.
+std::string cGensParams(size_t ngens) {
+    std::string text;
+    for (size_t i = 0; i < ngens; ++i) text += std::format(", unsigned int gen_{}", i);
+    return text;
+}
+std::string cGensArray(size_t ngens) {
+    if (!ngens) return "        const uint32_t* const gens = nullptr;\n";
+    std::string text = "        const uint32_t gens[kGens] = {";
+    for (size_t i = 0; i < ngens; ++i) text += std::format("{}gen_{}", i ? ", " : "", i);
+    return text + "};\n";
+}
+// SV-side: the import's formals and the actual arguments at call sites.
+std::string svGensFormals(size_t ngens) {
+    std::string text;
+    for (size_t i = 0; i < ngens; ++i) text += std::format(",\n        input int unsigned gen_{}", i);
+    return text;
+}
+std::string svGensActuals(size_t ngens) {
+    std::string text;
+    for (size_t i = 0; i < ngens; ++i) text += std::format(", gen_{}", i);
+    return text;
+}
+
+// Name stem of the fused per-edge entry point of an edge process.
+std::string edgeFunctionStem(const ModelPorts& ports, const EdgeProcess& process) {
+    return "edge_" + sanitizeIdentifier(ports.inputs[process.port_index].name) + "_" + edgeName(process.edge);
+}
+
+// The per-instance word buffer every generated function addresses at constant
+// word offsets off one base pointer `m`: inputs | outputs | storage (observable,
+// FlopD and FlopQ slots) | spill. Each region holds its slots in id / slot-index
+// order, ceil(width / 64) words each. The ABI lays out the same buffer from the
+// runtime metadata widths (mate_instance_create) and throws unless the region
+// bases emitted here (metadata.word_layout) match.
+struct NativeWordLayout {
+    std::vector<size_t> input_offset;    // by RuntimeInputId
+    std::vector<size_t> input_words;
+    std::vector<size_t> output_offset;   // by RuntimeOutputId
+    std::vector<size_t> output_words;
+    std::vector<size_t> storage_offset;  // by storage slot index
+    std::vector<size_t> storage_words;
+    size_t output_base = 0;
+    size_t storage_base = 0;
+    size_t spill_base = 0;
+
+    static std::string ptr(size_t offset) { return std::format("m + {}", offset); }
+    std::string inputAt(size_t id) const { return ptr(input_offset.at(id)); }
+    std::string outputAt(size_t id) const { return ptr(output_offset.at(id)); }
+    std::string storageAt(size_t index) const { return ptr(storage_offset.at(index)); }
+    std::string spillAt(size_t offset) const { return ptr(spill_base + offset); }
+};
+
+NativeWordLayout nativeWordLayout(const ModelPorts& ports, const RtlRuntimeModel& model) {
+    const auto& rt = model.metadata();
+    NativeWordLayout layout;
+    size_t next = 0;
+    auto place = [&](int width, std::vector<size_t>& offsets, std::vector<size_t>& words) {
+        if (width <= 0) {
+            throw CompilerError(std::format("mate-dpi-codegen: invalid slot width {} in the word layout", width));
+        }
+        const size_t n = static_cast<size_t>(wordops::wordCount(width));
+        offsets.push_back(next);
+        words.push_back(n);
+        next += n;
+    };
+    // metadata.inputs / .outputs are emitted in allInputLeaves / allOutputLeaves
+    // order while generated code indexes them by runtime id: the two must agree.
+    const auto port_inputs = allInputLeaves(ports);
+    if (port_inputs.size() != rt.input_leaves.size()) {
+        throw CompilerError(std::format("[BUG] mate-dpi-codegen: {} input port leaves vs {} runtime inputs",
+                                        port_inputs.size(), rt.input_leaves.size()));
+    }
+    for (size_t i = 0; i < rt.input_leaves.size(); ++i) {
+        const auto& leaf = inputLeaf(ports, port_inputs[i]);
+        const auto& input = rt.input_leaves[i];
+        if (input.id.value != i || input.leaf_name != leaf.leaf_name || input.type.width != leaf.type.width) {
+            throw CompilerError(std::format(
+                "[BUG] mate-dpi-codegen: runtime input {} ('{}') does not match input port leaf '{}'",
+                i, input.leaf_name, leaf.leaf_name));
+        }
+        place(input.type.width, layout.input_offset, layout.input_words);
+    }
+    layout.output_base = next;
+    const auto port_outputs = allOutputLeaves(ports);
+    if (port_outputs.size() != rt.output_leaves.size()) {
+        throw CompilerError(std::format("[BUG] mate-dpi-codegen: {} output port leaves vs {} runtime outputs",
+                                        port_outputs.size(), rt.output_leaves.size()));
+    }
+    for (size_t i = 0; i < rt.output_leaves.size(); ++i) {
+        const auto& leaf = outputLeaf(ports, port_outputs[i]);
+        const auto& output = rt.output_leaves[i];
+        if (output.id.value != i || output.leaf_name != leaf.leaf_name || output.type.width != leaf.type.width) {
+            throw CompilerError(std::format(
+                "[BUG] mate-dpi-codegen: runtime output {} ('{}') does not match output port leaf '{}'",
+                i, output.leaf_name, leaf.leaf_name));
+        }
+        place(output.type.width, layout.output_offset, layout.output_words);
+    }
+    layout.storage_base = next;
+    for (RuntimeObservableId owner_id : rt.storage_slot_owner) {
+        place(rt.observables.at(owner_id.value).type.width, layout.storage_offset, layout.storage_words);
+    }
+    layout.spill_base = next;
+    return layout;
 }
 
 std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRuntimeModel& model) {
@@ -1235,6 +1506,10 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     const auto input_leaves = allInputLeaves(ports);
     const auto output_leaves = allOutputLeaves(ports);
     const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
+    const NativeWordLayout word_layout = nativeWordLayout(ports, model);
+    const EvalRegions regions = computeEvalRegions(model, config.emit_observables);
+    const std::string& prefix = config.function_prefix;
+    out << "#include \"abi/abi_native_internal.h\"\n";
     out << "#include \"abi/mate_model_abi.h\"\n";
     out << "#include \"svdpi.h\"\n";
     out << "#include \"tracer/tracer.h\"\n";
@@ -1244,11 +1519,13 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "#include <cstdio>\n";
     out << "#include <cstring>\n";
     out << "#include <cstdlib>\n";
+    out << "#include <exception>\n";
     out << "#include <memory>\n";
     out << "#include <optional>\n";
-    out << "#include <stdexcept>\n";
+    out << "#include <type_traits>\n";
     out << "#include <utility>\n\n";
     out << "namespace {\n\n";
+    out << "namespace detail = mate::abi::detail;\n\n";
     for (size_t i = 0; i < input_leaves.size(); ++i) {
         const auto& leaf = inputLeaf(ports, input_leaves[i]);
         out << "constexpr size_t kInput_" << leafIdentifier(leaf.leaf_name)
@@ -1259,6 +1536,22 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         out << "constexpr size_t kOutput_" << leafIdentifier(leaf.leaf_name)
             << " = " << i << ";\n";
     }
+    // Word offsets of the input / output leaves in the instance word buffer
+    // (NativeWordLayout), checked against the instance at context creation.
+    for (LeafIndex index : input_leaves) {
+        const auto& leaf = inputLeaf(ports, index);
+        const auto* input = model.metadata().findInput(leaf.leaf_name);
+        if (!input) throw CompilerError(std::format("mate-dpi-codegen: no runtime input '{}'", leaf.leaf_name));
+        out << "constexpr size_t kInputWord_" << leafIdentifier(leaf.leaf_name)
+            << " = " << word_layout.input_offset.at(input->id.value) << ";\n";
+    }
+    for (LeafIndex index : output_leaves) {
+        const auto& leaf = outputLeaf(ports, index);
+        const auto* output = model.metadata().findOutput(leaf.leaf_name);
+        if (!output) throw CompilerError(std::format("mate-dpi-codegen: no runtime output '{}'", leaf.leaf_name));
+        out << "constexpr size_t kOutputWord_" << leafIdentifier(leaf.leaf_name)
+            << " = " << word_layout.output_offset.at(output->id.value) << ";\n";
+    }
     for (const auto& clock : model.metadata().clocks) {
         out << "constexpr size_t kClock_" << clockHandleIdentifier(model.metadata(), clock)
             << " = " << clock.id.value << ";\n";
@@ -1268,6 +1561,12 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         out << "constexpr size_t kReset_" << leafIdentifier(reset.leaves.front().leaf_name)
             << " = " << i << ";\n";
     }
+    out << "constexpr size_t kGens = " << ngens << ";\n";
+    out << "constexpr std::array<const char*, " << input_leaves.size() << "> kInputName = {";
+    for (size_t i = 0; i < input_leaves.size(); ++i) {
+        out << (i ? ", " : "") << cppString(inputLeaf(ports, input_leaves[i]).leaf_name);
+    }
+    out << "};\n";
     out << "\n";
     out << "[[noreturn]] void failDpiCall(const char* function_name, const char* message) {\n";
     out << "    std::fprintf(stderr, \"Mate DPI fatal in %s: %s\\n\", function_name, message ? message : \"unknown error\");\n";
@@ -1283,6 +1582,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "    std::fflush(stderr);\n";
     out << "    std::abort();\n";
     out << "}\n\n";
+    // Per-leaf packing: only init_values (once per simulation) uses it.
     out << "uint64_t packScalarInput(const char* name, svLogic value) {\n";
     out << "    if (value == sv_0) return 0;\n";
     out << "    if (value == sv_1) return 1;\n";
@@ -1309,49 +1609,192 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        }\n";
     out << "    }\n";
     out << "}\n\n";
-    out << "void unpackScalarOutput(const uint64_t* words, svLogic* out) {\n";
-    out << "    if (!out) failDpiCall(\"unpackScalarOutput\", \"null output scalar pointer\");\n";
-    out << "    *out = (words[0] & 1ULL) ? sv_1 : sv_0;\n";
-    out << "}\n\n";
-    out << "template <int Width>\n";
-    out << "void unpackVectorOutput(const uint64_t* words, svLogicVecVal* out) {\n";
-    out << "    if (!out) failDpiCall(\"unpackVectorOutput\", \"null output vector pointer\");\n";
-    out << "    constexpr int kSvWords = (Width + 31) / 32;\n";
-    out << "    for (int word = 0; word < kSvWords; ++word) {\n";
-    out << "        uint32_t aval = 0;\n";
-    out << "        for (int bit = 0; bit < 32; ++bit) {\n";
-    out << "            const int global_bit = word * 32 + bit;\n";
-    out << "            if (global_bit >= Width) break;\n";
-    out << "            if ((words[global_bit / 64] & (uint64_t{1} << (global_bit % 64))) != 0) aval |= 1U << bit;\n";
-    out << "        }\n";
-    out << "        out[word].aval = aval;\n";
-    out << "        out[word].bval = 0;\n";
-    out << "    }\n";
-    out << "}\n\n";
+    // Packed-lane marshalling (see LaneLayout in the generator): every packed
+    // DPI vector is densely bit-packed, one lane per leaf. Per vector the glue
+    // gets straight-line generated code with compile-time bit offsets (apply_*
+    // for inputs, gather_* for outputs) built on the helpers below, plus a Lane
+    // table (leaf, first bit, width) that only the cold 4-state check reads.
+    out << R"MATE(struct Lane {
+    uint32_t leaf;
+    uint32_t bit;
+    uint32_t width;
+};
+
+inline uint32_t dpiWord(const svBitVecVal* v, unsigned i) { return v[i]; }
+inline uint32_t dpiWord(const svLogicVecVal* v, unsigned i) { return v[i].aval; }
+inline void putDpiWord(svBitVecVal* v, unsigned i, uint32_t x) { v[i] = x; }
+inline void putDpiWord(svLogicVecVal* v, unsigned i, uint32_t x) {
+    v[i].aval = x;
+    v[i].bval = 0;
+}
+
+// Bits [Lo, Lo + N) (1 <= N <= 64) of a packed DPI vector, zero-extended.
+template <unsigned Lo, unsigned N, typename Vec>
+inline uint64_t dpiBits(const Vec* v) {
+    static_assert(N >= 1 && N <= 64);
+    constexpr unsigned w = Lo / 32;
+    constexpr unsigned s = Lo % 32;
+    uint64_t x = uint64_t{dpiWord(v, w)} >> s;
+    if constexpr (s + N > 32) x |= uint64_t{dpiWord(v, w + 1)} << (32 - s);
+    if constexpr (s + N > 64) x |= uint64_t{dpiWord(v, w + 2)} << (64 - s);
+    if constexpr (N < 64) x &= (uint64_t{1} << N) - 1;
+    return x;
+}
+
+// 4-state inputs (non-Verilator simulators, debug path): one OR over every
+// bval word (top word masked to the vector width); the cold path names the
+// first offending leaf and aborts (never X -> 0).
+template <size_t N>
+void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask, const Lane (&lanes)[N],
+                     const char* function_name) {
+    uint32_t any = 0;
+    for (unsigned i = 0; i + 1 < nwords; ++i) any |= v[i].bval;
+    any |= v[nwords - 1].bval & top_mask;
+    if (any == 0) return;
+    for (const Lane& lane : lanes) {
+        for (uint32_t b = lane.bit; b < lane.bit + lane.width; ++b) {
+            if (((v[b / 32].bval >> (b % 32)) & 1U) == 0) continue;
+            std::fprintf(stderr, "Mate DPI fatal in %s: input '%s' received unsupported 4-state (X/Z) bits\n",
+                         function_name, kInputName[lane.leaf]);
+            std::fflush(stderr);
+            std::abort();
+        }
+    }
+    std::fprintf(stderr, "Mate DPI fatal in %s: 4-state bits outside every input lane\n", function_name);
+    std::fflush(stderr);
+    std::abort();
+}
+
+)MATE";
+
+    // Per packed input vector: the Lane table (cold 4-state check), its DPI word
+    // count / top-word mask, and apply_<name>: stores every leaf's storage words
+    // from constant bit offsets and returns the detail::kDirty* bits of the
+    // evaluation regions that read a leaf whose stored words changed (a leaf no
+    // region reads is stored without dirtying anything).
+    auto emitInputLanes = [&](const std::string& name, const std::vector<const PortLeaf*>& leaves) {
+        const LaneLayout layout = laneLayout(leaves);
+        out << "constexpr Lane " << name << "[] = {\n";
+        for (size_t j = 0; j < leaves.size(); ++j) {
+            out << "    {kInput_" << leafIdentifier(leaves[j]->leaf_name) << ", " << layout.bit[j] << ", "
+                << leaves[j]->type.width << "},\n";
+        }
+        out << "};\n";
+        out << "constexpr unsigned " << name << "Words = " << layout.dpiWords() << ";\n";
+        out << "constexpr uint32_t " << name << "TopMask = " << topDpiWordMask(layout.total_bits) << ";\n";
+        out << "template <typename Vec>\n";
+        out << "inline unsigned apply_" << name << "(uint64_t* m, const Vec* v) {\n";
+        out << "    uint64_t diff_out = 0;\n";
+        out << "    uint64_t diff_d = 0;\n";
+        for (size_t j = 0; j < leaves.size(); ++j) {
+            const int width = leaves[j]->type.width;
+            const auto* input = model.metadata().findInput(leaves[j]->leaf_name);
+            if (!input) {
+                throw CompilerError(std::format("mate-dpi-codegen: no runtime input '{}'", leaves[j]->leaf_name));
+            }
+            const bool read_out = regions.input_read_by_outputs.at(input->id.value);
+            const bool read_d = regions.input_read_by_d.at(input->id.value);
+            out << "    {\n";
+            out << "        uint64_t* d = m + kInputWord_" << leafIdentifier(leaves[j]->leaf_name) << ";\n";
+            for (int k = 0; 64 * k < width; ++k) {
+                out << "        const uint64_t x" << k << " = dpiBits<" << layout.bit[j] + 64 * k << ", "
+                    << std::min(64, width - 64 * k) << ">(v);\n";
+                if (read_out) out << "        diff_out |= d[" << k << "] ^ x" << k << ";\n";
+                if (read_d) out << "        diff_d |= d[" << k << "] ^ x" << k << ";\n";
+                out << "        d[" << k << "] = x" << k << ";\n";
+            }
+            out << "    }\n";
+        }
+        out << "    return (diff_out != 0 ? detail::kDirtyOutputs : 0U) | (diff_d != 0 ? detail::kDirtyD : 0U);\n";
+        out << "}\n";
+    };
+    // Per packed output vector: gather_<name> writes EVERY DPI word of the
+    // vector (bval 0 for logic vectors), each the OR of the masked leaf storage
+    // words overlapping it, from constant offsets.
+    auto emitOutputLanes = [&](const std::string& name, const std::vector<const PortLeaf*>& leaves) {
+        const LaneLayout layout = laneLayout(leaves);
+        struct Piece {
+            std::string var;
+            int lo;
+            int n;
+        };
+        std::vector<Piece> pieces;
+        out << "template <typename Vec>\n";
+        out << "inline void gather_" << name << "(const uint64_t* m, Vec* v) {\n";
+        for (size_t j = 0; j < leaves.size(); ++j) {
+            const int width = leaves[j]->type.width;
+            for (int k = 0; 64 * k < width; ++k) {
+                const int n = std::min(64, width - 64 * k);
+                const std::string var = std::format("s{}", pieces.size());
+                out << "    const uint64_t " << var << " = m[kOutputWord_" << leafIdentifier(leaves[j]->leaf_name)
+                    << " + " << k << "] & " << lowBitsMask(n) << ";\n";
+                pieces.push_back({var, layout.bit[j] + 64 * k, n});
+            }
+        }
+        for (int w = 0; w < layout.dpiWords(); ++w) {
+            std::string expr;
+            for (const Piece& piece : pieces) {
+                if (piece.lo >= 32 * (w + 1) || piece.lo + piece.n <= 32 * w) continue;
+                if (!expr.empty()) expr += " | ";
+                if (piece.lo >= 32 * w) {
+                    expr += std::format("({} << {})", piece.var, piece.lo - 32 * w);
+                } else {
+                    expr += std::format("({} >> {})", piece.var, 32 * w - piece.lo);
+                }
+            }
+            if (expr.empty()) {
+                throw CompilerError(
+                    std::format("mate-dpi-codegen: output lane word {} of {} has no leaf bits", w, name));
+            }
+            out << "    putDpiWord(v, " << w << ", static_cast<uint32_t>(" << expr << "));\n";
+        }
+        out << "}\n";
+    };
+    std::vector<LeafIndex> data_inputs;
+    data_inputs.reserve(ports.async_inputs.size() + ports.sync_inputs.size());
+    data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
+    data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
+    const std::vector<LeafIndex> trace_only_inputs = traceOnlyInputs(comb_analysis, data_inputs);
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+        const auto& group = comb_analysis.groups[group_index];
+        if (!group.input_leaves.empty()) {
+            emitInputLanes(std::format("kCone{}In", group_index), inputLeafPtrs(ports, group.input_leaves));
+        }
+        emitOutputLanes(std::format("kCone{}Out", group_index), outputLeafPtrs(ports, group.output_leaves));
+    }
+    if (!data_inputs.empty()) emitInputLanes("kDataIn", inputLeafPtrs(ports, data_inputs));
+    if (!trace_only_inputs.empty()) emitInputLanes("kTraceOnlyIn", inputLeafPtrs(ports, trace_only_inputs));
+    out << "\n";
+
+    // No static mutable state: everything per instance lives here (several
+    // wrapper instances may coexist).
     out << "struct Context {\n";
     out << "    const MateModel* model = nullptr;\n";
     out << "    MateInstance* instance = nullptr;\n";
     out << "    std::array<int32_t, " << input_leaves.size() << "> inputs{};\n";
-    out << "    std::array<int32_t, " << output_leaves.size() << "> outputs{};\n";
+    out << "    // The instance word buffer; the hot path addresses input / output leaves at\n";
+    out << "    // the constant kInputWord_ / kOutputWord_ offsets (checked at context creation).\n";
+    out << "    uint64_t* words = nullptr;\n";
     out << "    std::array<int32_t, " << model.metadata().clocks.size() << "> clocks{};\n";
     out << "    std::array<int32_t, " << ports.resets.size() << "> resets{};\n";
-    out << "    // Null unless " << config.function_prefix << "_enable_trace was called; "
-        << config.function_prefix << "_trace_dump no-ops until then.\n";
+    out << "    // Null unless " << prefix << "_enable_trace was called; "
+        << prefix << "_trace_dump no-ops until then.\n";
     out << "    std::unique_ptr<mate::tracer::Tracer> tracer;\n";
     out << "    // Simulation instant whose input changes have been applied (by record\n";
-    out << "    // calls or eval_cone) but not yet traced. Flushed when a\n";
+    out << "    // calls or a cone call) but not yet traced. Flushed when a\n";
     out << "    // later instant arrives, or on destruction for the final instant.\n";
     out << "    std::optional<uint64_t> pending_trace_time;\n";
     out << "    // Eval log (+MATE_DPI_EVAL_LOG). Null stream unless enabled.\n";
     out << "    // Deliberately dumb: one line per evaluation, no aggregation, no\n";
     out << "    // instant bookkeeping. Only the DPI layer knows simulation time and\n";
-    out << "    // only the ABI counts evaluations, so this pairs the two and writes\n";
+    out << "    // only the instance counts evaluations, so this pairs the two and writes\n";
     out << "    // the raw event stream; everything else is a parsing question.\n";
     out << "    std::FILE* eval_log = nullptr;\n";
     out << "    bool eval_log_owned = false;\n";
-    out << "    // ABI eval count as of the last line written, so the next check knows\n";
-    out << "    // how many evaluations to emit.\n";
-    out << "    uint64_t eval_log_reported = 0;\n";
+    out << "    // Per-region eval counts as of the last lines written, so the next\n";
+    out << "    // check knows how many evaluations of each region to emit.\n";
+    out << "    uint64_t eval_log_reported_outputs = 0;\n";
+    out << "    uint64_t eval_log_reported_d = 0;\n";
     out << "\n";
     out << "    ~Context() {\n";
     out << "        MateStatus status{};\n";
@@ -1360,9 +1803,10 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        // is still alive. Errors are swallowed: this is a destructor and\n";
     out << "        // the trace is best-effort at teardown.\n";
     out << "        if (tracer && pending_trace_time && instance) {\n";
-    out << "            if (mate_set_inputs(instance, nullptr, 0, &status) == MATE_STATUS_OK) {\n";
-    out << "                try { tracer->dump(*pending_trace_time); } catch (...) {}\n";
-    out << "            }\n";
+    out << "            try {\n";
+    out << "                detail::settleAll(*instance);\n";
+    out << "                tracer->dump(*pending_trace_time);\n";
+    out << "            } catch (...) {}\n";
     out << "        }\n";
     out << "        if (eval_log) {\n";
     out << "            std::fflush(eval_log);\n";
@@ -1372,24 +1816,29 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        if (model) (void)mate_model_destroy(model, &status);\n";
     out << "    }\n";
     out << "};\n\n";
-    // Called right after any ABI call that can evaluate, with the simulation
-    // time that call belongs to. Emits one line per evaluation that has
-    // happened since the previous call. A single DPI call never spans
-    // simulation instants, so every evaluation it triggered carries this same
-    // timestamp -- repeated lines are the point, not a bug: the log stays a
-    // raw event stream and all counting happens at parse time.
+    // Called right after anything that can evaluate, with the simulation time
+    // that call belongs to. Emits one line per evaluation that has happened
+    // since the previous call. A single DPI call never spans simulation
+    // instants, so every evaluation it triggered carries this same timestamp --
+    // repeated lines are the point, not a bug: the log stays a raw event stream
+    // and all counting happens at parse time. Only the _full (debug) entry
+    // points call it; the wrapper uses them whenever the log is on.
+    // Line format: "<time>: eval <site> <region>", region "out" (OUTPUT
+    // region) or "d" (D region); within one call the OUTPUT-region lines come
+    // first (the order a settle runs them in).
     out << "void logEvals(Context& context, uint64_t time_ns, const char* site) {\n";
     out << "    if (!context.eval_log) return;\n";
-    out << "    MateStatus status{};\n";
-    out << "    uint64_t total = 0;\n";
-    out << "    if (mate_evaluate_count(context.instance, &total, &status) != MATE_STATUS_OK) {\n";
-    out << "        failDpiCall(\"logEvals\", status.message ? status.message : \"unknown error\");\n";
-    out << "    }\n";
-    out << "    for (uint64_t i = context.eval_log_reported; i < total; ++i) {\n";
-    out << "        std::fprintf(context.eval_log, \"%llu: eval %s\\n\",\n";
+    out << "    const MateInstance& m = *context.instance;\n";
+    out << "    for (uint64_t i = context.eval_log_reported_outputs; i < m.evaluate_outputs_count; ++i) {\n";
+    out << "        std::fprintf(context.eval_log, \"%llu: eval %s out\\n\",\n";
     out << "                     (unsigned long long)time_ns, site);\n";
     out << "    }\n";
-    out << "    context.eval_log_reported = total;\n";
+    out << "    for (uint64_t i = context.eval_log_reported_d; i < m.evaluate_d_count; ++i) {\n";
+    out << "        std::fprintf(context.eval_log, \"%llu: eval %s d\\n\",\n";
+    out << "                     (unsigned long long)time_ns, site);\n";
+    out << "    }\n";
+    out << "    context.eval_log_reported_outputs = m.evaluate_outputs_count;\n";
+    out << "    context.eval_log_reported_d = m.evaluate_d_count;\n";
     out << "}\n\n";
     out << "Context& checkedContext(void* raw) {\n";
     out << "    if (!raw) failDpiCall(\"checkedContext\", " << cppString(config.module_name + " DPI received null context handle") << ");\n";
@@ -1399,15 +1848,15 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     // this FIRST (before applying them) and then sets pending_trace_time: a
     // call arriving with a later time means the pending instant is complete, so
     // evaluate once with its settled inputs (still in storage) and trace it at
-    // its own timestamp.
+    // its own timestamp. Only dirty regions are evaluated: every source of a
+    // stale observable word (input, FlopQ, clock/reset level) marks its readers.
     out << "void flushPendingTraceInstant(Context& context, uint64_t time_ns, const char* function_name) {\n";
     out << "    if (!context.tracer || !context.pending_trace_time) return;\n";
     out << "    if (time_ns < *context.pending_trace_time) {\n";
     out << "        failDpiCall(function_name, \"input recording time went backwards\");\n";
     out << "    }\n";
     out << "    if (time_ns == *context.pending_trace_time) return;\n";
-    out << "    MateStatus status{};\n";
-    out << "    check(mate_set_inputs(context.instance, nullptr, 0, &status), status, function_name);\n";
+    out << "    detail::settleAll(*context.instance);\n";
     out << "    // This settle eval belongs to the instant being flushed, not to the one now arriving.\n";
     out << "    logEvals(context, *context.pending_trace_time, \"settle-flush\");\n";
     out << "    try {\n";
@@ -1416,69 +1865,59 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        failDpiCall(function_name, e.what());\n";
     out << "    }\n";
     out << "}\n\n";
-    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
-    const auto& group_outputs = comb_analysis.groups[group_index].output_leaves;
-    out << "void writeOutputsGroup" << group_index << "(Context& context";
-    for (LeafIndex index : group_outputs) {
-        const auto& output = outputLeaf(ports, index);
-        out << ",\n                  " << cppDpiType(output.type, true) << " "
-            << leafIdentifier(output.leaf_name);
-    }
-    out << ") {\n";
-    out << "    MateStatus status{};\n";
-    for (LeafIndex index : group_outputs) {
-        const auto& output = outputLeaf(ports, index);
-        const std::string ident = leafIdentifier(output.leaf_name);
-        out << "    std::array<uint64_t, " << abiWordCount(output.type) << "> words_" << ident << "{};\n";
-        out << "    check(mate_get_output(context.instance, context.outputs.at(kOutput_" << ident
-            << "), words_" << ident << ".data(), static_cast<int32_t>(words_" << ident
-            << ".size()), &status), status, \"mate_get_output\");\n";
-        if (output.type.width == 1) {
-            out << "    unpackScalarOutput(words_" << ident << ".data(), " << ident << ");\n";
-        } else {
-            out << "    unpackVectorOutput<" << output.type.width << ">(words_" << ident
-                << ".data(), " << ident << ");\n";
-        }
-    }
-    out << "}\n\n";
-    }
     out << "} // namespace\n\n";
     out << "extern \"C\" {\n\n";
-    out << "void* " << config.function_prefix << "_create_context() {\n";
+    out << "void* " << prefix << "_create_context() {\n";
     out << "    MateStatus status{};\n";
     out << "    auto context = std::make_unique<Context>();\n";
-    out << "    check(mate_model_create(&context->model, &status), status, \"" << config.function_prefix << "_create_context\");\n";
+    out << "    check(mate_model_create(&context->model, &status), status, \"" << prefix << "_create_context\");\n";
     out << "    check(mate_instance_create(context->model, " << cppString(config.module_name)
-        << ", &context->instance, &status), status, \"" << config.function_prefix << "_create_context\");\n";
+        << ", &context->instance, &status), status, \"" << prefix << "_create_context\");\n";
+    out << "    try {\n";
+    out << "        MateInstance& m = *context->instance;\n";
+    out << "        context->words = detail::instanceWords(m);\n";
     for (LeafIndex index : input_leaves) {
         const auto& input = inputLeaf(ports, index);
         const std::string ident = leafIdentifier(input.leaf_name);
-        out << "    context->inputs.at(kInput_" << ident << ") = checkedHandle(mate_input_id(context->model, "
+        out << "        context->inputs[kInput_" << ident << "] = checkedHandle(mate_input_id(context->model, "
             << cppString(input.leaf_name) << "), \"input\", " << cppString(input.leaf_name) << ");\n";
+        out << "        if (detail::inputWords(m, context->inputs[kInput_" << ident << "], " << input.type.width
+            << ") != context->words + kInputWord_" << ident << ") failDpiCall(\"" << prefix
+            << "_create_context\", " << cppString("word layout mismatch for input '" + input.leaf_name + "'") << ");\n";
     }
     for (LeafIndex index : output_leaves) {
         const auto& output = outputLeaf(ports, index);
         const std::string ident = leafIdentifier(output.leaf_name);
-        out << "    context->outputs.at(kOutput_" << ident << ") = checkedHandle(mate_output_id(context->model, "
-            << cppString(output.leaf_name) << "), \"output\", " << cppString(output.leaf_name) << ");\n";
+        out << "        if (detail::outputWords(m, checkedHandle(mate_output_id(context->model, "
+            << cppString(output.leaf_name) << "), \"output\", " << cppString(output.leaf_name) << "), "
+            << output.type.width << ") != context->words + kOutputWord_" << ident << ") failDpiCall(\"" << prefix
+            << "_create_context\", " << cppString("word layout mismatch for output '" + output.leaf_name + "'") << ");\n";
     }
     for (const auto& clock : model.metadata().clocks) {
-        out << "    context->clocks.at(kClock_" << clockHandleIdentifier(model.metadata(), clock)
-            << ") = " << clock.id.value << ";\n";
+        out << "        context->clocks[kClock_" << clockHandleIdentifier(model.metadata(), clock)
+            << "] = " << clock.id.value << ";\n";
     }
     for (size_t i = 0; i < ports.resets.size(); ++i) {
         const auto& reset = ports.inputs[ports.resets[i]];
         const auto& leaf = reset.leaves.front();
         const std::string ident = leafIdentifier(leaf.leaf_name);
-        out << "    context->resets.at(kReset_" << ident << ") = checkedHandle(mate_reset_id(context->model, "
+        out << "        context->resets[kReset_" << ident << "] = checkedHandle(mate_reset_id(context->model, "
             << cppString(leaf.leaf_name) << "), \"reset\", " << cppString(leaf.leaf_name) << ");\n";
     }
+    out << "        for (int32_t id : context->clocks) {\n";
+    out << "            if (id < 0 || static_cast<size_t>(id) >= m.model->clocks.size()) {\n";
+    out << "                failDpiCall(\"" << prefix << "_create_context\", \"clock handle out of range\");\n";
+    out << "            }\n";
+    out << "        }\n";
+    out << "    } catch (const std::exception& e) {\n";
+    out << "        failDpiCall(\"" << prefix << "_create_context\", e.what());\n";
+    out << "    }\n";
     out << "    return context.release();\n";
     out << "}\n\n";
-    out << "void " << config.function_prefix << "_destroy(void* context_handle) {\n";
+    out << "void " << prefix << "_destroy(void* context_handle) {\n";
     out << "    delete static_cast<Context*>(context_handle);\n";
     out << "}\n\n";
-    out << "void " << config.function_prefix
+    out << "void " << prefix
         << "_enable_trace(void* context_handle, const char* path, svBit flat_hierarchy) {\n";
     out << "    Context& context = checkedContext(context_handle);\n";
     out << "    try {\n";
@@ -1487,46 +1926,46 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "        context.tracer = std::make_unique<mate::tracer::Tracer>(\n";
     out << "            context.model, context.instance, std::move(backend));\n";
     out << "    } catch (const std::exception& e) {\n";
-    out << "        failDpiCall(\"" << config.function_prefix << "_enable_trace\", e.what());\n";
+    out << "        failDpiCall(\"" << prefix << "_enable_trace\", e.what());\n";
     out << "    }\n";
     out << "}\n\n";
-    out << "void " << config.function_prefix
+    out << "void " << prefix
         << "_enable_eval_log(void* context_handle, const char* path) {\n";
     out << "    Context& context = checkedContext(context_handle);\n";
-    out << "    if (context.eval_log) failDpiCall(\"" << config.function_prefix
+    out << "    if (context.eval_log) failDpiCall(\"" << prefix
         << "_enable_eval_log\", \"eval log already enabled\");\n";
-    out << "    if (!path || path[0] == '\\0') failDpiCall(\"" << config.function_prefix
+    out << "    if (!path || path[0] == '\\0') failDpiCall(\"" << prefix
         << "_enable_eval_log\", \"eval log path is empty\");\n";
     out << "    if (std::strcmp(path, \"-\") == 0) {\n";
     out << "        context.eval_log = stdout;\n";
     out << "        context.eval_log_owned = false;\n";
     out << "    } else {\n";
     out << "        context.eval_log = std::fopen(path, \"w\");\n";
-    out << "        if (!context.eval_log) failDpiCall(\"" << config.function_prefix
+    out << "        if (!context.eval_log) failDpiCall(\"" << prefix
         << "_enable_eval_log\", \"could not open eval log for writing\");\n";
     out << "        context.eval_log_owned = true;\n";
     out << "    }\n";
     out << "}\n\n";
-    out << "void " << config.function_prefix << "_trace_dump(void* context_handle, uint64_t time_ns" << cGensParam(ngens) << ") {\n";
+    out << "void " << prefix << "_trace_dump(void* context_handle, uint64_t time_ns" << cGensParams(ngens) << ") {\n";
     out << "    Context& context = checkedContext(context_handle);\n";
     out << "    if (!context.tracer) return;\n";
-    out << "    // Make the dump order-independent against the output process: release\n";
-    out << "    // deferred commits that are due under these gens, then force an evaluation\n";
-    out << "    // (aliased clock/reset slots are only refreshed by evaluating).\n";
-    out << "    {\n";
-    out << "        MateStatus status{};\n";
-    out << "        check(mate_sync(context.instance, " << cGensArgs(ngens) << ", &status), status, \"" << config.function_prefix << "_trace_dump\");\n";
-    out << "        check(mate_settle(context.instance, &status), status, \"" << config.function_prefix << "_trace_dump\");\n";
-    out << "        logEvals(context, time_ns, \"trace\");\n";
-    out << "    }\n";
+    out << "    // Make the dump order-independent against the output processes: release\n";
+    out << "    // deferred commits that are due under these gens, then settle both\n";
+    out << "    // regions (dirty only: a clock/reset level store dirties the regions that\n";
+    out << "    // read it, aliased observable seeds included). Same sync / settle\n";
+    out << "    // helpers as the hot entry points.\n";
+    out << cGensArray(ngens);
+    out << "    detail::sync(*context.instance, gens, kGens);\n";
+    out << "    detail::settleAll(*context.instance);\n";
+    out << "    logEvals(context, time_ns, \"trace\");\n";
     out << "    if (context.pending_trace_time) {\n";
-    out << "        // The wrapper's edge block starts with a record call at the\n";
-    out << "        // current instant, so by the time a dump runs, any older pending\n";
+    out << "        // The wrapper's edge block starts with a record of the current\n";
+    out << "        // instant, so by the time a dump runs, any older pending\n";
     out << "        // instant has already been flushed and the pending instant must be\n";
     out << "        // this one. This dump supersedes the pending settle observation:\n";
-    out << "        // the caller just fully evaluated at this same instant.\n";
+    out << "        // the caller just settled at this same instant.\n";
     out << "        if (*context.pending_trace_time != time_ns) {\n";
-    out << "            failDpiCall(\"" << config.function_prefix << "_trace_dump\",\n";
+    out << "            failDpiCall(\"" << prefix << "_trace_dump\",\n";
     out << "                        \"pending recorded instant was never flushed (wrapper event-ordering bug)\");\n";
     out << "        }\n";
     out << "        context.pending_trace_time.reset();\n";
@@ -1534,40 +1973,9 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "    try {\n";
     out << "        context.tracer->dump(time_ns);\n";
     out << "    } catch (const std::exception& e) {\n";
-    out << "        failDpiCall(\"" << config.function_prefix << "_trace_dump\", e.what());\n";
+    out << "        failDpiCall(\"" << prefix << "_trace_dump\", e.what());\n";
     out << "    }\n";
     out << "}\n\n";
-
-    // Every entry point below can trigger evaluations, so each takes the
-    // simulation time it belongs to -- purely so the eval log can timestamp
-    // them without the DPI layer having to track instants itself. Unused when
-    // the log is off.
-    auto emitFunctionHeader = [&](std::string_view name,
-                                  const std::vector<LeafIndex>& input_indices,
-                                  bool include_outputs) {
-        out << "void " << config.function_prefix << "_" << name
-            << "(void* context_handle,\n                           uint64_t time_ns";
-        for (LeafIndex index : input_indices) {
-            const auto& input = inputLeaf(ports, index);
-            out << ",\n                           " << cppDpiType(input.type, false) << " "
-                << leafIdentifier(input.leaf_name);
-        }
-        if (include_outputs) {
-            for (LeafIndex index : output_leaves) {
-                const auto& output = outputLeaf(ports, index);
-                out << ",\n                           " << cppDpiType(output.type, true) << " "
-                    << leafIdentifier(output.leaf_name);
-            }
-        }
-        out << ")";
-    };
-
-    std::vector<LeafIndex> data_inputs;
-    data_inputs.reserve(ports.async_inputs.size() + ports.sync_inputs.size());
-    data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
-    data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-
-    const std::vector<LeafIndex> trace_only_inputs = traceOnlyInputs(comb_analysis, data_inputs);
 
     auto emitPackLeaf = [&](const PortLeaf& input, std::string_view argument) {
         const std::string ident = leafIdentifier(input.leaf_name);
@@ -1595,15 +2003,22 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
         for (LeafIndex index : indices) {
             const auto& input = inputLeaf(ports, index);
             const std::string ident = leafIdentifier(input.leaf_name);
-            out << "            MateInputUpdate{context.inputs.at(kInput_" << ident
-                << "), words_" << ident << ".data(), static_cast<int32_t>(words_" << ident << ".size())},\n";
+            out << "            MateInputUpdate{context.inputs[kInput_" << ident
+                << "], words_" << ident << ".data(), static_cast<int32_t>(words_" << ident << ".size())},\n";
         }
         out << "        };\n";
         out << "        const int32_t " << name << "_count = static_cast<int32_t>(sizeof(" << name << ") / sizeof(" << name << "[0]));\n";
     };
 
-    emitFunctionHeader("init_values", input_leaves, false);
-    out << " {\n";
+    // Initial values (once, before 'initialized' rises): per-leaf arguments
+    // through the generic checked mate_instance_init.
+    out << "void " << prefix << "_init_values(void* context_handle,\n                           uint64_t time_ns";
+    for (LeafIndex index : input_leaves) {
+        const auto& input = inputLeaf(ports, index);
+        out << ",\n                           " << cppDpiType(input.type, false) << " "
+            << leafIdentifier(input.leaf_name);
+    }
+    out << ") {\n";
     out << "        auto& context = checkedContext(context_handle);\n";
     out << "        MateStatus status{};\n";
     std::vector<LeafIndex> init_async_inputs;
@@ -1618,198 +2033,155 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     }
     emitUpdateArrayWithCount("async_updates", init_async_inputs);
     emitUpdateArrayWithCount("sync_updates", ports.sync_inputs);
-    out << "        check(mate_instance_init(context.instance, MATE_FLOPS_INITIAL_ZERO, 1, 0, async_updates, async_updates_count, sync_updates, sync_updates_count, &status), status, \"" << config.function_prefix << "_init_values\");\n";
+    out << "        check(mate_instance_init(context.instance, MATE_FLOPS_INITIAL_ZERO, 1, 0, async_updates, async_updates_count, sync_updates, sync_updates_count, &status), status, \"" << prefix << "_init_values\");\n";
     out << "        logEvals(context, time_ns, \"init\");\n";
     out << "}\n\n";
 
+    // Every hot entry point below has two variants sharing the same detail::
+    // helpers (one state machine on the instance):
+    //   <name>       bit-typed packed vectors, no time: the Verilator wrapper's
+    //                path while neither tracing nor the eval log is on;
+    //   <name>_full  logic-typed vectors (bval checked) plus the simulation
+    //                time, with trace batching and eval logging: used by the
+    //                wrapper under tracing / eval log, and always by
+    //                non-Verilator (4-state) simulators.
+    // Both are wrapped so an exception from the model (an invariant the codegen
+    // cannot guarantee) aborts loudly instead of unwinding into the simulator.
+
     // One entry point per comb group (see WrapperOutputGroup): each is the only
-    // writer of its group's outputs and is called whenever a gen counter, one of the
-    // group's input leaves or `initialized` changes. Before the DPI model exists
-    // (time 0, `initialized` still 0, ctx possibly null) there is nothing to
-    // evaluate: every output of the group is assigned 0 (the 2-state "reset"
-    // value; the real value is written as soon as `initialized` rises, in the
-    // same time step). After init it applies the group's inputs, releases due
-    // deferred commits (mate_sync) and evaluates only if dirty. The group id is
-    // passed through to mate_eval_cone (ignored natively: whole-design evaluation
-    // today).
+    // writer of its group's outputs and is called whenever a gen counter, one of
+    // the group's input leaves or 'initialized' changes. Before the DPI model
+    // exists (time 0, 'initialized' still 0, ctx possibly null) there is nothing
+    // to evaluate: every output lane is 0 (the 2-state "reset" value; the real
+    // value is written as soon as 'initialized' rises, in the same time step).
+    // After init it stores the group's input lanes (dirtying the regions that
+    // read a changed word), releases due deferred commits (sync: a no-op
+    // while the gens are unchanged) and evaluates the OUTPUT region only if it
+    // is dirty (the D region is left dirty for the next edge / trace). Outputs
+    // are ALWAYS gathered from the instance output storage (the simulator may
+    // pass an uninitialised output buffer).
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
         const auto& group = comb_analysis.groups[group_index];
-        int max_output_words = 1;
-        for (LeafIndex index : group.output_leaves) {
-            max_output_words = std::max(max_output_words, abiWordCount(outputLeaf(ports, index).type));
-        }
-        out << "void " << config.function_prefix << "_eval_cone_" << group_index << "(void* context_handle,\n"
-            << "                           uint64_t time_ns,\n"
-            << "                           svBit initialized";
-        out << cGensParam(ngens);
-        for (LeafIndex index : group.input_leaves) {
-            const auto& input = inputLeaf(ports, index);
-            out << ",\n                           " << cppDpiType(input.type, false) << " "
-                << leafIdentifier(input.leaf_name);
-        }
-        for (LeafIndex index : group.output_leaves) {
-            const auto& output = outputLeaf(ports, index);
-            out << ",\n                           " << cppDpiType(output.type, true) << " "
-                << leafIdentifier(output.leaf_name);
-        }
-        out << ") {\n";
-        out << "        if (!initialized || !context_handle) {\n";
-        out << "            static const uint64_t zero_words[" << max_output_words << "] = {};\n";
-        for (LeafIndex index : group.output_leaves) {
-            const auto& output = outputLeaf(ports, index);
-            const std::string ident = leafIdentifier(output.leaf_name);
-            if (output.type.width == 1) {
-                out << "            unpackScalarOutput(zero_words, " << ident << ");\n";
-            } else {
-                out << "            unpackVectorOutput<" << output.type.width << ">(zero_words, " << ident << ");\n";
+        const bool has_inputs = !group.input_leaves.empty();
+        const int out_words = laneLayout(outputLeafPtrs(ports, group.output_leaves)).dpiWords();
+        for (bool full : {false, true}) {
+            const std::string name = std::format("{}_cone_{}{}", prefix, group_index, full ? "_full" : "");
+            const char* vec = full ? "svLogicVecVal" : "svBitVecVal";
+            out << "void " << name << "(void* context_handle"
+                << (full ? ", uint64_t time_ns" : "") << ", svBit initialized" << cGensParams(ngens);
+            if (has_inputs) out << ", const " << vec << "* in";
+            out << ", " << vec << "* out) {\n";
+            out << "    if (!initialized || !context_handle) {\n";
+            out << "        std::memset(out, 0, sizeof(" << vec << ") * " << out_words << ");\n";
+            out << "        return;\n";
+            out << "    }\n";
+            out << "    Context& context = *static_cast<Context*>(context_handle);\n";
+            out << "    MateInstance& m = *context.instance;\n";
+            out << "    try {\n";
+            out << cGensArray(ngens);
+            if (has_inputs) {
+                if (full) {
+                    out << "        checkKnownLanes(in, kCone" << group_index << "InWords, kCone" << group_index
+                        << "InTopMask, kCone" << group_index << "In, \"" << name << "\");\n";
+                    out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
+                }
+                out << "        detail::markDirty(m, apply_kCone" << group_index << "In(context.words, in));\n";
             }
-        }
-        out << "            return;\n";
-        out << "        }\n";
-        out << "        auto& context = checkedContext(context_handle);\n";
-        out << "        MateStatus status{};\n";
-        // Trace batching: this call may store new input values, so flush the
-        // previous instant first and mark this one pending afterwards (only when
-        // the group has inputs; a gens-only wake-up stores nothing and is dumped
-        // by the trace process).
-        if (!group.input_leaves.empty()) {
-            out << "        flushPendingTraceInstant(context, time_ns, \"" << config.function_prefix
-                << "_eval_cone_" << group_index << "\");\n";
-        }
-        emitUpdateArrayWithCount("input_updates", group.input_leaves);
-        out << "        check(mate_eval_cone(context.instance, " << group_index
-            << ", " << cGensArgs(ngens) << ", input_updates, input_updates_count, &status), status, \""
-            << config.function_prefix << "_eval_cone_" << group_index << "\");\n";
-        if (!group.input_leaves.empty()) {
-            out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
-        }
-        out << "        logEvals(context, time_ns, \"eval-cone\");\n";
-        out << "        writeOutputsGroup" << group_index << "(context";
-        for (LeafIndex index : group.output_leaves) out << ", " << leafIdentifier(outputLeaf(ports, index).leaf_name);
-        out << ");\n";
-        out << "}\n\n";
-    }
-
-    // Input recording: stores input values without evaluating. Called by every
-    // edge process UNCONDITIONALLY (not trace-gated) for all data inputs:
-    // clock-edge handlers only pass their own domain's sync inputs, and rely on
-    // instance storage for the rest -- which is how a CDC input classified in
-    // domain A gets sampled by domain B's synchronizer flops. Comb cones apply
-    // their own support inputs in mate_eval_cone.
-    //
-    // Per-instant trace batching (flushPendingTraceInstant) happens here too;
-    // see there. The second variant records only the inputs that reach no comb
-    // cone; the wrapper calls it from a process that only runs while tracing.
-    auto emitRecordFunction = [&](std::string_view name, const std::vector<LeafIndex>& inputs) {
-        out << "void " << config.function_prefix << "_" << name << "(void* context_handle";
-        out << ",\n                           uint64_t time_ns";
-        for (LeafIndex index : inputs) {
-            const auto& input = inputLeaf(ports, index);
-            out << ",\n                           " << cppDpiType(input.type, false) << " "
-                << leafIdentifier(input.leaf_name);
-        }
-        out << ") {\n";
-        out << "        auto& context = checkedContext(context_handle);\n";
-        out << "        MateStatus status{};\n";
-        out << "        flushPendingTraceInstant(context, time_ns, \"" << config.function_prefix << "_" << name << "\");\n";
-        emitUpdateArrayWithCount("input_updates", inputs);
-        out << "        check(mate_record_inputs(context.instance, input_updates, input_updates_count, &status), status, \""
-            << config.function_prefix << "_" << name << "\");\n";
-        out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
-        out << "}\n\n";
-    };
-    emitRecordFunction("record_input_values", data_inputs);
-    if (!trace_only_inputs.empty()) emitRecordFunction("record_trace_inputs", trace_only_inputs);
-
-    for (size_t clock_index : ports.clocks) {
-        const auto& clock = ports.inputs[clock_index];
-        for (edge_t edge : {POSEDGE, NEGEDGE}) {
-            const auto& runtime_clock = runtimeClockForPortEdge(model, clock, edge);
-            const bool active_edge = runtime_clock.edge == edge;
-            std::vector<LeafIndex> edge_inputs;
-            if (active_edge) {
-                edge_inputs = ports.async_inputs;
-                const auto sync_indices = syncInputsForClockDomain(ports, runtime_clock.domain_id);
-                edge_inputs.insert(edge_inputs.end(), sync_indices.begin(), sync_indices.end());
+            out << "        detail::sync(m, gens, kGens);\n";
+            out << "        detail::settleOutputs(m);\n";
+            if (full) {
+                if (has_inputs) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
+                out << "        logEvals(context, time_ns, \"eval-cone\");\n";
             }
-            // No input updates: the wrapper's record call already refreshed
-            // every input for this instant, and mate_settle_if_dirty ran
-            // before any commit, so storage and flop D are both current.
-            (void)edge_inputs;
-            emitFunctionHeader("commit_" + sanitizeIdentifier(clock.name) + "_" + edgeName(edge),
-                               {}, false);
-            out << " {\n";
-            out << "        auto& context = checkedContext(context_handle);\n";
-            out << "        MateStatus status{};\n";
-            out << "        (void)time_ns;\n";
-            out << "        check(mate_commit_clock(context.instance, context.clocks.at(kClock_"
-                << clockHandleIdentifier(model.metadata(), runtime_clock) << "), "
-                << edgeProcessGenIndex(edge_processes, true, clock_index, edge) << ", " << edgeAbiName(edge)
-                << ", nullptr, 0, &status), status, \"" << config.function_prefix
-                << "_commit_" << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "\");\n";
-            // Clock-as-data reaching a flop D: the stored level changed, so D
-            // must be re-derived before the next edge snapshots it.
-            if (sourceDrivesFlopD(model, clockSourceNode(model, clock))) {
-                out << "        check(mate_settle(context.instance, &status), status, \"" << config.function_prefix
-                    << "_commit_" << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "\");\n";
-                out << "        logEvals(context, time_ns, \"clock-level-settle\");\n";
-            }
+            out << "        gather_kCone" << group_index << "Out(context.words, out);\n";
+            out << "    } catch (const std::exception& e) {\n";
+            out << "        failDpiCall(\"" << name << "\", e.what());\n";
+            out << "    }\n";
             out << "}\n\n";
         }
     }
 
-    for (size_t reset_index : ports.resets) {
-        const auto& reset = ports.inputs[reset_index];
-        for (edge_t edge : {POSEDGE, NEGEDGE}) {
-            emitFunctionHeader("commit_" + sanitizeIdentifier(reset.name) + "_" + edgeName(edge),
-                               {}, false);
-            out << " {\n";
-            out << "        auto& context = checkedContext(context_handle);\n";
-            out << "        MateStatus status{};\n";
-            out << "        (void)time_ns;\n";
-            out << "        check(mate_commit_reset(context.instance, context.resets.at(kReset_"
-                << leafIdentifier(reset.leaves.front().leaf_name) << "), "
-                << edgeProcessGenIndex(edge_processes, false, reset_index, edge) << ", " << edgeAbiName(edge)
-                << ", &status), status, \"" << config.function_prefix << "_commit_"
-                << sanitizeIdentifier(reset.name) << "_" << edgeName(edge) << "\");\n";
-            if (sourceDrivesFlopD(model, resetSourceNode(model, reset))) {
-                out << "        check(mate_settle(context.instance, &status), status, \"" << config.function_prefix
-                    << "_commit_" << sanitizeIdentifier(reset.name) << "_" << edgeName(edge) << "\");\n";
-                out << "        logEvals(context, time_ns, \"reset-level-settle\");\n";
+    // One fused entry point per edge process (see EdgeProcess). It records
+    // EVERY data input (cone and D-only: same-instant input+clock race, and a
+    // CDC input classified in domain A is sampled by domain B's synchronizer
+    // flops from instance storage). A committing edge then releases due
+    // deferred commits, settles both regions if dirty (the pre-edge D snapshot
+    // must see settled state), takes the gen-keyed snapshot and commits its
+    // domain into the pending buffer owned by its gen counter (visible after
+    // the wrapper's gen_k <= gen_k + 1). A non-committing edge only stores the
+    // signal level, and evaluates nothing. Either way, when the clock/reset
+    // level is read as data, the regions reading it are marked dirty (settled
+    // before the next edge snapshot or trace read). Writes no outputs: the comb
+    // processes are their only writers.
+    for (const auto& process : edge_processes) {
+        const auto& port = ports.inputs[process.port_index];
+        const size_t level_input = process.is_clock
+            ? runtimeClockForPortEdge(model, port, process.edge).source_input.value
+            : runtimeResetForPort(model, port).source_input.value;
+        std::string level_dirty;
+        if (regions.input_read_by_outputs.at(level_input)) level_dirty += " | detail::kDirtyOutputs";
+        if (regions.input_read_by_d.at(level_input)) level_dirty += " | detail::kDirtyD";
+        std::string commit_call;
+        if (process.is_clock) {
+            const auto& runtime_clock = runtimeClockForPortEdge(model, port, process.edge);
+            commit_call = std::format("detail::clockEdge(m, static_cast<size_t>(context.clocks[kClock_{}]), {}, {});",
+                                      clockHandleIdentifier(model.metadata(), runtime_clock),
+                                      edgeAbiName(process.edge), process.gen_index);
+        } else {
+            commit_call = std::format("detail::resetEdge(m, static_cast<size_t>(context.resets[kReset_{}]), {}, {});",
+                                      leafIdentifier(port.leaves.front().leaf_name),
+                                      edgeAbiName(process.edge), process.gen_index);
+        }
+        for (bool full : {false, true}) {
+            const std::string name = prefix + "_" + edgeFunctionStem(ports, process) + (full ? "_full" : "");
+            const char* vec = full ? "svLogicVecVal" : "svBitVecVal";
+            out << "void " << name << "(void* context_handle" << (full ? ", uint64_t time_ns" : "");
+            if (process.commits) out << cGensParams(ngens);
+            if (!data_inputs.empty()) out << ", const " << vec << "* in";
+            out << ") {\n";
+            out << "    Context& context = checkedContext(context_handle);\n";
+            out << "    MateInstance& m = *context.instance;\n";
+            out << "    try {\n";
+            if (!data_inputs.empty()) {
+                if (full) {
+                    out << "        checkKnownLanes(in, kDataInWords, kDataInTopMask, kDataIn, \"" << name << "\");\n";
+                    out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
+                }
+                out << "        detail::markDirty(m, apply_kDataIn(context.words, in));\n";
+                if (full) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
             }
+            if (process.commits) {
+                out << cGensArray(ngens);
+                out << "        detail::sync(m, gens, kGens);\n";
+                out << "        detail::settleAll(m);\n";
+                if (full) out << "        logEvals(context, time_ns, \"pre-edge-settle\");\n";
+                out << "        detail::beginEdges(m, gens, kGens);\n";
+            }
+            out << "        " << commit_call << "\n";
+            if (!level_dirty.empty()) {
+                out << "        detail::markDirty(m, 0U" << level_dirty << ");\n";
+            }
+            out << "    } catch (const std::exception& e) {\n";
+            out << "        failDpiCall(\"" << name << "\", e.what());\n";
+            out << "    }\n";
             out << "}\n\n";
         }
     }
 
-    // Restores the settled invariant before any commit runs, for the case where
-    // an input changed earlier in this instant without triggering an evaluation
-    // (inputs recorded by edge processes or the trace-only D-input process are
-    // not evaluated when recorded). No-op when nothing actually changed.
-    // Writes no outputs: the comb process is their only writer. Releases any
-    // deferred commit that became visible (mate_sync) first, then settles, so
-    // the pre-edge D snapshot below sees post-NBA state.
-    out << "void " << config.function_prefix << "_settle_if_dirty(void* context_handle,\n"
-        << "                           uint64_t time_ns" << cGensParam(ngens) << ") {\n";
-    out << "        auto& context = checkedContext(context_handle);\n";
-    out << "        MateStatus status{};\n";
-    out << "        check(mate_sync(context.instance, " << cGensArgs(ngens) << ", &status), status, \""
-        << config.function_prefix << "_settle_if_dirty\");\n";
-    out << "        check(mate_settle_if_dirty(context.instance, &status), status, \""
-        << config.function_prefix << "_settle_if_dirty\");\n";
-    out << "        logEvals(context, time_ns, \"pre-edge-settle\");\n";
-    out << "}\n\n";
-
-    // Pre-edge FlopD snapshot, keyed by the gen vector; see mate_begin_edges.
-    out << "void " << config.function_prefix << "_begin_edges(void* context_handle,\n"
-        << "                           uint64_t time_ns" << cGensParam(ngens) << ")";
-    out << " {\n";
-    out << "        auto& context = checkedContext(context_handle);\n";
-    out << "        MateStatus status{};\n";
-    out << "        (void)time_ns;\n";
-    out << "        check(mate_begin_edges(context.instance, " << cGensArgs(ngens) << ", &status), status, \""
-        << config.function_prefix << "_begin_edges\");\n";
-    out << "}\n\n";
-
+    // Inputs that reach no comb cone (they only feed flop D) are not applied
+    // between edges; only the DPI-side trace cares, so the wrapper calls this
+    // (cold, tracing only) whenever one changes. Same lane store and trace
+    // batching as the _full entry points.
+    if (!trace_only_inputs.empty()) {
+        const std::string name = prefix + "_record_trace_inputs";
+        out << "void " << name << "(void* context_handle, uint64_t time_ns, const svLogicVecVal* in) {\n";
+        out << "    Context& context = checkedContext(context_handle);\n";
+        out << "    checkKnownLanes(in, kTraceOnlyInWords, kTraceOnlyInTopMask, kTraceOnlyIn, \"" << name << "\");\n";
+        out << "    flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
+        out << "    detail::markDirty(*context.instance, apply_kTraceOnlyIn(context.words, in));\n";
+        out << "    if (context.tracer) context.pending_trace_time = time_ns;\n";
+        out << "}\n\n";
+    }
 
     out << "} // extern \"C\"\n";
     return out.str();
@@ -1880,93 +2252,75 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
         << "_enable_eval_log(input chandle ctx, input string path);\n";
     out << "    import \"DPI-C\" function void " << config.function_prefix
         << "_trace_dump(\n        input chandle ctx,\n        input longint unsigned time_ns"
-        << svGensFormal(sv_ngens) << "\n    );\n\n";
+        << svGensFormals(sv_ngens) << "\n    );\n\n";
 
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_init_values(\n";
     emitSvImportArgs(out, input_leaves, {}, ports);
     out << "    );\n\n";
 
-    std::vector<LeafIndex> sync_inputs;
-    sync_inputs.insert(sync_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
-    sync_inputs.insert(sync_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    // One output-writer entry point per comb group; see mate_eval_cone. Args:
-    // ctx, time, initialized, gens, the group's input leaves, the group's output leaves.
+    std::vector<LeafIndex> data_inputs;
+    data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
+    data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
+    const int data_bits = laneLayout(inputLeafPtrs(ports, data_inputs)).total_bits;
+    // Every hot entry point comes in two variants (see makeCpp): <name> with
+    // bit-typed packed vectors and no time, imported only for Verilator (a
+    // 2-state simulator), and <name>_full with logic-typed vectors (bval checked
+    // on the C side) plus the time, used by the wrapper while tracing / eval
+    // logging and always by other simulators.
+    auto emitImport = [&](const std::string& name, bool full, const std::string& middle_formals,
+                          const std::string& lane_formals) {
+        out << "    import \"DPI-C\" function void " << config.function_prefix << "_" << name
+            << (full ? "_full" : "") << "(\n";
+        out << "        input chandle ctx";
+        if (full) out << ",\n        input longint unsigned time_ns";
+        out << middle_formals;
+        std::string lanes = lane_formals;
+        const std::string type_token = "@TYPE@";
+        for (size_t pos; (pos = lanes.find(type_token)) != std::string::npos;) {
+            lanes.replace(pos, type_token.size(), full ? "logic" : "bit");
+        }
+        out << lanes << "\n    );\n";
+    };
+    auto emitImportPair = [&](const std::string& name, const std::string& middle_formals,
+                              const std::string& lane_formals) {
+        out << "`ifdef VERILATOR\n";
+        emitImport(name, false, middle_formals, lane_formals);
+        out << "`endif\n";
+        emitImport(name, true, middle_formals, lane_formals);
+        out << "\n";
+    };
+    // One output-writer entry point per comb group: ctx, [time,] initialized,
+    // the gens, the group's input lanes (if any) and its output lanes.
     const WrapperCombAnalysis import_analysis = analyzeWrapperCombDependence(ports, model);
     for (size_t group_index = 0; group_index < import_analysis.groups.size(); ++group_index) {
         const auto& group = import_analysis.groups[group_index];
-        out << "    import \"DPI-C\" function void " << config.function_prefix << "_eval_cone_" << group_index << "(\n";
-        out << "        input chandle ctx,\n";
-        out << "        input longint unsigned time_ns,\n";
-        out << "        input bit initialized";
-        out << svGensFormal(sv_ngens);
-        for (LeafIndex index : group.input_leaves) {
-            const auto& input = inputLeaf(ports, index);
-            out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
+        std::string lanes;
+        if (!group.input_leaves.empty()) {
+            lanes += std::format(",\n        input @TYPE@ [{}:0] in_lanes",
+                                 laneLayout(inputLeafPtrs(ports, group.input_leaves)).total_bits - 1);
         }
-        for (LeafIndex index : group.output_leaves) {
-            const auto& output = outputLeaf(ports, index);
-            out << ",\n" << svImportArg("output", output, nextOutputLeafName(output));
-        }
-        out << "\n    );\n\n";
+        lanes += std::format(",\n        output @TYPE@ [{}:0] out_lanes",
+                             laneLayout(outputLeafPtrs(ports, group.output_leaves)).total_bits - 1);
+        emitImportPair(std::format("cone_{}", group_index),
+                       ",\n        input bit initialized" + svGensFormals(sv_ngens), lanes);
     }
-
-    out << "    import \"DPI-C\" function void " << config.function_prefix << "_record_input_values(\n";
-    out << "        input chandle ctx,\n";
-    out << "        input longint unsigned time_ns";
-    for (LeafIndex index : sync_inputs) {
-        const auto& input = inputLeaf(ports, index);
-        out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
+    // One fused entry point per edge process: ctx, [time,] the gens (committing
+    // edges only) and every data input's lane.
+    const std::string data_lanes =
+        data_inputs.empty() ? "" : std::format(",\n        input @TYPE@ [{}:0] in_lanes", data_bits - 1);
+    for (const auto& process : sv_edge_processes) {
+        emitImportPair(edgeFunctionStem(ports, process), process.commits ? svGensFormals(sv_ngens) : "",
+                       data_lanes);
     }
-    out << "\n    );\n\n";
-    const auto sv_trace_only = traceOnlyInputs(import_analysis, sync_inputs);
+    const auto sv_trace_only = traceOnlyInputs(import_analysis, data_inputs);
     if (!sv_trace_only.empty()) {
         out << "    import \"DPI-C\" function void " << config.function_prefix << "_record_trace_inputs(\n";
         out << "        input chandle ctx,\n";
-        out << "        input longint unsigned time_ns";
-        for (LeafIndex index : sv_trace_only) {
-            const auto& input = inputLeaf(ports, index);
-            out << ",\n" << svImportArg("input", input, leafIdentifier(input.leaf_name));
-        }
-        out << "\n    );\n\n";
+        out << "        input longint unsigned time_ns,\n";
+        out << "        input logic [" << laneLayout(inputLeafPtrs(ports, sv_trace_only)).total_bits - 1
+            << ":0] in_lanes\n";
+        out << "    );\n\n";
     }
-
-    for (size_t clock_index : ports.clocks) {
-        const auto& clock = ports.inputs[clock_index];
-        for (edge_t edge : {POSEDGE, NEGEDGE}) {
-            const auto& runtime_clock = runtimeClockForPortEdge(model, clock, edge);
-            std::vector<LeafIndex> event_inputs;
-            if (runtime_clock.edge == edge) {
-                event_inputs.insert(event_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
-                const auto sync_indices = syncInputsForClockDomain(ports, runtime_clock.domain_id);
-                event_inputs.insert(event_inputs.end(), sync_indices.begin(), sync_indices.end());
-            }
-            (void)event_inputs;
-            out << "    import \"DPI-C\" function void " << config.function_prefix << "_commit_"
-                << sanitizeIdentifier(clock.name) << "_" << edgeName(edge) << "(\n";
-            emitSvImportArgs(out, {}, {}, ports);
-            out << "    );\n\n";
-        }
-    }
-
-    for (size_t reset_index : ports.resets) {
-        const auto& reset = ports.inputs[reset_index];
-        for (edge_t edge : {POSEDGE, NEGEDGE}) {
-            out << "    import \"DPI-C\" function void " << config.function_prefix << "_commit_"
-                << sanitizeIdentifier(reset.name) << "_" << edgeName(edge) << "(\n";
-            emitSvImportArgs(out, {}, {}, ports);
-            out << "    );\n\n";
-        }
-    }
-
-    out << "    import \"DPI-C\" function void " << config.function_prefix << "_settle_if_dirty(\n";
-    out << "        input chandle ctx,\n";
-    out << "        input longint unsigned time_ns" << svGensFormal(sv_ngens) << "\n";
-    out << "    );\n\n";
-
-    out << "    import \"DPI-C\" function void " << config.function_prefix << "_begin_edges(\n";
-    out << "        input chandle ctx,\n";
-    out << "        input longint unsigned time_ns" << svGensFormal(sv_ngens) << "\n";
-    out << "    );\n\n";
 
     out << "endpackage\n";
     return out.str();
@@ -2068,9 +2422,12 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << port_decls[i] << (i + 1 == port_decls.size() ? "\n" : ",\n");
     }
     out << ");\n\n";
-    for (LeafIndex index : output_leaves) {
-        const auto& output = outputLeaf(ports, index);
-        out << "    logic " << svRange(output.type) << nextOutputLeafName(output) << ";\n";
+    const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
+    // Per comb group: the packed output-lane vector its DPI call writes (see
+    // LaneLayout); the group's process unpacks it per leaf with part-selects.
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+        const int bits = laneLayout(outputLeafPtrs(ports, comb_analysis.groups[group_index].output_leaves)).total_bits;
+        out << "    logic [" << bits - 1 << ":0] mate_cone_" << group_index << "_out;\n";
     }
     for (LeafIndex index : input_leaves) {
         const auto& input = ports.inputs[index.port];
@@ -2153,6 +2510,9 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // settle would leave them stale in the waveform even though no simulation
     // state depends on them.
     out << "    logic trace_active;\n";
+    // Set when tracing or the eval log is on: the wrapper then calls the _full
+    // (time-stamped, 4-state) variant of every hot entry point; see makeCpp.
+    out << "    logic mate_dbg;\n";
     out << "\n";
     out << "    initial begin\n";
     for (const auto& group : iface_groups) {
@@ -2171,12 +2531,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     }
     out << "        ctx = " << config.function_prefix << "_create_context();\n";
     out << "        trace_active = 1'b0;\n";
+    out << "        mate_dbg = 1'b0;\n";
     out << "        begin\n";
     out << "            string mate_dpi_trace_path;\n";
     out << "            if ($value$plusargs(\"MATE_DPI_TRACE=%s\", mate_dpi_trace_path)) begin\n";
     out << "                " << config.function_prefix
         << "_enable_trace(ctx, mate_dpi_trace_path, $test$plusargs(\"MATE_DPI_TRACE_FLAT\"));\n";
     out << "                trace_active = 1'b1;\n";
+    out << "                mate_dbg = 1'b1;\n";
     out << "            end\n";
     out << "        end\n";
     out << "        begin\n";
@@ -2184,6 +2546,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "            if ($value$plusargs(\"MATE_DPI_EVAL_LOG=%s\", mate_dpi_eval_log_path)) begin\n";
     out << "                " << config.function_prefix
         << "_enable_eval_log(ctx, mate_dpi_eval_log_path);\n";
+    out << "                mate_dbg = 1'b1;\n";
     out << "            end\n";
     out << "        end\n";
     out << "        initialized = 1'b0;\n";
@@ -2193,7 +2556,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "        );\n";
     // No output writes here: the output process below is their only writer; it
     // wakes on `initialized` rising and publishes the post-init values.
-    out << "        " << config.function_prefix << "_trace_dump(ctx, $time" << svGensActual(ngens) << ");\n";
+    out << "        " << config.function_prefix << "_trace_dump(ctx, $time" << svGensActuals(ngens) << ");\n";
     out << "        initialized = 1'b1;\n";
     out << "    end\n\n";
     out << "    final begin\n";
@@ -2231,17 +2594,6 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             out << names.at(i);
         }
     };
-    auto emitRecordCall = [&](std::string_view indent) {
-        out << indent << config.function_prefix << "_record_input_values(\n";
-        out << "                        ctx,\n";
-        out << "                        $time";
-        for (LeafIndex index : data_inputs) {
-            const auto& port = ports.inputs[index.port];
-            const auto& leaf = inputLeaf(ports, index);
-            out << ",\n                        " << svDpiInputSignal(port, leaf);
-        }
-        out << "\n" << indent << ");\n";
-    };
 
     // Output processes: one per comb group (see WrapperOutputGroup), each the ONLY
     // writer of its ports' leaves (and external sink nets); no process reads an
@@ -2261,33 +2613,42 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // therefore written after the edge's NBA region, so the external module's
     // own always_ff, triggered in the Active region of the edge, still samples
     // their pre-edge value.
-    const WrapperCombAnalysis comb_analysis = analyzeWrapperCombDependence(ports, model);
+    // Each process calls the bit-typed hot variant under Verilator unless
+    // mate_dbg (tracing / eval log) is set, and the logic-typed _full variant
+    // otherwise (4-state simulators always; see makeCpp).
+    auto emitDpiCall = [&](std::string_view indent, const std::string& name, const std::string& middle_args,
+                           const std::string& lane_args) {
+        const std::string fn = config.function_prefix + "_" + name;
+        out << "`ifdef VERILATOR\n";
+        out << indent << "if (mate_dbg) " << fn << "_full(ctx, $time" << middle_args << lane_args << ");\n";
+        out << indent << "else " << fn << "(ctx" << middle_args << lane_args << ");\n";
+        out << "`else\n";
+        out << indent << fn << "_full(ctx, $time" << middle_args << lane_args << ");\n";
+        out << "`endif\n";
+    };
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
         const auto& group = comb_analysis.groups[group_index];
+        const std::string out_vec = std::format("mate_cone_{}_out", group_index);
+        std::string lane_args;
+        if (!group.input_leaves.empty()) lane_args += ", " + svLaneConcat(ports, group.input_leaves, "            ");
+        lane_args += ", " + out_vec;
         out << "    always_comb begin\n";
-        out << "        " << config.function_prefix << "_eval_cone_" << group_index << "(\n";
-        out << "                        ctx,\n";
-        out << "                        $time,\n";
-        out << "                        initialized";
-        if (ngens) out << ",\n                        " << svGensConcat(ngens);
-        for (LeafIndex index : group.input_leaves) {
-            out << ",\n                        " << svDpiInputSignal(ports.inputs[index.port], inputLeaf(ports, index));
-        }
-        for (LeafIndex index : group.output_leaves) {
-            out << ",\n                        " << nextOutputLeafName(outputLeaf(ports, index));
-        }
-        out << "\n        );\n";
-        for (LeafIndex index : group.output_leaves) {
+        emitDpiCall("        ", std::format("cone_{}", group_index), ", initialized" + svGensActuals(ngens), lane_args);
+        const LaneLayout out_layout = laneLayout(outputLeafPtrs(ports, group.output_leaves));
+        for (size_t j = 0; j < group.output_leaves.size(); ++j) {
+            const LeafIndex index = group.output_leaves[j];
             const auto& port = ports.outputs[index.port];
             const auto& output = outputLeaf(ports, index);
+            const int low = out_layout.bit[j];
+            const std::string lane = std::format("{}[{}:{}]", out_vec, low + output.type.width - 1, low);
             out << "        " << svOutputLeafExpr(output) << " = "
-                << svOutputLeafValueExpr(port, output) << ";\n";
+                << svOutputLeafValueExpr(port, output, lane) << ";\n";
         }
         out << "    end\n\n";
     }
 
-    // Edge processes record every data input at their edge (see emitEdgeProcess)
-    // and the comb cones apply their own support inputs, so there is no
+    // Each edge process stores every data input at its edge (see makeCpp) and
+    // the comb cones apply their own support inputs, so there is no
     // record-only block. Inputs that reach no cone (they only feed flop D) are
     // not applied between edges; they matter only to the DPI-side trace, whose
     // internal observables should follow them. While tracing, this process
@@ -2299,29 +2660,26 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         emitSensitivityList(uniquePortNames(trace_only_inputs, nullptr));
         out << ") begin\n";
         out << "        if (initialized && trace_active) begin\n";
-        out << "            " << config.function_prefix << "_record_trace_inputs(\n";
-        out << "                        ctx,\n";
-        out << "                        $time";
-        for (LeafIndex index : trace_only_inputs) {
-            out << ",\n                        " << svDpiInputSignal(ports.inputs[index.port], inputLeaf(ports, index));
-        }
-        out << "\n            );\n";
+        out << "            " << config.function_prefix << "_record_trace_inputs(ctx, $time, "
+            << svLaneConcat(ports, trace_only_inputs, "                ") << ");\n";
         out << "        end\n";
         out << "    end\n\n";
     }
     // Edge processes: one per (clock/reset signal, edge). They write NO outputs.
-    // An edge that commits (a clock's active edge, a reset's active edge) settles
-    // any due deferred commit, snapshots pre-edge D (keyed by the gen vector),
-    // fills the domain's pending buffer and bumps its OWN generation counter
-    // with a non-blocking assign, so the commit becomes visible exactly after
-    // the NBA region. Plain `always` (not always_ff): it calls DPI.
-    // The other edge of each signal commits nothing but still has to publish the
-    // signal's level (async-reset priority reads it; clock-as-data reaches D), so
-    // it only stores the level and, when tracing, dumps.
+    // Each makes ONE fused DPI call (see makeCpp): it stores every data input;
+    // an edge that commits (a clock's active edge, a reset's active edge) also
+    // settles any due deferred commit, snapshots pre-edge D (keyed by the gen
+    // vector) and fills the domain's pending buffer, then the process bumps its
+    // OWN generation counter with a non-blocking assign, so the commit becomes
+    // visible exactly after the NBA region. Plain 'always' (not always_ff): it
+    // calls DPI. The other edge of each signal commits nothing but still has to
+    // publish the signal's level (async-reset priority reads it; clock-as-data
+    // reaches D), so it only stores the level and, when tracing, dumps.
     // Edge detection is the event itself (no last_* state); the level is
     // re-checked to be 2-state.
-    auto emitEdgeProcess = [&](const std::string& net, const EdgeProcess& process,
-                               const std::string& commit_fn) {
+    const std::string data_lane_args =
+        data_inputs.empty() ? "" : ", " + svLaneConcat(ports, data_inputs, "                ");
+    auto emitEdgeProcess = [&](const std::string& net, const EdgeProcess& process) {
         const edge_t edge = process.edge;
         const char* level = edge == POSEDGE ? "1" : "0";
         out << "    always @(" << (edge == POSEDGE ? "posedge " : "negedge ") << net << ") begin\n";
@@ -2330,29 +2688,20 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "                $fatal(1, \"" << config.module_name
             << " only accepts 2-state " << net << " values\");\n";
         out << "            end\n";
-        if (!data_inputs.empty()) {
-            // Record the current inputs -- and flush the previous instant's
-            // pending trace observation -- BEFORE this edge commits anything.
-            emitRecordCall("            ");
-        }
-        if (process.commits) {
-            out << "            " << config.function_prefix << "_settle_if_dirty(ctx, $time" << svGensActual(ngens) << ");\n";
-            out << "            " << config.function_prefix << "_begin_edges(ctx, $time" << svGensActual(ngens) << ");\n";
-        }
-        out << "            " << config.function_prefix << "_" << commit_fn << "(ctx, $time);\n";
+        emitDpiCall("            ", edgeFunctionStem(ports, process),
+                    process.commits ? svGensActuals(ngens) : "", data_lane_args);
         if (process.commits) {
             out << "            gen_" << process.gen_index << " <= gen_" << process.gen_index << " + 1;\n";
         } else {
             out << "            if (trace_active) " << config.function_prefix
-                << "_trace_dump(ctx, $time" << svGensActual(ngens) << ");\n";
+                << "_trace_dump(ctx, $time" << svGensActuals(ngens) << ");\n";
         }
         out << "        end\n";
         out << "    end\n\n";
     };
     for (const auto& process : edge_processes) {
         const auto& port = ports.inputs[process.port_index];
-        emitEdgeProcess(process.is_clock ? clockNetName(port) : port.name, process,
-                        "commit_" + sanitizeIdentifier(port.name) + "_" + edgeName(process.edge));
+        emitEdgeProcess(process.is_clock ? clockNetName(port) : port.name, process);
     }
 
     // Trace process (writes no outputs): dumps once the NBA region of an edge
@@ -2364,7 +2713,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         for (size_t i = 0; i < ngens; ++i) out << (i ? " or " : "") << "gen_" << i;
         out << ") begin\n";
         out << "        if (initialized && trace_active) " << config.function_prefix
-            << "_trace_dump(ctx, $time" << svGensActual(ngens) << ");\n";
+            << "_trace_dump(ctx, $time" << svGensActuals(ngens) << ");\n";
         out << "    end\n\n";
     }
     out << "endmodule\n";
@@ -2406,7 +2755,7 @@ struct NativeCombinationalCode {
     // extern prototypes for every evaluateCombinationalChunkN, to embed in
     // the main model.cpp so the dispatcher can call them.
     std::string chunk_declarations;
-    // The small evaluateCombinational() dispatcher to embed in model.cpp.
+    // The small evaluateOutputs() / evaluateD() dispatchers to embed in model.cpp.
     std::string dispatcher_text;
     // Total word count of the contiguous cross-chunk spill buffer; per-value
     // offsets are baked into the generated chunk code as constants.
@@ -2526,12 +2875,30 @@ size_t nativeCombinationalFileCount(size_t chunk_count) {
 }
 
 NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
-                                                   bool emit_observables) {
+                                                   bool emit_observables,
+                                                   const NativeWordLayout& layout) {
     if (!model.top().dfg) {
         throw CompilerError("mate-dpi-codegen: top module has no DFG");
     }
 
-    const auto order = topoOrder(*model.top().dfg);
+    // OUTPUT region first, then the D region, each in DFS topo order. The
+    // concatenation is a valid topo order: the OUTPUT region is closed under
+    // predecessors. Values crossing regions are spilled like any value crossing
+    // chunks (chunks never span the region boundary).
+    const EvalRegions regions = computeEvalRegions(model, emit_observables);
+    std::vector<const DFGNode*> order;
+    size_t output_region_size = 0;
+    {
+        const auto dfs_order = topoOrder(*model.top().dfg);
+        order.reserve(dfs_order.size());
+        for (const DFGNode* node : dfs_order) {
+            if (regions.output_nodes.contains(node)) order.push_back(node);
+        }
+        output_region_size = order.size();
+        for (const DFGNode* node : dfs_order) {
+            if (!regions.output_nodes.contains(node)) order.push_back(node);
+        }
+    }
 
     auto checkedType = [&](const DFGNode* node) -> const Type& {
         if (!node || !node->type || node->type->width <= 0) {
@@ -2548,11 +2915,9 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         return *node->type;
     };
 
-    constexpr std::string_view kChunkParams =
-        "std::span<const mate::abi::NativeWordSlot> inputs,\n"
-        "                           std::span<mate::abi::NativeWordSlot> outputs,\n"
-        "                           std::span<mate::abi::NativeWordSlot> storage,\n"
-        "                           std::span<uint64_t> spills";
+    // The instance word buffer (NativeWordLayout): every input, output, storage
+    // and spill access is a constant offset off `m`.
+    constexpr std::string_view kChunkParams = "uint64_t* m";
 
     // Chunk boundaries: walk the topo order accumulating combinationalNodeCost,
     // closing a chunk once accumulated cost reaches the budget. A single node
@@ -2569,22 +2934,35 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
     // DFS order provides. Revisit only with a real (multilevel, cut-
     // minimizing, acyclic) partitioner, and only after DFG re-vectorization
     // changes the graph's granularity.
+    // Each region is chunked on its own: chunks [0, output_chunk_count) are the
+    // OUTPUT region, the rest the D region.
     std::vector<std::pair<size_t, size_t>> chunk_ranges;
-    {
-        size_t begin = 0;
+    std::array<size_t, 2> region_cost{};
+    std::array<size_t, 2> region_computed{};
+    auto chunkRegion = [&](size_t region_begin, size_t region_end, size_t region) {
+        size_t begin = region_begin;
         size_t running_cost = 0;
-        for (size_t i = 0; i < order.size(); ++i) {
-            running_cost += combinationalNodeCost(order[i]);
+        for (size_t i = region_begin; i < region_end; ++i) {
+            const size_t cost = combinationalNodeCost(order[i]);
+            const DFGOp kind = order[i]->kind();
+            if (kind != DFGOp::INPUT && kind != DFGOp::CONST && kind != DFGOp::X) {
+                region_cost[region] += cost;
+                ++region_computed[region];
+            }
+            running_cost += cost;
             if (running_cost >= kCombinationalChunkCostBudget) {
                 chunk_ranges.emplace_back(begin, i + 1);
                 begin = i + 1;
                 running_cost = 0;
             }
         }
-        if (begin < order.size()) {
-            chunk_ranges.emplace_back(begin, order.size());
+        if (begin < region_end) {
+            chunk_ranges.emplace_back(begin, region_end);
         }
-    }
+    };
+    chunkRegion(0, output_region_size, 0);
+    const size_t output_chunk_count = chunk_ranges.size();
+    chunkRegion(output_region_size, order.size(), 1);
     const size_t chunk_count = chunk_ranges.size();
     auto chunkFnName = [](size_t chunk_index) {
         return std::format("evaluateCombinationalChunk{}", chunk_index);
@@ -2649,19 +3027,22 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         return expr;
     };
 
-    auto loadExpr = [&](std::string_view slots_name, size_t index, const Type& type) {
-        return std::format("{}::fromWords({}[{}].words, {}[{}].nwords)",
-                           fixedValueType(type),
-                           slots_name,
-                           index,
-                           slots_name,
-                           index);
+    auto inputLoadExpr = [&](size_t input_id, const Type& type) {
+        return std::format("{}::fromWords({}, {})", fixedValueType(type), layout.inputAt(input_id),
+                           layout.input_words.at(input_id));
+    };
+    auto storageLoadExpr = [&](size_t index, const Type& type) {
+        return std::format("{}::fromWords({}, {})", fixedValueType(type), layout.storageAt(index),
+                           layout.storage_words.at(index));
+    };
+    auto storageStore = [&](size_t index) {
+        return std::format(".copyToWords({}, {});\n", layout.storageAt(index), layout.storage_words.at(index));
     };
 
     auto spillLoadExpr = [&](size_t offset, const Type& type) {
-        return std::format("{}::fromWords(spills.data() + {}, {})",
+        return std::format("{}::fromWords({}, {})",
                            fixedValueType(type),
-                           offset,
+                           layout.spillAt(offset),
                            wordops::wordCount(type.width));
     };
 
@@ -2688,11 +3069,11 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             const auto& type = checkedType(node);
             if (node->kind() == DFGOp::INPUT) {
                 if (const auto* input = findInputForNode(model.metadata(), node)) {
-                    return loadExpr("inputs", input->id.value, type);
+                    return inputLoadExpr(input->id.value, type);
                 }
                 if (auto storage_index = storageIndexForObservable(
                         model, node, RuntimeObservableKind::FlopQ)) {
-                    return loadExpr("storage", *storage_index, type);
+                    return storageLoadExpr(*storage_index, type);
                 }
             }
             if (node->kind() == DFGOp::CONST) {
@@ -2875,6 +3256,37 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                         return sameWidthExpr(nodeValue(arm), arm, type, node);
                     };
                     auto emitted = [&](size_t g) { return !(plan.default_group && *plan.default_group == g); };
+                    // Two-way MUX: one emitted group of exact keys (a few labels) plus the
+                    // default -> FixedValue::select on an equality test, no lambda/switch.
+                    // Exact-key equality on the zero-extended selector word is the same
+                    // whatever the label signedness (the switch path's int64/uint64 choice).
+                    if (key_width <= 64) {
+                        std::optional<size_t> only_group;
+                        size_t emitted_groups = 0;
+                        for (size_t g = 0; g < plan.groups.size(); ++g) {
+                            if (!emitted(g)) continue;
+                            ++emitted_groups;
+                            only_group = g;
+                        }
+                        constexpr size_t kMaxTwoWayKeys = 4;
+                        if (emitted_groups == 1) {
+                            const auto& keys = plan.groups[*only_group].keys;
+                            bool all_exact = !keys.empty() && keys.size() <= kMaxTwoWayKeys;
+                            for (const DFGMuxKey& key : keys) all_exact &= key.isExact();
+                            if (all_exact) {
+                                const std::string sel = nodeValue(node->muxSelector().node);
+                                std::string cond;
+                                for (const DFGMuxKey& key : keys) {
+                                    if (!cond.empty()) cond += " | ";
+                                    cond += std::format("({}.lowU64() == 0x{:x}ULL)", sel, key.value.lowU64());
+                                }
+                                expr = std::format("{}::select({}, {}, {})", fixedValueType(type), cond,
+                                                   groupData(plan.groups[*only_group]),
+                                                   sameWidthExpr(nodeValue(default_data), default_data, type, node));
+                                break;
+                            }
+                        }
+                    }
                     expr = std::format("[&]() -> {} {{\n", fixedValueType(type));
                     if (key_width <= 64) {
                         // Masks in first-appearance order; labels >= 2^63 need an unsigned switch.
@@ -3030,22 +3442,36 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                                            pattern->lane_width,
                                            pattern->lane_count);
                     } else {
-                        std::string index_list;
-                        for (size_t j = 0; j < indices.size(); ++j) {
-                            if (j) index_list += ", ";
-                            index_list += std::to_string(indices[j]);
-                        }
-                        expr = std::format(
-                            "{}.gatherBits<{}>(std::array<int32_t, {}>{{{{{}}}}})",
-                            nodeValue(node->sliceSource().node),
-                            indices.size(),
-                            indices.size(),
-                            index_list);
+                        const DFGNode* source = node->sliceSource().node;
+                        expr = nodeValue(source) +
+                               sliceGatherCall(indices, checkedType(source).width, node);
                     }
                     break;
                 }
 
                 case DFGOp::CONCAT: {
+                    if (type.width <= 64) {
+                        // Single word: one OR of the part words at generator-computed shifts.
+                        // Every FixedValue is zero above its width (fromWords/fromU64 mask,
+                        // op fast paths preserve it), so the parts need no masking.
+                        int total = 0;
+                        for (const auto& part : node->concatParts()) total += checkedType(part.node).width;
+                        if (total != type.width) {
+                            throw CompilerError(std::format(
+                                "[BUG] mate-dpi-codegen: {} parts total {} bits, expected {}",
+                                node->str(), total, type.width));
+                        }
+                        std::string words;
+                        int dst = total;
+                        for (const auto& part : node->concatParts()) {
+                            dst -= checkedType(part.node).width;
+                            if (!words.empty()) words += " | ";
+                            words += dst == 0 ? std::format("{}.lowU64()", nodeValue(part.node))
+                                              : std::format("({}.lowU64() << {})", nodeValue(part.node), dst);
+                        }
+                        expr = std::format("mate::FixedValue<{}, false>::fromU64({})", type.width, words);
+                        break;
+                    }
                     std::vector<std::string> parts;
                     for (const auto& part : node->concatParts()) {
                         parts.push_back(nodeValue(part.node));
@@ -3078,8 +3504,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             if (emit_observables) {
                 if (auto storage_index = storageIndexForObservable(
                         model, node, RuntimeObservableKind::Internal)) {
-                    out << "    " << var << ".copyToWords(storage[" << *storage_index
-                        << "].words, storage[" << *storage_index << "].nwords);\n";
+                    out << "    " << var << storageStore(*storage_index);
                 }
             }
             // FlopD, by contrast, is load-bearing: the generated clock-commit
@@ -3087,18 +3512,17 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             // regardless of observability.
             if (auto storage_index = storageIndexForObservable(
                     model, node, RuntimeObservableKind::FlopD)) {
-                out << "    " << var << ".copyToWords(storage[" << *storage_index
-                    << "].words, storage[" << *storage_index << "].nwords);\n";
+                out << "    " << var << storageStore(*storage_index);
             }
             if (auto output_it = output_indices_for_node.find(node);
                 output_it != output_indices_for_node.end()) {
                 for (size_t output_index : output_it->second) {
-                    out << "    " << var << ".copyToWords(outputs[" << output_index
-                        << "].words, outputs[" << output_index << "].nwords);\n";
+                    out << "    " << var << ".copyToWords(" << layout.outputAt(output_index) << ", "
+                        << layout.output_words.at(output_index) << ");\n";
                 }
             }
             if (auto spill_it = spill_offset_for_node.find(node); spill_it != spill_offset_for_node.end()) {
-                out << "    " << var << ".copyToWords(spills.data() + " << spill_it->second
+                out << "    " << var << ".copyToWords(" << layout.spillAt(spill_it->second)
                     << ", " << wordops::wordCount(type.width) << ");\n";
             }
         }
@@ -3139,18 +3563,18 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
     // value is only ever read on demand via nodeValue(), never written
     // anywhere -- so any storage slot backed by one would otherwise stay
     // permanently unwritten (garbage/zero-initialized). Seed those slots
-    // explicitly, once per evaluate_combinational call (the underlying
+    // explicitly, once per run of the seed's region (the underlying
     // input can change every call), independent of chunk boundaries.
     // Skipped entirely when observables are off -- these slots are only ever
     // read by the tracer / mate_get_observable, which a compute-only model
     // refuses to serve.
-    std::ostringstream seed_out;
+    // Each seed runs in its source node's region (see computeEvalRegions).
+    std::array<std::ostringstream, 2> seed_out;
     for (RuntimeObservableId owner_id : model.metadata().storage_slot_owner) {
         if (!emit_observables) break;
         const auto& observable = model.metadata().observables.at(owner_id.value);
-        if (observable.kind != RuntimeObservableKind::Internal) continue;
+        if (!isSeedObservable(observable)) continue;
         const DFGNode* node = observable.node;
-        if (!node || (node->kind() != DFGOp::INPUT && node->kind() != DFGOp::CONST)) continue;
         if (!observable.storage_slot.has_value()) {
             throw CompilerError(std::format(
                 "mate-dpi-codegen: observable '{}' has no assigned storage slot",
@@ -3160,10 +3584,10 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         std::string value_expr;
         if (node->kind() == DFGOp::INPUT) {
             if (const auto* input = findInputForNode(model.metadata(), node)) {
-                value_expr = loadExpr("inputs", input->id.value, type);
+                value_expr = inputLoadExpr(input->id.value, type);
             } else if (auto q_index = storageIndexForObservable(
                            model, node, RuntimeObservableKind::FlopQ)) {
-                value_expr = loadExpr("storage", *q_index, type);
+                value_expr = storageLoadExpr(*q_index, type);
             } else {
                 throw CompilerError(std::format(
                     "mate-dpi-codegen: internal observable '{}' is bound to INPUT node '{}' "
@@ -3173,19 +3597,28 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         } else {
             value_expr = fixedValueFromTypeExpr(node->constValue(), type);
         }
-        seed_out << "    " << value_expr << ".copyToWords(storage[" << *observable.storage_slot
-                 << "].words, storage[" << *observable.storage_slot << "].nwords);\n";
+        seed_out[regions.output_nodes.contains(node) ? 0 : 1]
+            << "    " << value_expr << storageStore(*observable.storage_slot);
     }
 
     std::ostringstream dispatcher_out;
+    dispatcher_out << std::format(
+        "// Eval regions: OUTPUT {} computed nodes (cost {}, {} chunks), D {} computed nodes "
+        "(cost {}, {} chunks); {} spill words.\n",
+        region_computed[0], region_cost[0], output_chunk_count, region_computed[1], region_cost[1],
+        chunk_count - output_chunk_count, spill_words_count);
     dispatcher_out << "namespace {\n\n";
-    dispatcher_out << "void evaluateCombinational(" << kChunkParams << ") {\n";
-    dispatcher_out << seed_out.str();
-    for (size_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
-        dispatcher_out << "    " << chunkFnName(chunk_index)
-                       << "(inputs, outputs, storage, spills);\n";
-    }
-    dispatcher_out << "}\n\n";
+    auto emitRegionDispatcher = [&](const char* name, size_t region, size_t chunk_begin, size_t chunk_end) {
+        dispatcher_out << "void " << name << "(" << kChunkParams << ") {\n";
+        dispatcher_out << "    (void)m;\n";
+        dispatcher_out << seed_out[region].str();
+        for (size_t chunk_index = chunk_begin; chunk_index < chunk_end; ++chunk_index) {
+            dispatcher_out << "    " << chunkFnName(chunk_index) << "(m);\n";
+        }
+        dispatcher_out << "}\n\n";
+    };
+    emitRegionDispatcher("evaluateOutputs", 0, 0, output_chunk_count);
+    emitRegionDispatcher("evaluateD", 1, output_chunk_count, chunk_count);
     dispatcher_out << "} // namespace\n\n";
 
     NativeCombinationalCode result;
@@ -3203,18 +3636,35 @@ struct NativeFlopCommitCode {
     // Parallel to model.metadata().resets / .clocks, one generated function
     // name per domain.
     std::vector<std::string> reset_apply_fn_names;
-    std::vector<std::string> clock_commit_fn_names;
+    std::vector<std::string> clock_pend_fn_names;
+    std::vector<std::string> clock_apply_fn_names;
     std::string flops_init_fn_name;
+    std::string flopd_snapshot_fn_name;
+    // FlopD storage slots in snapshot-buffer order, and the buffer's word count.
     std::vector<size_t> flopd_storage_indices;
+    size_t flopd_snapshot_words = 0;
     // Parallel to reset_apply_fn_names: FlopQ storage slots each reset writes.
     std::vector<std::vector<size_t>> reset_written_storage_indices;
+    // Parallel to clock_pend_fn_names: the FlopQ storage slots of the domain's
+    // pending block, in block order, and the block's word count.
+    std::vector<std::vector<size_t>> clock_pending_storage_indices;
+    std::vector<size_t> clock_pending_words;
 };
 
-// Emits, per clock/reset domain, native FlopD->FlopQ commit and reset-apply
-// functions. A clock domain's commit skips any flop for which one of its reset
-// domains currently reads at its active level (async reset priority), and a
-// reset domain broadcasts the flop's reset value to every Q leaf.
-NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
+// Emits, per reset domain, a native reset-apply function (writes the reset
+// value of every flop the reset owns into live FlopQ and returns whether any
+// Q word changed), and per clock domain a
+// pend / apply pair over the domain's PENDING BLOCK (the domain's FlopQ slots
+// only, contiguous, constant offsets):
+// - pendClockDomainN fills every block entry: the pre-edge FlopD snapshot
+//   value when the flop's guard passes (none of its async resets reads at its
+//   active level, read live from `inputs`), else the live Q value. Each
+//   distinct guard is evaluated once per call (flops grouped by guard).
+// - applyClockDomainN copies the whole block into the domain's Q slots and
+//   returns whether any Q word changed (compare-and-copy, branch-free).
+// Also emits snapshotFlopD, copying every FlopD slot into the contiguous
+// snapshot buffer the pend functions read.
+NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const NativeWordLayout& layout) {
     const auto& rt = model.metadata();
     std::ostringstream out;
     NativeFlopCommitCode result;
@@ -3243,22 +3693,56 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
             "mate-dpi-codegen: reset domain {} has no runtime metadata", id.value));
     };
 
+    auto storageSlotWidth = [&](size_t storage_index) -> int {
+        const RuntimeObservableId owner = rt.storage_slot_owner.at(storage_index);
+        return rt.observables.at(owner.value).type.width;
+    };
+    auto wordsForWidth = [](int width) -> size_t {
+        if (width <= 0) {
+            throw CompilerError(std::format("mate-dpi-codegen: invalid storage width {}", width));
+        }
+        return static_cast<size_t>((width + 63) / 64);
+    };
+    auto storageStore = [&](size_t index) {
+        return std::format(".copyToWords({}, {});\n", layout.storageAt(index), layout.storage_words.at(index));
+    };
+    auto topMaskLiteral = [](int width) {
+        return std::format("0x{:x}ULL", (uint64_t{1} << (width % 64)) - 1);
+    };
+
+    // FlopD snapshot buffer: every FlopD slot, ascending, at a constant offset.
+    std::map<size_t, size_t> flopd_offset;
     {
         std::set<size_t> flopd_indices;
         for (const auto& flop : rt.flops) {
             for (const auto& leaf : flop.leaves) flopd_indices.insert(flopDStorageIndex(leaf.d_node));
         }
         result.flopd_storage_indices.assign(flopd_indices.begin(), flopd_indices.end());
+        for (size_t idx : result.flopd_storage_indices) {
+            flopd_offset[idx] = result.flopd_snapshot_words;
+            result.flopd_snapshot_words += wordsForWidth(storageSlotWidth(idx));
+        }
     }
 
     out << "namespace {\n\n";
+
+    result.flopd_snapshot_fn_name = "snapshotFlopD";
+    out << "void " << result.flopd_snapshot_fn_name
+        << "(const uint64_t* m, uint64_t* snapshot) {\n";
+    for (size_t idx : result.flopd_storage_indices) {
+        const size_t n = wordsForWidth(storageSlotWidth(idx));
+        out << "    std::memcpy(snapshot + " << flopd_offset.at(idx) << ", " << layout.storageAt(idx)
+            << ", " << n * 8 << ");\n";
+    }
+    out << "}\n\n";
 
     for (size_t reset_index = 0; reset_index < rt.resets.size(); ++reset_index) {
         const auto& reset_meta = rt.resets[reset_index];
         const std::string fn_name = std::format("applyResetDomain{}", reset_index);
         result.reset_apply_fn_names.push_back(fn_name);
         std::set<size_t> written_slots;
-        out << "void " << fn_name << "(std::span<mate::abi::NativeWordSlot> storage) {\n";
+        out << "bool " << fn_name << "(uint64_t* m) {\n";
+        out << "    uint64_t diff = 0;\n";
         auto flop_it = rt.flops_by_reset.find(reset_meta.domain_id);
         if (flop_it != rt.flops_by_reset.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
@@ -3271,51 +3755,169 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                     const auto leaf_reset = reset_value
                         .resized(leaf.type.width, reset_value.isSigned())
                         .resized(leaf.type.width, leaf.type.isSigned());
-                    written_slots.insert(flopQStorageIndex(leaf.q_node));
-                    out << "    " << fixedValueFromTypeExpr(leaf_reset, leaf.type)
-                        << ".copyToWords(storage[" << flopQStorageIndex(leaf.q_node)
-                        << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords);\n";
+                    const size_t q = flopQStorageIndex(leaf.q_node);
+                    written_slots.insert(q);
+                    // Constant words (top word masked to the leaf width; storage
+                    // words past the leaf's are zero, as copyToWords wrote them),
+                    // compared against live Q before the store.
+                    const size_t leaf_words = wordsForWidth(leaf.type.width);
+                    for (size_t i = 0; i < layout.storage_words.at(q); ++i) {
+                        uint64_t word = 0;
+                        if (i < leaf_words) {
+                            const int low = static_cast<int>(64 * i);
+                            const int high = std::min(low + 63, leaf.type.width - 1);
+                            word = leaf_reset.slice(high, low).lowU64();
+                        }
+                        const size_t at = layout.storage_offset.at(q) + i;
+                        out << "    diff |= m[" << at << "] ^ 0x" << std::format("{:x}", word) << "ULL;\n";
+                        out << "    m[" << at << "] = 0x" << std::format("{:x}", word) << "ULL;\n";
+                    }
                 }
             }
         }
+        out << "    return diff != 0;\n";
         out << "}\n\n";
         result.reset_written_storage_indices.emplace_back(written_slots.begin(), written_slots.end());
     }
 
+    // Clock domains own disjoint FlopQ slots: a pending block is applied
+    // unconditionally, so a slot in two blocks would let one domain's commit
+    // clobber the other's.
+    std::set<size_t> clock_owned_q;
     for (size_t clock_index = 0; clock_index < rt.clocks.size(); ++clock_index) {
         const auto& clock_meta = rt.clocks[clock_index];
-        const std::string fn_name = std::format("applyClockDomain{}", clock_index);
-        result.clock_commit_fn_names.push_back(fn_name);
-        out << "void " << fn_name
-            << "(std::span<const mate::abi::NativeWordSlot> inputs, std::span<mate::abi::NativeWordSlot> storage, std::span<const mate::abi::NativeWordSlot> flopd) {\n";
+        const std::string pend_name = std::format("pendClockDomain{}", clock_index);
+        const std::string apply_name = std::format("applyClockDomain{}", clock_index);
+        result.clock_pend_fn_names.push_back(pend_name);
+        result.clock_apply_fn_names.push_back(apply_name);
+
+        // Block layout: the domain's Q slots, ascending, at constant offsets.
+        std::map<size_t, size_t> q_offset;
         auto flop_it = rt.flops_by_clock.find(clock_meta.domain_id);
         if (flop_it != rt.flops_by_clock.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
                 const auto& flop = rt.flops.at(flop_id.value);
-                std::string guard_expr;
+                for (const auto& leaf : flop.leaves) {
+                    const size_t q = flopQStorageIndex(leaf.q_node);
+                    if (!clock_owned_q.insert(q).second) {
+                        throw CompilerError(std::format(
+                            "mate-dpi-codegen: flop Q slot {} ('{}') is written by more than one "
+                            "clock-domain leaf; clock-domain pending blocks must be disjoint",
+                            q, leaf.q_node->str()));
+                    }
+                    if (storageSlotWidth(q) != leaf.type.width) {
+                        throw CompilerError(std::format(
+                            "mate-dpi-codegen: flop Q leaf '{}' has width {} but its storage slot "
+                            "has width {}", leaf.q_node->str(), leaf.type.width, storageSlotWidth(q)));
+                    }
+                    q_offset[q] = 0;
+                }
+            }
+        }
+        size_t block_words = 0;
+        std::vector<size_t> block_indices;
+        for (auto& [q, offset] : q_offset) {
+            offset = block_words;
+            block_words += wordsForWidth(storageSlotWidth(q));
+            block_indices.push_back(q);
+        }
+        result.clock_pending_storage_indices.push_back(block_indices);
+        result.clock_pending_words.push_back(block_words);
+
+        out << "void " << pend_name
+            << "(const uint64_t* m, const uint64_t* flopd, uint64_t* pending) {\n";
+        // Flops grouped by their async-reset guard (the set of (reset level
+        // input, active level) pairs they are held by): each distinct guard is
+        // evaluated once per call, then straight-line copies per group. The
+        // pending entries are disjoint, so emission order is irrelevant.
+        using GuardKey = std::set<std::pair<size_t, bool>>;
+        std::map<GuardKey, std::vector<const RuntimeFlopMetadata*>> flops_by_guard;
+        if (flop_it != rt.flops_by_clock.end()) {
+            for (RuntimeFlopId flop_id : flop_it->second) {
+                const auto& flop = rt.flops.at(flop_id.value);
+                GuardKey key;
                 for (ResetId reset_id : flop.reset_domains.ids) {
                     const auto& reset_meta = resetMetadataForDomain(reset_id);
-                    const bool active_level_is_one = (reset_meta.active_edge == POSEDGE);
-                    const std::string term = std::format(
-                        "(((inputs[{}].nwords > 0 && (inputs[{}].words[0] & 1ULL) != 0)) == {})",
-                        reset_meta.source_input.value,
-                        reset_meta.source_input.value,
-                        active_level_is_one ? "true" : "false");
-                    guard_expr += guard_expr.empty() ? term : (" || " + term);
+                    key.insert({reset_meta.source_input.value, reset_meta.active_edge == POSEDGE});
                 }
-                out << "    ";
-                if (!guard_expr.empty()) out << "if (!(" << guard_expr << ")) ";
-                out << "{\n";
-                for (const auto& leaf : flop.leaves) {
-                    out << "        mate::wordops::copyBits(storage[" << flopQStorageIndex(leaf.q_node)
-                        << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords, "
-                        << leaf.type.width << ", 0, flopd[" << flopDStorageIndex(leaf.d_node)
-                        << "].words, flopd[" << flopDStorageIndex(leaf.d_node) << "].nwords, "
-                        << leaf.type.width << ", 0, " << leaf.type.width << ");\n";
+                flops_by_guard[key].push_back(&flop);
+            }
+        }
+        size_t guard_index = 0;
+        for (const auto& [key, flops] : flops_by_guard) {
+            std::string guard_expr;
+            for (const auto& [input, active_level_is_one] : key) {
+                const std::string term = std::format(
+                    "(((m[{}] & 1ULL) != 0) == {})",
+                    layout.input_offset.at(input), active_level_is_one ? "true" : "false");
+                guard_expr += guard_expr.empty() ? term : (" || " + term);
+            }
+            std::string indent = "    ";
+            if (!guard_expr.empty()) {
+                const std::string held = std::format("held{}", guard_index++);
+                out << "    const bool " << held << " = " << guard_expr << ";\n";
+                out << "    if (!" << held << ") {\n";
+                indent = "        ";
+            }
+            for (const RuntimeFlopMetadata* flop : flops) {
+                for (const auto& leaf : flop->leaves) {
+                    const size_t q = flopQStorageIndex(leaf.q_node);
+                    const size_t d = flopDStorageIndex(leaf.d_node);
+                    const size_t n = wordsForWidth(leaf.type.width);
+                    const size_t qo = q_offset.at(q);
+                    const size_t dof = flopd_offset.at(d);
+                    if (storageSlotWidth(d) == leaf.type.width) {
+                        // Whole words, the top word masked to the leaf width (as
+                        // copyBits of `width` bits into a clean entry).
+                        const size_t full = leaf.type.width % 64 == 0 ? n : n - 1;
+                        if (full > 0) {
+                            out << indent << "std::memcpy(pending + " << qo << ", flopd + " << dof
+                                << ", " << full * 8 << ");\n";
+                        }
+                        if (full < n) {
+                            out << indent << "pending[" << qo + n - 1 << "] = flopd[" << dof + n - 1
+                                << "] & " << topMaskLiteral(leaf.type.width) << ";\n";
+                        }
+                    } else {
+                        out << indent << "mate::wordops::copyBits(pending + " << qo << ", " << n << ", "
+                            << leaf.type.width << ", 0, flopd + " << dof << ", "
+                            << wordsForWidth(storageSlotWidth(d)) << ", " << leaf.type.width
+                            << ", 0, " << leaf.type.width << ");\n";
+                    }
+                }
+            }
+            if (!guard_expr.empty()) {
+                // Held by an active async reset: the entries keep live Q.
+                out << "    } else {\n";
+                for (const RuntimeFlopMetadata* flop : flops) {
+                    for (const auto& leaf : flop->leaves) {
+                        const size_t q = flopQStorageIndex(leaf.q_node);
+                        out << "        std::memcpy(pending + " << q_offset.at(q) << ", " << layout.storageAt(q)
+                            << ", " << wordsForWidth(leaf.type.width) * 8 << ");\n";
+                    }
                 }
                 out << "    }\n";
             }
         }
+        out << "}\n\n";
+
+        out << "bool " << apply_name
+            << "(uint64_t* m, const uint64_t* pending) {\n";
+        out << "    uint64_t diff = 0;\n";
+        for (const auto& [q, offset] : q_offset) {
+            const size_t n = wordsForWidth(storageSlotWidth(q));
+            const size_t at = layout.storage_offset.at(q);
+            if (n == 1) {
+                out << "    diff |= m[" << at << "] ^ pending[" << offset << "];\n";
+                out << "    m[" << at << "] = pending[" << offset << "];\n";
+            } else {
+                out << "    for (size_t i = 0; i < " << n << "; ++i) {\n";
+                out << "        diff |= m[" << at << " + i] ^ pending[" << offset << " + i];\n";
+                out << "        m[" << at << " + i] = pending[" << offset << " + i];\n";
+                out << "    }\n";
+            }
+        }
+        out << "    return diff != 0;\n";
         out << "}\n\n";
     }
 
@@ -3324,35 +3926,34 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
     // use_initial_values is set.
     result.flops_init_fn_name = "initFlops";
     out << "void " << result.flops_init_fn_name
-        << "(std::span<mate::abi::NativeWordSlot> storage, MateFlopsInitial mode, bool use_initial_values, std::mt19937_64& rng) {\n";
+        << "(uint64_t* m, MateFlopsInitial mode, bool use_initial_values, std::mt19937_64& rng) {\n";
     out << "    switch (mode) {\n";
     out << "        case MATE_FLOPS_INITIAL_RANDOM:\n";
     for (const auto& flop : rt.flops) {
         for (const auto& leaf : flop.leaves) {
-            out << "            for (int32_t i = 0; i < storage[" << flopQStorageIndex(leaf.q_node)
-                << "].nwords; ++i) storage[" << flopQStorageIndex(leaf.q_node)
-                << "].words[i] = rng();\n";
-            out << "            mate::wordops::maskTopWord(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].words, static_cast<size_t>(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].nwords), " << leaf.type.width << ");\n";
+            const size_t q = flopQStorageIndex(leaf.q_node);
+            out << "            for (size_t i = 0; i < " << layout.storage_words.at(q) << "; ++i) m["
+                << layout.storage_offset.at(q) << " + i] = rng();\n";
+            out << "            mate::wordops::maskTopWord(" << layout.storageAt(q) << ", "
+                << layout.storage_words.at(q) << ", " << leaf.type.width << ");\n";
         }
     }
     out << "            break;\n";
     out << "        case MATE_FLOPS_INITIAL_ZERO:\n";
     for (const auto& flop : rt.flops) {
         for (const auto& leaf : flop.leaves) {
-            out << "            mate::wordops::clear(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].words, static_cast<size_t>(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].nwords));\n";
+            const size_t q = flopQStorageIndex(leaf.q_node);
+            out << "            mate::wordops::clear(" << layout.storageAt(q) << ", "
+                << layout.storage_words.at(q) << ");\n";
         }
     }
     out << "            break;\n";
     out << "        case MATE_FLOPS_INITIAL_ONE:\n";
     for (const auto& flop : rt.flops) {
         for (const auto& leaf : flop.leaves) {
-            out << "            mate::wordops::fillOnes(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].words, static_cast<size_t>(storage[" << flopQStorageIndex(leaf.q_node)
-                << "].nwords), " << leaf.type.width << ");\n";
+            const size_t q = flopQStorageIndex(leaf.q_node);
+            out << "            mate::wordops::fillOnes(" << layout.storageAt(q) << ", "
+                << layout.storage_words.at(q) << ", " << leaf.type.width << ");\n";
         }
     }
     out << "            break;\n";
@@ -3375,8 +3976,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model) {
                 const auto leaf_initial = initial.resized(leaf.type.width, initial.isSigned())
                                               .resized(leaf.type.width, leaf.type.isSigned());
                 out << "        " << fixedValueFromTypeExpr(leaf_initial, leaf.type)
-                    << ".copyToWords(storage[" << flopQStorageIndex(leaf.q_node)
-                    << "].words, storage[" << flopQStorageIndex(leaf.q_node) << "].nwords);\n";
+                    << storageStore(flopQStorageIndex(leaf.q_node));
             }
         }
         out << "    }\n";
@@ -3402,16 +4002,18 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     out << "#include \"abi/abi_native.h\"\n\n";
     out << "#include \"sim/fixed_value.h\"\n";
     out << "#include \"util/word_ops.h\"\n\n";
+    out << "#include <cstring>\n";
     out << "#include <random>\n";
     out << "#include <span>\n";
     out << "#include <stdexcept>\n";
     out << "#include <vector>\n\n";
+    const NativeWordLayout word_layout = nativeWordLayout(ports, model);
     const NativeCombinationalCode native_code =
-        makeNativeCombinationalCpp(model, config.emit_observables);
+        makeNativeCombinationalCpp(model, config.emit_observables, word_layout);
     out << native_code.chunk_declarations;
     out << "\n";
     out << native_code.dispatcher_text;
-    const NativeFlopCommitCode flop_commit_code = makeNativeFlopCommitCpp(model);
+    const NativeFlopCommitCode flop_commit_code = makeNativeFlopCommitCpp(model, word_layout);
     out << flop_commit_code.cpp_text;
     out << "extern \"C\" MateStatusCode mate_model_create(const MateModel** out_model, MateStatus* status) {\n";
     out << "    mate::abi::GeneratedModelMetadata metadata;\n";
@@ -3522,7 +4124,11 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     out << "    };\n";
     out << "    metadata.observables_enabled = " << boolLiteral(config.emit_observables) << ";\n";
     out << "    metadata.spill_words_count = " << native_code.spill_words_count << ";\n";
-    out << "    metadata.evaluate_combinational = &evaluateCombinational;\n";
+    out << "    metadata.word_layout = mate::abi::GeneratedWordLayout{" << word_layout.output_base << ", "
+        << word_layout.storage_base << ", " << word_layout.spill_base << ", "
+        << word_layout.spill_base + native_code.spill_words_count << "};\n";
+    out << "    metadata.evaluate_outputs = &evaluateOutputs;\n";
+    out << "    metadata.evaluate_d = &evaluateD;\n";
     out << "    metadata.reset_apply = {";
     for (size_t i = 0; i < flop_commit_code.reset_apply_fn_names.size(); ++i) {
         if (i) out << ", ";
@@ -3541,19 +4147,39 @@ NativeModelCode makeNativeModelCpp(const Config& config,
         out << "}";
     }
     out << "};\n";
-    out << "    metadata.clock_commit = {";
-    for (size_t i = 0; i < flop_commit_code.clock_commit_fn_names.size(); ++i) {
+    auto emitFnList = [&](const char* field, const std::vector<std::string>& names) {
+        out << "    metadata." << field << " = {";
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i) out << ", ";
+            out << "&" << names[i];
+        }
+        out << "};\n";
+    };
+    auto emitIndexList = [&](const std::vector<size_t>& values) {
+        out << "{";
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (i) out << ", ";
+            out << values[i];
+        }
+        out << "}";
+    };
+    emitFnList("clock_pend", flop_commit_code.clock_pend_fn_names);
+    emitFnList("clock_apply", flop_commit_code.clock_apply_fn_names);
+    out << "    metadata.clock_pending_storage_indices = {";
+    for (size_t i = 0; i < flop_commit_code.clock_pending_storage_indices.size(); ++i) {
         if (i) out << ", ";
-        out << "&" << flop_commit_code.clock_commit_fn_names[i];
+        emitIndexList(flop_commit_code.clock_pending_storage_indices[i]);
     }
     out << "};\n";
+    out << "    metadata.clock_pending_words = ";
+    emitIndexList(flop_commit_code.clock_pending_words);
+    out << ";\n";
     out << "    metadata.flops_init = &" << flop_commit_code.flops_init_fn_name << ";\n";
-    out << "    metadata.flopd_storage_indices = {";
-    for (size_t i = 0; i < flop_commit_code.flopd_storage_indices.size(); ++i) {
-        if (i) out << ", ";
-        out << flop_commit_code.flopd_storage_indices[i];
-    }
-    out << "};\n";
+    out << "    metadata.flopd_storage_indices = ";
+    emitIndexList(flop_commit_code.flopd_storage_indices);
+    out << ";\n";
+    out << "    metadata.flopd_snapshot_words = " << flop_commit_code.flopd_snapshot_words << ";\n";
+    out << "    metadata.flopd_snapshot = &" << flop_commit_code.flopd_snapshot_fn_name << ";\n";
     out << "\n";
     out << "    return mate::abi::createNativeModel(metadata, out_model, status);\n";
     out << "}\n";

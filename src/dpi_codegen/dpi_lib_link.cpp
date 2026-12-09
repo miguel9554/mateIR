@@ -3,6 +3,7 @@
 #include "util/source_loc.h"
 
 #include <cstdlib>
+#include <algorithm>
 #include <format>
 #include <future>
 #include <vector>
@@ -39,10 +40,12 @@ std::filesystem::path compileToObject(const mate::DpiLibLinkConfig& config,
                                       const std::filesystem::path& source) {
     std::filesystem::path object = source;
     object.replace_extension(".o");
+    const bool o2 = std::find(config.o2_sources.begin(), config.o2_sources.end(), source) !=
+                    config.o2_sources.end();
     std::vector<std::string> args = {
         quoteShellArg(config.cxx),
         "-std=c++20",
-        "-O1",
+        o2 ? "-O2" : "-O1",
         "-fPIC",
     };
     for (const auto& flag : config.extra_cxx_flags) {
@@ -94,6 +97,12 @@ namespace mate {
 void linkDpiLib(const DpiLibLinkConfig& config) {
     if (config.sources.empty()) {
         throw CompilerError("mate --dpi-lib: no source files to compile");
+    }
+    for (const auto& source : config.o2_sources) {
+        if (std::find(config.sources.begin(), config.sources.end(), source) == config.sources.end()) {
+            throw CompilerError(std::format(
+                "mate --dpi-lib: -O2 source '{}' is not in the source list", source.string()));
+        }
     }
 
     // Every source is an independent translation unit (that's the whole

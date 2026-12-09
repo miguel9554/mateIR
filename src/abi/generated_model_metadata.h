@@ -82,39 +82,48 @@ struct GeneratedObservableMetadata {
     size_t storage_index = 0;
 };
 
-struct NativeWordSlot {
-    uint64_t* words = nullptr;
-    int32_t nwords = 0;
+// Every generated function addresses ONE per-instance word buffer `m` at
+// compile-time word offsets: inputs | outputs | storage | spill. Each region
+// holds its slots in order (input / output id, storage slot index),
+// ceil(width / 64) words each; the inputs region starts at word 0. The ABI lays
+// the buffer out from the metadata widths and throws unless it matches
+// `word_layout` (mate_instance_create).
+struct GeneratedWordLayout {
+    size_t output_base = 0;
+    size_t storage_base = 0;
+    size_t spill_base = 0;
+    size_t total_words = 0;
 };
 
-// `spills` is a single contiguous word buffer of `spill_words_count` words;
-// the generated chunks address it via compile-time offsets, so it carries no
-// per-value slot metadata.
-using GeneratedCombinationalEvaluateFn = void (*)(
-    std::span<const NativeWordSlot> inputs,
-    std::span<NativeWordSlot> outputs,
-    std::span<NativeWordSlot> storage,
-    std::span<uint64_t> spills);
+using GeneratedCombinationalEvaluateFn = void (*)(uint64_t* m);
 
 // Applies reset values to a single reset domain's FlopQ storage slots.
-using GeneratedResetApplyFn = void (*)(std::span<NativeWordSlot> storage);
+// Returns whether any FlopQ word changed.
+using GeneratedResetApplyFn = bool (*)(uint64_t* m);
 
-// Commits FlopD -> FlopQ storage for a single clock domain, honoring async
-// reset priority (a flop is skipped if any of its reset domains is currently
-// at its active level, read from `inputs`).
-// FlopD values are read from `flopd` (indexed like `storage`), not from
-// `storage`: the caller passes either the live storage or the pre-edge
-// snapshot taken by mate_begin_edges.
-using GeneratedClockCommitFn = void (*)(
-    std::span<const NativeWordSlot> inputs,
-    std::span<NativeWordSlot> storage,
-    std::span<const NativeWordSlot> flopd);
+// Copies every FlopD slot (flopd_storage_indices order) into the contiguous
+// pre-edge snapshot buffer of flopd_snapshot_words words (beginEdges,
+// abi_native_internal.h).
+using GeneratedFlopDSnapshotFn = void (*)(const uint64_t* m, uint64_t* snapshot);
+
+// Fills a clock domain's pending block (its FlopQ slots only, in
+// clock_pending_storage_indices order): each entry is the flop's value from the
+// FlopD snapshot when none of its async resets reads at its active level (read
+// live from the inputs region), else the live Q value. `m` is not written.
+using GeneratedClockPendFn = void (*)(
+    const uint64_t* m,
+    const uint64_t* flopd_snapshot,
+    uint64_t* pending);
+
+// Copies a clock domain's whole pending block into its FlopQ slots. Returns
+// whether any FlopQ word changed.
+using GeneratedClockApplyFn = bool (*)(uint64_t* m, const uint64_t* pending);
 
 // Applies FlopsInitial to every flop Q leaf in the design, in generated
 // (flop-declaration) order. When use_initial_values is true, flops with a
 // declaration initializer take that value instead of the mode.
 using GeneratedFlopsInitFn = void (*)(
-    std::span<NativeWordSlot> storage,
+    uint64_t* m,
     MateFlopsInitial mode,
     bool use_initial_values,
     std::mt19937_64& rng);
@@ -135,25 +144,41 @@ struct GeneratedModelMetadata {
     // compute path itself needs them -- but internal slots are never written,
     // so every observable *read* must fail rather than hand back stale words.
     bool observables_enabled = true;
-    GeneratedCombinationalEvaluateFn evaluate_combinational = nullptr;
+    // The two evaluation regions (abi_native_internal.h, TWO-REGION
+    // EVALUATION): the backward closure of every top output leaf, and every
+    // other node. evaluate_d may read values evaluate_outputs produced, never
+    // the reverse; either may be an empty function.
+    GeneratedCombinationalEvaluateFn evaluate_outputs = nullptr;
+    GeneratedCombinationalEvaluateFn evaluate_d = nullptr;
     // Word count of the contiguous scratch buffer for values crossing
     // generated combinational chunk boundaries. The generated code knows each
     // value's offset/width statically; the runtime only allocates the buffer.
     // Not part of runtime-observable metadata.
     size_t spill_words_count = 0;
+    // Region bases of the instance word buffer the generated functions assume.
+    GeneratedWordLayout word_layout;
     // One entry per `resets`/`clocks` entry, same order, when
-    // `evaluate_combinational` is set. Empty when the model has no native
+    // the region evaluators are set. Empty when the model has no native
     // combinational evaluator (interpreter-only fallback).
     std::vector<GeneratedResetApplyFn> reset_apply;
     // Parallel to reset_apply: the exact FlopQ storage indices each reset_apply
     // writes. A deferred reset commit pends exactly these slots.
     std::vector<std::vector<size_t>> reset_written_storage_indices;
-    std::vector<GeneratedClockCommitFn> clock_commit;
-    // Set alongside evaluate_combinational for native models.
+    // One entry per `clocks` entry: pend / apply functions over the domain's
+    // pending block, the block's FlopQ storage indices (block order; disjoint
+    // across domains) and its word count.
+    std::vector<GeneratedClockPendFn> clock_pend;
+    std::vector<GeneratedClockApplyFn> clock_apply;
+    std::vector<std::vector<size_t>> clock_pending_storage_indices;
+    std::vector<size_t> clock_pending_words;
+    // Set alongside the region evaluators for native models.
     GeneratedFlopsInitFn flops_init = nullptr;
-    // Storage (observable) indices of every FlopD leaf slot, unique. The ABI
-    // keeps an epoch-tagged pre-edge copy of exactly these slots.
+    // Storage (observable) indices of every FlopD leaf slot, unique, in
+    // snapshot-buffer order. The ABI keeps a gen-tagged pre-edge copy of
+    // exactly these slots (flopd_snapshot_words words, filled by flopd_snapshot).
     std::vector<size_t> flopd_storage_indices;
+    size_t flopd_snapshot_words = 0;
+    GeneratedFlopDSnapshotFn flopd_snapshot = nullptr;
 };
 
 } // namespace mate::abi

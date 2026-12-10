@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <format>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 
@@ -52,41 +53,60 @@ void inlineModuleNode(Module& parent, ModuleInstanceBinding& binding) {
         DFGNode* subInputNode = sub->dfg->getGraphInput("", leafName);
         if (!subInputNode) continue;
 
-        // Replace all uses of subInputNode in sub.dfg with the parent driver
+        // Boundary-port SIGNAL: the child's port leaf gets its own named node driven by the
+        // parent's driver. instance_path "" becomes the child path in Step 3. Bindings thus
+        // never alias the parent's net.
+        DFGNode* sig = sub->dfg->signal("", leafName);
+        sig->type = subInputNode->type;
         for (auto& node : sub->dfg->nodes) {
-            node->replaceInputNode(subInputNode, driver);
+            node->replaceInputNode(subInputNode, DFGOutput{sig, 0});
         }
+        sub->dfg->connectDriver(sig, driver);
 
-        // Update input binding metadata: subInputNode will be dead after
-        // rewiring and removed by DCE.
+        // Rebind the port's leaf: subInputNode is dead now and removed by DCE. Descendant
+        // port leaves are their own SIGNALs, whose drivers were rewritten above.
         if (auto* input = findInputNode(*sub, portName); input) {
             for (auto*& leaf : input->binding.leaves) {
-                if (leaf == subInputNode) leaf = driver.node;
+                if (leaf == subInputNode) leaf = sig;
             }
             for (auto& leaf : input->binding.aggregate_leaves) {
-                if (leaf.leaf == subInputNode) leaf.leaf = driver.node;
+                if (leaf.leaf == subInputNode) leaf.leaf = sig;
             }
         }
-
-        // Recursively fix input bindings in deeper descendants that were wired to
-        // subInputNode during a prior inner inlining pass.
-        std::function<void(Module&)> fixDescendants = [&](Module& mod) {
-            forEachInputNode(mod, [&](ModuleNode& inp) {
-                for (auto*& leaf : inp.binding.leaves) {
-                    if (leaf == subInputNode) leaf = driver.node;
-                }
-                for (auto& leaf : inp.binding.aggregate_leaves) {
-                    if (leaf.leaf == subInputNode) leaf.leaf = driver.node;
-                }
-            });
-            for (auto& child : mod.hierarchyInstantiation)
-                fixDescendants(child);
-        };
-        for (auto& child : sub->hierarchyInstantiation)
-            fixDescendants(child);
     }
 
-    // Step 2: Rewire parent-side child output placeholders to actual child outputs.
+    // Step 2: Give every output port leaf of the child its own named SIGNAL, driven by the
+    // child OUTPUT's driver (the OUTPUT becomes unbound; DCE removes it), including outputs the
+    // parent leaves unconnected. Then rewire the parent-side placeholders to those SIGNALs.
+    std::map<const DFGNode*, DFGNode*> outputSignals;
+    if (!sub->external) {
+        forEachOutputNode(*sub, [&](ModuleNode& outNode) {
+            for (auto& leaf : outNode.binding.aggregate_leaves) {
+                DFGNode* subOutputNode = leaf.leaf;
+                if (!subOutputNode || subOutputNode->kind() != DFGOp::OUTPUT) {
+                    throw CompilerError(std::format(
+                        "inlineDFGs: instance '{}' (type '{}') output port '{}' leaf '{}' is not "
+                        "an OUTPUT node", instanceName, moduleTypeName, outNode.name, leaf.name));
+                }
+                DFGNode* sig = sub->dfg->signal("", subOutputNode->name);
+                sig->type = subOutputNode->type;
+                if (auto outDriver = subOutputNode->driver()) {
+                    sub->dfg->connectDriver(sig, *outDriver);
+                }
+                // Else: no driver yet. flop_resolve drives flop outputs through the binding;
+                // anything left undriven fails validateStrictLiveDFG.
+                outputSignals[subOutputNode] = sig;
+            }
+            for (auto*& leaf : outNode.binding.leaves) {
+                if (auto it = outputSignals.find(leaf); it != outputSignals.end()) leaf = it->second;
+            }
+            for (auto& leaf : outNode.binding.aggregate_leaves) {
+                if (auto it = outputSignals.find(leaf.leaf); it != outputSignals.end()) {
+                    leaf.leaf = it->second;
+                }
+            }
+        });
+    }
     for (const auto& outputBinding : binding.output_bindings) {
         // An external module's output port leaf is a producer-less INPUT source.
         DFGNode* subOutputNode = sub->external
@@ -99,7 +119,17 @@ void inlineModuleNode(Module& parent, ModuleInstanceBinding& binding) {
                 "for output port leaf '{}'",
                 instanceName, moduleTypeName, outputBinding.leaf_name));
         }
-        parent.dfg->redirectConsumers(outputBinding.placeholder, DFGOutput{subOutputNode, 0});
+        DFGNode* replacement = subOutputNode;
+        if (!sub->external) {
+            auto it = outputSignals.find(subOutputNode);
+            if (it == outputSignals.end()) {
+                throw CompilerError(std::format(
+                    "inlineDFGs: instance '{}' (type '{}') output leaf '{}' has no port binding",
+                    instanceName, moduleTypeName, outputBinding.leaf_name));
+            }
+            replacement = it->second;
+        }
+        parent.dfg->redirectConsumers(outputBinding.placeholder, DFGOutput{replacement, 0});
     }
 
     // Step 3: Set instance_path on all sub nodes (must happen before adopt so

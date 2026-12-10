@@ -9,6 +9,7 @@
 #include <queue>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace mate {
 
@@ -719,6 +720,63 @@ SyncKind syncKind(const ModuleNode& module_node) {
 // ============================================================================
 // Combinational loop detection
 // ============================================================================
+
+namespace {
+
+std::string leafRefStr(const std::string& modulePath, const char* kind, const std::string& owner,
+                       const std::string& leafName, size_t leafIndex) {
+    return std::format("{} '{}{}{}' leaf '{}' [{}]", kind, modulePath, modulePath.empty() ? "" : ".",
+                       owner, leafName, leafIndex);
+}
+
+void collectBoundLeaves(const Module& m, const std::string& path, bool isTop,
+                        std::unordered_map<const DFGNode*, std::string>& bound) {
+    auto bind = [&](const DFGNode* node, std::string ref) {
+        if (!node) throw CompilerError("IR invariant: null leaf binding: " + ref);
+        auto [it, inserted] = bound.emplace(node, ref);
+        if (!inserted) {
+            throw CompilerError(std::format(
+                "IR invariant violated: DFG node {} is bound twice: {} and {}",
+                node->str(), it->second, ref), const_cast<DFGNode*>(node));
+        }
+    };
+    forEachNamedValueNode(m, [&](const ModuleNode& mn) {
+        for (const auto& ref : moduleNodeLeafRefs(mn)) {
+            std::string refStr = leafRefStr(path, moduleNodeRoleName(mn.role), mn.name,
+                                            ref.leaf_name, ref.leaf_index);
+            bind(ref.node, refStr);
+            if (isTop || m.external || mn.role == ModuleNodeRole::Internal) continue;
+            const DFGNode* n = ref.node;
+            // An unconnected child input keeps its own INPUT node (no SIGNAL is created for it).
+            const bool unconnectedInput = mn.role == ModuleNodeRole::Input && n->kind() == DFGOp::INPUT;
+            if ((n->kind() != DFGOp::SIGNAL && !unconnectedInput) || n->instance_path != path || n->name != ref.leaf_name) {
+                throw CompilerError(std::format(
+                    "IR invariant violated: boundary port {} is not its own named SIGNAL "
+                    "(instance_path '{}', name '{}'), got {} with instance_path '{}' name '{}'",
+                    refStr, path, ref.leaf_name, n->str(), n->instance_path, n->name), const_cast<DFGNode*>(n));
+            }
+        }
+    });
+    for (const auto& flop : m.flops) {
+        for (const auto& ref : flopQLeafRefs(flop)) {
+            bind(ref.node, leafRefStr(path, "flop q", flop.name, ref.leaf_name, ref.leaf_index));
+        }
+        for (const auto& ref : flopDLeafRefs(flop)) {
+            bind(ref.node, leafRefStr(path, "flop d", flop.name, ref.leaf_name, ref.leaf_index));
+        }
+    }
+    for (const auto& child : m.hierarchyInstantiation) {
+        collectBoundLeaves(child, path.empty() ? child.instance_name : path + "." + child.instance_name,
+                           false, bound);
+    }
+}
+
+} // namespace
+
+void validateBoundLeafInvariants(const Module& top) {
+    std::unordered_map<const DFGNode*, std::string> bound;
+    collectBoundLeaves(top, "", true, bound);
+}
 
 void validateNoCombLoops(const Module& module) {
     if (!module.dfg) return;

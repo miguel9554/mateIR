@@ -1367,6 +1367,7 @@ MateIR readMateIRJson(std::istream& is) {
     // The same checks the pipeline runs on its final IR.
     validateLoaded(ir.top);
     validateNoCombLoops(ir.top);
+    validateBoundLeafInvariants(ir.top);
     validateLangMetadata(ir.lang_metadata, ir.top);
     return ir;
 }

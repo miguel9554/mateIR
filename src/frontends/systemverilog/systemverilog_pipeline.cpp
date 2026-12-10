@@ -489,6 +489,7 @@ void runMateIRPipeline(MateIR& ir,
     // passes never had an access path to it. Then verify every record.
     ir.lang_metadata = std::move(langMeta);
     validateLangMetadata(ir.lang_metadata, ir.top);
+    validateBoundLeafInvariants(ir.top);
 
     std::string dir = DEBUG_OUTPUT_DIR + "/" + topModule.name;
     std::filesystem::create_directories(dir);

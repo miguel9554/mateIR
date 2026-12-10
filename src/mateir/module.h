@@ -390,4 +390,10 @@ struct ParameterContext {
 // Throws CompilerError listing the nodes involved in any detected cycle.
 void validateNoCombLoops(const Module& module);
 
+// IR invariants (docs/mateq_spec.md): no DFG node is bound by two module-node/flop leaves
+// anywhere in the hierarchy, and every port leaf of a non-top, non-external instance is its own
+// named SIGNAL (instance_path = the instance path, name = the leaf name). Throws CompilerError
+// naming both refs.
+void validateBoundLeafInvariants(const Module& top);
+
 } // namespace mate

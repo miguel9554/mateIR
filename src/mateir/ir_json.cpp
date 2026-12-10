@@ -476,6 +476,12 @@ private:
         j["initial_values"] = std::move(inits);
         j["clock_domain"] = f.clock_domain.value;
         j["reset_domains"] = resetDomainsToJson(f.reset_domains);
+        j["loc"] = f.loc ? locToJson(*f.loc) : json(nullptr);
+        if (f.synchronizer) {
+            j["synchronizer"] = {{"origin", *f.synchronizer == SynchronizerOrigin::CdcYaml ? "cdc_yaml" : "inferred"}};
+        } else {
+            j["synchronizer"] = nullptr;
+        }
         const std::string owner = "flop '" + f.name + "'";
         j["aggregate_leaves"] = leafBindingsToJson(ctx, f.binding.aggregate_leaves, owner, true);
         j["d_leaves"] = nodeListToJson(ctx, f.binding.d_leaves, owner + " d_leaves");
@@ -519,6 +525,7 @@ private:
         j["name"] = m.name;
         j["instance_name"] = m.instance_name;
         j["external"] = m.external;
+        j["instance_loc"] = m.instance_loc ? locToJson(*m.instance_loc) : json(nullptr);
         json params = json::array();
         for (const auto& p : m.parameters) params.push_back(paramToJson(ctx, p));
         j["parameters"] = std::move(params);
@@ -1174,7 +1181,7 @@ struct MateIRJsonReader {
 
     FlopInfo readFlop(const json& j) const {
         checkKeys(j, "flop", {"name", "type", "flop_type", "reset_value", "initial_values", "clock_domain",
-                              "reset_domains", "aggregate_leaves", "d_leaves", "q_leaves"});
+                              "reset_domains", "aggregate_leaves", "d_leaves", "q_leaves", "loc", "synchronizer"});
         FlopInfo f;
         f.name = getStr(j, "name");
         CtxScope scope("flop '" + f.name + "'");
@@ -1190,6 +1197,16 @@ struct MateIRJsonReader {
         f.binding.aggregate_leaves = readLeafBindings(needKey(j, "aggregate_leaves"), "aggregate_leaves", true);
         f.binding.d_leaves = readNodeList(needKey(j, "d_leaves"), "d_leaves");
         f.binding.q_leaves = readNodeList(needKey(j, "q_leaves"), "q_leaves");
+        const json& lj = needKey(j, "loc");
+        if (!lj.is_null()) f.loc = readLoc(lj);
+        const json& sj = needKey(j, "synchronizer");
+        if (!sj.is_null()) {
+            checkKeys(sj, "synchronizer", {"origin"});
+            const std::string o = getStr(sj, "origin");
+            if (o == "cdc_yaml") f.synchronizer = SynchronizerOrigin::CdcYaml;
+            else if (o == "inferred") f.synchronizer = SynchronizerOrigin::Inferred;
+            else readFail(std::format("unknown synchronizer origin '{}'", o));
+        }
         return f;
     }
 
@@ -1217,13 +1234,15 @@ struct MateIRJsonReader {
 
     Module readModule(const json& mj, const std::string& parentPath, bool isTop) {
         checkKeys(mj, "module", {"name", "instance_name", "external", "parameters", "localparams", "named_types",
-                                 "nodes", "flops", "instance_bindings", "dfg", "submodules"});
+                                 "nodes", "flops", "instance_bindings", "dfg", "submodules", "instance_loc"});
         Module m;
         m.name = getStr(mj, "name");
         m.instance_name = getStr(mj, "instance_name");
         const std::string path = isTop ? m.name : parentPath + "." + m.instance_name;
         CtxScope scope("module '" + path + "'");
         m.external = getBool(mj, "external");
+        const json& ilj = needKey(mj, "instance_loc");
+        if (!ilj.is_null()) m.instance_loc = readLoc(ilj);
 
         // The module's own DFG nodes exist before anything is resolved (here or in a descendant).
         const json& dj = needKey(mj, "dfg");
@@ -1259,7 +1278,7 @@ struct MateIRJsonReader {
 
     // ---- top level ----
 
-    MateIR read(const json& root) {
+    MateIR read(const json& root, const MateIRReadOptions& options) {
         if (!root.is_object()) readFail("the top level must be an object");
         // Version gate first: a file from another format/build must say so, not "unknown key".
         const json* fv = findKey(root, "format_version");
@@ -1268,7 +1287,8 @@ struct MateIRJsonReader {
                                  fv ? fv->dump() : "(missing)", kMateIRFormatVersion));
         }
         const json* mv = findKey(root, "mate_version");
-        if (!mv || !mv->is_string() || mv->get<std::string>() != MATE_VERSION_STRING) {
+        if (options.check_mate_version &&
+            (!mv || !mv->is_string() || mv->get<std::string>() != MATE_VERSION_STRING)) {
             readFail(std::format("mate_version {} does not match this build's \"{}\"; regenerate the IR with "
                                  "this mate", mv ? mv->dump() : "(missing)", MATE_VERSION_STRING));
         }
@@ -1355,6 +1375,10 @@ void validateLoaded(const Module& m) {
 } // namespace
 
 MateIR readMateIRJson(std::istream& is) {
+    return readMateIRJson(is, MateIRReadOptions{});
+}
+
+MateIR readMateIRJson(std::istream& is, const MateIRReadOptions& options) {
     json root;
     try {
         root = json::parse(is);
@@ -1363,7 +1387,7 @@ MateIR readMateIRJson(std::istream& is) {
     }
     g_readCtx.clear();
     MateIRJsonReader reader;
-    MateIR ir = reader.read(root);
+    MateIR ir = reader.read(root, options);
     // The same checks the pipeline runs on its final IR.
     validateLoaded(ir.top);
     validateNoCombLoops(ir.top);

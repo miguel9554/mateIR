@@ -161,6 +161,7 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
                     .initializer = port.declarator->initializer
                         ? port.declarator->initializer->expr.get()
                         : nullptr,
+                    .declarator = port.declarator,
                 };
 
                 if (dir == TokenKind::InputKeyword) {
@@ -197,7 +198,8 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
                 UnresolvedSignal portInfo{
                     .name = portName,
                     .type = typeInfo,
-                    .dimensions = {&(port.declarator->dimensions)}
+                    .dimensions = {&(port.declarator->dimensions)},
+                    .declarator = port.declarator,
                 };
 
                 if (dir == TokenKind::InputKeyword) {

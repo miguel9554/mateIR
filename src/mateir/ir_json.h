@@ -1,6 +1,6 @@
 #pragma once
 
-// Lossless, deterministic JSON serialization of a MateIR (format_version 1).
+// Lossless, deterministic JSON serialization of a MateIR (format_version 2).
 //
 // Determinism: nodes in dfg->nodes order, std::map key order, no pointer values.
 //
@@ -35,11 +35,12 @@
 
 namespace mate {
 
-inline constexpr int kMateIRFormatVersion = 1;
+inline constexpr int kMateIRFormatVersion = 2;
 
 void writeMateIRJson(const MateIR& ir, std::ostream& os);
 
-// Reads a file written by writeMateIRJson. Strict: throws CompilerError (message prefixed
+// Reads a file written by writeMateIRJson (default overload; the options overload below can skip
+// the mate_version check). Strict: throws CompilerError (message prefixed
 // "readMateIRJson: " plus the module / node it was reading) on malformed JSON, unknown or missing
 // keys, wrong types, out-of-range indices, unknown enums or ops, and a format_version or
 // mate_version different from this build's (no compatibility path).
@@ -51,5 +52,12 @@ void writeMateIRJson(const MateIR& ir, std::ostream& os);
 // validateNoCombLoops (top), validateLangMetadata, plus clock/reset id == position checks.
 // Derived state needs no rebuild: DFGNode::input_cache_ is refilled lazily on every read.
 MateIR readMateIRJson(std::istream& is);
+
+struct MateIRReadOptions {
+    // false: format_version is still checked, mate_version is not (for consumers such as mateq
+    // that read IRs written by another build of the same format). All validators still run.
+    bool check_mate_version = true;
+};
+MateIR readMateIRJson(std::istream& is, const MateIRReadOptions& options);
 
 } // namespace mate

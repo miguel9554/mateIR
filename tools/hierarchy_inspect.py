@@ -32,7 +32,7 @@ from pathlib import Path
 # derived fields. The commands below work on a per-module view with inputs / outputs / signals
 # lists, sync_kind, signed types and decimal reset / initial values; _module_view builds it.
 
-IR_FORMAT_VERSION = 1
+IR_FORMAT_VERSION = 2
 
 
 def _bv_unsigned(bv):

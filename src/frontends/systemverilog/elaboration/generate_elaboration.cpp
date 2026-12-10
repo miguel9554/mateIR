@@ -346,6 +346,7 @@ static void resolveGenerateScopeDecls(
                 ? name : ctx.instance_path + "." + name;
             FlopInfo flop{
                 .name       = qualifiedName,
+                .loc        = resolveSourceLoc(decl, ctx.sm),
                 .type       = type,
                 .flop_type  = FLOP_D,
                 .reset_value = std::nullopt,

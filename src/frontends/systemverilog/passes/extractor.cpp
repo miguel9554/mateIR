@@ -450,6 +450,7 @@ public:
                     .netInitializer = declarator->initializer
                         ? declarator->initializer->expr.get()
                         : nullptr,
+                    .declarator = declarator,
                 });
         }
         std::move(signals.begin(), signals.end(),
@@ -480,6 +481,7 @@ public:
                     .initializer = declarator->initializer
                         ? declarator->initializer->expr.get()
                         : nullptr,
+                    .declarator = declarator,
                 });
         }
         std::move(signals.begin(), signals.end(),

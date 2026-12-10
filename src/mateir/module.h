@@ -186,8 +186,15 @@ typedef enum {
     FLOP_D
 } flopType_t;
 
+// Where a flop's synchronizer annotation came from.
+enum class SynchronizerOrigin { CdcYaml, Inferred };
+
 struct FlopInfo {
     std::string name;
+    // Declaration site. Always set for a non-external flop after elaboration.
+    std::optional<SourceLoc> loc;
+    // Set when the flop is a CDC synchronizer flop (cdc.yaml or inferred).
+    std::optional<SynchronizerOrigin> synchronizer;
     Type type;
     flopType_t flop_type;
     std::optional<BitVectorValue> reset_value;
@@ -241,6 +248,8 @@ struct Module {
     // of implicit IOs at the model boundary, shaped exactly like a flop's
     // .d/.q pair and surviving dfg_inline the same way.
     bool external = false;
+    // Instantiation site of this module instance (nullopt for the top).
+    std::optional<SourceLoc> instance_loc;
     std::vector<Param> parameters;
     // Module-level localparams plus generate-local localparams qualified with
     // their generate instance path (for example `g_lane[0].Cnt`).

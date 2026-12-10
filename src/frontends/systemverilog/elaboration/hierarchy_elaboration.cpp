@@ -1266,6 +1266,7 @@ void instantiateSubmoduleInstance(
     }
 
     resolvedSub.instance_name = effectiveInstanceName;
+    resolvedSub.instance_loc = binding.loc;
     ctx.thisModule->instance_bindings.push_back(std::move(binding));
     ctx.thisModule->hierarchyInstantiation.push_back(std::move(resolvedSub));
 }

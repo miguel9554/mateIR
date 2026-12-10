@@ -70,6 +70,9 @@ struct UnresolvedSignal {
     // to a continuous assign to the net; kept separate from `initializer`,
     // which is a one-time variable initial value.
     const slang::syntax::ExpressionSyntax* netInitializer = nullptr;
+    // Declarator that introduced the signal (source loc of the declaration); null for
+    // synthesized signals.
+    const slang::syntax::DeclaratorSyntax* declarator = nullptr;
 
     void print(std::ostream& os) const;
 };

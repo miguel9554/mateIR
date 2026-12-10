@@ -4565,8 +4565,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             symbolTable.declare(moduleScope, resolvedModuleNode.name, SymKind::Flop,
                                 resolvedModuleNode.type, FlopIndex{resolved.flops.size()});
         }
+        if (!flop.declarator) {
+            throw CompilerError("Flop '" + flop.name + "' has no declaration syntax for its source location");
+        }
         resolved.flops.push_back(FlopInfo{
                 .name = resolvedModuleNode.name,
+                .loc = resolveSourceLoc(*flop.declarator, sourceManager),
                 .type = resolvedModuleNode.type,
                 .flop_type = FLOP_D,
                 .reset_value = std::nullopt,

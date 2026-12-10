@@ -185,6 +185,73 @@ const DFGNode* findDebugLeaf(const Module& module,
     return findModuleDebugLeafNode(module, nodeName);
 }
 
+// Every non-external flop must carry its declaration loc after elaboration.
+void requireFlopLocs(const Module& module, const std::string& path) {
+    if (!module.external) {
+        for (const auto& flop : module.flops) {
+            if (!flop.loc) {
+                throw CompilerError(std::format("flop '{}' in module '{}' has no source loc after elaboration",
+                                                flop.name, path));
+            }
+        }
+    }
+    for (const auto& sub : module.hierarchyInstantiation) {
+        if (!sub.instance_loc) {
+            throw CompilerError(std::format("instance '{}' in module '{}' has no instance loc after elaboration",
+                                            sub.instance_name, path));
+        }
+        requireFlopLocs(sub, path + "." + sub.instance_name);
+    }
+}
+
+// Records on each FlopInfo whether the domain facts name it a synchronizer, so the IR carries the
+// annotation. Origin is the run mode: with --infer-synchronizers cdc.yaml files are not loaded
+// (every entry is inferred); otherwise every entry comes from cdc.yaml.
+void annotateSynchronizers(Module& module, const InstancePath& path, const FrontendDomainFacts& facts,
+                           SynchronizerOrigin origin, std::set<ModuleOccurrenceKey>& visited) {
+    const ModuleOccurrenceKey key{path, module.name};
+    visited.insert(key);
+    const ModuleDomainFacts* mf = facts.find(key);
+    if (!mf) {
+        throw CompilerError(std::format("synchronizer annotation: missing domain facts for module '{}'",
+                                        module.name));
+    }
+    std::set<std::string> matched;
+    for (auto& flop : module.flops) {
+        if (mf->cdc.synchronizer_flops.contains(flop.name)) {
+            flop.synchronizer = origin;
+            matched.insert(flop.name);
+        }
+    }
+    for (const auto& name : mf->cdc.synchronizer_flops) {
+        if (!matched.contains(name)) {
+            throw CompilerError(std::format("synchronizer flop '{}' matches no flop of module '{}'",
+                                            name, module.name));
+        }
+    }
+    for (auto& sub : module.hierarchyInstantiation) {
+        InstancePath child = path;
+        child.elems.push_back(sub.instance_name);
+        annotateSynchronizers(sub, child, facts, origin, visited);
+    }
+}
+
+// Walks the hierarchy annotating synchronizers, then requires that every facts entry naming
+// synchronizer flops was reached by the walk (a key mismatch must not silently drop them).
+void annotateSynchronizers(Module& top, const FrontendDomainFacts& facts, SynchronizerOrigin origin) {
+    std::set<ModuleOccurrenceKey> visited;
+    annotateSynchronizers(top, {}, facts, origin, visited);
+    for (const auto& [key, mf] : facts.modules) {
+        if (mf.cdc.synchronizer_flops.empty() || visited.contains(key)) continue;
+        std::string path;
+        for (const auto& e : key.instance_path.elems) path += (path.empty() ? "" : ".") + e;
+        throw CompilerError(std::format(
+                "synchronizer annotation: facts entry for module '{}' at instance path '{}' names "
+                "synchronizer flops but matches no module in the hierarchy",
+                key.module_name, path));
+    }
+}
+
 void validateDebugSpecsBeforePipeline(const Module& topModule,
                                       const std::vector<DebugNodeSpec>& specs,
                                       const std::string& optionName) {
@@ -473,6 +540,7 @@ void runMateIRPipeline(MateIR& ir,
     // created by elaboration and never renamed nor deleted by any pass.
     const NamedEntitySnapshot namedEntitiesBefore = collectNamedEntities(topModule);
 
+    requireFlopLocs(topModule, topModule.name);  // pre-pipeline: blames elaboration, not a pass
     runPipeline(topModule, topModule.name);
 
     assertNamedEntitiesUnchanged(namedEntitiesBefore, topModule);
@@ -490,6 +558,9 @@ void runMateIRPipeline(MateIR& ir,
     ir.lang_metadata = std::move(langMeta);
     validateLangMetadata(ir.lang_metadata, ir.top);
     validateBoundLeafInvariants(ir.top);
+    requireFlopLocs(ir.top, ir.top.name);
+    annotateSynchronizers(ir.top, domainFacts,
+                          inferSynchronizers ? SynchronizerOrigin::Inferred : SynchronizerOrigin::CdcYaml);
 
     std::string dir = DEBUG_OUTPUT_DIR + "/" + topModule.name;
     std::filesystem::create_directories(dir);

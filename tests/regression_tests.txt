@@ -9,6 +9,7 @@
 # Comment out a line to skip that test.
 
 apb_gpio PASS
+mateq_domains PASS
 array_indexing PASS
 dynamic_lhs_bitselect PASS
 dpi_unpacked_array_ports PASS

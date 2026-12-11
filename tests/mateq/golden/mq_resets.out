@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"resets","under":"inst:mateq_domains"},"result":[{"ref":"reset:0","display_name":"rst_a_n","active_edge":"negedge","source":{"instance_path":"","namespace":"input","name":"rst_a_n"},"flops":4,"nodes":7},{"ref":"reset:1","display_name":"rst_b_n","active_edge":"negedge","source":{"instance_path":"","namespace":"input","name":"rst_b_n"},"flops":3,"nodes":3}],"truncated":false,"total":2,"limit":200,"offset":0}

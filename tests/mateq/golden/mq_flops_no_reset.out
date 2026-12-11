@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"flops","under":"inst:mateq_domains","clock":null,"reset":null,"no_reset":true,"synchronizers":false,"group_by":[]},"result":[{"ref":"flop:mateq_domains/free_q","width":4,"clock":"clock:0","reset":null,"reset_value":null,"synchronizer":null,"loc":"mateq_domains.sv:70"}],"truncated":false,"total":1,"limit":200,"offset":0}

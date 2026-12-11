@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"flops","under":"inst:mateq_domains","clock":null,"reset":null,"no_reset":false,"synchronizers":false,"group_by":[]},"result":[],"truncated":false,"total":8,"limit":200,"offset":999}

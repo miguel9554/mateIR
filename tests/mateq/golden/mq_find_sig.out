@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"find","glob":"sig:mateq_domains/*","kind":null},"result":[{"ref":"sig:mateq_domains/beat_in","kind":"sig"},{"ref":"sig:mateq_domains/beat_out","kind":"sig"},{"ref":"sig:mateq_domains/const_sig","kind":"sig"},{"ref":"sig:mateq_domains/req_gated","kind":"sig"},{"ref":"sig:mateq_domains/unused_sig","kind":"sig"}],"truncated":false,"total":5,"limit":200,"offset":0}

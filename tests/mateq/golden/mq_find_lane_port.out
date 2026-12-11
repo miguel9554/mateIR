@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"find","glob":"port:mateq_domains.u_lane/beat_*","kind":null},"result":[{"ref":"port:mateq_domains.u_lane/beat_in","kind":"port"},{"ref":"port:mateq_domains.u_lane/beat_out","kind":"port"}],"truncated":false,"total":2,"limit":200,"offset":0}

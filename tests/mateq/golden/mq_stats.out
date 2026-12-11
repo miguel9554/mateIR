@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"stats","under":"inst:mateq_domains","group_by":null},"result":[{"scope":"inst:mateq_domains","instances":2,"external_instances":0,"inputs":11,"outputs":6,"signals":5,"flops":8,"flop_bits":14,"synchronizers":1,"parameters":1,"localparams":0}],"truncated":false,"total":1,"limit":200,"offset":0}

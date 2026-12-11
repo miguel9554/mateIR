@@ -22,6 +22,7 @@ MODULE_NODE_API_GUARD = TESTS_DIR / "check_module_node_api_surface.py"
 LANG_METADATA_CHECK = TESTS_DIR / "check_lang_metadata.py"
 sys.path.insert(0, str(TESTS_DIR))
 from check_ir_roundtrip import check_roundtrip  # noqa: E402
+import check_mateq  # noqa: E402
 # (summary step key, binary under build/<preset>/, display name)
 UNIT_TEST_BINARIES = [
     ("fixed_value_diff_test", "mate-fixed-value-diff-test", "FixedValue differential test"),
@@ -638,6 +639,34 @@ def main():
         print(f"{RED}Language-metadata artifact check failed{RESET}")
         print(output)
         sys.exit(1)
+
+    # mateq golden check: once per run, builds its own IRs (work/static) so it does not depend on
+    # test ordering or on the per-test work dirs being clean. Runs only the cases whose test is
+    # selected (all of them without --test).
+    mateq_tests = sorted(set(check_mateq.case_tests(check_mateq.load_cases()))
+                         & {case["dir"] for case in cases})
+    if mateq_tests:
+        print("Checking mateq golden outputs...", flush=True)
+        ok, output = check_mateq.run_checks(
+            args.build, tests_filter=set(mateq_tests),
+            run=lambda cmd, cwd: run_guarded(cmd, cwd=cwd),
+        )
+        summary["steps"]["mateq_check"] = {
+            "log": str((run_logs_dir / "mateq_check.log").relative_to(REPO_ROOT)),
+            "ok": ok,
+        }
+        write_text_log(
+            run_logs_dir / "mateq_check.log",
+            "mateq golden check",
+            output,
+            ok=ok,
+            metadata={"step": "mateq_check", "tests": ",".join(mateq_tests)},
+        )
+        if not ok:
+            write_summary(run_logs_dir, summary)
+            print(f"{RED}mateq golden check failed{RESET}")
+            print(output)
+            sys.exit(1)
 
     jobs = max(1, args.jobs)
     print(f"Running {len(cases)} tests with {jobs} worker(s)...", flush=True)

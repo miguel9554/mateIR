@@ -276,6 +276,20 @@ target_link_libraries(mate PRIVATE
 )
 mate_configure_project_target(mate)
 
+# mateq: MateIR query CLI (docs/mateq_spec.md). nlohmann is PRIVATE to mate-mateir, so its
+# include dir is added here.
+add_executable(mateq
+    src/tools/mateq/main.cpp
+    src/tools/mateq/index.cpp
+    src/tools/mateq/refs.cpp
+    src/tools/mateq/output.cpp
+    src/tools/mateq/commands_objects.cpp
+    src/tools/mateq/sha256.cpp)
+target_include_directories(mateq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(mateq SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external/nlohmann)
+target_link_libraries(mateq PRIVATE mate-mateir)
+mate_configure_project_target(mateq)
+
 add_executable(mate-fixed-value-diff-test tests/unit/fixed_value_diff_test.cpp)
 target_include_directories(mate-fixed-value-diff-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate-fixed-value-diff-test PRIVATE mate-bit-vector-value)

@@ -1,0 +1,24 @@
+module_name: mateq_domains
+resets:
+  rst_a_n:
+    polarity: negative
+  rst_b_n:
+    polarity: negative
+clock_domains:
+  clk_a:
+    source: clk_a
+    polarity: posedge
+    inputs_outputs:
+    - data_in
+    - valid_in
+    - req_in
+    - en_in
+    - data_out
+    - valid_out
+    - rdc_out
+    - free_out
+  clk_b:
+    source: clk_b
+    polarity: posedge
+    inputs_outputs:
+    - sync_out

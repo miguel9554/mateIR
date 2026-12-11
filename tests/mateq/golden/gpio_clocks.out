@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"apb_gpio"},"query":{"cmd":"clocks","under":"inst:apb_gpio"},"result":[{"ref":"clock:0","display_name":"HCLK","edge":"posedge","root":"clock:0","derived_from":null,"source":{"instance_path":"","namespace":"input","name":"HCLK"},"flops":10,"nodes":36}],"truncated":false,"total":1,"limit":200,"offset":0}

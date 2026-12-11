@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"show","ref":"inst:mateq_domains"},"result":{"ref":"inst:mateq_domains","kind":"inst","module":"mateq_domains","instance_name":null,"external":false,"parameters":[],"localparams":[],"children":["inst:mateq_domains.u_lane"],"interfaces":[],"loc":null},"truncated":false,"total":1,"limit":200,"offset":0}

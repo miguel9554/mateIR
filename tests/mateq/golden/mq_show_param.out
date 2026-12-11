@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"show","ref":"param:mateq_domains.u_lane/REGISTER"},"result":{"ref":"param:mateq_domains.u_lane/REGISTER","kind":"param","class":"parameter","type":{"kind":"integer","width":1,"signed":false,"packed_dims":[[0,0]],"unpacked_dims":[]},"value":"1'h1"},"truncated":false,"total":1,"limit":200,"offset":0}

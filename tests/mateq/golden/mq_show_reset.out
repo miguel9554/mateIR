@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"show","ref":"reset:1"},"result":{"ref":"reset:1","kind":"reset","display_name":"rst_b_n","active_edge":"negedge","source":{"instance_path":"","namespace":"input","name":"rst_b_n"}},"truncated":false,"total":1,"limit":200,"offset":0}

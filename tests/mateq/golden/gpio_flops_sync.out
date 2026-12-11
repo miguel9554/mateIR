@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"apb_gpio"},"query":{"cmd":"flops","under":"inst:apb_gpio","clock":null,"reset":null,"no_reset":false,"synchronizers":true,"group_by":[]},"result":[{"ref":"flop:apb_gpio/r_gpio_sync0","width":32,"clock":"clock:0","reset":"reset:0","reset_value":"32'h0","synchronizer":{"origin":"cdc_yaml"},"loc":"apb_gpio.sv:83"}],"truncated":false,"total":1,"limit":200,"offset":0}

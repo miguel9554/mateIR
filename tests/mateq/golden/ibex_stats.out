@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"ibex_top"},"query":{"cmd":"stats","under":"inst:ibex_top","group_by":null},"result":[{"scope":"inst:ibex_top","instances":39,"external_instances":5,"inputs":433,"outputs":378,"signals":799,"flops":133,"flop_bits":2432,"synchronizers":0,"parameters":220,"localparams":61}],"truncated":false,"total":1,"limit":200,"offset":0}

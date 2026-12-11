@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"stats","under":"inst:mateq_domains","group_by":"clock"},"result":[{"clock":{"ref":"clock:0","name":"clk_a","edge":"posedge","root":"clock:0"},"flops":6,"flop_bits":12,"synchronizers":0},{"clock":{"ref":"clock:1","name":"clk_b","edge":"posedge","root":"clock:1"},"flops":2,"flop_bits":2,"synchronizers":1}],"truncated":false,"total":2,"limit":200,"offset":0}

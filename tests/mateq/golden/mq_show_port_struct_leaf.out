@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"show","ref":"port:mateq_domains.u_lane/beat_in.data"},"result":{"ref":"port:mateq_domains.u_lane/beat_in.data","kind":"port","direction":"in","type":{"kind":"struct","width":5,"signed":false,"packed_dims":[],"unpacked_dims":[],"type_name":"beat_t"},"domain":"sync(clock:0)","leaves":[{"ref":"port:mateq_domains.u_lane/beat_in.data","width":4,"node":0}],"loc":null},"truncated":false,"total":1,"limit":200,"offset":0}

@@ -1,0 +1,5 @@
+exit=0
+# mateq/1 stats top=mateq_domains ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"stats","under":"inst:mateq_domains","group_by":null}
+scope=inst:mateq_domains  instances=2  external_instances=0  inputs=11  outputs=6  signals=5  flops=8  flop_bits=14  synchronizers=1  parameters=1  localparams=0
+# total=1

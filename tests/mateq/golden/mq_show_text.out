@@ -1,0 +1,27 @@
+exit=0
+# mateq/1 show top=mateq_domains ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"show","ref":"flop:mateq_domains/rdc_dst_q"}
+ref: flop:mateq_domains/rdc_dst_q
+kind: flop
+type:
+  kind: integer
+  width: 1
+  signed: false
+  packed_dims: [[0,0]]
+  unpacked_dims: []
+clock:
+  ref: clock:0
+  name: clk_a
+  edge: posedge
+  root: clock:0
+reset:
+  ref: reset:1
+  name: rst_b_n
+  active_edge: negedge
+reset_value: 1'h0
+initial_values: []
+synchronizer: null
+leaves:
+  flop:mateq_domains/rdc_dst_q  width=1  q=0  d=0
+loc: mateq_domains.sv:52
+# total=1

@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"tree","under":"inst:mateq_domains","depth":0},"result":[{"ref":"inst:mateq_domains","module":"mateq_domains","depth":0,"external":false,"children":1}],"truncated":false,"total":1,"limit":200,"offset":0}

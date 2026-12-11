@@ -284,6 +284,8 @@ add_executable(mateq
     src/tools/mateq/refs.cpp
     src/tools/mateq/output.cpp
     src/tools/mateq/commands_objects.cpp
+    src/tools/mateq/commands_traversal.cpp
+    src/tools/mateq/traversal.cpp
     src/tools/mateq/sha256.cpp)
 target_include_directories(mateq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(mateq SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external/nlohmann)

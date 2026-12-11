@@ -27,10 +27,15 @@ struct CmdResult {
     json result;
     size_t total = 0;
     bool truncated = false;
+    bool max_reached = false;   // a --max enumeration bound was hit: total is a lower bound
 };
 
 // Object commands: tree show find flops ports signals params clocks resets stats.
 bool isObjectCommand(const std::string& cmd);
 CmdResult runObjectCommand(const Index& ix, const std::string& cmd, const Args& args);
+
+// Traversal commands: fanin fanout depends paths seqpaths common-fanout.
+bool isTraversalCommand(const std::string& cmd);
+CmdResult runTraversalCommand(const Index& ix, const std::string& cmd, const Args& args);
 
 } // namespace mateq

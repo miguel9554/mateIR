@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"fanin","ref":"flop:mateq_domains.u_lane/g_reg.beat_q.data:d","scope":"inst:mateq_domains","depth":1,"paths":false,"nodes":false,"word":false},"result":[{"from":"port:mateq_domains.u_lane/beat_in.data","to":"flop:mateq_domains.u_lane/g_reg.beat_q.data:d","bits":[[0,0],[1,1],[2,2],[3,3]],"precision":"bit","kind":"structural"}],"truncated":false,"total":1,"limit":200,"offset":0}

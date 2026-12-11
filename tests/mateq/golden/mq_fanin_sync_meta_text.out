@@ -1,0 +1,10 @@
+exit=0
+# mateq/1 fanin top=mateq_domains ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"fanin","ref":"flop:mateq_domains/sync_meta:d","scope":"inst:mateq_domains","depth":null,"paths":true,"nodes":false,"word":false,"max":1000}
+from=port:mateq_domains/en_in  to=flop:mateq_domains/sync_meta:d  bits=[[0,0]]  precision=bit  kind=structural  paths_truncated=false
+  paths:
+    via=["sig:mateq_domains/req_gated"]  has_logic=true  bits=[[0,0]]  precision=bit  kind=structural
+from=flop:mateq_domains/req_q:q  to=flop:mateq_domains/sync_meta:d  bits=[[0,0]]  precision=bit  kind=structural  paths_truncated=false
+  paths:
+    via=["sig:mateq_domains/req_gated"]  has_logic=true  bits=[[0,0]]  precision=bit  kind=structural
+# total=2

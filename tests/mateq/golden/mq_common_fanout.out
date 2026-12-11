@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"common-fanout","refs":["port:mateq_domains/data_in","port:mateq_domains/valid_in"],"word":false},"result":[{"ref":"flop:mateq_domains/free_q:d","reached_from":[{"ref":"port:mateq_domains/data_in","bits":[0,1,2,3],"precision":"bit"},{"ref":"port:mateq_domains/valid_in","bits":[0,1,2,3],"precision":"bit"}],"kind":"structural"}],"truncated":false,"total":1,"limit":200,"offset":0}

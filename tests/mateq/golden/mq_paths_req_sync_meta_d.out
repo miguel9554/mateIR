@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"paths","from":"flop:mateq_domains/req_q:q","to":"flop:mateq_domains/sync_meta:d","max":1000,"nodes":false,"word":false},"result":[{"from":"flop:mateq_domains/req_q:q","to":"flop:mateq_domains/sync_meta:d","via":["sig:mateq_domains/req_gated"],"has_logic":true,"bits":[[0,0]],"precision":"bit","kind":"structural"}],"truncated":false,"total":1,"limit":200,"offset":0}

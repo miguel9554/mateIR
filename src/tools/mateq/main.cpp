@@ -38,13 +38,19 @@ const std::map<std::string, CmdSpec>& specs() {
         {"clocks", {{"under"}, {}, 0, 0}},
         {"resets", {{"under"}, {}, 0, 0}},
         {"stats", {{"under", "group-by"}, {}, 0, 0}},
+        {"fanin", {{"scope", "depth", "max"}, {"paths", "nodes", "word"}, 1, 1}},
+        {"fanout", {{"scope", "max"}, {"include-internal", "paths", "nodes", "word"}, 1, 1}},
+        {"depends", {{"on"}, {"nodes", "word"}, 1, 1}},
+        {"paths", {{"max"}, {"nodes", "word"}, 2, 2}},
+        {"seqpaths", {{"max-flops", "max"}, {"nodes", "word"}, 2, 2}},
+        {"common-fanout", {{}, {"word"}, 2, 64}},
     };
     return s;
 }
 
 const char* kUsage =
     "usage: mateq <ir.json> <command> [refs...] [options] [--format json|text] [--limit N] [--offset M]\n"
-    "commands: tree show find flops ports signals params clocks resets stats\n";
+    "commands: tree show find flops ports signals params clocks resets stats fanin fanout depends paths seqpaths common-fanout\n";
 
 size_t parseCount(const std::string& name, const std::string& v) {
     if (v.empty() || v.size() > 12 || !std::all_of(v.begin(), v.end(), [](unsigned char c) { return std::isdigit(c); })) {
@@ -161,7 +167,7 @@ int main(int argc, char** argv) {
     }
 
     try {
-        CmdResult r = runObjectCommand(*ix, cmd, parsed);
+        CmdResult r = isTraversalCommand(cmd) ? runTraversalCommand(*ix, cmd, parsed) : runObjectCommand(*ix, cmd, parsed);
         r.query = [&] {
             json q = json::object();
             q["cmd"] = cmd;
@@ -173,6 +179,7 @@ int main(int argc, char** argv) {
         env.query = std::move(r.query);
         env.result = std::move(r.result);
         env.truncated = r.truncated;
+        env.max_reached = r.max_reached;
         env.total = r.total;
         env.limit = parsed.limit;
         env.offset = parsed.offset;

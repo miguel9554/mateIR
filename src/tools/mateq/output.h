@@ -21,6 +21,7 @@ struct Envelope {
     json query;
     json result;
     bool truncated = false;
+    bool max_reached = false;   // emitted only when true
     size_t total = 0;
     size_t limit = 200;
     size_t offset = 0;

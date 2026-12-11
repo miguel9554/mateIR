@@ -80,6 +80,7 @@ std::string renderJson(const Envelope& env) {
     out["query"] = env.query;
     out["result"] = env.result;
     out["truncated"] = env.truncated;
+    if (env.max_reached) out["max_reached"] = true;
     out["total"] = env.total;
     out["limit"] = env.limit;
     out["offset"] = env.offset;
@@ -93,6 +94,7 @@ std::string renderText(const Envelope& env) {
                        env.format_version, env.mate_version);
     out += "# query " + compact(env.query) + "\n";
     block(env.result, 0, out);
+    if (env.max_reached) out += "# max_reached: enumeration stopped at --max; total is a lower bound\n";
     if (env.truncated) {
         out += std::format("# truncated: offset={} limit={} total={}\n", env.offset, env.limit, env.total);
     } else {

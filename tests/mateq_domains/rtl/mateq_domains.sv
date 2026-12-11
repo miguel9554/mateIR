@@ -69,7 +69,8 @@ module mateq_domains
     // Flop without reset.
     logic [3:0] free_q;
     always_ff @(posedge clk_a) begin
-        free_q <= data_in ^ const_sig;
+        // ADD (prefix rule) and a GT compare (word-conservative) in one cone, for the traversal goldens.
+        free_q <= ((data_in + {3'b0, valid_in}) ^ const_sig) | {3'b0, data_in > 4'd9};
     end
     assign free_out = free_q;
 endmodule

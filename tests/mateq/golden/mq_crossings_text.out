@@ -1,0 +1,6 @@
+exit=0
+# mateq/1 crossings top=mateq_domains ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"crossings","under":"inst:mateq_domains","from":null,"to":null,"max":1000,"nodes":false,"word":false}
+from={"ref":"port:mateq_domains/en_in","domain":"sync(clock:0)"}  to={"ref":"flop:mateq_domains/sync_meta:d","clock":"clock:1"}  bits=[[0,0]]  via=["sig:mateq_domains/req_gated"]  has_logic=true  precision=bit  to_synchronizer={"origin":"cdc_yaml"}  kind=structural
+from={"ref":"flop:mateq_domains/req_q:q","domain":"sync(clock:0,reset:0)"}  to={"ref":"flop:mateq_domains/sync_meta:d","clock":"clock:1"}  bits=[[0,0]]  via=["sig:mateq_domains/req_gated"]  has_logic=true  precision=bit  to_synchronizer={"origin":"cdc_yaml"}  kind=structural
+# total=2

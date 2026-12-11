@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"const","under":"inst:mateq_domains"},"result":[{"ref":"sig:mateq_domains/const_sig","kind":"sig","width":4,"domain":"static","loc":null}],"truncated":false,"total":1,"limit":200,"offset":0}

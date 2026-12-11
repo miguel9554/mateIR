@@ -77,6 +77,7 @@ std::string renderJson(const Envelope& env) {
     json out = json::object();
     out["schema"] = "mateq/1";
     out["ir"] = std::move(ir);
+    if (!env.other_ir.is_null()) out["other_ir"] = env.other_ir;
     out["query"] = env.query;
     out["result"] = env.result;
     out["truncated"] = env.truncated;
@@ -87,13 +88,18 @@ std::string renderJson(const Envelope& env) {
     return out.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
 }
 
-std::string renderText(const Envelope& env) {
+static std::string textHeader(const Envelope& env) {
     std::string out;
     out += std::format("# mateq/1 {} top={} ir={} format_version={} mate_version={}\n",
                        env.query.value("cmd", std::string("?")), env.top, env.sha256.substr(0, 12),
                        env.format_version, env.mate_version);
     out += "# query " + compact(env.query) + "\n";
-    block(env.result, 0, out);
+    if (!env.other_ir.is_null()) out += "# other_ir " + compact(env.other_ir) + "\n";
+    return out;
+}
+
+static std::string textTrailer(const Envelope& env) {
+    std::string out;
     if (env.max_reached) out += "# max_reached: enumeration stopped at --max; total is a lower bound\n";
     if (env.truncated) {
         out += std::format("# truncated: offset={} limit={} total={}\n", env.offset, env.limit, env.total);
@@ -102,6 +108,14 @@ std::string renderText(const Envelope& env) {
     }
     return out;
 }
+
+std::string renderText(const Envelope& env) {
+    std::string out = textHeader(env);
+    block(env.result, 0, out);
+    return out + textTrailer(env);
+}
+
+std::string renderSsa(const Envelope& env) { return textHeader(env) + env.ssa + textTrailer(env); }
 
 json locJson(const std::optional<mate::SourceLoc>& loc) {
     if (!loc) return nullptr;

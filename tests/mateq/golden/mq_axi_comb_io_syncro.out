@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"axi_spi_slave"},"query":{"cmd":"comb-io","inst":"inst:axi_spi_slave.u_syncro","word":true},"result":[{"from":"port:axi_spi_slave.u_syncro/address","to":"port:axi_spi_slave.u_syncro/address_sync","bits":"all","precision":"word-conservative","kind":"structural"}],"truncated":false,"total":1,"limit":200,"offset":0}

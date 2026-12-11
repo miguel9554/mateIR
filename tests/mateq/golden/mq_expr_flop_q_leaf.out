@@ -1,0 +1,6 @@
+exit=0
+# mateq/1 expr top=mateq_domains ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"expr","ref":"flop:mateq_domains/req_q:q","scope":"inst:mateq_domains","depth":null}
+leaves:
+  req_q:q  flop[0]  sync(clock:0,reset:0)
+# total=0

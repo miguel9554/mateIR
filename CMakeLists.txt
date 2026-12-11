@@ -285,6 +285,12 @@ add_executable(mateq
     src/tools/mateq/output.cpp
     src/tools/mateq/commands_objects.cpp
     src/tools/mateq/commands_traversal.cpp
+    src/tools/mateq/commands_domains.cpp
+    src/tools/mateq/path_report.cpp
+    src/tools/mateq/loader.cpp
+    src/tools/mateq/commands_expr.cpp
+    src/tools/mateq/commands_diff.cpp
+    src/tools/mateq/commands_resources.cpp
     src/tools/mateq/traversal.cpp
     src/tools/mateq/sha256.cpp)
 target_include_directories(mateq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -1,0 +1,30 @@
+exit=0
+# mateq/1 expr top=apb_gpio ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"expr","ref":"flop:apb_gpio/r_gpio_dir:d","scope":"inst:apb_gpio","depth":null}
+leaves:
+  PADDR         port[11:0]  sync(clock:0)
+  PENABLE       port[0]     sync(clock:0)
+  PSEL          port[0]     sync(clock:0)
+  PWDATA        port[31:0]  sync(clock:0)
+  PWRITE        port[0]     sync(clock:0)
+  r_gpio_dir:q  flop[31:0]  sync(clock:0,reset:0)
+n1         = BITWISE_AND(PSEL, PENABLE)
+n2         = BITWISE_AND(n1, PWRITE)
+s_write      = MUX(n2) { 1'h1: 1'h1, 1'h0: 1'h0 }
+s_apb_addr   = SLICE(PADDR) { bit_indices: [2, 3, 4, 5, 6] }
+n4         = MUX(s_apb_addr) { 5'h0: 64'hffffffff, 5'he: 64'hffffffff00000000, default: 64'h0 }
+s_write_dir  = MUX(n2) { 1'h1: n4, 1'h0: 64'h0 }
+n13         = SLICE(s_write_dir) { bit_indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] }
+n6         = CONCAT(32'h0, PWDATA)
+n7         = CONCAT(PWDATA, r_gpio_dir:q)
+n5         = CONCAT(32'h0, r_gpio_dir:q)
+n3         = MUX(s_apb_addr) { 5'h0: n6, 5'he: n7, default: n5 }
+n8         = CONCAT(32'h0, r_gpio_dir:q)
+s_gpio_dir   = MUX(n2) { 1'h1: n3, 1'h0: n8 }
+n14         = SLICE(s_gpio_dir) { bit_indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] }
+n10         = BITWISE_AND(n13, n14)
+n9         = BITWISE_NOT(n13)
+n11         = BITWISE_AND(n9, r_gpio_dir:q)
+n12         = BITWISE_OR(n10, n11)
+r_gpio_dir:d = MUX(s_write) { 1'h1: n12, 1'h0: r_gpio_dir:q }
+# total=19

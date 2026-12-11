@@ -25,12 +25,16 @@ struct Envelope {
     size_t total = 0;
     size_t limit = 200;
     size_t offset = 0;
+    std::string ssa;     // expr: SSA text body
+    json other_ir;       // diff: second IR identity ("other_ir" in the envelope), null otherwise
 };
 
 // One line per response: the envelope as compact JSON.
 std::string renderJson(const Envelope& env);
 // The same result for humans (header, then an indented rendering of result, then a truncation note).
 std::string renderText(const Envelope& env);
+// expr --format ssa: the text header, the SSA body, the same trailer.
+std::string renderSsa(const Envelope& env);
 
 // "basename(file):line" or null: no absolute paths in output.
 json locJson(const std::optional<mate::SourceLoc>& loc);

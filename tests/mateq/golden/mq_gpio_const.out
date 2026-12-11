@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"apb_gpio"},"query":{"cmd":"const","under":"inst:apb_gpio"},"result":[{"ref":"port:apb_gpio/PREADY","kind":"port","direction":"output","width":1,"domain":"static","loc":null},{"ref":"port:apb_gpio/PSLVERR","kind":"port","direction":"output","width":1,"domain":"static","loc":null}],"truncated":false,"total":2,"limit":200,"offset":0}

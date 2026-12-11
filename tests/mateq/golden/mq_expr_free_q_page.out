@@ -1,0 +1,9 @@
+exit=0
+# mateq/1 expr top=mateq_domains ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"expr","ref":"flop:mateq_domains/free_q:d","scope":"inst:mateq_domains","depth":null}
+leaves:
+  data_in   port[3:0]  sync(clock:0)
+  valid_in  port[0]    sync(clock:0)
+n2      = ADD(data_in, n1)
+n3      = BITWISE_XOR(n2, 4'h5)
+# truncated: offset=1 limit=2 total=6

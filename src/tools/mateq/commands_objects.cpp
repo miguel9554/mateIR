@@ -1,4 +1,5 @@
 #include "tools/mateq/commands.h"
+#include "tools/mateq/path_report.h"
 #include "tools/mateq/refs.h"
 
 #include <algorithm>
@@ -29,17 +30,6 @@ void needPos(const Args& a, const std::string& cmd, size_t n) {
     if (a.pos.size() != n) throw UsageError(std::format("{}: expected {} positional argument(s), got {}", cmd, n, a.pos.size()));
 }
 
-std::string bvString(const mate::BitVectorValue& v) {
-    return std::format("{}'{}h{}", v.width(), v.isSigned() ? "s" : "", v.toHexString());
-}
-
-json bvJson(const mate::BitVectorValue& v) {
-    if (!v.isAggregate()) return bvString(v);
-    json arr = json::array();
-    for (const auto& e : v.elements()) arr.push_back(bvJson(e));
-    return arr;
-}
-
 json constantJson(const mate::ConstantValue& c) {
     if (c.isAggregate()) {
         json arr = json::array();
@@ -48,24 +38,6 @@ json constantJson(const mate::ConstantValue& c) {
     }
     if (c.isReal()) return c.asReal().value;
     return bvString(c.toBitVectorValue());
-}
-
-json dimsJson(const std::vector<mate::Dimension>& dims) {
-    json arr = json::array();
-    for (const auto& d : dims) arr.push_back(json::array({d.left, d.right}));
-    return arr;
-}
-
-json typeJson(const mate::Type& t) {
-    json o = json::object();
-    o["kind"] = t.kind == mate::TypeKind::Integer ? "integer" : t.kind == mate::TypeKind::Enum ? "enum" : "struct";
-    o["width"] = t.width;
-    o["signed"] = t.integralSigned();
-    o["packed_dims"] = dimsJson(t.packed_dims);
-    o["unpacked_dims"] = dimsJson(t.unpacked_dims);
-    if (const auto* e = std::get_if<mate::EnumInfo>(&t.metadata)) o["type_name"] = e->type_name;
-    if (const auto* s = std::get_if<mate::StructInfo>(&t.metadata)) o["type_name"] = s->type_name;
-    return o;
 }
 
 // Compact type for list rows.
@@ -784,6 +756,10 @@ struct Counts {
 
 CmdResult cmdStats(const Index& ix, const Args& a) {
     needPos(a, "stats", 0);
+    if (a.flag.count("resources")) {
+        if (a.has("group-by")) throw UsageError("stats: --resources cannot be combined with --group-by");
+        return cmdResources(ix, a);
+    }
     const int under = scopeArg(ix, a, "under");
     std::string group;
     if (a.has("group-by")) {

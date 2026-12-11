@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"apb_gpio"},"query":{"cmd":"unused","under":"inst:apb_gpio","transitive":false},"result":[{"ref":"port:apb_gpio/dft_cg_enable_i","kind":"port","direction":"input","width":1,"domain":"sync(clock:0)","loc":null}],"truncated":false,"total":1,"limit":200,"offset":0}

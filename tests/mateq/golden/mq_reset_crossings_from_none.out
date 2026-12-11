@@ -1,0 +1,2 @@
+exit=0
+{"schema":"mateq/1","ir":{"sha256":"<normalized>","format_version":2,"mate_version":"<normalized>","top":"mateq_domains"},"query":{"cmd":"reset-crossings","under":"inst:mateq_domains","from":"none","to":null,"max":1000,"nodes":false,"word":false},"result":[],"truncated":false,"total":0,"limit":200,"offset":0}

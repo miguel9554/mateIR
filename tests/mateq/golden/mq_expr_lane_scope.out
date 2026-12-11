@@ -1,0 +1,7 @@
+exit=0
+# mateq/1 expr top=mateq_domains ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"expr","ref":"flop:mateq_domains.u_lane/g_reg.beat_q.data:d","scope":"inst:mateq_domains.u_lane","depth":null}
+leaves:
+  beat_in.data  port[3:0]  sync(clock:0)
+g_reg.beat_q.data:d = beat_in.data
+# total=0

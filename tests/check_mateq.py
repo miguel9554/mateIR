@@ -72,9 +72,58 @@ def build_ir(test, build, run=_plain_run):
     return ir, None
 
 
-def normalize(text):
+_ANON_TOKEN = re.compile(r"\bn(\d+)\b")
+_SSA_LINE = re.compile(r"^\S+\s*= ")
+
+
+def _renumber_expr(text):
+    """expr names anonymous DFG nodes n<id> and (json) numbers nodes by "id"; both are ids valid in one
+    IR only and shift with the compiler's passes. Only expr output is touched, and only in the SSA lines /
+    the json "name" and "id" fields, never in the header, the query line or the leaves block, so RTL
+    names like n1 survive (a leaf named n1 is excluded explicitly). The distinct anonymous ids that appear
+    in the output are ranked numerically (n1 = lowest id): stable across IR rebuilds, and equal to the full
+    output's numbering for a page that starts at the first line; a page that skips lines that its shown lines
+    do not reference ranks only the visible ids."""
+    body = text.split("\n", 1)[1] if text.startswith("exit=") else text
+    if body.startswith("{"):
+        doc = json.loads(body)
+        leaf_names = {l["name"] for l in doc.get("result", {}).get("leaves", [])}
+        pat = re.compile(r'"name":"n(\d+)"')
+        ids = sorted({int(m.group(1)) for m in pat.finditer(text) if m.group(0)[8:-1] not in leaf_names})
+        rank = {i: k + 1 for k, i in enumerate(ids)}
+
+        def sub(m):
+            return m.group(0) if m.group(0)[8:-1] in leaf_names else '"name":"n%d"' % rank[int(m.group(1))]
+
+        text = pat.sub(sub, text)
+        return re.sub(r'("id"\s*:\s*)\d+', r"\g<1>0", text)
+    lines = text.split("\n")
+    leaf_names, in_leaves = set(), False
+    for ln in lines:
+        if ln == "leaves:":
+            in_leaves = True
+        elif in_leaves and ln.startswith("  "):
+            leaf_names.add(ln.split()[0])
+        else:
+            in_leaves = False
+    ssa = [i for i, ln in enumerate(lines) if not ln.startswith("#") and _SSA_LINE.match(ln)]
+    ids = sorted({int(m.group(1)) for i in ssa for m in _ANON_TOKEN.finditer(lines[i])
+                  if m.group(0) not in leaf_names})
+    rank = {i: k + 1 for k, i in enumerate(ids)}
+    for i in ssa:
+        lines[i] = _ANON_TOKEN.sub(
+            lambda m: m.group(0) if m.group(0) in leaf_names else "n%d" % rank[int(m.group(1))], lines[i])
+    return "\n".join(lines)
+
+
+def normalize(text, case=None):
     for pat, repl in _NORMALIZE:
         text = pat.sub(repl, text)
+    if case is not None and case["args"] and case["args"][0] == "expr":
+        text = _renumber_expr(text)
+    elif case is not None and "--resources" in case["args"]:
+        # stats --resources lists DFG node ids ("id"), valid in one IR only
+        text = re.sub(r'("id"\s*:\s*)\d+', r"\g<1>0", text)
     return text
 
 
@@ -115,7 +164,7 @@ def run_checks(build="dev", cases_filter=None, tests_filter=None, update=False, 
         first = render(*run_case(mateq, irs[case["test"]], case, run))
         second = render(*run_case(mateq, irs[case["test"]], case, run))
         same = first == second
-        first = normalize(first)
+        first = normalize(first, case)
         golden = GOLDEN_DIR / f"{name}.out"
         if not same:  # raw outputs: includes the unnormalized node ids and the IR sha256
             ok = False

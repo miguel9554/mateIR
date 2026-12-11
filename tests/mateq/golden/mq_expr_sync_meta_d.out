@@ -1,0 +1,8 @@
+exit=0
+# mateq/1 expr top=mateq_domains ir=<normalized> format_version=2 mate_version=<normalized>
+# query {"cmd":"expr","ref":"flop:mateq_domains/sync_meta:d","scope":"inst:mateq_domains","depth":null}
+leaves:
+  en_in    port[0]  sync(clock:0)
+  req_q:q  flop[0]  sync(clock:0,reset:0)
+sync_meta:d = BITWISE_AND(req_q:q, en_in)
+# total=1

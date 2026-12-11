@@ -11,9 +11,9 @@ MATE=$(realpath "$1"); here=$(cd "$(dirname "$0")" && pwd); top=$(basename "$her
 "$here/../common/hierarchy_roundtrip.sh" "$MATE" "$here"
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 mkdir "$w/a" "$w/b"; cp -r "$here/rtl" "$w/a/rtl"; cp -r "$here/rtl" "$w/b/rtl"
-(cd "$w/a" && "$MATE" --analyze --top $top --domains rtl/$top.domains.yaml rtl/*.sv > log.txt 2>&1) \
+(cd "$w/a" && "$MATE" --top $top --domains rtl/$top.domains.yaml rtl/*.sv > log.txt 2>&1) \
     || { cat "$w/a/log.txt"; exit 1; }
-(cd "$w/b" && "$MATE" --analyze --top $top --infer-top-domains rtl/*.sv > /dev/null 2>&1) \
+(cd "$w/b" && "$MATE" --top $top --infer-top-domains rtl/*.sv > /dev/null 2>&1) \
     || { echo "infer run failed"; exit 1; }
 diff "$w/a/debug_output/$top/mateir.json" "$w/b/debug_output/$top/mateir.json" \
     || { echo "yaml-mode and infer-mode mateir.json differ"; exit 1; }
@@ -46,7 +46,7 @@ clock_domains:
     - qd
     - qa
 YAML
-(cd "$w/c" && "$MATE" --analyze --top $top --domains rtl/$top.domains.yaml rtl/*.sv > log.txt 2>&1) \
+(cd "$w/c" && "$MATE" --top $top --domains rtl/$top.domains.yaml rtl/*.sv > log.txt 2>&1) \
     || { cat "$w/c/log.txt"; exit 1; }
 python3 - "$w/c/debug_output/$top/mateir.json" <<'PY'
 import json, sys

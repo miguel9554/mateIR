@@ -7,7 +7,7 @@ set -e
 MATE=$(realpath "$1"); here=$(cd "$(dirname "$0")" && pwd); top=$(basename "$here")
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 cp -r "$here/rtl" "$w/rtl"
-(cd "$w" && "$MATE" --analyze --top $top --domains rtl/$top.domains.yaml rtl/*.sv > log.txt 2>&1) \
+(cd "$w" && "$MATE" --top $top --domains rtl/$top.domains.yaml rtl/*.sv > log.txt 2>&1) \
     || { cat "$w/log.txt"; exit 1; }
 python3 - "$w/debug_output/$top/mateir.json" <<'PY'
 import json, sys

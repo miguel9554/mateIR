@@ -1,4 +1,4 @@
-// stats --resources: the content of mate --analyze's resources.json (per-instance compute-op counts,
+// stats --resources: per-design resource report (per-instance compute-op counts,
 // flop counts, per-node fanout) computed from the mateq index and returned as a result.
 //
 // Conventions:

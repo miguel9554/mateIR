@@ -10,8 +10,8 @@ description: Triage a failing or misbehaving compiler test. Use this at the star
 | DPI vs Verilator output mismatch | `read-vcd` - find the first diverging signal or scope, then use `read-dfg` on that cone |
 | Signal has wrong or unexpected value | `read-dfg` - `node --details`, then `deps`, `uses`, or `neighborhood` |
 | Entire struct or group of signals is zero | `read-dfg` - `const_driven 0`, then `group` or `uses` |
-| Flop missing, wrong domain tag, or wrong reset | `read-hierarchy` - `flops <path>`, then check `06_flop_resolve_flops.txt` |
-| Module structure wrong (missing port, wrong hierarchy) | `read-hierarchy` - `tree`, then `module <path>` |
+| Flop missing, wrong domain tag, or wrong reset | `mateq` - `flops --under <inst>`, then check `06_flop_resolve_flops.txt` |
+| Module structure wrong (missing port, wrong hierarchy) | `mateq` - `tree`, then `show <inst>` / `ports <inst>` |
 | Clock/reset domain error, CDC failure, domain propagation issue | `debug-domains` |
 | Pass regression (worked before, broken now) | `read-dfg` - compare adjacent pass JSONs with `diff`; narrow to one node or cone when possible |
 
@@ -38,6 +38,6 @@ When the symptom is a wrong value or wrong structure:
 ## Sub-skills
 
 - `read-dfg` - static DFG artifact inspection with `node`, `nodes`, `deps`, `uses`, `neighborhood`, and structural `diff`
-- `read-hierarchy` - `mateir.json` hierarchy inspection (`tree`, `flops`, `find`, `clocks`)
+- `mateq` - MateIR queries (`tree`, `flops`, `find`, `clocks`, `fanin`, `crossings`, `diff`)
 - `read-vcd` - waveform inspection and unified cross-sim diff (`vcd_inspect.py`, `vcd_diff.py`)
 - `debug-domains` - domain/CDC pass workflow and sidecar schema

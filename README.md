@@ -93,33 +93,30 @@ Useful compiler flags:
 
 ## Static Analysis
 
-The static analysis consumer runs after SystemVerilog lowering and frontend
-validation. It prints a `MateIR` summary, clock/reset registries, module domain
-usage, flops, ports, hierarchy, and optional debug views of selected DFG
-dependencies.
+`mateq` answers questions about a compiled design: hierarchy, ports, flops,
+clock/reset domains, fanin/fanout, paths, crossings, unused logic, cone diffs and
+resource counts. It loads the `MateIR` file written by `mate --emit-ir`.
 
 Run it directly:
 
 ```bash
 scripts/docker-run.sh ./build/dev/mate \
-    --analyze \
     --top counter_top \
     --domains tests/counter_top/rtl/counter_top.domains.yaml \
+    --emit-ir counter_top.mateir.json \
     tests/counter_top/rtl/counter.v \
     tests/counter_top/rtl/counter_top.v
+scripts/docker-run.sh ./build/dev/mateq counter_top.mateir.json tree
 ```
 
 Run a test's static check:
 
 ```bash
-scripts/docker-run.sh make -C tests/counter_top/work/static analyze
+scripts/docker-run.sh make -C tests/counter_top/work/static stats
 ```
 
-Helpful analysis flags:
+Helpful flags:
 
-- `--debug-node-deps <node,...>` prints direct DFG inputs for selected nodes.
-- `--debug-node-paths <source=target,...>` prints one dependency chain between
-  selected nodes.
 - `--debug-nodes <module:node,...>` asks frontend debug dumps to focus on
   selected nodes.
 
@@ -250,6 +247,6 @@ Prefer the repository inspection tools over ad hoc scripts:
 
 ```bash
 tools/dfg_inspect.py
-tools/hierarchy_inspect.py
+build/dev/mateq
 tools/vcd_inspect.py
 ```

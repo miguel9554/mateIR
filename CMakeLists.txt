@@ -258,18 +258,10 @@ target_link_libraries(mate-dpi-codegen PUBLIC
 )
 mate_configure_project_target(mate-dpi-codegen)
 
-add_library(mate-static-analysis STATIC
-    src/consumers/static_analysis/static_analysis.cpp
-    src/consumers/static_analysis/resources.cpp)
-target_include_directories(mate-static-analysis PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(mate-static-analysis PUBLIC mate-mateir slang::slang)
-mate_configure_project_target(mate-static-analysis)
-
 add_executable(mate src/main.cpp)
 target_include_directories(mate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate PRIVATE
     mate-rtl-runtime-compiler
-    mate-static-analysis
     mate-dpi-codegen
     slang::slang
     Threads::Threads

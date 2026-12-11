@@ -16,11 +16,11 @@ cp "$dir"/rtl/*.sv "$dir"/rtl/*.external.yaml "$w/yaml/rtl/"
 for f in "$dir"/rtl/*.domains.yaml; do
     [ "$(basename "$f")" = "$top.domains.yaml" ] || cp "$f" "$w/yaml/rtl/"
 done
-(cd "$w/infer" && "$MATE" --analyze --top "$top" --infer-top-domains \
+(cd "$w/infer" && "$MATE" --top "$top" --infer-top-domains \
     --emit-inferred-domains "rtl/$top.inferred.domains.yaml" rtl/*.sv > log.txt 2>&1) \
     || { cat "$w/infer/log.txt"; echo "roundtrip: infer run failed"; exit 1; }
 cp "$w/infer/rtl/$top.inferred.domains.yaml" "$w/yaml/rtl/$top.domains.yaml"
-(cd "$w/yaml" && "$MATE" --analyze --top "$top" --domains "rtl/$top.domains.yaml" rtl/*.sv > log.txt 2>&1) \
+(cd "$w/yaml" && "$MATE" --top "$top" --domains "rtl/$top.domains.yaml" rtl/*.sv > log.txt 2>&1) \
     || { cat "$w/yaml/log.txt"; echo "roundtrip: yaml run failed"; exit 1; }
 if ! diff "$w/infer/debug_output/$top/mateir.json" "$w/yaml/debug_output/$top/mateir.json" > "$w/diff.txt"; then
     head -40 "$w/diff.txt"; echo "roundtrip: mateir.json DIFFERS"; exit 1

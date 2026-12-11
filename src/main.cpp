@@ -1,4 +1,3 @@
-#include "consumers/static_analysis/static_analysis.h"
 #include "dpi_codegen/dpi_codegen.h"
 #include "dpi_codegen/dpi_lib_link.h"
 #include "frontends/systemverilog/systemverilog_frontend.h"
@@ -35,7 +34,6 @@ void printUsage(const char* progName) {
               << "  --ir <path>               Load a MateIR JSON file (from --emit-ir or debug_output/<top>/mateir.json)\n"
               << "                            instead of compiling sources; incompatible with frontend options\n"
               << "  --emit-ir <path>          Also write the final MateIR as JSON to <path>\n"
-              << "  --analyze                 Run static analysis consumer on mateir\n"
               << "  --dpi-lib                 Generate DPI glue/native model and compile them into\n"
               << "                            a single static library any SV simulator can link\n"
               << "  --output-dir <dir>        Directory for --dpi-lib generated .cpp/.sv output\n"
@@ -57,8 +55,6 @@ void printUsage(const char* progName) {
               << "  --strict-flop-init        ASIC-strict mode: reject declaration initializers\n"
               << "                            on flops (e.g. `logic q = 1'b0;`)\n"
               << "  --debug-nodes <n1,n2,...> Comma-separated node names for debug DOTs\n"
-              << "  --debug-node-deps <...>   Comma-separated node names to dump direct DFG inputs\n"
-              << "  --debug-node-paths <...>  Comma-separated SOURCE=TARGET queries to dump one dependency chain\n"
               << "  --dump-passes             Dump per-pass DFG .dot/.json\n"
               << "  --check-dfg-types=<mode>  DFG node-type checks after every pass: off, log (compare with\n"
               << "                            the forward type rule, dfg_type_check.log) or check (throw on\n"
@@ -110,31 +106,6 @@ std::vector<DebugNodeSpec> parseDebugNodes(const std::string& debugNodesStr) {
     return specs;
 }
 
-std::vector<DebugNodePathSpec> parseDebugNodePaths(const std::string& debugPathsStr) {
-    std::vector<DebugNodePathSpec> specs;
-    if (debugPathsStr.empty()) return specs;
-    for (const auto& entry : splitComma(debugPathsStr)) {
-        auto eq = entry.find('=');
-        if (eq == std::string::npos || eq == 0 || eq + 1 >= entry.size()) {
-            throw CompilerError(
-                "--debug-node-paths entries must have the form SOURCE=TARGET");
-        }
-
-        DebugNodePathSpec spec;
-        spec.source_name = entry.substr(0, eq);
-
-        const std::string target = entry.substr(eq + 1);
-        auto colon = target.find(':');
-        if (colon == std::string::npos)
-            spec.target = {"", target};
-        else
-            spec.target = {target.substr(0, colon), target.substr(colon + 1)};
-
-        specs.push_back(std::move(spec));
-    }
-    return specs;
-}
-
 std::unique_ptr<Frontend> makeFrontend(const std::string& frontendName) {
     if (frontendName == "systemverilog" || frontendName == "sv" || frontendName == "verilog") {
         return std::make_unique<SystemVerilogFrontend>();
@@ -145,7 +116,6 @@ std::unique_ptr<Frontend> makeFrontend(const std::string& frontendName) {
 } // namespace
 
 int main(int argc, char** argv) {
-    bool analyzeMode = false;
     bool dpiLibMode = false;
     bool dpiObservables = true;
     bool dumpPasses = false;
@@ -153,8 +123,6 @@ int main(int argc, char** argv) {
     std::string topModule;
     std::string outputDir;
     std::string debugNodesStr;
-    std::string debugNodeDepsStr;
-    std::string debugNodePathsStr;
     std::string paramsStr;
     std::string checkDfgTypesStr;
     std::string emitInferredDomainsPath;
@@ -177,9 +145,7 @@ int main(int argc, char** argv) {
     bool strictFlopInit = false;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--analyze") == 0) {
-            analyzeMode = true;
-        } else if (std::strcmp(argv[i], "--dpi-lib") == 0) {
+        if (std::strcmp(argv[i], "--dpi-lib") == 0) {
             dpiLibMode = true;
         } else if (std::strcmp(argv[i], "--dpi-no-observables") == 0) {
             dpiObservables = false;
@@ -202,8 +168,6 @@ int main(int argc, char** argv) {
                    std::strcmp(argv[i], "--top") == 0 ||
                    std::strcmp(argv[i], "--output-dir") == 0 ||
                    std::strcmp(argv[i], "--debug-nodes") == 0 ||
-                   std::strcmp(argv[i], "--debug-node-deps") == 0 ||
-                   std::strcmp(argv[i], "--debug-node-paths") == 0 ||
                    std::strcmp(argv[i], "--params") == 0 ||
                    std::strcmp(argv[i], "--emit-inferred-domains") == 0 ||
                    std::strcmp(argv[i], "--emit-inferred-synchronizers") == 0 ||
@@ -232,8 +196,6 @@ int main(int argc, char** argv) {
             else if (opt == "--top") topModule = value;
             else if (opt == "--output-dir") outputDir = value;
             else if (opt == "--debug-nodes") debugNodesStr = value;
-            else if (opt == "--debug-node-deps") debugNodeDepsStr = value;
-            else if (opt == "--debug-node-paths") debugNodePathsStr = value;
             else if (opt == "--params") paramsStr = value;
             else if (opt == "--emit-inferred-domains") emitInferredDomainsPath = value;
             else if (opt == "--emit-inferred-synchronizers") emitInferredSynchronizersDir = value;
@@ -378,24 +340,14 @@ int main(int argc, char** argv) {
             writeMateIRJson(mateir, irOut);
         }
 
-        // A run that only writes the IR (--emit-ir without --analyze/--dpi-lib) skips the full dump;
-        // the consumer run that loads the file prints it.
-        if (!dpiLibMode && (analyzeMode || emitIrPath.empty())) {
+        // A run that only writes the IR (--emit-ir without --dpi-lib) skips the full dump;
+        // mateq queries the written file.
+        if (!dpiLibMode && emitIrPath.empty()) {
             std::cout << "----------------------------------------\n";
             std::cout << "\nmateir:\n";
             std::cout << "========================================\n";
             mateir.top.print();
             std::cout << "\n";
-        }
-
-        if (analyzeMode) {
-            std::cout << "========================================\n";
-            std::cout << "Running static analysis...\n";
-            std::cout << "========================================\n";
-            StaticAnalysisConsumer analyzer(std::cout,
-                                           parseDebugNodes(debugNodeDepsStr),
-                                           parseDebugNodePaths(debugNodePathsStr));
-            analyzer.consume(mateir);
         }
 
         if (dpiLibMode) {

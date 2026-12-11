@@ -17,7 +17,7 @@ Important:
 
 Per-test workflows:
 - PASS test: `make -C tests/<name>/work/verilator simulate DPI=1`
-- static only: `make -C tests/<name>/work/static analyze`
+- static only: `make -C tests/<name>/work/static stats` (builds the IR, runs `mateq stats`; query it further with the `mateq` skill)
 
 Regression behavior:
 - runs `tests/check_dfg_api_surface.py`

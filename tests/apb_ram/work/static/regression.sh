@@ -13,7 +13,7 @@ emit_dir="$PWD/emitted"
 rm -rf "$emit_dir"
 mkdir -p "$emit_dir"
 
-make analyze INFER_TOP_DOMAINS=1 \
+make stats INFER_TOP_DOMAINS=1 \
     INFERRED_DOMAINS_YAML="$emit_dir/apb_ram.inferred.domains.yaml" 2>&1 | tee infer.log
 
 python3 - <<'PY'

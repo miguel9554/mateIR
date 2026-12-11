@@ -2,17 +2,24 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-make analyze
+make stats
 
-# resources.json invariants: totals == top.full, full == own + sum(children.full),
+# 'noop' means "mate is already built"; it maps to the dev build directory.
+build_preset="${STATIC_BUILD_TARGET:-dev}"
+[ "$build_preset" = noop ] && build_preset=dev
+"$(cd ../../../.. && pwd)/build/$build_preset/mateq" port_connection_context.mateir.json \
+    stats --resources --limit 1000000 > debug_output/mateq_resources.json
+
+# mateq stats --resources invariants: totals == top.full, full == own + sum(children.full),
 # repeated instances of one module type carry identical own counts.
 python3 - <<'PY'
 import json
 
-d = json.load(open("debug_output/port_connection_context/resources.json"))
-insts = {i["path"]: i for i in d["instances"]}
-assert d["instances"][0]["path"] == "", "top must be first"
-assert d["totals"] == insts[""]["full"], "totals != top.full"
+d = json.load(open("debug_output/mateq_resources.json"))["result"]
+insts = {i["ref"]: i for i in d["instances"]}
+top = "inst:" + d["top"]
+assert d["instances"][0]["ref"] == top, "top must be first"
+assert d["totals"] == insts[top]["full"], "totals != top.full"
 assert len(insts) == len(d["instances"]), "duplicate instance paths"
 
 def add(a, b):
@@ -27,12 +34,12 @@ for i in d["instances"]:
     acc = i["own"]
     for c in i["children"]:
         acc = add(acc, insts[c]["full"])
-    assert acc == i["full"], f"full != own + children at '{i['path']}'"
-    assert len(i["nodes"]) == i["own"]["ops"], f"node list != own ops at '{i['path']}'"
+    assert acc == i["full"], f"full != own + children at '{i['ref']}'"
+    assert len(i["nodes"]) == i["own"]["ops"], f"node list != own ops at '{i['ref']}'"
     assert sum(i["own"]["ops_by_kind"].values()) == i["own"]["ops"]
     for n in i["nodes"]:
         f = n["fanout"]
-        assert f["own"] <= f["full"] <= f["total"], f"fanout order at '{i['path']}'"
+        assert f["own"] <= f["full"] <= f["total"], f"fanout order at '{i['ref']}'"
         assert n["width"] > 0
         assert "operand_widths" not in n, "operand_widths must be gone"
         op, w = n["op"], n["width"]
@@ -57,5 +64,5 @@ for i in d["instances"]:
 pc = [i for i in d["instances"] if i["module"] == "pc_pass"]
 assert len(pc) >= 8, f"expected repeated pc_pass instances, got {len(pc)}"
 assert d["totals"]["ops"] > 0
-print("resources.json invariants OK:", len(insts), "instances,", d["totals"]["ops"], "ops")
+print("stats --resources invariants OK:", len(insts), "instances,", d["totals"]["ops"], "ops")
 PY

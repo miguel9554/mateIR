@@ -29,5 +29,5 @@ When debugging:
 1. Inspect the sidecar schema.
 2. Inspect `06_flop_resolve_flops.txt`.
 3. Inspect pass outputs around 07-12.
-4. Inspect `mateir.json` (`tools/hierarchy_inspect.py`).
+4. Inspect the IR with `mateq` (see the `mateq` skill: `clocks`, `resets`, `flops`, `ports`, `crossings`).
 5. Check similar tests under `tests/`.

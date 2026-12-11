@@ -61,7 +61,7 @@ Build:
 
 Per-test:
 - `make -C tests/<name>/work/verilator simulate DPI=1` (Verilator vs DPI model)
-- `make -C tests/<name>/work/static analyze`
+- `make -C tests/<name>/work/static stats` (builds the IR, runs `mateq stats` on it)
 
 Regression uses:
 - `python tests/regression.py`
@@ -80,9 +80,8 @@ expected error substring.
 The DPI build is two mate runs: a frontend run (`mate --emit-ir rtl/generated/<top>.mateir.json
 <frontend flags> <sources>`), then `mate --ir <that file> --dpi-lib <codegen flags>`. The IR rule
 reruns when the RTL, `DOMAINS_YAML`, mate, or the frontend flags (`FRONTEND_ARGS=...`) change;
-the codegen rule reruns when the IR or the DPI link libs change. `make analyze` in
-`work/static` runs the frontend (with `--emit-ir <top>.mateir.json`) and then `mate --ir ...
---analyze`. Regression also round-trips each PASS test's IR (`tests/check_ir_roundtrip.py`) and
+the codegen rule reruns when the IR or the DPI link libs change. `make stats` in
+`work/static` runs the frontend (with `--emit-ir <top>.mateir.json`) and then `mateq <top>.mateir.json stats`. Regression also round-trips each PASS test's IR (`tests/check_ir_roundtrip.py`) and
 checks the language metadata in the IR (`tests/check_lang_metadata.py`).
 
 `--build sanitized` (default `dev`) runs the whole regression — mate, the
@@ -108,15 +107,15 @@ directories.
 Important artifacts:
 - per-pass DFG `.json` and `.dot`
 - `mateir.json`: the final MateIR (hierarchy, ports, flops, DFGs, clock/reset registries,
-  language metadata; schema in `src/mateir/ir_json.h`). View it with `tools/hierarchy_inspect.py`.
-  Consumers load it with `mate --ir <file> [--analyze|--dpi-lib ...]` instead of recompiling the
+  language metadata; schema in `src/mateir/ir_json.h`). Query it with `build/dev/mateq <ir> <command>` (skill `mateq`).
+  Consumers load it with `mate --ir <file> --dpi-lib ...` or `mateq <file> ...` instead of recompiling the
   RTL; `--emit-ir <path>` writes an extra copy. mate refuses a file from a different build
   (`mate_version` is a hash of `src/**`).
 - flop snapshots around domain / flop passes
 
 Prefer repo tools over ad hoc scripts:
 - `tools/dfg_inspect.py`
-- `tools/hierarchy_inspect.py`
+- `build/dev/mateq` (MateIR queries: hierarchy, flops, domains, fanin/fanout, paths, crossings, diff)
 - `tools/vcd_inspect.py`
 
 Shared workflow skills live under `skills/`. 

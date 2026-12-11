@@ -23,8 +23,6 @@ GUARDED_FILES = [
     REPO_ROOT / "src/frontends/systemverilog/passes/io_domains_set.cpp",
     REPO_ROOT / "src/frontends/systemverilog/passes/sync_domain_propagate.cpp",
     REPO_ROOT / "src/frontends/systemverilog/domain_facts.cpp",
-    REPO_ROOT / "src/consumers/static_analysis/static_analysis.cpp",
-    REPO_ROOT / "src/consumers/static_analysis/resources.cpp",
 ]
 
 BANNED = [

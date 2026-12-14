@@ -7,6 +7,7 @@
 
 #include "tools/mateq/commands.h"
 #include "tools/mateq/loader.h"
+#include "util/cli_version.h"
 #include "util/source_loc.h"
 
 #include <cctype>
@@ -53,6 +54,7 @@ const std::map<std::string, CmdSpec>& specs() {
 
 const char* kUsage =
     "usage: mateq <ir.json> <command> [refs...] [options] [--format json|text] [--limit N] [--offset M]\n"
+    "       mateq --version\n"
     "commands: tree show find flops ports signals params clocks resets stats fanin fanout depends paths seqpaths common-fanout\n"
     "          crossings reset-crossings unused const comb-io expr diff\n";
 
@@ -108,6 +110,10 @@ Args parseArgs(const std::vector<std::string>& argv, const CmdSpec& spec) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
+    if (args.size() == 1 && args[0] == "--version") {
+        mate::printCliVersion(std::cout, "mateq");
+        return 0;
+    }
     if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
         std::cout << kUsage;
         return 0;

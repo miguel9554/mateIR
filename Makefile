@@ -1,4 +1,6 @@
-.PHONY: all build dev debug sanitized release ensure-debug-slang gdb clean noop
+.PHONY: all build dev debug sanitized release dist install ensure-debug-slang gdb clean noop
+
+export VERSION
 
 all: dev
 
@@ -25,6 +27,12 @@ sanitized:
 release:
 	cmake --preset release
 	cmake --build --preset release --parallel
+
+dist:
+	python3 scripts/mate-dist.py build
+
+install:
+	python3 scripts/mate-dist.py install
 
 gdb: debug
 	gdb --args ./build/debug/mate $(source)

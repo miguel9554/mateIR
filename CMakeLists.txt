@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
-project(Mate VERSION 0.1.0 LANGUAGES CXX)
+project(Mate LANGUAGES CXX)
+
+set(MATE_RELEASE_VERSION "dev" CACHE STRING "Human-readable Mate release version")
+if(NOT MATE_RELEASE_VERSION STREQUAL "dev" AND NOT
+   MATE_RELEASE_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+(-[A-Za-z0-9-]+([.][A-Za-z0-9-]+)*)?$")
+    message(FATAL_ERROR "Invalid MATE_RELEASE_VERSION: ${MATE_RELEASE_VERSION}")
+endif()
 
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
@@ -169,10 +175,11 @@ set(TRACER_SOURCES
 # mate_version recorded in the serialized MateIR (src/mateir/ir_json.cpp). The header is
 # regenerated on every build by cmake/mate_version.cmake.in (priority: -DMATE_VERSION=..., then
 # $MATE_VERSION, then a hash of src/**, never the git HEAD) and only touched when the version
-# changes, so only ir_json.cpp recompiles. The custom target is not part of any dependency edge
-# except mate-mateir's, so no other target is affected.
+# changes. Release metadata is generated separately so changing the release label or Git
+# provenance does not recompile the IR reader/writer or affect MateIR compatibility.
 set(MATE_VERSION_HEADER_DIR ${CMAKE_BINARY_DIR}/generated)
 set(MATE_VERSION_HEADER ${MATE_VERSION_HEADER_DIR}/mate_version.h)
+set(MATE_RELEASE_HEADER ${MATE_VERSION_HEADER_DIR}/mate_release.h)
 set(MATE_VERSION_DEFINE "")
 if(MATE_VERSION)
     set(MATE_VERSION_DEFINE "-DMATE_VERSION=${MATE_VERSION}")
@@ -180,8 +187,10 @@ endif()
 add_custom_target(mate_version_header ALL
     COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${MATE_VERSION_HEADER}
             ${MATE_VERSION_DEFINE} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/mate_version.cmake.in
-    BYPRODUCTS ${MATE_VERSION_HEADER}
-    COMMENT "Generating mate_version.h"
+    COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${MATE_RELEASE_HEADER}
+            -DMATE_RELEASE_VERSION=${MATE_RELEASE_VERSION} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/mate_release.cmake.in
+    BYPRODUCTS ${MATE_VERSION_HEADER} ${MATE_RELEASE_HEADER}
+    COMMENT "Generating Mate version headers"
     VERBATIM)
 
 add_library(mate-mateir STATIC ${MATEIR_SOURCES})
@@ -290,6 +299,15 @@ target_include_directories(mateq SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/exte
 target_link_libraries(mateq PRIVATE mate-mateir)
 mate_configure_project_target(mateq)
 
+foreach(tool IN ITEMS mate mateq)
+    target_include_directories(${tool} PRIVATE ${MATE_VERSION_HEADER_DIR})
+    add_dependencies(${tool} mate_version_header)
+endforeach()
+
+install(TARGETS mate mateq RUNTIME DESTINATION bin COMPONENT mate-dist)
+install(FILES skills/mateq/SKILL.md DESTINATION skills/mateq COMPONENT mate-dist)
+install(PROGRAMS scripts/mate-use DESTINATION . COMPONENT mate-dist)
+
 add_executable(mate-fixed-value-diff-test tests/unit/fixed_value_diff_test.cpp)
 target_include_directories(mate-fixed-value-diff-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mate-fixed-value-diff-test PRIVATE mate-bit-vector-value)
@@ -308,7 +326,7 @@ mate_configure_project_target(mate-pass-unit-test)
 # Print build configuration
 message(STATUS "")
 message(STATUS "Mate Configuration:")
-message(STATUS "  Version: ${PROJECT_VERSION}")
+message(STATUS "  Version: ${MATE_RELEASE_VERSION}")
 message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  C++ Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 message(STATUS "  C++ Standard: C++${CMAKE_CXX_STANDARD}")

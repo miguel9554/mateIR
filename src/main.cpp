@@ -3,6 +3,7 @@
 #include "frontends/systemverilog/systemverilog_frontend.h"
 #include "mateir/ir_json.h"
 #include "sim/runtime_model.h"
+#include "util/cli_version.h"
 #include "util/source_loc.h"
 
 #include <chrono>
@@ -22,6 +23,7 @@ namespace {
 void printUsage(const char* progName) {
     std::cerr << "Usage: " << progName << " [options] <source1.v> [source2.v ...]\n"
               << "\nOptions:\n"
+              << "  --version                 Print release and MateIR version information\n"
               << "  --frontend <name>         HDL frontend: systemverilog (default)\n"
               << "  --top <module>            Top module name (required for multi-file designs)\n"
               << "  --domains <file>          Top-level domain YAML file\n"
@@ -116,6 +118,11 @@ std::unique_ptr<Frontend> makeFrontend(const std::string& frontendName) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
+        printCliVersion(std::cout, "mate");
+        return 0;
+    }
+
     bool dpiLibMode = false;
     bool dpiObservables = true;
     bool dumpPasses = false;

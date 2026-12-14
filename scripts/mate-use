@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Install and select local Mate releases from unpacked packages."""
+
+import argparse
+import filecmp
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?")
+TOOLS = ("mate", "mateq")
+
+
+def checked_version(value):
+    if not isinstance(value, str) or not VERSION.fullmatch(value):
+        raise ValueError(f"invalid release version {value!r}")
+    return value
+
+
+def verify_package(package):
+    if package.is_symlink() or not package.is_dir():
+        raise ValueError(f"expected a package directory at {package}")
+    manifest = package / "manifest.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError(f"missing package manifest at {manifest}")
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict):
+        raise ValueError(f"expected a JSON object in {manifest}")
+    version = checked_version(metadata.get("version"))
+    real_package = package.resolve()
+    executables = ("mate-use", *(f"bin/{tool}" for tool in TOOLS))
+    for name in (*executables, "skills/mateq/SKILL.md"):
+        path = package / name
+        if not path.is_file() or real_package not in path.resolve().parents:
+            raise ValueError(f"missing package file {path}")
+        if name in executables and not os.access(path, os.X_OK):
+            raise ValueError(f"file is not executable: {path}")
+    return version
+
+
+def package_files(package):
+    files = {}
+    for path in package.rglob("*"):
+        mode = path.lstat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise ValueError(f"unsupported package entry {path}")
+        files[path.relative_to(package)] = mode
+    return files
+
+
+class Installation:
+    def __init__(self, home):
+        self.root = home / ".local/opt/mate"
+        self.versions = self.root / "versions"
+        self.current = self.root / "current"
+        bin_dir = home / ".local/bin"
+        self.links = {
+            bin_dir / "mate": self.current / "bin/mate",
+            bin_dir / "mateq": self.current / "bin/mateq",
+            bin_dir / "mate-use": self.current / "mate-use",
+            home / ".agents/skills/mateq": self.current / "skills/mateq",
+            home / ".claude/skills/mateq": self.current / "skills/mateq",
+        }
+
+    def installed(self):
+        return sorted(
+            path.name for path in self.versions.iterdir()
+            if VERSION.fullmatch(path.name) and path.is_dir() and not path.is_symlink()
+        )
+
+    def active_version(self):
+        if self.current.is_symlink():
+            target = self.current.readlink()
+            if target.parent == Path("versions") and VERSION.fullmatch(target.name):
+                return target.name
+        elif not self.current.exists():
+            return None
+        raise ValueError(f"refusing to replace unmanaged path {self.current}")
+
+    def check_links(self):
+        for link, target in self.links.items():
+            if link.is_symlink():
+                if link.readlink() == target:
+                    continue
+            elif not link.exists():
+                continue
+            raise ValueError(f"refusing to replace unmanaged path {link}")
+
+    def package(self, version):
+        path = self.versions / checked_version(version)
+        if verify_package(path) != version:
+            raise ValueError(f"release directory and manifest disagree at {path}")
+        return path
+
+    def activate(self, version):
+        package = self.package(version)
+        self.active_version()
+        self.check_links()
+        for tool in TOOLS:
+            result = subprocess.run(
+                [package / "bin" / tool, "--version"], capture_output=True, text=True,
+                errors="replace", timeout=10,
+            )
+            if result.returncode:
+                detail = result.stderr.strip() or result.stdout.strip() or "no output"
+                raise ValueError(f"{tool} --version failed ({result.returncode}): {detail}")
+            label = result.stdout.partition("\n")[0]
+            if label != f"{tool} {version}":
+                raise ValueError(f"{tool} reported {label!r}, expected release {version}")
+
+        created = []
+        switched = False
+        try:
+            for link, target in self.links.items():
+                if not link.is_symlink():
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.symlink_to(target)
+                    created.append(link)
+            with tempfile.TemporaryDirectory(prefix=".activate-", dir=self.root) as temporary:
+                pending = Path(temporary) / "current"
+                pending.symlink_to(Path("versions") / version)
+                pending.replace(self.current)
+                switched = True
+        except OSError:
+            if not switched:
+                for link in created:
+                    link.unlink()
+            raise
+
+    def install(self, source):
+        version = verify_package(source)
+        files = package_files(source)
+        self.active_version()
+        self.check_links()
+        destination = self.versions / version
+        if destination.exists() or destination.is_symlink():
+            self.package(version)
+            if files != package_files(destination) or any(
+                not filecmp.cmp(source / path, destination / path, shallow=False)
+                for path, mode in files.items() if stat.S_ISREG(mode)
+            ):
+                raise ValueError(f"Mate release {version} is already installed with different files")
+            self.activate(version)
+            return version
+
+        with tempfile.TemporaryDirectory(prefix=".install-", dir=self.versions) as temporary:
+            staged = Path(temporary) / version
+            shutil.copytree(source, staged)
+            staged.rename(destination)
+        try:
+            self.activate(version)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if self.active_version() != version:
+                shutil.rmtree(destination)
+            raise
+        return version
+
+    def uninstall(self, version):
+        package = self.package(version)
+        if version == self.active_version():
+            if len(self.installed()) > 1:
+                raise ValueError("activate another Mate release before uninstalling the active one")
+            self.check_links()
+            for link in self.links:
+                if link.is_symlink():
+                    link.unlink()
+            self.current.unlink()
+        shutil.rmtree(package)
+        print(f"Uninstalled Mate release {version}")
+
+    def run(self, arguments):
+        if arguments.command == "list" and not self.root.exists() and not self.root.is_symlink():
+            print("No Mate releases installed")
+            return
+        if self.root.is_symlink() or self.versions.is_symlink():
+            raise ValueError(f"expected regular installation directories under {self.root}")
+        self.versions.mkdir(parents=True, exist_ok=True)
+        lock = os.open(self.root / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if arguments.command == "install":
+                version = self.install(Path(__file__).resolve().parent)
+                print(f"Active Mate release {version}")
+            elif arguments.command == "list":
+                active = self.active_version()
+                versions = self.installed()
+                for version in versions:
+                    print(f"{'*' if version == active else ' '} {version}")
+                if not versions:
+                    print("No Mate releases installed")
+            elif arguments.command == "uninstall":
+                self.uninstall(arguments.version)
+            else:
+                self.activate(arguments.command)
+                print(f"Active Mate release {arguments.command}")
+        finally:
+            os.close(lock)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        usage="mate-use {install,list,VERSION,uninstall VERSION}",
+        description="Manage user-local Mate releases. Run install from an unpacked release.",
+    )
+    parser.add_argument("command")
+    parser.add_argument("version", nargs="?")
+    arguments = parser.parse_args()
+    if (arguments.command == "uninstall") != (arguments.version is not None):
+        parser.error("uninstall requires a release version and other commands take no arguments")
+
+    try:
+        Installation(Path.home().resolve()).run(arguments)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"mate-use: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

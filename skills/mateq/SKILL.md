@@ -1,45 +1,51 @@
 ---
 name: mateq
-description: Query the compiled design (MateIR) with build/dev/mateq - hierarchy, ports, flops, domains, fanin/fanout, paths, clock and reset crossings, unused/const logic, cone diffs, resource stats. Use this for any question about what the compiled design contains.
+description: Use mateq to inspect compiled Verilog or SystemVerilog in MateIR. Find instances, ports, and flops, trace drivers and paths, inspect clock and reset crossings, count resources, or compare two compiled designs.
 ---
 
-mateq loads a serialized MateIR and prints deterministic answers (stored attributes and graph traversals). It does not interpret them. `mateq --help` lists every command and option; this file only says how to get an IR, how to read results and which chains answer common questions.
+# Inspect compiled designs with mateq
 
-## 1. Get an IR
+Answer the user's question using `mateq` for deterministic evidence from MateIR. Choose a query, follow the returned references as needed, and explain what the results mean for the design.
 
-- A test's static IR: `make -C tests/<name>/work/static <name>.mateir.json` (the file is written next to the makefile). `make -C tests/<name>/work/static stats` builds it and prints per-clock counts.
-- Any design: `build/dev/mate --top <top> <frontend flags> --emit-ir out.json <sources>` with the same frontend flags as the build (`--domains`, `--infer-top-domains`, `--params`, ...).
-- Query: `build/dev/mateq <ir.json> <command> [refs] [options] [--format json|text] [--limit N --offset M]`. Heavy runs go through `scripts/remote.sh`.
+## Get an IR and run a query
 
-## 2. Refs and envelope
+Use `mate --version` and `mateq --version` to identify the installed tools. Run `mateq --help` for query syntax. In the Mate compiler checkout, `build/dev/mate` and `build/dev/mateq` are alternatives when working with a development build. Follow that checkout's build instructions if they are missing.
 
-Every object in a result has a `ref` that can be passed back as input:
+Reuse a fully inlined `.mateir.json` for the intended design revision, top, and configuration if one exists. Otherwise, read the project's build files for the top, source order, include paths, defines, and parameter overrides. Preserve these settings when compiling. Use the design's domain sidecars when available. For a first pass without top-level domain metadata, use `--infer-top-domains` in place of `--domains` and state that the domains were inferred.
 
-```
-inst:soc_top.u_dma.u_fifo            port:soc_top.u_dma.u_fifo/wr_data
-flop:soc_top.u_dma.u_fifo/wr_ptr     flop:...:q / :d   sig:.../full@[7:4]   clock:0   reset:1
-```
+Run the compile in a temporary working directory if you need to keep the target checkout untouched. Mate can also write `debug_output/` in its working directory. Resolve source and configuration paths from the target project before switching directories.
 
-```
-mateq soc.mateir.json flops --under inst:soc_top.u_dma --group-by clock,reset
-{"schema":"mateq/1","ir":{...},"query":{...normalized request...},"result":[...],"truncated":false,"total":N,"limit":200,"offset":0}
+```text
+mate --top <top> <frontend flags> --emit-ir design.mateir.json <sources>
+mateq design.mateir.json <command> [refs...] [options]
 ```
 
-A truncated result sets `"truncated": true`; page with `--limit/--offset`. Exit 0 answered (empty is an answer), 2 usage or ref not found, 3 IR rejected.
+## Choose a query
 
-## 3. Structural rule
+| Question | Query |
+| --- | --- |
+| What's in this block? | `tree`, `ports INST`, `signals INST`, `params INST`, `flops --under INST` |
+| Where is an object, and what attributes does it have? | `find 'GLOB'`, then `show REF` |
+| What drives this register, and what depends on it? | `expr FLOP:d`, `fanin FLOP:d`, `fanout FLOP:q` |
+| Is there a structural path between two points? | `paths FROM TO` for combinational paths, `seqpaths FROM TO` to include paths through flops, `comb-io INST` for a block's input-to-output connections |
+| Where do clock or reset domains cross? | `clocks`, `resets`, then `crossings` or `reset-crossings`. Inspect the destination with `expr FLOP:d`. For downstream reconvergence, switch both destinations to their outputs with `common-fanout FLOP1:q FLOP2:q`. |
+| Which logic is unused or marked static? | `unused`, `const` |
+| How many flops or operations are there? | `stats --group-by clock`, `stats --resources` |
+| What changed between two compiled designs? | `diff OTHER_IR`, or `diff OTHER_IR --what cones` for structural cone comparison |
 
-Report paths and cones as structural facts. Never state that a path is functionally active, a crossing is safe, or two cones are equivalent; the words "identical canonical cone" and "differs" are the strongest claims mateq makes. Annotations (synchronizer flops and their origin) are what the compiler stored, not a verdict.
+## Follow references and interpret results
 
-## 4. Recipes
+Copy the returned `ref` into the next query. Quote globs and refs with bit ranges in the shell. Here a search for a register named `count` returns `flop:counter/count`.
 
-- CDC review: `crossings`, then `expr` on each crossing's destination d; `common-fanout` on the destinations for reconvergence.
-- RDC review: `reset-crossings` (`--to none` for flops without a reset).
-- Explain a register: `show flop:X`, `expr flop:X:d`, `fanin flop:X:d --depth 1`.
-- Refactor review: `diff --what cones` between the two IRs (build each with `mate --emit-ir`).
-- Block overview: `tree`, `stats --group-by clock`, `ports INST`, `flops --group-by clock,reset`.
-- Dead logic: `unused`, `const`. Comb loops across blocks: `comb-io`. Latency: `seqpaths`. Impact: `fanout`.
+```bash
+ir=design.mateir.json
+mateq "$ir" find count --kind flop
+# Copy the matching ref from result[].ref.
+flop='flop:counter/count'
+mateq "$ir" show "$flop"
+mateq "$ir" expr "${flop}:d"
+```
 
-## 5. Citing
+Most commands default to JSON. `expr` defaults to readable SSA and accepts `--format json` for structured output. In JSON, check `result` and `truncated`. Use `--limit` and `--offset` to page through rows. If `max_reached` is true, raise the command's `--max` or narrow the query. Exit 0 means the query ran, including empty results. Exit 2 signals a usage or reference error, and exit 3 signals IR rejection.
 
-Quote the `loc` from results and read those RTL lines before describing what the logic means.
+Use the reported `loc` to read and cite relevant RTL. Explain the register's clock and reset from `show` and its next-state logic from `expr` and the RTL. State the evidence and any assumptions behind your conclusion. A structural path shows connectivity, a synchronizer annotation records a compiler fact, and a cone diff compares canonical structure. Functional activation, crossing safety, and behavioral equivalence require additional evidence.

@@ -1,0 +1,30 @@
+# Record the Git state of this checkout if its own Git metadata is available.
+set(git_commit "unknown")
+set(git_state "unknown")
+if(EXISTS "${SRC_DIR}/.git")
+    execute_process(COMMAND git rev-parse --verify HEAD
+        WORKING_DIRECTORY "${SRC_DIR}"
+        RESULT_VARIABLE result OUTPUT_VARIABLE head OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(result STREQUAL "0" AND head MATCHES "^[a-f0-9]+$")
+        set(git_commit "${head}")
+        execute_process(COMMAND git status --porcelain
+            WORKING_DIRECTORY "${SRC_DIR}"
+            RESULT_VARIABLE result OUTPUT_VARIABLE status OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(result STREQUAL "0")
+            if(status STREQUAL "")
+                set(git_state "clean")
+            else()
+                set(git_state "dirty")
+            endif()
+        endif()
+    endif()
+endif()
+
+set(content "#pragma once\n#define MATE_RELEASE_VERSION_STRING \"${MATE_RELEASE_VERSION}\"\n#define MATE_GIT_COMMIT_STRING \"${git_commit}\"\n#define MATE_GIT_STATE_STRING \"${git_state}\"\n")
+set(old "")
+if(EXISTS "${OUT}")
+    file(READ "${OUT}" old)
+endif()
+if(NOT old STREQUAL content)
+    file(WRITE "${OUT}" "${content}")
+endif()

@@ -214,6 +214,58 @@ rebuild it before building Mate:
 bash scripts/build_slang.sh
 ```
 
+## Local Mate releases
+
+The `0.0.x` Linux releases bundle `mate`, `mateq`, and the skill for RTL
+compilation and static analysis. DPI simulation still uses the checkout build.
+The example below builds `0.0.2` on the LAN server and fetches its Linux x86-64
+archive. This workflow works without a Git tag or publishing a release.
+
+```bash
+scripts/remote.sh --job mate-dist-002 scripts/job_phase.sh dist \
+  scripts/docker-run.sh env CMAKE_BUILD_PARALLEL_LEVEL=8 make dist VERSION=0.0.2
+scripts/remote.sh --wait mate-dist-002
+scripts/remote.sh --fetch build/dist/mate-0.0.2-linux-x86_64.tar.gz
+```
+
+From the compiler checkout on the host, unpack the archive and test the tools
+before activating them. The test installs into a temporary home and compiles
+and queries a small design outside the checkout.
+
+```bash
+tar -xzf build/dist/mate-0.0.2-linux-x86_64.tar.gz -C build/dist
+python3 tests/check_mate_dist.py build/dist/mate-0.0.2-linux-x86_64
+build/dist/mate-0.0.2-linux-x86_64/mate-use install
+```
+
+If `make` is available on the host, `make install VERSION=0.0.2` also installs the
+already unpacked release. Python 3 is required for `mate-use`. With
+`~/.local/bin` on `PATH`, `mate`, `mateq`, and `mate-use` work from any checkout.
+The installer stores releases under `~/.local/opt/mate/versions/` and selects
+one with the `~/.local/opt/mate/current` symlink. Starting with `0.0.2`, the
+installer links the active skill into `~/.agents/skills/mateq` for Codex and
+`~/.claude/skills/mateq` for Claude Code. In an RTL checkout, invoke `$mateq`
+in Codex or `/mateq` in Claude Code.
+
+`mate-use list` marks the active release with `*`. After installing a newer
+release, run `mate-use 0.0.1` to roll back. Run `mate-use uninstall 0.0.1` to
+remove that version. If it is active and another version is installed, switch
+first. Removing the sole release also removes its managed links. If you roll
+back to `0.0.1` and later remove it as the sole release, run
+`build/dist/mate-0.0.2-linux-x86_64/mate-use uninstall 0.0.1` from the checkout
+to remove both skill links.
+
+Use a new version number for changed builds. Packaging refuses to overwrite an
+existing staging directory or archive, and installation rejects different
+contents for an already installed version.
+
+The release label, compiler identity, and MateIR format are separate fields in
+`manifest.json` and the tools' `--version` output. The compiler identity is
+source-derived by default. `mate --ir` checks both identity and format, while
+`mateq` checks format so it can query IR from other compatible builds. The
+manifest records the Git commit and whether the build used a dirty worktree.
+A dirty release may contain changes beyond the recorded commit.
+
 ## Regression
 
 Run the regression (Verilator vs generated DPI model for PASS tests, plain

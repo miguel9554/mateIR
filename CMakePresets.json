@@ -42,7 +42,8 @@
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "ENABLE_SANITIZERS": "OFF"
+        "ENABLE_SANITIZERS": "OFF",
+        "MATE_RELEASE_VERSION": "dev"
       }
     }
   ],

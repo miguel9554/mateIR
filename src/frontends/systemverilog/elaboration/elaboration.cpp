@@ -92,7 +92,9 @@ Module resolveModule(const UnresolvedModule& unresolved,
                                     FrontendDomainFacts* domainFacts,
                                     LangMetadata* langMeta,
                                     bool allowFlopInitialValues,
-                                    const ParamOverrideSites* overrideSites);
+                                    const ParamOverrideSites* overrideSites,
+                                    const TypeParamOverrides& typeOverrides,
+                                    InterfacePortDimensions* interfacePortDimensions);
 
 // (anonymous namespace removed: split across elaboration TUs)
 
@@ -4121,7 +4123,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                              FrontendDomainFacts* domainFacts,
                              LangMetadata* langMeta,
                              bool allowFlopInitialValues,
-                             const ParamOverrideSites* overrideSites) {
+                             const ParamOverrideSites* overrideSites,
+                             const TypeParamOverrides& typeOverrides,
+                             InterfacePortDimensions* interfacePortDimensions) {
     const std::string langMetaModulePath = [&] {
         std::string path;
         for (const auto& elem : occurrencePath.elems) {
@@ -4221,6 +4225,21 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     });
     for (const auto& [paramPtr, isLocalParam] : headerParams) {
         const auto& param = *paramPtr;
+        if (param.kind == UnresolvedParam::Kind::Type) {
+            const auto actual = typeOverrides.find(param.name);
+            if (actual != typeOverrides.end()) {
+                symbolTable.declareTypedef(moduleScope, param.name, actual->second, param.typeParamLoc);
+            } else {
+                if (!param.defaultType) {
+                    throw CompilerError(
+                        "Type parameter '" + param.name + "' requires an override", param.typeParamLoc);
+                }
+                Type type = resolveType(
+                    *param.defaultType, *localCtx, modScope, &pkgRegistry, &sourceManager);
+                symbolTable.declareTypedef(moduleScope, param.name, std::move(type), param.typeParamLoc);
+            }
+            continue;
+        }
         if (isLocalParam) {
             if (!param.defaultValue) {
                 throw CompilerError("localparam '" + param.name + "' has no value");
@@ -4350,6 +4369,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             view.dimensions = ResolveDimensions(*ip.dimensions.syntax, *mergedCtx,
                                                 &pkgRegistry, &sourceManager,
                                                 modScope);
+        }
+        if (interfacePortDimensions) {
+            interfacePortDimensions->emplace(ip.port_name, view.dimensions);
         }
 
         for (const auto& p : idef.parameters) {
@@ -4864,12 +4886,11 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 "Submodule '" + submoduleName + "' not found in module lookup");
         }
 
-        ParameterContext instCtx;
-        ParamOverrideSites instSites;
+        InstanceParamOverrides overrides;
         if (moduleInst->parameters) {
-            instCtx = parseParameterValueAssignment(
+            overrides = parseParameterValueAssignment(
                 *moduleInst->parameters, *it->second, *mergedCtx, pkgRegistry, sourceManager,
-                modScope, instSites);
+                modScope);
         }
 
         // Process each instance: resolve the submodule fresh per instance so
@@ -4882,7 +4903,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
             InstancePath childOccurrencePath = appendInstancePath(occurrencePath, instanceName);
             instantiateSubmoduleInstance(*it->second, submoduleName, *inst,
-                                         instanceName, instCtx, instSites,
+                                         instanceName, overrides,
                                          childOccurrencePath, resCtx);
         }
     }
@@ -4968,14 +4989,18 @@ Module resolveModules(
 
     // A --params name must be a parameter of the top module.
     for (const auto& [name, value] : topParams.values) {
-        const bool known = std::any_of(it->second->parameters.begin(), it->second->parameters.end(),
-                                       [&](const UnresolvedParam& p) { return p.name == name; });
-        if (!known) {
+        const auto formal = std::find_if(it->second->parameters.begin(), it->second->parameters.end(),
+                                         [&](const UnresolvedParam& p) { return p.name == name; });
+        if (formal == it->second->parameters.end()) {
             throw CompilerError(std::format(
                 "--params {}: top module '{}' has no parameter '{}'{}", name, topModuleName, name,
                 std::any_of(it->second->localparams.begin(), it->second->localparams.end(),
                             [&](const UnresolvedParam& p) { return p.name == name; })
                     ? " (it is a localparam, which cannot be overridden)" : ""));
+        }
+        if (formal->kind == UnresolvedParam::Kind::Type) {
+            throw CompilerError("--params cannot override type parameter '" + name + "'",
+                                formal->typeParamLoc);
         }
     }
 

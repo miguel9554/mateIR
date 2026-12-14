@@ -92,7 +92,7 @@ private:
 // declarations, and modports. Everything else throws.
 UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
                                      const slang::SourceManager& sm) {
-    auto headerInfo = extractModuleHeader(*node.header, sm);
+    auto headerInfo = extractModuleHeader(*node.header, sm, /*allowTypeParameters=*/false);
 
     UnresolvedInterface iface;
     iface.name = std::move(headerInfo.name);
@@ -334,7 +334,7 @@ public:
             return;
         }
 
-        auto headerInfo = extractModuleHeader(*node.header, sm);
+        auto headerInfo = extractModuleHeader(*node.header, sm, /*allowTypeParameters=*/true);
 
         auto module = std::make_unique<UnresolvedModule>();
         module->name = std::move(headerInfo.name);
@@ -461,7 +461,7 @@ public:
         if (currentPackage) return;
         if (!currentModule) throw CompilerError(
             "Parameter declaration must be inside module or package.", resolveSourceLoc(node, sm));
-        currentModule->localparams = extractParameter(node.parameter, currentModule->localparams);
+        currentModule->localparams = extractParameter(node.parameter, currentModule->localparams, sm);
     }
 
     void handle(const DataDeclarationSyntax& node) {

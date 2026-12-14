@@ -424,6 +424,14 @@ void resolveProceduralTimingInPlace(
 // Where each #(...) override of an instantiation was written, by parameter name, so an override
 // that cannot convert to the child's declared type is reported at the override.
 using ParamOverrideSites = std::map<std::string, SourceLoc>;
+using TypeParamOverrides = std::map<std::string, Type>;
+using InterfacePortDimensions = std::map<std::string, std::vector<Dimension>>;
+
+struct InstanceParamOverrides {
+    ParameterContext valueParams;
+    TypeParamOverrides typeParams;
+    ParamOverrideSites valueSites;
+};
 
 Module resolveModule(const UnresolvedModule& unresolved,
                      const ParameterContext& topCtx,
@@ -436,6 +444,8 @@ Module resolveModule(const UnresolvedModule& unresolved,
                      FrontendDomainFacts* domainFacts,
                      LangMetadata* langMeta,
                      bool allowFlopInitialValues,
-                     const ParamOverrideSites* overrideSites = nullptr);
+                     const ParamOverrideSites* overrideSites = nullptr,
+                     const TypeParamOverrides& typeOverrides = {},
+                     InterfacePortDimensions* interfacePortDimensions = nullptr);
 
 } // namespace mate

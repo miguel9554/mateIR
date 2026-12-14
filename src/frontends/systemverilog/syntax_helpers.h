@@ -29,8 +29,10 @@ UnresolvedType extractDataType(const slang::syntax::DataTypeSyntax& syntax);
 
 // Extract module header information (name, ports, parameters) - all unresolved
 UnresolvedModule extractModuleHeader(const slang::syntax::ModuleHeaderSyntax& header,
-                                     const slang::SourceManager& sm);
+                                     const slang::SourceManager& sm, bool allowTypeParameters);
 
-std::vector<UnresolvedParam> extractParameter(const slang::syntax::ParameterDeclarationBaseSyntax* declaration, std::vector<UnresolvedParam> params);
+std::vector<UnresolvedParam> extractParameter(
+    const slang::syntax::ParameterDeclarationBaseSyntax* declaration,
+    std::vector<UnresolvedParam> params, const slang::SourceManager& sm);
 
 } // namespace mate

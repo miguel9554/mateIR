@@ -47,6 +47,13 @@ Type resolveType(
     const PackageRegistry* pkgRegistry,
     const slang::SourceManager* sm = nullptr);
 
+Type resolveNamedType(
+    const slang::syntax::NameSyntax& syntax,
+    const ParameterContext& ctx,
+    const ConstScope& scope,
+    const PackageRegistry* pkgRegistry,
+    const slang::SourceManager* sm);
+
 std::vector<Dimension> ResolveDimensions(
     const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>& dimensionsSyntaxList,
     const ParameterContext& ctx,

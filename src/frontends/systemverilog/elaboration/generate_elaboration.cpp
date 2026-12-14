@@ -267,7 +267,7 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                         }
                         if (m->kind != SyntaxKind::ParameterDeclarationStatement) continue;
                         for (const auto& param : extractParameter(
-                                m->as<ParameterDeclarationStatementSyntax>().parameter, {})) {
+                                m->as<ParameterDeclarationStatementSyntax>().parameter, {}, sm)) {
                             if (param.defaultValue) {
                                 const Param resolved = resolveParameter(
                                     param, ParameterContext{}, iterCtx, true,
@@ -572,7 +572,7 @@ static void registerGenerateLocalParam(
         const ResolutionContext& ctx,
         ParameterContext& scopeParams) {
     {
-        auto unresolved = extractParameter(statement.parameter, {});
+        auto unresolved = extractParameter(statement.parameter, {}, ctx.sm);
         for (const auto& param : unresolved) {
             if (!param.defaultValue)
                 throw CompilerError("localparam '" + param.name + "' must have a default value",
@@ -823,12 +823,11 @@ void resolveGenerateMemberInPlace(
                     "Submodule '" + submoduleName + "' not found in module lookup",
                     resolveSourceLoc(*member, ctx.sm));
 
-            ParameterContext instCtx;
-            ParamOverrideSites instSites;
+            InstanceParamOverrides overrides;
             if (moduleInst.parameters)
-                instCtx = parseParameterValueAssignment(
+                overrides = parseParameterValueAssignment(
                     *moduleInst.parameters, *it->second, ctx.params, ctx.pkgRegistry, ctx.sm,
-                    ctx.constScope(), instSites);
+                    ctx.constScope());
 
             for (const auto* inst : moduleInst.instances) {
                 std::string baseName;
@@ -842,7 +841,7 @@ void resolveGenerateMemberInPlace(
                 InstancePath childOccurrencePath =
                     appendInstancePath(ctx.occurrence.instance_path, qualifiedName);
                 instantiateSubmoduleInstance(*it->second, submoduleName, *inst,
-                                             qualifiedName, instCtx, instSites,
+                                             qualifiedName, overrides,
                                              childOccurrencePath, ctx);
             }
             break;

@@ -77,12 +77,16 @@ struct UnresolvedSignal {
     void print(std::ostream& os) const;
 };
 
-// Parameter extends signal with a default value expression
 struct UnresolvedParam {
+    enum class Kind { Value, Type };
+
     std::string name;
+    Kind kind = Kind::Value;
     UnresolvedType type;
     UnresolvedDimension dimensions;
     const slang::syntax::ExpressionSyntax* defaultValue = nullptr;
+    const slang::syntax::DataTypeSyntax* defaultType = nullptr;
+    std::optional<SourceLoc> typeParamLoc;
     // Position among the module header's parameter port list declarations
     // (parameters and header localparams interleaved); -1 for body declarations.
     int header_order = -1;

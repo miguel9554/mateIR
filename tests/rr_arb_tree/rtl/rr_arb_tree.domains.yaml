@@ -1,0 +1,17 @@
+module_name: rr_arb_tree
+resets:
+  rst_ni:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - flush_i
+    - req_i
+    - data_i
+    - gnt_i
+    - gnt_o
+    - req_o
+    - data_o
+    - idx_o

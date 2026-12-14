@@ -225,15 +225,67 @@ static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
     }
 }
 
-ParameterContext parseParameterValueAssignment(
+// Slang uses the expression slot for an explicit data type or an ambiguous name.
+static const DataTypeSyntax* parameterActualDataType(const ExpressionSyntax& expr) {
+    switch (expr.kind) {
+        case SyntaxKind::BitType:
+        case SyntaxKind::LogicType:
+        case SyntaxKind::RegType:
+        case SyntaxKind::ByteType:
+        case SyntaxKind::ShortIntType:
+        case SyntaxKind::IntType:
+        case SyntaxKind::LongIntType:
+        case SyntaxKind::IntegerType:
+        case SyntaxKind::TimeType:
+        case SyntaxKind::ShortRealType:
+        case SyntaxKind::RealType:
+        case SyntaxKind::RealTimeType:
+        case SyntaxKind::StringType:
+        case SyntaxKind::CHandleType:
+        case SyntaxKind::EventType:
+        case SyntaxKind::VoidType:
+        case SyntaxKind::Untyped:
+        case SyntaxKind::PropertyType:
+        case SyntaxKind::SequenceType:
+        case SyntaxKind::NamedType:
+        case SyntaxKind::StructType:
+        case SyntaxKind::UnionType:
+        case SyntaxKind::EnumType:
+        case SyntaxKind::TypeReference:
+        case SyntaxKind::VirtualInterfaceType:
+        case SyntaxKind::ImplicitType:
+            return &expr.as<DataTypeSyntax>();
+        default:
+            return nullptr;
+    }
+}
+
+static Type resolveTypeParamOverride(const ExpressionSyntax& expr, const std::string& paramName,
+                                     const ParameterContext& evalCtx, const PackageRegistry& pkgRegistry,
+                                     const slang::SourceManager& sm, const ConstScope& scope) {
+    if (const auto* dataType = parameterActualDataType(expr)) {
+        return resolveType(*dataType, evalCtx, scope, &pkgRegistry, &sm);
+    }
+    switch (expr.kind) {
+        case SyntaxKind::IdentifierName:
+        case SyntaxKind::IdentifierSelectName:
+        case SyntaxKind::ScopedName:
+            return resolveNamedType(expr.as<NameSyntax>(), evalCtx, scope, &pkgRegistry, &sm);
+        default:
+            throw CompilerError("Type parameter '" + paramName + "' requires a data type",
+                                resolveSourceLoc(expr, sm));
+    }
+}
+
+InstanceParamOverrides parseParameterValueAssignment(
         const ParameterValueAssignmentSyntax& paramAssign,
         const UnresolvedModule& child,
         const ParameterContext& evalCtx,
         const PackageRegistry& pkgRegistry,
         const slang::SourceManager& sm,
-        const ConstScope& scope,
-        ParamOverrideSites& sites) {
-    ParameterContext result;
+        const ConstScope& scope) {
+    InstanceParamOverrides result;
+    std::set<std::string> seenTypeActuals;
     for (const auto* param : paramAssign.parameters) {
         if (param->kind == SyntaxKind::OrderedParamAssignment) {
             throw CompilerError(
@@ -244,7 +296,8 @@ ParameterContext parseParameterValueAssignment(
             std::string paramName(named.name.valueText());
             const SourceLoc loc = resolveSourceLoc(*param, sm);
             const auto declares = [&](const UnresolvedParam& p) { return p.name == paramName; };
-            if (!std::any_of(child.parameters.begin(), child.parameters.end(), declares)) {
+            const auto formal = std::find_if(child.parameters.begin(), child.parameters.end(), declares);
+            if (formal == child.parameters.end()) {
                 const bool isLocal =
                     std::any_of(child.localparams.begin(), child.localparams.end(), declares);
                 throw CompilerError(
@@ -253,13 +306,30 @@ ParameterContext parseParameterValueAssignment(
                                  : ""),
                     loc);
             }
+            if (formal->kind == UnresolvedParam::Kind::Type) {
+                if (!seenTypeActuals.insert(paramName).second) {
+                    throw CompilerError("Duplicate override for type parameter '" + paramName + "'", loc);
+                }
+                if (!named.expr) continue;  // .T() selects the child's default.
+                if (child.is_external) {
+                    throw CompilerError("Type parameter overrides on external modules are not supported",
+                                        loc);
+                }
+                result.typeParams.emplace(paramName, resolveTypeParamOverride(
+                    *named.expr, paramName, evalCtx, pkgRegistry, sm, scope));
+                continue;
+            }
             if (!named.expr) {
                 throw CompilerError(
                     "Named parameter '" + paramName + "' has no value", loc);
             }
-            result.values[paramName] =
+            if (parameterActualDataType(*named.expr)) {
+                throw CompilerError("Value parameter '" + paramName + "' requires a value",
+                                    resolveSourceLoc(*named.expr, sm));
+            }
+            result.valueParams.values[paramName] =
                 evaluateParamOverride(named.expr, evalCtx, pkgRegistry, sm, scope);
-            sites.emplace(paramName, resolveSourceLoc(*named.expr, sm));
+            result.valueSites.emplace(paramName, resolveSourceLoc(*named.expr, sm));
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +
@@ -1130,21 +1200,9 @@ void instantiateSubmoduleInstance(
         const std::string& submoduleName,
         const HierarchicalInstanceSyntax& instanceSyntax,
         const std::string& effectiveInstanceName,
-        const ParameterContext& instCtx,
-        const ParamOverrideSites& instSites,
+        const InstanceParamOverrides& overrides,
         const InstancePath& childOccurrencePath,
         ResolutionContext& ctx) {
-    // The submodule's port dimensions evaluate its parameter overrides (`instCtx`) in the
-    // submodule's own header scope: its parameters and header imports over the compilation
-    // unit's imports, never over the instantiating module's scope.
-    const ScopeId unitScope = ctx.symbols->addScope(InvalidScope, ScopeKind::CompilationUnit, "");
-    applyImports(ctx.globalImports, ctx.pkgRegistry, *ctx.symbols, unitScope);
-    const ScopeId overrideScope = ctx.symbols->addScope(unitScope, ScopeKind::Block, "");
-    applyImports(unresolvedSubmodule.headerImports, ctx.pkgRegistry, *ctx.symbols, overrideScope);
-    for (const auto& [name, value] : instCtx.values) {
-        ctx.symbols->declare(overrideScope, name, SymKind::Param, value.type(), ParamRef{name});
-    }
-    const ConstScope overrideConst{ctx.symbols, overrideScope};
     SubIfacePortMap subIfacePorts;
     for (const auto& ip : unresolvedSubmodule.interfacePorts) {
         auto it = ctx.interfaceLookup->find(ip.interface_name);
@@ -1157,10 +1215,7 @@ void instantiateSubmoduleInstance(
             .idef = it->second,
             .interface_name = ip.interface_name,
             .modport_name = ip.modport_name,
-            .dimensions = ip.dimensions.syntax && !ip.dimensions.syntax->empty()
-                ? ResolveDimensions(*ip.dimensions.syntax, instCtx, &ctx.pkgRegistry,
-                                    &ctx.sm, overrideConst)
-                : std::vector<Dimension>{},
+            .dimensions = {},
         });
     }
 
@@ -1168,7 +1223,7 @@ void instantiateSubmoduleInstance(
     // parameter signature includes each interface port's parameters, whose
     // values flow in from the connected parent-side interface. Inject them as
     // qualified names ("<port>.<param>") before resolving the child.
-    ParameterContext effectiveCtx = instCtx;
+    ParameterContext effectiveCtx = overrides.valueParams;
     for (const auto* conn : instanceSyntax.connections) {
         if (conn->kind != SyntaxKind::NamedPortConnection) continue;
         const auto& named = conn->as<NamedPortConnectionSyntax>();
@@ -1203,12 +1258,18 @@ void instantiateSubmoduleInstance(
         }
     }
 
+    // The child evaluates its port dimensions with its resolved header defaults and overrides.
+    InterfacePortDimensions interfacePortDimensions;
     auto resolvedSub = resolveModule(unresolvedSubmodule, effectiveCtx,
                                      ctx.moduleLookup, *ctx.interfaceLookup, ctx.sm,
                                      ctx.pkgRegistry, ctx.globalImports,
                                      childOccurrencePath,
                                      ctx.domain_facts, ctx.lang_meta,
-                                     ctx.allow_flop_initial_values, &instSites);
+                                     ctx.allow_flop_initial_values, &overrides.valueSites,
+                                     overrides.typeParams, &interfacePortDimensions);
+    for (auto& [name, info] : subIfacePorts) {
+        info.dimensions = std::move(interfacePortDimensions.at(name));
+    }
 
     std::set<std::string> subInputNames, subOutputNames;
     forEachInputNode(resolvedSub, [&](const ModuleNode& inp) { subInputNames.insert(inp.name); });

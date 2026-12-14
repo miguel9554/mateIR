@@ -1,0 +1,17 @@
+module_name: fifo_v3
+resets:
+  rst_ni:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - flush_i
+    - push_i
+    - pop_i
+    - data_i
+    - full_o
+    - empty_o
+    - usage_o
+    - data_o

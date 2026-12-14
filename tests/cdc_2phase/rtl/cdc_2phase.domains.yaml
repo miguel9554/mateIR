@@ -1,0 +1,21 @@
+module_name: cdc_2phase
+resets:
+  src_rst_ni:
+    polarity: negative
+  dst_rst_ni:
+    polarity: negative
+clock_domains:
+  src_clk_i:
+    source: src_clk_i
+    polarity: posedge
+    inputs_outputs:
+    - src_data_i
+    - src_valid_i
+    - src_ready_o
+  dst_clk_i:
+    source: dst_clk_i
+    polarity: posedge
+    inputs_outputs:
+    - dst_ready_i
+    - dst_data_o
+    - dst_valid_o

@@ -20,9 +20,12 @@ UnresolvedType extractDataType(const DataTypeSyntax& syntax) {
     return UnresolvedType{&syntax};
 }
 
-std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSyntax* declaration, std::vector<UnresolvedParam> params) {
+std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSyntax* declaration,
+                                             std::vector<UnresolvedParam> params,
+                                             const slang::SourceManager& sm) {
     if (declaration->kind == SyntaxKind::TypeParameterDeclaration) {
-        throw CompilerError("Can't parse Type parameters");
+        throw CompilerError("Type parameters are only supported in module headers",
+                            resolveSourceLoc(*declaration, sm));
     }
     auto& paramDeclaration = declaration->as<ParameterDeclarationSyntax>();
     UnresolvedType typeInfo = extractDataType(*paramDeclaration.type);
@@ -37,14 +40,16 @@ std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSynt
             .name = paramName,
             .type = typeInfo,
             .dimensions = {&(declarator->dimensions)},
-            .defaultValue = defaultValue
+            .defaultValue = defaultValue,
+            .typeParamLoc = std::nullopt
         });
     }
     return params;
 }
 
 UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
-                                     const slang::SourceManager& sm) {
+                                     const slang::SourceManager& sm,
+                                     bool allowTypeParameters) {
     UnresolvedModule info;
     info.name = std::string(header.name.valueText());
 
@@ -69,15 +74,31 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
         // declaration with no keyword takes the kind of the previous one (LRM 6.20.1).
         bool lastLocal = false;
         for (auto* declaration : header.parameters->declarations) {
-            if (declaration->kind == SyntaxKind::ParameterDeclaration) {
-                const auto kw = declaration->as<ParameterDeclarationSyntax>().keyword.kind;
-                if (kw == TokenKind::LocalParamKeyword) lastLocal = true;
-                else if (kw == TokenKind::ParameterKeyword) lastLocal = false;
+            const auto kw = declaration->keyword.kind;
+            if (kw == TokenKind::LocalParamKeyword) lastLocal = true;
+            else if (kw == TokenKind::ParameterKeyword) lastLocal = false;
+            auto& target = lastLocal ? info.localparams : info.parameters;
+            if (allowTypeParameters && declaration->kind == SyntaxKind::TypeParameterDeclaration) {
+                const auto& typeDecl = declaration->as<TypeParameterDeclarationSyntax>();
+                if (typeDecl.typeRestriction) {
+                    throw CompilerError("Type parameter restrictions are not supported",
+                                        resolveSourceLoc(*typeDecl.typeRestriction, sm));
+                }
+                for (const auto* declarator : typeDecl.declarators) {
+                    target.push_back(UnresolvedParam{
+                        .name = std::string(declarator->name.valueText()),
+                        .kind = UnresolvedParam::Kind::Type,
+                        .type = {},
+                        .dimensions = {},
+                        .defaultType = declarator->assignment ? declarator->assignment->type.get() : nullptr,
+                        .typeParamLoc = resolveSourceLoc(*declarator, sm),
+                        .header_order = order++,
+                    });
+                }
+                continue;
             }
-            const bool isLocal = lastLocal;
-            auto& target = isLocal ? info.localparams : info.parameters;
             const size_t before = target.size();
-            target = extractParameter(declaration, std::move(target));
+            target = extractParameter(declaration, std::move(target), sm);
             for (size_t i = before; i < target.size(); ++i) target[i].header_order = order++;
         }
     }

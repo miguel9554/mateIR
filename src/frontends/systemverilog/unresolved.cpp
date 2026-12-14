@@ -34,6 +34,11 @@ void UnresolvedSignal::print(std::ostream& os) const {
 }
 
 void UnresolvedParam::print(std::ostream& os) const {
+    if (kind == Kind::Type) {
+        os << "type " << name;
+        if (defaultType) os << " = " << defaultType->toString();
+        return;
+    }
     os << name << ": ";
     os << "type (";
     type.print(os, 0);

@@ -1,0 +1,18 @@
+module_name: module_type_params
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - din
+    - default_q
+    - override_q
+    - default_extended_q
+    - override_extended_q
+    - tag_q
+    - iface_q

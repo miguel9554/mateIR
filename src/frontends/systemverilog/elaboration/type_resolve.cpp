@@ -142,8 +142,74 @@ static std::vector<Dimension> resolveOptionalDimensions(
     return ResolveDimensions(dims, ctx, pkgRegistry, sm, scope);
 }
 
-// Resolve type and dimensions from syntax
-// Populates the dimensions vector and returns the Type with computed width
+Type resolveNamedType(const NameSyntax& syntax,
+                      const ParameterContext& ctx,
+                      const ConstScope& scope,
+                      const PackageRegistry* pkgRegistry,
+                      const slang::SourceManager* sm) {
+    const auto typeLoc =
+        sm ? std::optional<SourceLoc>(resolveSourceLoc(syntax, *sm)) : std::nullopt;
+    // The name is `T`, `T [p...]`, `pkg::T` or `pkg::T [p...]`; the
+    // selectors are packed dimensions applied on top of the named type.
+    const NameSyntax* nameNode = &syntax;
+    const NameSyntax* pkgNode = nullptr;
+    if (nameNode->kind == SyntaxKind::ScopedName) {
+        const auto& scoped = nameNode->as<ScopedNameSyntax>();
+        if (!isPackageScopedName(scoped)) {
+            throw CompilerError("Expected package qualification in type name", typeLoc);
+        }
+        pkgNode = scoped.left;
+        nameNode = scoped.right;
+    }
+    std::string typeName;
+    const SyntaxList<ElementSelectSyntax>* selectors = nullptr;
+    if (nameNode->kind == SyntaxKind::IdentifierName) {
+        typeName = std::string(nameNode->as<IdentifierNameSyntax>().identifier.valueText());
+    } else if (nameNode->kind == SyntaxKind::IdentifierSelectName) {
+        const auto& sel = nameNode->as<IdentifierSelectNameSyntax>();
+        typeName = std::string(sel.identifier.valueText());
+        selectors = &sel.selectors;
+    } else {
+        throw CompilerError(
+            "Unsupported type name: " + std::string(toString(nameNode->kind)), typeLoc);
+    }
+
+    Type base;
+    if (pkgNode) {
+        if (pkgNode->kind != SyntaxKind::IdentifierName) {
+            throw CompilerError(
+                "Unsupported package name in type: " + std::string(toString(pkgNode->kind)),
+                typeLoc);
+        }
+        std::string pkgName(pkgNode->as<IdentifierNameSyntax>().identifier.valueText());
+        if (!pkgRegistry) throw CompilerError("No package registry available for qualified type: " + pkgName + "::" + typeName, typeLoc);
+        auto pkgIt = pkgRegistry->find(pkgName);
+        if (pkgIt == pkgRegistry->end()) throw CompilerError("Unknown package: " + pkgName, typeLoc);
+        auto it = pkgIt->second.namedTypes.find(typeName);
+        if (it == pkgIt->second.namedTypes.end()) throw CompilerError("Unknown type: " + pkgName + "::" + typeName, typeLoc);
+        base = it->second;
+    } else {
+        const Symbol* sym = scope.symbols->lookup(scope.scope, typeName, typeLoc);
+        if (!sym) throw CompilerError("Unknown type: " + typeName, typeLoc);
+        if (sym->kind != SymKind::Typedef) {
+            throw CompilerError("'" + typeName + "' is not a type", typeLoc);
+        }
+        base = sym->type;
+    }
+
+    std::vector<Dimension> packedDims;
+    if (selectors) {
+        for (const auto* elem : *selectors) {
+            if (!elem->selector) {
+                throw CompilerError("Empty packed dimension on type " + typeName, typeLoc);
+            }
+            packedDims.push_back(resolveSelectorDimension(
+                *elem->selector, ctx, pkgRegistry, sm, scope));
+        }
+    }
+    return composeType(std::move(base), packedDims, {}, typeLoc);
+}
+
 Type resolveType(
     const DataTypeSyntax& syntax,
     const ParameterContext& ctx,
@@ -151,68 +217,8 @@ Type resolveType(
     const PackageRegistry* pkgRegistry,
     const slang::SourceManager* sm)
 {
-    const auto typeLoc =
-        sm ? std::optional<SourceLoc>(resolveSourceLoc(syntax, *sm)) : std::nullopt;
-    // Enum named type: look up in registry
     if (syntax.kind == SyntaxKind::NamedType) {
-        auto& named = syntax.as<NamedTypeSyntax>();
-
-        // The name is `T`, `T [p...]`, `pkg::T` or `pkg::T [p...]`; the
-        // selectors are packed dimensions applied on top of the named type.
-        const NameSyntax* nameNode = named.name;
-        const NameSyntax* pkgNode = nullptr;
-        if (nameNode->kind == SyntaxKind::ScopedName) {
-            auto& scoped = nameNode->as<ScopedNameSyntax>();
-            pkgNode = scoped.left;
-            nameNode = scoped.right;
-        }
-        std::string typeName;
-        const SyntaxList<ElementSelectSyntax>* selectors = nullptr;
-        if (nameNode->kind == SyntaxKind::IdentifierName) {
-            typeName = std::string(nameNode->as<IdentifierNameSyntax>().identifier.valueText());
-        } else if (nameNode->kind == SyntaxKind::IdentifierSelectName) {
-            auto& sel = nameNode->as<IdentifierSelectNameSyntax>();
-            typeName = std::string(sel.identifier.valueText());
-            selectors = &sel.selectors;
-        } else {
-            throw CompilerError(
-                "Unsupported type name: " + std::string(toString(nameNode->kind)), typeLoc);
-        }
-
-        Type base;
-        if (pkgNode) {
-            if (pkgNode->kind != SyntaxKind::IdentifierName) {
-                throw CompilerError(
-                    "Unsupported package name in type: " + std::string(toString(pkgNode->kind)),
-                    typeLoc);
-            }
-            std::string pkgName(pkgNode->as<IdentifierNameSyntax>().identifier.valueText());
-            if (!pkgRegistry) throw CompilerError("No package registry available for qualified type: " + pkgName + "::" + typeName, typeLoc);
-            auto pkgIt = pkgRegistry->find(pkgName);
-            if (pkgIt == pkgRegistry->end()) throw CompilerError("Unknown package: " + pkgName, typeLoc);
-            auto it = pkgIt->second.namedTypes.find(typeName);
-            if (it == pkgIt->second.namedTypes.end()) throw CompilerError("Unknown type: " + pkgName + "::" + typeName, typeLoc);
-            base = it->second;
-        } else {
-            const Symbol* sym = scope.symbols->lookup(scope.scope, typeName, typeLoc);
-            if (!sym) throw CompilerError("Unknown type: " + typeName, typeLoc);
-            if (sym->kind != SymKind::Typedef) {
-                throw CompilerError("'" + typeName + "' is not a type", typeLoc);
-            }
-            base = sym->type;
-        }
-
-        std::vector<Dimension> packedDims;
-        if (selectors) {
-            for (const auto* elem : *selectors) {
-                if (!elem->selector) {
-                    throw CompilerError("Empty packed dimension on type " + typeName, typeLoc);
-                }
-                packedDims.push_back(resolveSelectorDimension(
-                    *elem->selector, ctx, pkgRegistry, sm, scope));
-            }
-        }
-        return composeType(std::move(base), packedDims, {}, typeLoc);
+        return resolveNamedType(*syntax.as<NamedTypeSyntax>().name, ctx, scope, pkgRegistry, sm);
     }
 
     // Inline enum type: resolve directly, generating an anonymous name from the syntax pointer
@@ -225,11 +231,13 @@ Type resolveType(
     }
 
     if (syntax.kind == SyntaxKind::StructType) {
-        throw CompilerError("anonymous struct declarations are not supported");
+        throw CompilerError("anonymous struct declarations are not supported",
+                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
 
     if (syntax.kind == SyntaxKind::UnionType) {
-        throw CompilerError("union types are not supported");
+        throw CompilerError("union types are not supported",
+                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
 
     SyntaxList<VariableDimensionSyntax> packedDimensionsSyntax = nullptr;
@@ -279,7 +287,8 @@ Type resolveType(
         default:
             throw CompilerError(
                 "Unsupported type: " +
-                std::string(toString(syntax.kind)));
+                std::string(toString(syntax.kind)),
+                sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
 
     const auto packedDimensions = ResolveDimensions(packedDimensionsSyntax, ctx, pkgRegistry, sm, scope);
@@ -710,7 +719,7 @@ PackageRegistry resolvePackages(
         for (const auto* member : pkg->members) {
             if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
                 const auto& statement = member->as<ParameterDeclarationStatementSyntax>();
-                auto params = extractParameter(statement.parameter, {});
+                auto params = extractParameter(statement.parameter, {}, sourceManager);
                 for (const auto& param : params) {
                     if (!param.defaultValue) {
                         throw CompilerError(

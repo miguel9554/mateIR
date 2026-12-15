@@ -7,8 +7,9 @@ module uut_tb(
     end
 
     initial begin
-        _if.rst_n = 1'b0;
-        #12ns _if.rst_n = 1'b1;
+        _if.rst_n = 1'b1;
+        #1ns  _if.rst_n = 1'b0;
+        #11ns _if.rst_n = 1'b1;
     end
 
     // Drive all inputs to known-safe values at t=0 so combinational outputs

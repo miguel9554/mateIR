@@ -13,8 +13,9 @@ module uut_tb(
 
     // reset assign
     initial begin
-        _if.a_rst = 1;
-        #17 _if.a_rst = 0;
+        _if.a_rst = 0;
+        #1  _if.a_rst = 1;
+        #16 _if.a_rst = 0;
     end
 
     // finish sim

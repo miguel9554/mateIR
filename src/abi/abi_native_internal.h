@@ -61,6 +61,7 @@
 // mate_instance_init discards all pendings, the snapshot and the last-synced
 // gens.
 
+#include "abi/dpi_recorder.h"
 #include "abi/generated_model_metadata.h"
 #include "abi/mate_model_abi.h"
 #include "util/source_loc.h"
@@ -187,6 +188,12 @@ struct MateModel {
     // Per reset: the clock domains whose pending block holds a slot the reset
     // writes (syncApply refuses to release the reset before such a pending).
     std::vector<std::vector<size_t>> reset_overlapping_clocks;
+    // Per reset: the FlopQ storage indices its apply writes (recording header).
+    std::vector<std::vector<size_t>> reset_written_storage_indices;
+    // Recording support (see GeneratedModelMetadata).
+    std::vector<size_t> rec_q_storage_indices;
+    std::vector<mate::abi::GeneratedResetApplyRecFn> reset_apply_rec;
+    std::vector<mate::abi::GeneratedClockApplyRecFn> clock_apply_rec;
     // Per clock domain (see GeneratedModelMetadata): pend / apply functions,
     // the pending block's FlopQ storage indices (block order), each one's word
     // offset in the block, and the block's word count.
@@ -256,6 +263,9 @@ struct MateInstance {
         // differs from gen_tag.
         int32_t gen_index = -1;
         uint32_t gen_tag = 0;
+        // Recording mode only: simulation time of the edge that created the pending
+        // (stamps its COMMIT / RESET record).
+        uint64_t rec_time = 0;
         std::vector<uint64_t> words;
     };
     std::vector<PendingCommit> clock_pending;
@@ -263,6 +273,10 @@ struct MateInstance {
     // Cold path only: a second commit by the same process into its still
     // outstanding clock pending is first pended here, then merged (clockEdge).
     std::vector<uint64_t> merge_scratch_words;
+    // Non-null only while +MATE_DPI_RECORD recording is active (owned by the DPI
+    // glue context). While set, mate_instance_init (the only Q-changing ABI entry
+    // besides the edge/sync path) throws.
+    mate::abi::Recorder* rec = nullptr;
 };
 
 namespace mate::abi::detail {
@@ -330,6 +344,22 @@ inline void sync(MateInstance& instance, const uint32_t* gens, size_t ngens) {
     }
     syncApply(instance, gens, ngens);
 }
+
+// Recording variants (see abi/dpi_recorder.h): the same state machine, with each applied
+// pending reported as a COMMIT / RESET record stamped with the time of the edge that
+// created it. Only the generated *_rec entry points call them; instance.rec must be set.
+void syncApplyRec(MateInstance& instance, const uint32_t* gens, size_t ngens);
+inline void syncRec(MateInstance& instance, const uint32_t* gens, size_t ngens) {
+    if (instance.synced_valid) {
+        const uint32_t* synced = instance.synced_gens.data();
+        uint32_t diff = 0;
+        for (size_t i = 0; i < ngens; ++i) diff |= gens[i] ^ synced[i];
+        if (diff == 0) return;
+    }
+    syncApplyRec(instance, gens, ngens);
+}
+void clockEdgeRec(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t gen_index, uint64_t time);
+void resetEdgeRec(MateInstance& instance, size_t reset_id, MateEdge edge, int32_t gen_index, uint64_t time);
 
 // Pre-edge FlopD snapshot keyed by the gen vector; see the header comment.
 // Throws if a region is dirty or a pending is already due under `gens` (sync

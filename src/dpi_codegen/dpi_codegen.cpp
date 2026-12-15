@@ -1510,6 +1510,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     const EvalRegions regions = computeEvalRegions(model, config.emit_observables);
     const std::string& prefix = config.function_prefix;
     out << "#include \"abi/abi_native_internal.h\"\n";
+    out << "#include \"abi/dpi_recorder.h\"\n";
     out << "#include \"abi/mate_model_abi.h\"\n";
     out << "#include \"svdpi.h\"\n";
     out << "#include \"tracer/tracer.h\"\n";
@@ -1571,6 +1572,7 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "[[noreturn]] void failDpiCall(const char* function_name, const char* message) {\n";
     out << "    std::fprintf(stderr, \"Mate DPI fatal in %s: %s\\n\", function_name, message ? message : \"unknown error\");\n";
     out << "    std::fflush(stderr);\n";
+    out << "    mate::abi::Recorder::flushAll();\n";
     out << "    std::abort();\n";
     out << "}\n\n";
     out << "void check(MateStatusCode code, const MateStatus& status, const char* function_name) {\n";
@@ -1667,6 +1669,10 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
 
 )MATE";
 
+    // Sync data inputs: the only leaves EDGE records report (async data inputs are recorded as
+    // ASYNC by the wrapper's change block, clocks/resets by their edge calls).
+    std::set<std::string> rec_sync_leaf_names;
+    for (LeafIndex index : ports.sync_inputs) rec_sync_leaf_names.insert(inputLeaf(ports, index).leaf_name);
     // Per packed input vector: the Lane table (cold 4-state check), its DPI word
     // count / top-word mask, and apply_<name>: stores every leaf's storage words
     // from constant bit offsets and returns the detail::kDirty* bits of the
@@ -1682,8 +1688,10 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "};\n";
         out << "constexpr unsigned " << name << "Words = " << layout.dpiWords() << ";\n";
         out << "constexpr uint32_t " << name << "TopMask = " << topDpiWordMask(layout.total_bits) << ";\n";
+        for (bool rec : {false, true}) {
         out << "template <typename Vec>\n";
-        out << "inline unsigned apply_" << name << "(uint64_t* m, const Vec* v) {\n";
+        out << "inline unsigned apply_" << name << (rec ? "_rec" : "") << "(uint64_t* m, const Vec* v"
+            << (rec ? ", uint64_t* chg" : "") << ") {\n";
         out << "    uint64_t diff_out = 0;\n";
         out << "    uint64_t diff_d = 0;\n";
         for (size_t j = 0; j < leaves.size(); ++j) {
@@ -1694,19 +1702,30 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
             }
             const bool read_out = regions.input_read_by_outputs.at(input->id.value);
             const bool read_d = regions.input_read_by_d.at(input->id.value);
+            const std::string ident = leafIdentifier(leaves[j]->leaf_name);
             out << "    {\n";
-            out << "        uint64_t* d = m + kInputWord_" << leafIdentifier(leaves[j]->leaf_name) << ";\n";
+            out << "        uint64_t* d = m + kInputWord_" << ident << ";\n";
+            // Recording variant: the same XORs also say whether the leaf changed since it
+            // was last stored; that bit (per ABI input id) is what EDGE records report.
+            const bool mark = rec && rec_sync_leaf_names.contains(leaves[j]->leaf_name);
+            if (mark) out << "        uint64_t changed = 0;\n";
             for (int k = 0; 64 * k < width; ++k) {
                 out << "        const uint64_t x" << k << " = dpiBits<" << layout.bit[j] + 64 * k << ", "
                     << std::min(64, width - 64 * k) << ">(v);\n";
                 if (read_out) out << "        diff_out |= d[" << k << "] ^ x" << k << ";\n";
                 if (read_d) out << "        diff_d |= d[" << k << "] ^ x" << k << ";\n";
+                if (mark) out << "        changed |= d[" << k << "] ^ x" << k << ";\n";
                 out << "        d[" << k << "] = x" << k << ";\n";
+            }
+            if (mark) {
+                out << "        chg[kInput_" << ident << " >> 6] |= uint64_t{changed != 0} << (kInput_" << ident
+                    << " & 63);\n";
             }
             out << "    }\n";
         }
         out << "    return (diff_out != 0 ? detail::kDirtyOutputs : 0U) | (diff_d != 0 ? detail::kDirtyD : 0U);\n";
         out << "}\n";
+        }
     };
     // Per packed output vector: gather_<name> writes EVERY DPI word of the
     // vector (bval 0 for logic vectors), each the OR of the masked leaf storage
@@ -1764,6 +1783,31 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     }
     if (!data_inputs.empty()) emitInputLanes("kDataIn", inputLeafPtrs(ports, data_inputs));
     if (!trace_only_inputs.empty()) emitInputLanes("kTraceOnlyIn", inputLeafPtrs(ports, trace_only_inputs));
+    // Recording: async data inputs are recorded as ASYNC(t, signal, value) when their
+    // value changes; the wrapper's record-mode change block passes their lanes, and the
+    // recorder's shadow (last recorded value) is what they are diffed against.
+    if (!ports.async_inputs.empty()) {
+        const auto async_leaves = inputLeafPtrs(ports, ports.async_inputs);
+        const LaneLayout layout = laneLayout(async_leaves);
+        out << "template <typename Vec>\n";
+        out << "inline void recordAsync_kAsyncIn(mate::abi::Recorder& rec, uint64_t time_ns, const Vec* v) {\n";
+        for (size_t j = 0; j < async_leaves.size(); ++j) {
+            const int width = async_leaves[j]->type.width;
+            const std::string ident = leafIdentifier(async_leaves[j]->leaf_name);
+            out << "    {\n";
+            out << "        uint64_t* s = rec.asyncShadow(kInput_" << ident << ");\n";
+            out << "        uint64_t changed = 0;\n";
+            for (int k = 0; 64 * k < width; ++k) {
+                out << "        const uint64_t x" << k << " = dpiBits<" << layout.bit[j] + 64 * k << ", "
+                    << std::min(64, width - 64 * k) << ">(v);\n";
+                out << "        changed |= s[" << k << "] ^ x" << k << ";\n";
+                out << "        s[" << k << "] = x" << k << ";\n";
+            }
+            out << "        if (changed != 0) rec.writeAsyncValue(time_ns, kInput_" << ident << ", s);\n";
+            out << "    }\n";
+        }
+        out << "}\n";
+    }
     out << "\n";
 
     // No static mutable state: everything per instance lives here (several
@@ -1780,6 +1824,9 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "    // Null unless " << prefix << "_enable_trace was called; "
         << prefix << "_trace_dump no-ops until then.\n";
     out << "    std::unique_ptr<mate::tracer::Tracer> tracer;\n";
+    out << "    // +MATE_DPI_RECORD: the recorder (created by " << prefix << "_enable_record; the instance's\n";
+    out << "    // rec pointer is set from the INIT record on).\n";
+    out << "    std::unique_ptr<mate::abi::Recorder> rec;\n";
     out << "    // Simulation instant whose input changes have been applied (by record\n";
     out << "    // calls or a cone call) but not yet traced. Flushed when a\n";
     out << "    // later instant arrives, or on destruction for the final instant.\n";
@@ -1807,6 +1854,10 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "                detail::settleAll(*instance);\n";
     out << "                tracer->dump(*pending_trace_time);\n";
     out << "            } catch (...) {}\n";
+    out << "        }\n";
+    out << "        if (rec) {\n";
+    out << "            if (instance) instance->rec = nullptr;\n";
+    out << "            rec->finish();\n";
     out << "        }\n";
     out << "        if (eval_log) {\n";
     out << "            std::fflush(eval_log);\n";
@@ -1843,6 +1894,10 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "Context& checkedContext(void* raw) {\n";
     out << "    if (!raw) failDpiCall(\"checkedContext\", " << cppString(config.module_name + " DPI received null context handle") << ");\n";
     out << "    return *static_cast<Context*>(raw);\n";
+    out << "}\n\n";
+    out << "mate::abi::Recorder& recorderOf(Context& context, const char* function_name) {\n";
+    out << "    if (!context.rec || !context.instance->rec) failDpiCall(function_name, \"recording is not active\");\n";
+    out << "    return *context.rec;\n";
     out << "}\n\n";
     // Per-instant trace batching. Every call that stores new input values calls
     // this FIRST (before applying them) and then sets pending_trace_time: a
@@ -1946,6 +2001,29 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "        context.eval_log_owned = true;\n";
     out << "    }\n";
     out << "}\n\n";
+    out << "void " << prefix
+        << "_enable_record(void* context_handle, const char* path, int32_t time_unit, int32_t time_precision) {\n";
+    out << "    Context& context = checkedContext(context_handle);\n";
+    out << "    if (context.rec) failDpiCall(\"" << prefix << "_enable_record\", \"recording already enabled\");\n";
+    out << "    if (!path || path[0] == '\\0') failDpiCall(\"" << prefix << "_enable_record\", \"record path is empty\");\n";
+    out << "    try {\n";
+    out << "        mate::abi::RecorderOptions options;\n";
+    out << "        options.path = path;\n";
+    out << "        options.top = " << cppString(config.top_module) << ";\n";
+    out << "        options.top_params = " << cppString(config.top_params) << ";\n";
+    out << "        options.mate_version = " << cppString(config.mate_version) << ";\n";
+    out << "        options.ir_hash = " << cppString(config.ir_hash) << ";\n";
+    out << "        options.time_unit_exp = time_unit;\n";
+    out << "        options.time_precision_exp = time_precision;\n";
+    out << "        options.observables_enabled = " << boolLiteral(config.emit_observables) << ";\n";
+    out << "        options.flops_initial_mode = MATE_FLOPS_INITIAL_ZERO;\n";
+    out << "        options.use_initial_values = true;\n";
+    out << "        options.strict_flop_init = " << config.strict_flop_init << ";\n";
+    out << "        context.rec = mate::abi::Recorder::open(*context.model, *context.instance, options);\n";
+    out << "    } catch (const std::exception& e) {\n";
+    out << "        failDpiCall(\"" << prefix << "_enable_record\", e.what());\n";
+    out << "    }\n";
+    out << "}\n\n";
     out << "void " << prefix << "_trace_dump(void* context_handle, uint64_t time_ns" << cGensParams(ngens) << ") {\n";
     out << "    Context& context = checkedContext(context_handle);\n";
     out << "    if (!context.tracer) return;\n";
@@ -2034,6 +2112,14 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     emitUpdateArrayWithCount("async_updates", init_async_inputs);
     emitUpdateArrayWithCount("sync_updates", ports.sync_inputs);
     out << "        check(mate_instance_init(context.instance, MATE_FLOPS_INITIAL_ZERO, 1, 0, async_updates, async_updates_count, sync_updates, sync_updates_count, &status), status, \"" << prefix << "_init_values\");\n";
+    out << "        if (context.rec) {\n";
+    out << "            try {\n";
+    out << "                context.rec->writeInit(time_ns, 0, MATE_FLOPS_INITIAL_ZERO, true);\n";
+    out << "            } catch (const std::exception& e) {\n";
+    out << "                failDpiCall(\"" << prefix << "_init_values\", e.what());\n";
+    out << "            }\n";
+    out << "            context.instance->rec = context.rec.get();\n";
+    out << "        }\n";
     out << "        logEvals(context, time_ns, \"init\");\n";
     out << "}\n\n";
 
@@ -2168,6 +2254,129 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         }
     }
 
+    // Recording variants (+MATE_DPI_RECORD, Verilator only; see src/abi/dpi_recording_format.md).
+    // Same state machine as the fast variants, with the recorder hooks: the input stores
+    // note which leaves changed (apply_*_rec), applies go through syncRec (COMMIT / RESET
+    // records stamped with the creating edge's time), and the edge calls write EDGE
+    // (pre-edge state, before the commit is pended) and ASYNC (the clock / reset level).
+    // A pending is applied (and its COMMIT written) by whichever call syncs first: the cone
+    // calls, the next edge call, or the wrapper's rec_sync process on every gen change.
+    for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
+        const auto& group = comb_analysis.groups[group_index];
+        const bool has_inputs = !group.input_leaves.empty();
+        const int out_words = laneLayout(outputLeafPtrs(ports, group.output_leaves)).dpiWords();
+        const std::string name = std::format("{}_cone_{}_rec", prefix, group_index);
+        out << "void " << name << "(void* context_handle, svBit initialized" << cGensParams(ngens);
+        if (has_inputs) out << ", const svBitVecVal* in";
+        out << ", svBitVecVal* out) {\n";
+        out << "    if (!initialized || !context_handle) {\n";
+        out << "        std::memset(out, 0, sizeof(svBitVecVal) * " << out_words << ");\n";
+        out << "        return;\n";
+        out << "    }\n";
+        out << "    Context& context = *static_cast<Context*>(context_handle);\n";
+        out << "    MateInstance& m = *context.instance;\n";
+        out << "    try {\n";
+        out << cGensArray(ngens);
+        out << "        mate::abi::Recorder& rec = recorderOf(context, \"" << name << "\");\n";
+        out << "        (void)rec;\n";
+        if (has_inputs) {
+            out << "        detail::markDirty(m, apply_kCone" << group_index << "In_rec(context.words, in, rec.inputChanged()));\n";
+        }
+        out << "        detail::syncRec(m, gens, kGens);\n";
+        out << "        detail::settleOutputs(m);\n";
+        out << "        gather_kCone" << group_index << "Out(context.words, out);\n";
+        out << "    } catch (const std::exception& e) {\n";
+        out << "        failDpiCall(\"" << name << "\", e.what());\n";
+        out << "    }\n";
+        out << "}\n\n";
+    }
+    for (const auto& process : edge_processes) {
+        const auto& port = ports.inputs[process.port_index];
+        const std::string name = prefix + "_" + edgeFunctionStem(ports, process) + "_rec";
+        std::string level_leaf;
+        std::string commit_call;
+        std::string level_dirty;
+        size_t level_input = 0;
+        if (process.is_clock) {
+            const auto& runtime_clock = runtimeClockForPortEdge(model, port, process.edge);
+            level_input = runtime_clock.source_input.value;
+            level_leaf = leafIdentifier(model.metadata().input_leaves.at(level_input).leaf_name);
+            commit_call = std::format(
+                "detail::clockEdgeRec(m, static_cast<size_t>(context.clocks[kClock_{}]), {}, {}, time_ns);",
+                clockHandleIdentifier(model.metadata(), runtime_clock), edgeAbiName(process.edge),
+                process.gen_index);
+        } else {
+            level_input = runtimeResetForPort(model, port).source_input.value;
+            level_leaf = leafIdentifier(port.leaves.front().leaf_name);
+            commit_call = std::format(
+                "detail::resetEdgeRec(m, static_cast<size_t>(context.resets[kReset_{}]), {}, {}, time_ns);",
+                leafIdentifier(port.leaves.front().leaf_name), edgeAbiName(process.edge), process.gen_index);
+        }
+        if (regions.input_read_by_outputs.at(level_input)) level_dirty += " | detail::kDirtyOutputs";
+        if (regions.input_read_by_d.at(level_input)) level_dirty += " | detail::kDirtyD";
+        out << "void " << name << "(void* context_handle, uint64_t time_ns";
+        if (process.commits) out << cGensParams(ngens);
+        if (!data_inputs.empty()) out << ", const svBitVecVal* in";
+        out << ") {\n";
+        out << "    Context& context = checkedContext(context_handle);\n";
+        out << "    MateInstance& m = *context.instance;\n";
+        out << "    try {\n";
+        out << "        mate::abi::Recorder& rec = recorderOf(context, \"" << name << "\");\n";
+        if (process.commits) {
+            out << cGensArray(ngens);
+            // Release due pendings first so their COMMIT records precede this edge's EDGE.
+            out << "        detail::syncRec(m, gens, kGens);\n";
+        }
+        if (!data_inputs.empty()) {
+            out << "        detail::markDirty(m, apply_kDataIn_rec(context.words, in, rec.inputChanged()));\n";
+        }
+        if (process.commits) {
+            out << "        detail::settleAll(m);\n";
+            out << "        detail::beginEdges(m, gens, kGens);\n";
+            if (process.is_clock) {
+                const auto& runtime_clock = runtimeClockForPortEdge(model, port, process.edge);
+                out << "        rec.writeEdge(time_ns, static_cast<uint32_t>(context.clocks[kClock_"
+                    << clockHandleIdentifier(model.metadata(), runtime_clock) << "]));\n";
+            }
+        }
+        out << "        " << commit_call << "\n";
+        out << "        rec.writeAsyncLevel(time_ns, kInput_" << level_leaf << ", "
+            << (process.edge == POSEDGE ? "true" : "false") << ");\n";
+        if (!level_dirty.empty()) out << "        detail::markDirty(m, 0U" << level_dirty << ");\n";
+        out << "    } catch (const std::exception& e) {\n";
+        out << "        failDpiCall(\"" << name << "\", e.what());\n";
+        out << "    }\n";
+        out << "}\n\n";
+    }
+    // Releases due pendings on every gen change (their COMMIT / RESET records are then
+    // written at the NBA of the edge's own timestep, whatever else is or is not called).
+    // (Only without output groups: every cone call syncs, and its always_comb wakes on every gen
+    // change, so with a group the pending is already applied at the edge's own NBA.)
+    if (ngens && comb_analysis.groups.empty()) {
+        const std::string name = prefix + "_rec_sync";
+        out << "void " << name << "(void* context_handle" << cGensParams(ngens) << ") {\n";
+        out << "    Context& context = checkedContext(context_handle);\n";
+        out << "    try {\n";
+        out << cGensArray(ngens);
+        out << "        recorderOf(context, \"" << name << "\");\n";
+        out << "        detail::syncRec(*context.instance, gens, kGens);\n";
+        out << "    } catch (const std::exception& e) {\n";
+        out << "        failDpiCall(\"" << name << "\", e.what());\n";
+        out << "    }\n";
+        out << "}\n\n";
+    }
+    if (!ports.async_inputs.empty()) {
+        const std::string name = prefix + "_rec_async";
+        out << "void " << name << "(void* context_handle, uint64_t time_ns, const svBitVecVal* in) {\n";
+        out << "    Context& context = checkedContext(context_handle);\n";
+        out << "    try {\n";
+        out << "        recordAsync_kAsyncIn(recorderOf(context, \"" << name << "\"), time_ns, in);\n";
+        out << "    } catch (const std::exception& e) {\n";
+        out << "        failDpiCall(\"" << name << "\", e.what());\n";
+        out << "    }\n";
+        out << "}\n\n";
+    }
+
     // Inputs that reach no comb cone (they only feed flop D) are not applied
     // between edges; only the DPI-side trace cares, so the wrapper calls this
     // (cold, tracing only) whenever one changes. Same lane store and trace
@@ -2254,6 +2463,9 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
         << "_trace_dump(\n        input chandle ctx,\n        input longint unsigned time_ns"
         << svGensFormals(sv_ngens) << "\n    );\n\n";
 
+    out << "    import \"DPI-C\" function void " << config.function_prefix
+        << "_enable_record(input chandle ctx, input string path, input int time_unit, input int time_precision);\n\n";
+
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_init_values(\n";
     emitSvImportArgs(out, input_leaves, {}, ports);
     out << "    );\n\n";
@@ -2312,6 +2524,37 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
         emitImportPair(edgeFunctionStem(ports, process), process.commits ? svGensFormals(sv_ngens) : "",
                        data_lanes);
     }
+    // Recording variants (+MATE_DPI_RECORD): Verilator only, bit-typed like the fast
+    // variants; the edge ones carry the time.
+    out << "`ifdef VERILATOR\n";
+    for (size_t group_index = 0; group_index < import_analysis.groups.size(); ++group_index) {
+        const auto& group = import_analysis.groups[group_index];
+        out << "    import \"DPI-C\" function void " << config.function_prefix << "_cone_" << group_index
+            << "_rec(\n        input chandle ctx,\n        input bit initialized" << svGensFormals(sv_ngens);
+        if (!group.input_leaves.empty()) {
+            out << std::format(",\n        input bit [{}:0] in_lanes",
+                               laneLayout(inputLeafPtrs(ports, group.input_leaves)).total_bits - 1);
+        }
+        out << std::format(",\n        output bit [{}:0] out_lanes\n    );\n",
+                           laneLayout(outputLeafPtrs(ports, group.output_leaves)).total_bits - 1);
+    }
+    for (const auto& process : sv_edge_processes) {
+        out << "    import \"DPI-C\" function void " << config.function_prefix << "_"
+            << edgeFunctionStem(ports, process) << "_rec(\n        input chandle ctx,\n        input longint unsigned time_ns"
+            << (process.commits ? svGensFormals(sv_ngens) : "");
+        if (!data_inputs.empty()) out << std::format(",\n        input bit [{}:0] in_lanes", data_bits - 1);
+        out << "\n    );\n";
+    }
+    if (sv_ngens && import_analysis.groups.empty()) {
+        out << "    import \"DPI-C\" function void " << config.function_prefix << "_rec_sync(\n        input chandle ctx"
+            << svGensFormals(sv_ngens) << "\n    );\n";
+    }
+    if (!ports.async_inputs.empty()) {
+        out << "    import \"DPI-C\" function void " << config.function_prefix
+            << "_rec_async(\n        input chandle ctx,\n        input longint unsigned time_ns,\n        input bit ["
+            << laneLayout(inputLeafPtrs(ports, ports.async_inputs)).total_bits - 1 << ":0] in_lanes\n    );\n";
+    }
+    out << "`endif\n\n";
     const auto sv_trace_only = traceOnlyInputs(import_analysis, data_inputs);
     if (!sv_trace_only.empty()) {
         out << "    import \"DPI-C\" function void " << config.function_prefix << "_record_trace_inputs(\n";
@@ -2512,7 +2755,10 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "    logic trace_active;\n";
     // Set when tracing or the eval log is on: the wrapper then calls the _full
     // (time-stamped, 4-state) variant of every hot entry point; see makeCpp.
-    out << "    logic mate_dbg;\n";
+    out << "    logic [1:0] mate_dbg;\n";
+    // Set by +MATE_DPI_RECORD (Verilator only): the wrapper then calls the _rec variant of
+    // every hot entry point (bit-typed like the fast path, plus the time on edge calls).
+
     out << "\n";
     out << "    initial begin\n";
     for (const auto& group : iface_groups) {
@@ -2531,14 +2777,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     }
     out << "        ctx = " << config.function_prefix << "_create_context();\n";
     out << "        trace_active = 1'b0;\n";
-    out << "        mate_dbg = 1'b0;\n";
+    out << "        mate_dbg = 2'b00;\n";
     out << "        begin\n";
     out << "            string mate_dpi_trace_path;\n";
     out << "            if ($value$plusargs(\"MATE_DPI_TRACE=%s\", mate_dpi_trace_path)) begin\n";
     out << "                " << config.function_prefix
         << "_enable_trace(ctx, mate_dpi_trace_path, $test$plusargs(\"MATE_DPI_TRACE_FLAT\"));\n";
     out << "                trace_active = 1'b1;\n";
-    out << "                mate_dbg = 1'b1;\n";
+    out << "                mate_dbg[0] = 1'b1;\n";
     out << "            end\n";
     out << "        end\n";
     out << "        begin\n";
@@ -2546,7 +2792,21 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "            if ($value$plusargs(\"MATE_DPI_EVAL_LOG=%s\", mate_dpi_eval_log_path)) begin\n";
     out << "                " << config.function_prefix
         << "_enable_eval_log(ctx, mate_dpi_eval_log_path);\n";
-    out << "                mate_dbg = 1'b1;\n";
+    out << "                mate_dbg[0] = 1'b1;\n";
+    out << "            end\n";
+    out << "        end\n";
+    out << "        begin\n";
+    out << "            string mate_dpi_record_path;\n";
+    out << "            if ($value$plusargs(\"MATE_DPI_RECORD=%s\", mate_dpi_record_path)) begin\n";
+    out << "`ifdef VERILATOR\n";
+    out << "                if (mate_dbg[0]) $fatal(1, \"" << config.module_name
+        << ": +MATE_DPI_RECORD cannot be combined with +MATE_DPI_TRACE or +MATE_DPI_EVAL_LOG\");\n";
+    out << "                " << config.function_prefix
+        << "_enable_record(ctx, mate_dpi_record_path, $timeunit, $timeprecision);\n";
+    out << "                mate_dbg[1] = 1'b1;\n";
+    out << "`else\n";
+    out << "                $fatal(1, \"" << config.module_name << ": +MATE_DPI_RECORD requires Verilator\");\n";
+    out << "`endif\n";
     out << "            end\n";
     out << "        end\n";
     out << "        initialized = 1'b0;\n";
@@ -2617,11 +2877,16 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // mate_dbg (tracing / eval log) is set, and the logic-typed _full variant
     // otherwise (4-state simulators always; see makeCpp).
     auto emitDpiCall = [&](std::string_view indent, const std::string& name, const std::string& middle_args,
-                           const std::string& lane_args) {
+                           const std::string& lane_args, bool rec_with_time) {
         const std::string fn = config.function_prefix + "_" + name;
         out << "`ifdef VERILATOR\n";
-        out << indent << "if (mate_dbg) " << fn << "_full(ctx, $time" << middle_args << lane_args << ");\n";
-        out << indent << "else " << fn << "(ctx" << middle_args << lane_args << ");\n";
+        // One flag test on the hot path, as before recording existed: mate_dbg is nonzero when
+        // tracing / eval log (bit 0) or recording (bit 1) is on.
+        out << indent << "if (mate_dbg != 2'b00) begin\n";
+        out << indent << "    if (mate_dbg[0]) " << fn << "_full(ctx, $time" << middle_args << lane_args << ");\n";
+        out << indent << "    else " << fn << "_rec(ctx" << (rec_with_time ? ", $time" : "")
+            << middle_args << lane_args << ");\n";
+        out << indent << "end else " << fn << "(ctx" << middle_args << lane_args << ");\n";
         out << "`else\n";
         out << indent << fn << "_full(ctx, $time" << middle_args << lane_args << ");\n";
         out << "`endif\n";
@@ -2633,7 +2898,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         if (!group.input_leaves.empty()) lane_args += ", " + svLaneConcat(ports, group.input_leaves, "            ");
         lane_args += ", " + out_vec;
         out << "    always_comb begin\n";
-        emitDpiCall("        ", std::format("cone_{}", group_index), ", initialized" + svGensActuals(ngens), lane_args);
+        emitDpiCall("        ", std::format("cone_{}", group_index), ", initialized" + svGensActuals(ngens), lane_args, false);
         const LaneLayout out_layout = laneLayout(outputLeafPtrs(ports, group.output_leaves));
         for (size_t j = 0; j < group.output_leaves.size(); ++j) {
             const LeafIndex index = group.output_leaves[j];
@@ -2665,6 +2930,23 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "        end\n";
         out << "    end\n\n";
     }
+    // Recording (+MATE_DPI_RECORD): async data inputs are recorded when they change
+    // (ASYNC records carry their own $time). An unknown (X/Z) value is fatal, like on the
+    // _full path.
+    if (!ports.async_inputs.empty()) {
+        out << "`ifdef VERILATOR\n";
+        out << "    always @(";
+        emitSensitivityList(uniquePortNames(ports.async_inputs, nullptr));
+        out << ") begin\n";
+        out << "        if (initialized && mate_dbg[1]) begin\n";
+        out << "            if ($isunknown(" << svLaneConcat(ports, ports.async_inputs, "                ")
+            << ")) $fatal(1, \"" << config.module_name << " only accepts 2-state async data inputs while recording\");\n";
+        out << "            " << config.function_prefix << "_rec_async(ctx, $time, "
+            << svLaneConcat(ports, ports.async_inputs, "                ") << ");\n";
+        out << "        end\n";
+        out << "    end\n";
+        out << "`endif\n\n";
+    }
     // Edge processes: one per (clock/reset signal, edge). They write NO outputs.
     // Each makes ONE fused DPI call (see makeCpp): it stores every data input;
     // an edge that commits (a clock's active edge, a reset's active edge) also
@@ -2689,7 +2971,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             << " only accepts 2-state " << net << " values\");\n";
         out << "            end\n";
         emitDpiCall("            ", edgeFunctionStem(ports, process),
-                    process.commits ? svGensActuals(ngens) : "", data_lane_args);
+                    process.commits ? svGensActuals(ngens) : "", data_lane_args, true);
         if (process.commits) {
             out << "            gen_" << process.gen_index << " <= gen_" << process.gen_index << " + 1;\n";
         } else {
@@ -2714,6 +2996,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << ") begin\n";
         out << "        if (initialized && trace_active) " << config.function_prefix
             << "_trace_dump(ctx, $time" << svGensActuals(ngens) << ");\n";
+        // Recording: release due pendings at the NBA of the edge's own timestep, so their
+        // COMMIT / RESET records are written even when no other call happens.
+        if (comb_analysis.groups.empty()) {
+            out << "`ifdef VERILATOR\n";
+            out << "        if (initialized && mate_dbg[1]) " << config.function_prefix << "_rec_sync(ctx"
+                << svGensActuals(ngens) << ");\n";
+            out << "`endif\n";
+        }
         out << "    end\n\n";
     }
     out << "endmodule\n";
@@ -3649,6 +3939,11 @@ struct NativeFlopCommitCode {
     // pending block, in block order, and the block's word count.
     std::vector<std::vector<size_t>> clock_pending_storage_indices;
     std::vector<size_t> clock_pending_words;
+    // Recording (+MATE_DPI_RECORD): the recorded FlopQ slots (recording id =
+    // position) and the recording variants of the apply functions.
+    std::vector<size_t> rec_q_storage_indices;
+    std::vector<std::string> reset_apply_rec_fn_names;
+    std::vector<std::string> clock_apply_rec_fn_names;
 };
 
 // Emits, per reset domain, a native reset-apply function (writes the reset
@@ -3725,6 +4020,8 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
     }
 
     out << "namespace {\n\n";
+    std::ostringstream rec_text;
+    std::map<size_t, size_t> rec_qid;
 
     result.flopd_snapshot_fn_name = "snapshotFlopD";
     out << "void " << result.flopd_snapshot_fn_name
@@ -3743,6 +4040,12 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
         std::set<size_t> written_slots;
         out << "bool " << fn_name << "(uint64_t* m) {\n";
         out << "    uint64_t diff = 0;\n";
+        // Recording variant: the same stores; each slot whose words changed is reported
+        // (recording ids are patched in once every slot has one, see below).
+        const std::string rec_fn_name = fn_name + "Rec";
+        result.reset_apply_rec_fn_names.push_back(rec_fn_name);
+        rec_text << "bool " << rec_fn_name << "(uint64_t* m, mate::abi::Recorder& rec) {\n";
+        rec_text << "    uint64_t diff = 0;\n";
         auto flop_it = rt.flops_by_reset.find(reset_meta.domain_id);
         if (flop_it != rt.flops_by_reset.end()) {
             for (RuntimeFlopId flop_id : flop_it->second) {
@@ -3761,6 +4064,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                     // words past the leaf's are zero, as copyToWords wrote them),
                     // compared against live Q before the store.
                     const size_t leaf_words = wordsForWidth(leaf.type.width);
+                    rec_text << "    {\n        uint64_t slot_diff = 0;\n";
                     for (size_t i = 0; i < layout.storage_words.at(q); ++i) {
                         uint64_t word = 0;
                         if (i < leaf_words) {
@@ -3771,12 +4075,19 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                         const size_t at = layout.storage_offset.at(q) + i;
                         out << "    diff |= m[" << at << "] ^ 0x" << std::format("{:x}", word) << "ULL;\n";
                         out << "    m[" << at << "] = 0x" << std::format("{:x}", word) << "ULL;\n";
+                        rec_text << "        slot_diff |= m[" << at << "] ^ 0x" << std::format("{:x}", word) << "ULL;\n";
+                        rec_text << "        m[" << at << "] = 0x" << std::format("{:x}", word) << "ULL;\n";
                     }
+                    rec_text << "        if (slot_diff != 0) rec.commitSlot(@Q" << q << "@, m + "
+                             << layout.storage_offset.at(q) << ");\n";
+                    rec_text << "        diff |= slot_diff;\n    }\n";
                 }
             }
         }
         out << "    return diff != 0;\n";
         out << "}\n\n";
+        rec_text << "    return diff != 0;\n";
+        rec_text << "}\n\n";
         result.reset_written_storage_indices.emplace_back(written_slots.begin(), written_slots.end());
     }
 
@@ -3919,6 +4230,74 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
         }
         out << "    return diff != 0;\n";
         out << "}\n\n";
+
+        // Recording variant of the apply: the same copy; a slot whose words changed is
+        // reported with its recording id.
+        const std::string apply_rec_name = apply_name + "Rec";
+        result.clock_apply_rec_fn_names.push_back(apply_rec_name);
+        out << "bool " << apply_rec_name
+            << "(uint64_t* m, const uint64_t* pending, mate::abi::Recorder& rec) {\n";
+        out << "    uint64_t diff = 0;\n";
+        // Changed slots are written straight into the recorder's buffer through a local
+        // cursor (the id varint and the value size are compile-time constants).
+        out << "    uint8_t* d = rec.slotCursor();\n";
+        for (const auto& [q, offset] : q_offset) {
+            const size_t n = wordsForWidth(storageSlotWidth(q));
+            const size_t at = layout.storage_offset.at(q);
+            const size_t qid = result.rec_q_storage_indices.size();
+            rec_qid[q] = qid;
+            result.rec_q_storage_indices.push_back(q);
+            out << "    {\n        uint64_t slot_diff = 0;\n";
+            if (n == 1) {
+                out << "        slot_diff = m[" << at << "] ^ pending[" << offset << "];\n";
+                out << "        m[" << at << "] = pending[" << offset << "];\n";
+            } else {
+                out << "        for (size_t i = 0; i < " << n << "; ++i) {\n";
+                out << "            slot_diff |= m[" << at << " + i] ^ pending[" << offset << " + i];\n";
+                out << "            m[" << at << " + i] = pending[" << offset << " + i];\n";
+                out << "        }\n";
+            }
+            {
+                std::string emit;
+                size_t idlen = 0;
+                for (size_t v = qid;; v >>= 7) {
+                    const unsigned byte = (v & 0x7f) | (v >= 0x80 ? 0x80 : 0);
+                    emit += std::format("d[{}] = 0x{:x}; ", idlen++, byte);
+                    if (v < 0x80) break;
+                }
+                const size_t nbytes = (static_cast<size_t>(storageSlotWidth(q)) + 7) / 8;
+                if (nbytes <= 8) {
+                    emit += std::format("{{ const uint64_t v = pending[{}]; std::memcpy(d + {}, &v, 8); }} ", offset, idlen);
+                } else {
+                    emit += std::format("std::memcpy(d + {}, pending + {}, {}); ", idlen, offset, nbytes);
+                }
+                emit += std::format("d += {};", idlen + nbytes);
+                out << "        if (slot_diff != 0) { " << emit << " }\n";
+            }
+            out << "        diff |= slot_diff;\n    }\n";
+        }
+        out << "    rec.setSlotCursor(d);\n";
+        out << "    return diff != 0;\n";
+        out << "}\n\n";
+    }
+
+    // Reset-written slots outside every clock block (none in practice) still need a
+    // recording id; then the reset recording variants get their ids patched in.
+    for (const auto& slots : result.reset_written_storage_indices) {
+        for (size_t q : slots) {
+            if (rec_qid.contains(q)) continue;
+            rec_qid[q] = result.rec_q_storage_indices.size();
+            result.rec_q_storage_indices.push_back(q);
+        }
+    }
+    {
+        std::string text = rec_text.str();
+        for (size_t at = text.find("@Q"); at != std::string::npos; at = text.find("@Q", at)) {
+            const size_t end = text.find('@', at + 1);
+            const size_t q = std::stoull(text.substr(at + 2, end - at - 2));
+            text.replace(at, end - at + 1, std::to_string(rec_qid.at(q)));
+        }
+        out << text;
     }
 
     // Applies FlopsInitial to every flop Q leaf in declaration order. Flops
@@ -3999,7 +4378,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
                                    const ModelPorts& ports,
                                    const RtlRuntimeModel& model) {
     std::ostringstream out;
-    out << "#include \"abi/abi_native.h\"\n\n";
+    out << "#include \"abi/abi_native.h\"\n";
+    out << "#include \"abi/dpi_recorder.h\"\n\n";
     out << "#include \"sim/fixed_value.h\"\n";
     out << "#include \"util/word_ops.h\"\n\n";
     out << "#include <cstring>\n";
@@ -4165,6 +4545,11 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     };
     emitFnList("clock_pend", flop_commit_code.clock_pend_fn_names);
     emitFnList("clock_apply", flop_commit_code.clock_apply_fn_names);
+    emitFnList("clock_apply_rec", flop_commit_code.clock_apply_rec_fn_names);
+    emitFnList("reset_apply_rec", flop_commit_code.reset_apply_rec_fn_names);
+    out << "    metadata.rec_q_storage_indices = ";
+    emitIndexList(flop_commit_code.rec_q_storage_indices);
+    out << ";\n";
     out << "    metadata.clock_pending_storage_indices = {";
     for (size_t i = 0; i < flop_commit_code.clock_pending_storage_indices.size(); ++i) {
         if (i) out << ", ";

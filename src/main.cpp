@@ -7,6 +7,7 @@
 #include "util/source_loc.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -19,6 +20,19 @@
 using namespace mate;
 
 namespace {
+
+// 64-bit FNV-1a, lowercase hex: the IR identity recorded in +MATE_DPI_RECORD headers
+// (src/abi/dpi_recording_format.md).
+std::string fnv1a64Hex(const std::string& bytes) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char c : bytes) {
+        h ^= c;
+        h *= 0x100000001b3ULL;
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
 
 void printUsage(const char* progName) {
     std::cerr << "Usage: " << progName << " [options] <source1.v> [source2.v ...]\n"
@@ -358,6 +372,19 @@ int main(int argc, char** argv) {
         }
 
         if (dpiLibMode) {
+            // Identity of the IR the model is generated from: the bytes of the --ir file, or the
+            // serialization of the compiled IR (the two agree: the IR round-trips exactly).
+            std::string irHash;
+            if (fromIr) {
+                std::ifstream irBytes(irPath, std::ios::binary);
+                std::ostringstream irText;
+                irText << irBytes.rdbuf();
+                irHash = fnv1a64Hex(irText.str());
+            } else {
+                std::ostringstream irText;
+                writeMateIRJson(mateir, irText);
+                irHash = fnv1a64Hex(irText.str());
+            }
             std::cout << "========================================\n";
             std::cout << "Generating DPI glue and native model...\n";
             std::cout << "========================================\n";
@@ -369,6 +396,10 @@ int main(int argc, char** argv) {
             dpiConfig.module_name = moduleName;
             dpiConfig.function_prefix = functionPrefix;
             dpiConfig.emit_observables = dpiObservables;
+            dpiConfig.mate_version = MATE_VERSION_STRING;
+            dpiConfig.top_params = paramsStr;
+            dpiConfig.strict_flop_init = fromIr ? 2 : (strictFlopInit ? 1 : 0);
+            dpiConfig.ir_hash = irHash;
             DpiCodegenOutput codegenOutput = generateDpiCodegen(dpiConfig, runtimeModel);
 
             std::cout << "Compiling into " << dpiOutLibStr << "...\n";

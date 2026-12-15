@@ -252,6 +252,16 @@ def run_static_check(name, build_target):
 def run_simulate(name, build_target, plusargs="", require=None):
     """Run the Verilator-vs-DPI simulation recipe for a PASS test."""
     work_dir = TESTS_DIR / name / "work" / "verilator"
+    # Opt-in recording (MATE_REGRESSION_RECORD_DIR=<dir>): the DPI model also writes its
+    # +MATE_DPI_RECORD stream; the run fails unless tools/dpi_record_dump.py decodes it to
+    # the END record.
+    record_dir = os.environ.get("MATE_REGRESSION_RECORD_DIR")
+    record_path = None
+    if record_dir:
+        Path(record_dir).mkdir(parents=True, exist_ok=True)
+        record_path = Path(record_dir).resolve() / f"{name}.rec"
+        record_path.unlink(missing_ok=True)
+        plusargs = f"{plusargs} +MATE_DPI_RECORD={record_path}".strip()
     # DPI_BUILD_TARGET=noop prevents each per-test sub-make from re-invoking
     # cmake on the shared build directory, which would race when tests run in
     # parallel; the tree is built once upfront. DPI_BUILD_PRESET still selects
@@ -286,6 +296,18 @@ def run_simulate(name, build_target, plusargs="", require=None):
             f"\n[regression] required sentinel '{require}' not found; "
             "treating as failure.\n"
         )
+    if record_path is not None:
+        if not record_path.exists():
+            return False, output + f"\n[regression] no recording written at {record_path}\n"
+        dump = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "dpi_record_dump.py"), "--summary", str(record_path)],
+            capture_output=True, text=True,
+        )
+        if dump.returncode != 0:
+            return False, output + (
+                f"\n[regression] recording {record_path} did not decode to END "
+                f"(rc={dump.returncode}): {dump.stdout}{dump.stderr}\n"
+            )
     return True, output
 
 

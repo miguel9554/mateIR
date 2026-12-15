@@ -108,13 +108,28 @@ void storeEdgeLevel(MateInstance& instance, size_t input_index, MateEdge edge) {
 // Only a FlopQ word that actually changes dirties the regions: applying a
 // pending that leaves every Q as it was (e.g. a flop re-committing its own
 // value, or a clock-only step) cannot change any evaluated value.
-void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
+//
+// Rec (recording): the same applies through the recording variants, each reported as a
+// COMMIT / RESET record stamped with the pending's edge time. Stream order = apply order
+// (clock pendings first, then resets), so reset dominance replays correctly.
+namespace {
+template <bool Rec>
+void syncApplyImpl(MateInstance& instance, const uint32_t* gens, size_t ngens) {
     const MateModel& model = *instance.model;
     bool changed = false;
+    if constexpr (Rec) {
+        if (!instance.rec) throw mate::CompilerError("Mate ABI: recording sync without an active recorder");
+    }
     for (size_t c = 0; c < instance.clock_pending.size(); ++c) {
         auto& p = instance.clock_pending[c];
         if (!pendingDue(p, gens)) continue;
-        changed |= model.clock_apply[c](instance.words.data(), p.words.data());
+        if constexpr (Rec) {
+            instance.rec->beginSlots(mate::abi::kRecCommit, p.rec_time, static_cast<uint32_t>(c), 0);
+            changed |= model.clock_apply_rec[c](instance.words.data(), p.words.data(), *instance.rec);
+            instance.rec->endSlots();
+        } else {
+            changed |= model.clock_apply[c](instance.words.data(), p.words.data());
+        }
         p.valid = false;
     }
     for (size_t r = 0; r < instance.reset_pending.size(); ++r) {
@@ -128,12 +143,33 @@ void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
                     model.resets[r].display_name, model.clocks[c].display_name));
             }
         }
-        changed |= model.reset_apply[r](instance.words.data());
+        if constexpr (Rec) {
+            instance.rec->beginSlots(mate::abi::kRecReset, p.rec_time, static_cast<uint32_t>(r),
+                                     model.resets[r].active_edge == MATE_EDGE_POSEDGE ? 1 : 0);
+            changed |= model.reset_apply_rec[r](instance.words.data(), *instance.rec);
+            instance.rec->endSlots();
+        } else {
+            changed |= model.reset_apply[r](instance.words.data());
+        }
         p.valid = false;
     }
     if (changed) markDirty(instance, kDirtyOutputs | kDirtyD);
     instance.synced_gens.assign(gens, gens + ngens);
     instance.synced_valid = true;
+}
+} // namespace
+
+void syncApply(MateInstance& instance, const uint32_t* gens, size_t ngens) {
+    if (instance.rec) {
+        throw mate::CompilerError(
+            "Mate ABI: non-recording sync apply while +MATE_DPI_RECORD recording is active "
+            "(it would change Q without a COMMIT record)");
+    }
+    syncApplyImpl<false>(instance, gens, ngens);
+}
+
+void syncApplyRec(MateInstance& instance, const uint32_t* gens, size_t ngens) {
+    syncApplyImpl<true>(instance, gens, ngens);
 }
 
 void beginEdges(MateInstance& instance, const uint32_t* gens, size_t ngens) {
@@ -163,7 +199,9 @@ void beginEdges(MateInstance& instance, const uint32_t* gens, size_t ngens) {
 // (same tag) merges: an entry is replaced only where the new commit changes
 // the slot against live Q (as the first commit's untouched entries must
 // survive a commit that leaves them alone, e.g. one now held by a reset).
-void clockEdge(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t gen_index) {
+namespace {
+template <bool Rec>
+void clockEdgeImpl(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t gen_index, uint64_t time) {
     const MateModel& model = *instance.model;
     const AbiClock& clock = model.clocks[clock_id];
     storeEdgeLevel(instance, clock.source_storage_index, edge);
@@ -187,18 +225,42 @@ void clockEdge(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t g
         }
     }
     markPending(pending, gen_index, tag);
+    if constexpr (Rec) pending.rec_time = time;
+    else (void)time;
+}
+} // namespace
+
+void clockEdge(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t gen_index) {
+    clockEdgeImpl<false>(instance, clock_id, edge, gen_index, 0);
+}
+
+void clockEdgeRec(MateInstance& instance, size_t clock_id, MateEdge edge, int32_t gen_index, uint64_t time) {
+    clockEdgeImpl<true>(instance, clock_id, edge, gen_index, time);
 }
 
 // The reset values are constants, so a reset pending is only a tag: applying
 // it runs reset_apply, which writes every slot the reset owns (even one whose
 // live value already equals the reset value: a clock pending of the same sync
 // may hold a different value for it).
-void resetEdge(MateInstance& instance, size_t reset_id, MateEdge edge, int32_t gen_index) {
+namespace {
+template <bool Rec>
+void resetEdgeImpl(MateInstance& instance, size_t reset_id, MateEdge edge, int32_t gen_index, uint64_t time) {
     const AbiReset& reset = instance.model->resets[reset_id];
     storeEdgeLevel(instance, reset.source_storage_index, edge);
     if (edge != reset.active_edge) return;
     MateInstance::PendingCommit& pending = instance.reset_pending[reset_id];
     markPending(pending, gen_index, commitTag(instance, pending, gen_index));
+    if constexpr (Rec) pending.rec_time = time;
+    else (void)time;
+}
+} // namespace
+
+void resetEdge(MateInstance& instance, size_t reset_id, MateEdge edge, int32_t gen_index) {
+    resetEdgeImpl<false>(instance, reset_id, edge, gen_index, 0);
+}
+
+void resetEdgeRec(MateInstance& instance, size_t reset_id, MateEdge edge, int32_t gen_index, uint64_t time) {
+    resetEdgeImpl<true>(instance, reset_id, edge, gen_index, time);
 }
 
 } // namespace mate::abi::detail
@@ -690,6 +752,10 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
     model.evaluate_d = generated_metadata.evaluate_d;
     model.reset_apply = generated_metadata.reset_apply;
     model.clock_pend = generated_metadata.clock_pend;
+    model.rec_q_storage_indices = generated_metadata.rec_q_storage_indices;
+    model.reset_apply_rec = generated_metadata.reset_apply_rec;
+    model.clock_apply_rec = generated_metadata.clock_apply_rec;
+    model.reset_written_storage_indices = generated_metadata.reset_written_storage_indices;
     model.clock_apply = generated_metadata.clock_apply;
     model.clock_pending_storage_indices = generated_metadata.clock_pending_storage_indices;
     model.clock_pending_words = generated_metadata.clock_pending_words;
@@ -768,6 +834,12 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
             }
         }
         model.reset_overlapping_clocks.push_back(std::move(overlapping));
+    }
+    if (!model.reset_apply_rec.empty() || !model.clock_apply_rec.empty()) {
+        if (model.reset_apply_rec.size() != model.resets.size() ||
+            model.clock_apply_rec.size() != model.clocks.size()) {
+            throw mate::CompilerError("Mate ABI: generated recording apply tables do not match the reset/clock domains");
+        }
     }
     for (const auto& fn : model.reset_apply) {
         if (!fn) throw mate::CompilerError("Mate ABI: generated model has a null reset-apply function");
@@ -874,6 +946,11 @@ MateStatusCode mate_instance_init(MateInstance* instance,
                                   MateStatus* status) {
     return guard(status, [&]() {
         MateInstance& checked = checkedInstance(instance);
+        if (checked.rec) {
+            throw mate::CompilerError(
+                "Mate ABI: mate_instance_init while +MATE_DPI_RECORD recording is active "
+                "(re-init changes Q without a record)");
+        }
         std::mt19937_64 rng(seed);
         checked.snapshot_valid = false;
         checked.snapshot_gens.clear();

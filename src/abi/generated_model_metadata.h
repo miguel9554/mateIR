@@ -14,6 +14,8 @@
 
 namespace mate::abi {
 
+class Recorder;  // abi/dpi_recorder.h
+
 struct GeneratedInputMetadata {
     std::string_view leaf_name;
     int32_t width = 0;
@@ -119,6 +121,12 @@ using GeneratedClockPendFn = void (*)(
 // whether any FlopQ word changed.
 using GeneratedClockApplyFn = bool (*)(uint64_t* m, const uint64_t* pending);
 
+// Recording variants (+MATE_DPI_RECORD, abi/dpi_recorder.h) of the apply functions:
+// same stores, and each Q slot whose words changed is also reported to the recorder
+// (Recorder::commitSlot with the slot's recording id, rec_q_storage_indices order).
+using GeneratedResetApplyRecFn = bool (*)(uint64_t* m, Recorder& rec);
+using GeneratedClockApplyRecFn = bool (*)(uint64_t* m, const uint64_t* pending, Recorder& rec);
+
 // Applies FlopsInitial to every flop Q leaf in the design, in generated
 // (flop-declaration) order. When use_initial_values is true, flops with a
 // declaration initializer take that value instead of the mode.
@@ -171,6 +179,12 @@ struct GeneratedModelMetadata {
     std::vector<GeneratedClockApplyFn> clock_apply;
     std::vector<std::vector<size_t>> clock_pending_storage_indices;
     std::vector<size_t> clock_pending_words;
+    // Recording support: the recorded FlopQ slots (storage indices; recording id =
+    // position), every clock-block slot then any reset-written slot outside a block,
+    // and the recording variants of reset_apply / clock_apply (one per domain).
+    std::vector<size_t> rec_q_storage_indices;
+    std::vector<GeneratedResetApplyRecFn> reset_apply_rec;
+    std::vector<GeneratedClockApplyRecFn> clock_apply_rec;
     // Set alongside the region evaluators for native models.
     GeneratedFlopsInitFn flops_init = nullptr;
     // Storage (observable) indices of every FlopD leaf slot, unique, in

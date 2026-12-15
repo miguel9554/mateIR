@@ -27,6 +27,13 @@ struct DpiCodegenConfig {
     // traced or introspected, and every observable read throws rather than
     // returning stale words.
     bool emit_observables = true;
+    // Recording (+MATE_DPI_RECORD) header metadata, embedded in the generated glue.
+    std::string mate_version;
+    std::string ir_hash;
+    // Top parameter overrides as given on the command line ("K=V,..."); empty under --ir.
+    std::string top_params;
+    // --strict-flop-init: 0 off, 1 on, 2 unknown (model built from an IR file).
+    int strict_flop_init = 2;
 };
 
 struct DpiCodegenOutput {

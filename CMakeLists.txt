@@ -165,6 +165,7 @@ set(RTL_RUNTIME_COMPILER_SOURCES
 
 set(ABI_NATIVE_SOURCES
     src/abi/abi_native.cpp
+    src/abi/dpi_recorder.cpp
 )
 
 set(TRACER_SOURCES

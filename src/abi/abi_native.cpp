@@ -652,6 +652,7 @@ std::vector<AbiObservable> buildObservables(const GeneratedModelMetadata& genera
             .is_signed = input.is_signed,
             .storage_kind = AbiObservableStorageKind::Input,
             .storage_index = i,
+            .domain = input.kind == MATE_INPUT_SYNC ? input.clock_id : mate::abi::kGeneratedDomainAsync,
         });
     }
 
@@ -664,6 +665,7 @@ std::vector<AbiObservable> buildObservables(const GeneratedModelMetadata& genera
             .is_signed = output.is_signed,
             .storage_kind = AbiObservableStorageKind::Output,
             .storage_index = i,
+            .domain = output.domain,
         });
     }
 
@@ -683,6 +685,7 @@ std::vector<AbiObservable> buildObservables(const GeneratedModelMetadata& genera
             .is_signed = name.is_signed,
             .storage_kind = AbiObservableStorageKind::Storage,
             .storage_index = name.storage_index,
+            .domain = name.domain,
         });
     }
 
@@ -722,6 +725,14 @@ void populateGeneratedMetadata(MateModel& model, const GeneratedModelMetadata& g
     model.observable_storage = buildObservableStorage(generated_metadata);
     model.observables = buildObservables(generated_metadata);
     model.params = buildParams(generated_metadata);
+    model.record_info = mate::abi::detail::AbiRecordInfo{
+        .module_name = std::string(generated_metadata.record_info.module_name),
+        .top = std::string(generated_metadata.record_info.top),
+        .top_params = std::string(generated_metadata.record_info.top_params),
+        .mate_version = std::string(generated_metadata.record_info.mate_version),
+        .ir_hash = std::string(generated_metadata.record_info.ir_hash),
+        .strict_flop_init = generated_metadata.record_info.strict_flop_init,
+    };
 
     size_t after_inputs = 0;
     auto input_offsets = cumulativeWordOffsets(model.input_storage, 0, after_inputs);

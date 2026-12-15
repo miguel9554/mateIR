@@ -25,10 +25,19 @@ struct GeneratedInputMetadata {
     int32_t reset_id = -1;
 };
 
+// Domain of a signal for waveform reconstruction (replay): the ABI clock id whose edge
+// evaluation shows it (>= 0, a synchronous signal), kGeneratedDomainAsync, or
+// kGeneratedDomainStatic (a constant), or kGeneratedDomainNoClock (synchronous to a domain with no
+// ABI clock: only replay needs the clock, and it throws on such a signal).
+inline constexpr int32_t kGeneratedDomainAsync = -1;
+inline constexpr int32_t kGeneratedDomainStatic = -2;
+inline constexpr int32_t kGeneratedDomainNoClock = -3;
+
 struct GeneratedOutputMetadata {
     std::string_view leaf_name;
     int32_t width = 0;
     bool is_signed = false;
+    int32_t domain = kGeneratedDomainAsync;
 };
 
 struct GeneratedClockMetadata {
@@ -82,6 +91,7 @@ struct GeneratedObservableMetadata {
     int32_t width = 0;
     bool is_signed = false;
     size_t storage_index = 0;
+    int32_t domain = kGeneratedDomainAsync;
 };
 
 // Every generated function addresses ONE per-instance word buffer `m` at
@@ -136,7 +146,19 @@ using GeneratedFlopsInitFn = void (*)(
     bool use_initial_values,
     std::mt19937_64& rng);
 
+// Identity of the model build, embedded for the replay tool's header check against a
+// recording (abi/dpi_recorder.h RecorderOptions carries the same values at record time).
+struct GeneratedRecordInfo {
+    std::string_view module_name;  // SV wrapper module: the top VCD scope of the DPI trace
+    std::string_view top;
+    std::string_view top_params;
+    std::string_view mate_version;
+    std::string_view ir_hash;
+    int32_t strict_flop_init = 2;  // 0 off, 1 on, 2 unknown (built from an IR file)
+};
+
 struct GeneratedModelMetadata {
+    GeneratedRecordInfo record_info;
     std::vector<GeneratedInputMetadata> inputs;
     std::vector<GeneratedOutputMetadata> outputs;
     std::vector<GeneratedClockMetadata> clocks;

@@ -132,6 +132,11 @@ public:
     // header. Throws CompilerError (message names the problem) on any failure.
     static std::unique_ptr<Recorder> open(const MateModel& model, MateInstance& instance,
                                           const RecorderOptions& options);
+    // The header bytes (through the end of the header body) a recording of this model would
+    // start with, for `options` (only path is ignored). The replay tool compares them with a
+    // recording's own header.
+    static std::vector<uint8_t> expectedHeader(const MateModel& model, const MateInstance& instance,
+                                               const RecorderOptions& options);
     ~Recorder();
     Recorder(const Recorder&) = delete;
     Recorder& operator=(const Recorder&) = delete;

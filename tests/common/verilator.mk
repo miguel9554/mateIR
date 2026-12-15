@@ -1,4 +1,4 @@
-.PHONY: simulate clean force prep
+.PHONY: simulate clean force prep replay
 
 TRACE_FORMAT ?= VCD
 ifeq ($(TRACE_FORMAT),VCD)
@@ -229,6 +229,42 @@ $(OUT): $(GEN_DIR)/tb.sv $(DPI_LIB) | prep
 		-LDFLAGS '$(abspath $(DPI_LIB)) $(DPI_SANITIZE_LDFLAGS)' \
 		$(SRCS) \
 		$(DPI_TIME_C)
+
+# --- offline reconstruction (src/replay) -------------------------------------
+# 'make replay' builds mate-replay: replay_entry.cpp + libmate-replay.a linked with this test's
+# generated model archive. Replay needs a model with observables; when this test is built
+# compute-only (DPI_OBSERVABLES=0) a second, observable-enabled archive is generated from the same
+# IR into $(DPI_GEN_DIR)/replay. Use:
+#   make simulate DPI=1 PLUSARGS=+MATE_DPI_RECORD=run.rec
+#   $(REPLAY_BIN) vcd run.rec -o run.vcd   (see src/replay/replay.md)
+REPLAY_ENTRY = $(abspath $(PROJECT_ROOT)/src/replay/replay_entry.cpp)
+REPLAY_LIB_FILE = $(abspath $(BUILD_DIR)/libmate-replay.a)
+REPLAY_BIN = $(DPI_GEN_DIR)/mate-replay
+ifeq ($(DPI_OBSERVABLES),0)
+REPLAY_MODEL_DIR = $(DPI_GEN_DIR)/replay
+REPLAY_MODEL_LIB = $(REPLAY_MODEL_DIR)/$(MODULE_NAME)_dpi.a
+$(REPLAY_MODEL_LIB): $(IR_FILE) $(BUILD_DIR)/mate $(DPI_LINK_LIB_FILES) | prep
+	mkdir -p $(REPLAY_MODEL_DIR)
+	$(SANITIZER_ENV) $(BUILD_DIR)/mate \
+		--ir $(IR_FILE) \
+		--dpi-lib \
+		--top $(MODULE_NAME) \
+		--output-dir $(REPLAY_MODEL_DIR) \
+		--module-name $(MODULE_NAME)_dpi \
+		--function-prefix mate_$(MODULE_NAME) \
+		--dpi-out-lib $@ \
+		--dpi-include-dirs $(DPI_INCLUDE_DIRS) \
+		--dpi-link-libs $(DPI_LINK_LIBS) \
+		$(DPI_CXX_FLAGS_ARG)
+else
+REPLAY_MODEL_LIB = $(DPI_LIB)
+endif
+
+$(REPLAY_BIN): $(REPLAY_MODEL_LIB) $(REPLAY_LIB_FILE) $(REPLAY_ENTRY)
+	c++ -std=c++20 -O2 $(DPI_SANITIZE_FLAGS) -I$(abspath $(PROJECT_ROOT)/src) $(REPLAY_ENTRY) \
+		$(REPLAY_LIB_FILE) $(abspath $(REPLAY_MODEL_LIB)) -pthread -o $@
+
+replay: $(REPLAY_BIN)
 
 clean:
 	rm -rf obj_dir waves.vcd waves.fst $(DPI_GEN_DIR)

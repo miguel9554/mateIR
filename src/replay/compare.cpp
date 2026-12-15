@@ -1,0 +1,535 @@
+#include "replay/compare.h"
+
+#include "util/source_loc.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <format>
+#include <map>
+#include <string_view>
+#include <unordered_map>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace mate::replay {
+
+namespace {
+
+[[noreturn]] void bad(const std::string& what) { throw CompilerError("mate-replay: " + what); }
+
+struct VcdVar {
+    std::string path;  // dot-joined scope path + name
+    uint64_t code;
+    uint32_t width;
+};
+
+uint64_t idCode(std::string_view id) {
+    uint64_t c = 0;
+    for (char ch : id) c = c * 95 + static_cast<uint64_t>(ch - 32);
+    return c;
+}
+
+// Streaming VCD reader: header (vars, timescale) then time groups.
+class Vcd {
+public:
+    explicit Vcd(const std::string& path) : path_(path) {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) bad(std::format("cannot open VCD '{}'", path));
+        struct stat st{};
+        ::fstat(fd_, &st);
+        size_ = static_cast<size_t>(st.st_size);
+        void* m = size_ ? ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0) : nullptr;
+        if (size_ == 0 || m == MAP_FAILED) bad(std::format("cannot map VCD '{}'", path));
+        ::madvise(m, size_, MADV_SEQUENTIAL);
+        data_ = static_cast<const char*>(m);
+        p_ = data_;
+        end_ = data_ + size_;
+        parseHeader();
+        next_time_ = 0;  // values before the first '#' count as time 0
+        has_next_ = true;
+    }
+    ~Vcd() {
+        if (data_) ::munmap(const_cast<char*>(data_), size_);
+        if (fd_ >= 0) ::close(fd_);
+    }
+    Vcd(const Vcd&) = delete;
+    Vcd& operator=(const Vcd&) = delete;
+
+    const std::vector<VcdVar>& vars() const { return vars_; }
+    int64_t psPerTick() const { return ps_per_tick_; }
+
+    bool hasNext() const { return has_next_; }
+    int64_t nextTimePs() const { return next_time_ * ps_per_tick_; }
+
+    // Consumes the pending group: calls fn(code, canonical value) per value line, then reads up to the
+    // next '#' marker.
+    template <typename Fn>
+    void consume(Fn&& fn) {
+        std::string val;
+        while (p_ < end_) {
+            skipWs();
+            if (p_ >= end_) break;
+            const char c = *p_;
+            if (c == '#') {
+                ++p_;
+                int64_t t = 0;
+                while (p_ < end_ && *p_ >= '0' && *p_ <= '9') t = t * 10 + (*p_++ - '0');
+                next_time_ = t;
+                has_next_ = true;
+                return;
+            }
+            if (c == '$') {
+                skipDirective();
+                continue;
+            }
+            if (c == 'b' || c == 'B') {
+                ++p_;
+                const char* s = p_;
+                while (p_ < end_ && *p_ != ' ' && *p_ != '\n' && *p_ != '\r') ++p_;
+                canonical(s, p_, val);
+                skipWs();
+                const char* i0 = p_;
+                while (p_ < end_ && *p_ > ' ') ++p_;
+                fn(idCode(std::string_view(i0, static_cast<size_t>(p_ - i0))), val);
+            } else if (c == 'r' || c == 'R') {
+                while (p_ < end_ && *p_ != '\n') ++p_;
+            } else {
+                const char s = c;
+                ++p_;
+                const char* i0 = p_;
+                while (p_ < end_ && *p_ > ' ') ++p_;
+                val.assign(1, static_cast<char>(s == 'X' ? 'x' : s == 'Z' ? 'z' : s));
+                fn(idCode(std::string_view(i0, static_cast<size_t>(p_ - i0))), val);
+            }
+        }
+        has_next_ = false;
+    }
+
+private:
+    void skipWs() {
+        while (p_ < end_ && (*p_ == ' ' || *p_ == '\n' || *p_ == '\r' || *p_ == '\t')) ++p_;
+    }
+    std::string_view token() {
+        skipWs();
+        const char* s = p_;
+        while (p_ < end_ && *p_ > ' ') ++p_;
+        return std::string_view(s, static_cast<size_t>(p_ - s));
+    }
+    void skipDirective() {
+        const std::string_view t = token();
+        if (t == "$comment") {
+            while (true) {
+                const std::string_view u = token();
+                if (u.empty() || u == "$end") return;
+            }
+        }
+        // $dumpvars / $end / $dumpall ...: the value lines inside are read as ordinary lines
+    }
+    static void canonical(const char* s, const char* e, std::string& out) {
+        while (s + 1 < e && *s == '0') ++s;
+        out.assign(s, static_cast<size_t>(e - s));
+        for (char& ch : out) {
+            if (ch == 'X') ch = 'x';
+            if (ch == 'Z') ch = 'z';
+        }
+    }
+    void parseHeader() {
+        std::vector<std::string> scopes;
+        while (true) {
+            const std::string_view t = token();
+            if (t.empty()) bad(std::format("VCD '{}' has no $enddefinitions", path_));
+            if (t == "$enddefinitions") {
+                while (token() != "$end") {}
+                break;
+            }
+            if (t == "$scope") {
+                token();  // kind
+                scopes.emplace_back(token());
+                while (token() != "$end") {}
+            } else if (t == "$upscope") {
+                if (scopes.empty()) bad("VCD upscope underflow");
+                scopes.pop_back();
+                while (token() != "$end") {}
+            } else if (t == "$var") {
+                token();  // type
+                const auto w = token();
+                const auto id = token();
+                const auto name = token();
+                VcdVar v;
+                for (const auto& s : scopes) v.path += s + ".";
+                v.path += std::string(name);
+                v.code = idCode(id);
+                v.width = static_cast<uint32_t>(std::stoul(std::string(w)));
+                vars_.push_back(std::move(v));
+                while (token() != "$end") {}
+            } else if (t == "$timescale") {
+                std::string ts;
+                while (true) {
+                    const auto u = token();
+                    if (u == "$end" || u.empty()) break;
+                    ts += std::string(u);
+                }
+                size_t i = 0;
+                int64_t mag = 0;
+                while (i < ts.size() && ts[i] >= '0' && ts[i] <= '9') mag = mag * 10 + (ts[i++] - '0');
+                const std::string unit = ts.substr(i);
+                int64_t ps = unit == "fs" ? 0 : unit == "ps" ? 1 : unit == "ns" ? 1000 : unit == "us" ? 1000000
+                           : unit == "ms" ? 1000000000 : unit == "s" ? 1000000000000LL : -1;
+                if (ps < 0 || mag == 0) bad(std::format("VCD '{}': unsupported timescale '{}'", path_, ts));
+                if (unit == "fs") bad("femtosecond VCD timescales are not supported");
+                ps_per_tick_ = mag * ps;
+            } else {
+                while (true) {
+                    const auto u = token();
+                    if (u == "$end" || u.empty()) break;
+                }
+            }
+        }
+    }
+
+    std::string path_;
+    int fd_ = -1;
+    size_t size_ = 0;
+    const char* data_ = nullptr;
+    const char* p_ = nullptr;
+    const char* end_ = nullptr;
+    std::vector<VcdVar> vars_;
+    int64_t ps_per_tick_ = 1000;
+    int64_t next_time_ = 0;
+    bool has_next_ = false;
+};
+
+struct Sig {
+    std::string path;
+    SigClass cls;
+    int32_t domain;
+    bool q;
+    bool mapped = false;
+    std::string rv, ov;
+    bool rset = false, oset = false;
+    bool in_dirty = false;
+    uint64_t checks = 0, mismatches = 0, excused = 0;
+    int64_t first_bad_time = -1;
+    std::string first_bad_r, first_bad_o;
+    bool param = false;
+    int64_t settle_until = -1;
+    int64_t last_excused = -1;  // per-signal settle window (ignore PATH@<=PS)
+    bool allow_unchecked = false;
+    std::string unchecked_reason;
+    bool ignored = false;
+    std::vector<int64_t> ignore_times;
+    std::string ignore_reason;
+};
+
+} // namespace
+
+int compareVcd(const Replayer& rp, const CompareOptions& opts) {
+    const RecFile& rec = rp.recording();
+    const RecHeader& hdr = rec.header();
+    Vcd recon(opts.recon_vcd);
+    Vcd oracle(opts.oracle_vcd);
+
+    // ---- signal tables ----
+    std::vector<Sig> sigs;
+    for (const auto& s : rp.signals()) {
+        Sig g;
+        g.path = s.path;
+        g.cls = s.cls;
+        g.domain = s.domain;
+        g.q = s.q;
+        g.param = s.param;
+        for (const auto& [spec, reason] : opts.allow_unchecked) {
+            if (s.path == spec || s.path.starts_with(spec + ".")) {
+                g.allow_unchecked = true;
+                g.unchecked_reason = reason;
+            }
+        }
+        for (const auto& [spec, reason] : opts.ignore) {
+            // "PATH" excludes the signal (and its children) entirely; "PATH@PS" excuses only its checks at that time, "PATH@<=PS" its checks at or before it.
+            const auto at = spec.find('@');
+            const std::string prefix = spec.substr(0, at);
+            if (s.path == prefix || s.path.starts_with(prefix + ".")) {
+                if (at == std::string::npos) {
+                    g.ignored = true;
+                    g.ignore_reason = reason;
+                } else if (spec.compare(at + 1, 2, "<=") == 0) {
+                    g.settle_until = std::max<int64_t>(g.settle_until, std::stoll(spec.substr(at + 3)));
+                    g.ignore_reason = reason;
+                } else {
+                    g.ignore_times.push_back(std::stoll(spec.substr(at + 1)));
+                    g.ignore_reason = reason;
+                }
+            }
+        }
+        sigs.push_back(std::move(g));
+    }
+    std::map<std::string, std::vector<uint32_t>> by_path;
+    for (uint32_t i = 0; i < sigs.size(); ++i) by_path[sigs[i].path].push_back(i);
+
+    std::unordered_map<uint64_t, std::vector<uint32_t>> recon_codes, oracle_codes;
+    const std::string recon_prefix = rp.topScope() + ".";
+    const std::string oracle_prefix = opts.oracle_scope + ".";
+    size_t recon_matched = 0, oracle_in_scope = 0;
+    std::vector<uint8_t> recon_seen(sigs.size(), 0), oracle_seen(sigs.size(), 0);
+    for (const auto& v : recon.vars()) {
+        if (!v.path.starts_with(recon_prefix)) continue;
+        const auto it = by_path.find(v.path.substr(recon_prefix.size()));
+        if (it == by_path.end()) continue;
+        for (uint32_t i : it->second) {
+            if (recon_seen[i]) continue;
+            recon_seen[i] = 1;
+            recon_codes[v.code].push_back(i);
+            ++recon_matched;
+        }
+    }
+    for (const auto& v : oracle.vars()) {
+        if (!v.path.starts_with(oracle_prefix)) continue;
+        ++oracle_in_scope;
+        std::string key = v.path.substr(oracle_prefix.size());
+        auto it = by_path.find(key);
+        if (it == by_path.end()) {
+            // The DPI names flatten generate-block scopes ("g_blk[3]_x"); an RTL VCD has the scope "g_blk[3]" with "x".
+            for (size_t p = key.find("]."); p != std::string::npos; p = key.find("].", p + 1)) key[p + 1] = '_';
+            it = by_path.find(key);
+        }
+        if (it == by_path.end()) continue;
+        for (uint32_t i : it->second) {
+            if (oracle_seen[i]) continue;
+            oracle_seen[i] = 1;
+            oracle_codes[v.code].push_back(i);
+        }
+    }
+    if (oracle_in_scope == 0) bad(std::format("oracle VCD has no signals under scope '{}'", opts.oracle_scope));
+    size_t unmapped = 0, recon_missing = 0;
+    for (uint32_t i = 0; i < sigs.size(); ++i) {
+        sigs[i].mapped = recon_seen[i] && oracle_seen[i];
+        if (!recon_seen[i]) ++recon_missing;
+        else if (!oracle_seen[i]) ++unmapped;
+    }
+
+    // ---- frame points: EDGE times per domain (ps) ----
+    const int64_t ps_per_unit = [&] {
+        int64_t e = hdr.time_unit_exp + 12;  // 10^e ps per recording tick
+        if (e < 0) bad("recording time unit is finer than 1 ps");
+        int64_t v = 1;
+        while (e-- > 0) v *= 10;
+        return v;
+    }();
+    std::vector<std::pair<int64_t, uint32_t>> edges;
+    {
+        Cursor cur = rec.begin();
+        Rec r;
+        while (rec.next(cur, r)) {
+            if (r.kind != kEdge) continue;
+            Payload pl{r.p, r.end};
+            edges.push_back({r.time * ps_per_unit, static_cast<uint32_t>(pl.varint())});
+        }
+        std::stable_sort(edges.begin(), edges.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    }
+
+    // ---- sweep ----
+    std::vector<std::vector<uint32_t>> dirty_sync(hdr.clocks.size());
+    std::vector<uint32_t> dirty_async;
+    std::vector<uint32_t> touched_async;
+    auto markDirty = [&](uint32_t i) {
+        Sig& g = sigs[i];
+        if (!g.mapped || g.ignored) return;
+        if (g.cls == SigClass::Sync) {
+            if (!g.in_dirty) {
+                g.in_dirty = true;
+                if (g.domain < 0 || static_cast<size_t>(g.domain) >= dirty_sync.size()) {
+                    bad(std::format("synchronous signal '{}' has clock domain {} outside the header's {} clocks", g.path, g.domain, dirty_sync.size()));
+                }
+                dirty_sync[g.domain].push_back(i);
+            }
+        } else if (!g.in_dirty) {
+            g.in_dirty = true;
+            dirty_async.push_back(i);
+        }
+    };
+    // Returns whether the two values differ NOW, whether or not this check was excused: a signal stays dirty
+    // while it differs, so an excused (settle window / PATH@PS) difference that never changes again is
+    // re-checked at every later frame point instead of being forgotten.
+    auto check = [&](Sig& g, int64_t t_ps) -> bool {
+        if (!g.rset || !g.oset) return false;
+        const bool differs = g.rv != g.ov;
+        if ((opts.settle_ps > 0 && t_ps <= opts.settle_ps) || t_ps <= g.settle_until) {
+            // An equal value inside the window is a real comparison; only a differing one is excused.
+            if (differs) {
+                ++g.excused;
+                g.last_excused = t_ps;
+            }
+            else ++g.checks;
+            return differs;
+        }
+        ++g.checks;
+        if (differs) {
+            if (std::find(g.ignore_times.begin(), g.ignore_times.end(), t_ps) != g.ignore_times.end()) {
+                ++g.excused;
+                g.last_excused = t_ps;
+                return true;
+            }
+            if (g.mismatches++ == 0) {
+                g.first_bad_time = t_ps;
+                g.first_bad_r = g.rv;
+                g.first_bad_o = g.ov;
+            }
+        }
+        return differs;
+    };
+    uint64_t total_checks = 0;
+    size_t ei = 0;
+    const int64_t kInf = INT64_MAX;
+    while (true) {
+        const int64_t tr = recon.hasNext() ? recon.nextTimePs() : kInf;
+        const int64_t to = oracle.hasNext() ? oracle.nextTimePs() : kInf;
+        const int64_t te = ei < edges.size() ? edges[ei].first : kInf;
+        const int64_t t = std::min({tr, to, te});
+        if (t == kInf) break;
+        // Sync frame points: just before the groups at time t.
+        while (ei < edges.size() && edges[ei].first == t) {
+            const uint32_t dom = edges[ei].second;
+            ++ei;
+            if (dom >= dirty_sync.size()) bad("EDGE record names a clock outside the header");
+            auto& lst = dirty_sync[dom];
+            size_t keep = 0;
+            for (uint32_t i : lst) {
+                Sig& g = sigs[i];
+                const bool differs = check(g, t);
+                ++total_checks;
+                if (differs) lst[keep++] = i;  // still differing (even if excused): stays dirty
+                else g.in_dirty = false;
+            }
+            lst.resize(keep);
+        }
+        const bool any = tr == t || to == t;
+        if (tr == t) {
+            recon.consume([&](uint64_t code, const std::string& v) {
+                const auto it = recon_codes.find(code);
+                if (it == recon_codes.end()) return;
+                for (uint32_t i : it->second) {
+                    if (sigs[i].rset && sigs[i].rv == v) continue;
+                    sigs[i].rv = v;
+                    sigs[i].rset = true;
+                    markDirty(i);
+                }
+            });
+        }
+        if (to == t) {
+            oracle.consume([&](uint64_t code, const std::string& v) {
+                const auto it = oracle_codes.find(code);
+                if (it == oracle_codes.end()) return;
+                for (uint32_t i : it->second) {
+                    if (sigs[i].oset && sigs[i].ov == v) continue;
+                    sigs[i].ov = v;
+                    sigs[i].oset = true;
+                    markDirty(i);
+                }
+            });
+        }
+        if (any && !dirty_async.empty()) {
+            // Async signals are compared at the end of every time they changed on either side.
+            size_t keep = 0;
+            for (uint32_t i : dirty_async) {
+                Sig& g = sigs[i];
+                const bool differs = check(g, t);
+                ++total_checks;
+                if (differs) dirty_async[keep++] = i;
+                else g.in_dirty = false;
+            }
+            dirty_async.resize(keep);
+        }
+    }
+
+    // ---- report ----
+    size_t compared = 0, bad_sigs = 0, ignored_bad = 0, ignored_n = 0, never = 0, allowed_never = 0, params_compared = 0, params_mapped = 0;
+    std::vector<std::string> never_lines;
+    uint64_t mismatches = 0, excused_total = 0;
+    for (const auto& g : sigs) {
+        if (!g.mapped) continue;
+        excused_total += g.excused;
+        if (g.ignored) {
+            ++ignored_n;
+            if (g.mismatches) ++ignored_bad;
+            continue;
+        }
+        if (g.param) {
+            ++params_mapped;
+            if (g.checks) ++params_compared;
+        }
+        if (g.checks) {
+            ++compared;
+        } else if (g.allow_unchecked) {
+            ++allowed_never;
+        } else {
+            ++never;
+            const char* why = !g.rset ? "recon VCD never gave it a value"
+                              : !g.oset ? "oracle VCD never gave it a value"
+                              : g.excused ? "only excused checks (settle window / time-specific ignore)"
+                                          : "no frame point after both sides had a value";
+            never_lines.push_back(std::format("  NEVER-CHECKED {} [{}{}{} domain {}]: {}", g.path, g.cls == SigClass::Sync ? "sync" : "async",
+                                              g.q ? " Q" : "", g.param ? " param" : "", g.domain, why));
+        }
+        if (g.mismatches) {
+            ++bad_sigs;
+            mismatches += g.mismatches;
+        }
+    }
+    std::printf("compare vs %s: signals=%zu mapped=%zu name-unmapped(in %s)=%zu missing-in-recon=%zu\n", opts.label.c_str(),
+                sigs.size(), sigs.size() - unmapped - recon_missing, opts.label.c_str(), unmapped, recon_missing);
+    std::printf("  compared=%zu never-checked=%zu ignored=%zu (of which mismatching %zu) checks=%llu\n", compared, never,
+                ignored_n, ignored_bad, static_cast<unsigned long long>(total_checks));
+    std::printf("  parameters: mapped=%zu compared=%zu; allowed-unchecked (written exceptions)=%zu\n", params_mapped, params_compared,
+                allowed_never);
+    for (size_t k = 0; k < never_lines.size() && k < 400; ++k) std::printf("%s\n", never_lines[k].c_str());
+    for (const auto& g : sigs) {
+        if (g.mapped && !g.ignored && !g.checks && g.allow_unchecked) {
+            std::printf("  ALLOWED-UNCHECKED %s: %s\n", g.path.c_str(), g.unchecked_reason.c_str());
+        }
+    }
+    if (opts.verbose) {
+        unsigned n = 0;
+        for (uint32_t i = 0; i < sigs.size(); ++i) {
+            if (recon_seen[i] && !oracle_seen[i] && n++ < 400) std::printf("  NAME-UNMAPPED %s\n", sigs[i].path.c_str());
+        }
+    }
+    std::printf("  mismatching signals=%zu mismatching checks=%llu\n", bad_sigs, static_cast<unsigned long long>(mismatches));
+    if (opts.settle_ps > 0 || excused_total) {
+        std::printf("  excused checks (differing): %llu (settle <= %lld ps: %s; or time-specific ignores)\n",
+                    static_cast<unsigned long long>(excused_total), static_cast<long long>(opts.settle_ps),
+                    opts.settle_reason.c_str());
+    }
+    if (opts.verbose) {
+        unsigned n = 0;
+        for (const auto& g : sigs) {
+            if (g.mapped && !g.ignored && g.excused && n++ < 400) {
+                std::printf("  EXCUSED %s: %llu differing checks, last at %lld ps\n", g.path.c_str(),
+                            static_cast<unsigned long long>(g.excused), static_cast<long long>(g.last_excused));
+            }
+        }
+    }
+    unsigned shown = 0;
+    for (const auto& g : sigs) {
+        if (!g.mapped || g.ignored || !g.mismatches) continue;
+        if (shown++ >= opts.max_report) {
+            std::printf("  ... (more mismatching signals not shown)\n");
+            break;
+        }
+        std::printf("  MISMATCH %s [%s%s domain %d] x%llu first at %lld ps: recon=%s %s=%s\n", g.path.c_str(),
+                    g.cls == SigClass::Sync ? "sync" : "async", g.q ? " Q" : "", g.domain,
+                    static_cast<unsigned long long>(g.mismatches), static_cast<long long>(g.first_bad_time),
+                    g.first_bad_r.c_str(), opts.label.c_str(), g.first_bad_o.c_str());
+    }
+    for (const auto& g : sigs) {
+        if (g.mapped && g.ignored && g.mismatches) {
+            std::printf("  IGNORED-MISMATCH %s: %s\n", g.path.c_str(), g.ignore_reason.c_str());
+        }
+    }
+    return (bad_sigs == 0 && never == 0 && compared > 0) ? 0 : 1;
+}
+
+} // namespace mate::replay

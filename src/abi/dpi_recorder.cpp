@@ -53,69 +53,13 @@ bool writeAll(int fd, const uint8_t* data, size_t n) {
 
 uint32_t valueBytes(int32_t width) { return static_cast<uint32_t>((width + 7) / 8); }
 
-} // namespace
-
-void Recorder::flushAll() noexcept {
-    try {
-        std::lock_guard<std::mutex> lock(registryMutex());
-        for (Recorder* r : registry()) {
-            if (!r->finished_) r->flush();
-        }
-    } catch (...) {
-    }
-}
-
-std::unique_ptr<Recorder> Recorder::open(const MateModel& model, MateInstance& instance,
-                                         const RecorderOptions& options) {
-    if constexpr (std::endian::native != std::endian::little) {
-        throw CompilerError("Mate DPI recording: big-endian hosts are not supported");
-    }
-    if (model.rec_q_storage_indices.empty() && !model.clock_pending_storage_indices.empty()) {
-        bool any = false;
-        for (const auto& block : model.clock_pending_storage_indices) any |= !block.empty();
-        if (any) throw CompilerError("Mate DPI recording: the generated model has no recording tables");
-    }
-    if (!model.observables_enabled) {
-        // Allowed: the recording carries no internal observables anyway.
-    }
-    std::unique_ptr<Recorder> rec(new Recorder());
-    rec->path_ = options.path;
-    rec->words_ = instance.words.data();
-
+// Header bytes (magic ... body) of a recording of 'model': the layout section is derived from the
+// model alone (input / Q-slot word offsets are passed in, resolved against an instance).
+RecBuf buildRecordingHeader(const MateModel& model, const std::vector<uint32_t>& in_off,
+                            const std::vector<uint32_t>& q_off,
+                            const std::map<size_t, uint32_t>& q_of_storage, const RecorderOptions& options) {
     const size_t nin = model.inputs.size();
-    rec->in_off_.resize(nin);
-    rec->in_bytes_.resize(nin);
-    rec->in_width_.resize(nin);
-    rec->sync_mask_.assign((nin + 63) / 64, 0);
-    rec->in_changed_.assign((nin + 63) / 64, 0);
-    for (size_t i = 0; i < nin; ++i) {
-        const auto& in = model.inputs[i];
-        rec->in_off_[i] = static_cast<uint32_t>(instance.input_words.dataAt(in.storage_index) - rec->words_);
-        rec->in_bytes_[i] = valueBytes(in.width);
-        rec->in_width_[i] = static_cast<uint32_t>(in.width);
-        if (in.kind == MATE_INPUT_SYNC) rec->sync_mask_[i >> 6] |= uint64_t{1} << (i & 63);
-    }
-    rec->input_region_words_ = instance.input_words.totalWords();
-    rec->shadow_.assign(rec->input_region_words_, 0);
-
     const size_t nq = model.rec_q_storage_indices.size();
-    rec->q_off_.resize(nq);
-    rec->q_bytes_.resize(nq);
-    std::map<size_t, uint32_t> q_of_storage;
-    for (size_t q = 0; q < nq; ++q) {
-        const size_t idx = model.rec_q_storage_indices[q];
-        rec->q_off_[q] = static_cast<uint32_t>(instance.observable_words.dataAt(idx) - rec->words_);
-        rec->q_bytes_[q] = valueBytes(model.observable_storage.at(idx).width);
-        if (!q_of_storage.emplace(idx, static_cast<uint32_t>(q)).second) {
-            throw CompilerError("Mate DPI recording: duplicate Q slot in the recording table");
-        }
-    }
-
-    rec->max_edge_bytes_ = 64;
-    for (size_t i = 0; i < nin; ++i) rec->max_edge_bytes_ += 5 + rec->in_bytes_[i] + 8;
-    rec->max_slots_bytes_ = 64;
-    for (size_t q = 0; q < nq; ++q) rec->max_slots_bytes_ += 5 + rec->q_bytes_[q] + 8;
-
     // ---- layout section (hashed) ----
     RecBuf layout;
     layout.varint(nin);
@@ -128,7 +72,7 @@ std::unique_ptr<Recorder> Recorder::open(const MateModel& model, MateInstance& i
         layout.put8(static_cast<uint8_t>(in.kind));
         layout.svarint(in.clock_id);
         layout.svarint(in.reset_id);
-        layout.varint(rec->in_off_[i]);
+        layout.varint(in_off[i]);
     }
     layout.varint(model.clocks.size());
     for (size_t c = 0; c < model.clocks.size(); ++c) {
@@ -173,7 +117,7 @@ std::unique_ptr<Recorder> Recorder::open(const MateModel& model, MateInstance& i
         const auto& slot = model.observable_storage.at(idx);
         layout.varint(static_cast<uint64_t>(slot.width));
         layout.put8(slot.is_signed ? 1 : 0);
-        layout.varint(rec->q_off_[q]);
+        layout.varint(q_off[q]);
         layout.svarint(clock_of_q[q]);
         const auto it = names_of_storage.find(idx);
         const size_t count = it == names_of_storage.end() ? 0 : it->second.size();
@@ -219,6 +163,71 @@ std::unique_ptr<Recorder> Recorder::open(const MateModel& model, MateInstance& i
     head.u64le(body.size());
     head.bytes(body.data(), body.size());
 
+    return head;
+}
+
+} // namespace
+
+void Recorder::flushAll() noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(registryMutex());
+        for (Recorder* r : registry()) {
+            if (!r->finished_) r->flush();
+        }
+    } catch (...) {
+    }
+}
+
+std::unique_ptr<Recorder> Recorder::open(const MateModel& model, MateInstance& instance,
+                                         const RecorderOptions& options) {
+    if constexpr (std::endian::native != std::endian::little) {
+        throw CompilerError("Mate DPI recording: big-endian hosts are not supported");
+    }
+    if (model.rec_q_storage_indices.empty() && !model.clock_pending_storage_indices.empty()) {
+        bool any = false;
+        for (const auto& block : model.clock_pending_storage_indices) any |= !block.empty();
+        if (any) throw CompilerError("Mate DPI recording: the generated model has no recording tables");
+    }
+    std::unique_ptr<Recorder> rec(new Recorder());
+    rec->path_ = options.path;
+    rec->words_ = instance.words.data();
+
+    const size_t nin = model.inputs.size();
+    rec->in_off_.resize(nin);
+    rec->in_bytes_.resize(nin);
+    rec->in_width_.resize(nin);
+    rec->sync_mask_.assign((nin + 63) / 64, 0);
+    rec->in_changed_.assign((nin + 63) / 64, 0);
+    for (size_t i = 0; i < nin; ++i) {
+        const auto& in = model.inputs[i];
+        rec->in_off_[i] = static_cast<uint32_t>(instance.input_words.dataAt(in.storage_index) - rec->words_);
+        rec->in_bytes_[i] = valueBytes(in.width);
+        rec->in_width_[i] = static_cast<uint32_t>(in.width);
+        if (in.kind == MATE_INPUT_SYNC) rec->sync_mask_[i >> 6] |= uint64_t{1} << (i & 63);
+    }
+    rec->input_region_words_ = instance.input_words.totalWords();
+    rec->shadow_.assign(rec->input_region_words_, 0);
+
+    const size_t nq = model.rec_q_storage_indices.size();
+    rec->q_off_.resize(nq);
+    rec->q_bytes_.resize(nq);
+    std::map<size_t, uint32_t> q_of_storage;
+    for (size_t q = 0; q < nq; ++q) {
+        const size_t idx = model.rec_q_storage_indices[q];
+        rec->q_off_[q] = static_cast<uint32_t>(instance.observable_words.dataAt(idx) - rec->words_);
+        rec->q_bytes_[q] = valueBytes(model.observable_storage.at(idx).width);
+        if (!q_of_storage.emplace(idx, static_cast<uint32_t>(q)).second) {
+            throw CompilerError("Mate DPI recording: duplicate Q slot in the recording table");
+        }
+    }
+
+    rec->max_edge_bytes_ = 64;
+    for (size_t i = 0; i < nin; ++i) rec->max_edge_bytes_ += 5 + rec->in_bytes_[i] + 8;
+    rec->max_slots_bytes_ = 64;
+    for (size_t q = 0; q < nq; ++q) rec->max_slots_bytes_ += 5 + rec->q_bytes_[q] + 8;
+
+    const RecBuf head = buildRecordingHeader(model, rec->in_off_, rec->q_off_, q_of_storage, options);
+
     rec->fd_ = ::open(options.path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (rec->fd_ < 0) {
         throw CompilerError(std::format("Mate DPI recording: cannot open '{}' for writing: {}", options.path,
@@ -234,6 +243,24 @@ std::unique_ptr<Recorder> Recorder::open(const MateModel& model, MateInstance& i
         registry().push_back(rec.get());
     }
     return rec;
+}
+
+std::vector<uint8_t> Recorder::expectedHeader(const MateModel& model, const MateInstance& instance,
+                                             const RecorderOptions& options) {
+    const uint64_t* words = instance.words.data();
+    std::vector<uint32_t> in_off(model.inputs.size());
+    for (size_t i = 0; i < in_off.size(); ++i) {
+        in_off[i] = static_cast<uint32_t>(instance.input_words.dataAt(model.inputs[i].storage_index) - words);
+    }
+    std::vector<uint32_t> q_off(model.rec_q_storage_indices.size());
+    std::map<size_t, uint32_t> q_of_storage;
+    for (size_t q = 0; q < q_off.size(); ++q) {
+        const size_t idx = model.rec_q_storage_indices[q];
+        q_off[q] = static_cast<uint32_t>(instance.observable_words.dataAt(idx) - words);
+        q_of_storage.emplace(idx, static_cast<uint32_t>(q));
+    }
+    const RecBuf head = buildRecordingHeader(model, in_off, q_off, q_of_storage, options);
+    return std::vector<uint8_t>(head.data(), head.data() + head.size());
 }
 
 Recorder::~Recorder() {

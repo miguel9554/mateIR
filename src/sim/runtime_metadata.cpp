@@ -92,6 +92,7 @@ void addObservable(MateIRRuntimeMetadata& metadata,
                    const std::string& leaf_name,
                    const Type& type,
                    const DFGNode* node,
+                   const SyncType& sync_type,
                    std::optional<RuntimeInputId> input = std::nullopt,
                    std::optional<RuntimeOutputId> output = std::nullopt,
                    std::optional<RuntimeFlopId> flop = std::nullopt,
@@ -105,6 +106,7 @@ void addObservable(MateIRRuntimeMetadata& metadata,
         .leaf_name = leaf_name,
         .type = type,
         .node = node,
+        .sync_type = sync_type,
         .input = input,
         .output = output,
         .flop = flop,
@@ -287,8 +289,8 @@ void collectModuleMetadata(const MateIR& ir,
                 std::format("internal '{}'", scopedName(module_path, leaf.leaf_name)),
                 leaf.leaf_type, leaf.node);
             addObservable(metadata, RuntimeObservableKind::Internal, module_path,
-                          leaf.leaf_name, type, leaf.node, std::nullopt, std::nullopt,
-                          std::nullopt, leaf.leaf_index);
+                          leaf.leaf_name, type, leaf.node, internal.sync_type, std::nullopt,
+                          std::nullopt, std::nullopt, leaf.leaf_index);
         }
     });
 
@@ -327,8 +329,8 @@ void collectModuleMetadata(const MateIR& ir,
                 std::format("port '{}'", scopedName(module_path, leaf.leaf_name)),
                 leaf.leaf_type, leaf.node);
             addObservable(metadata, RuntimeObservableKind::Internal, module_path,
-                          leaf.leaf_name, type, leaf.node, std::nullopt, std::nullopt,
-                          std::nullopt, leaf.leaf_index);
+                          leaf.leaf_name, type, leaf.node, port.sync_type, std::nullopt,
+                          std::nullopt, std::nullopt, leaf.leaf_index);
         }
     };
     forEachInputNode(module, registerPortLeaves);
@@ -413,11 +415,12 @@ void collectModuleMetadata(const MateIR& ir,
 
         const auto& stored_flop = metadata.flops.back();
         for (const auto& leaf : stored_flop.leaves) {
+            const SyncType flop_sync = SyncSignal{stored_flop.clock_domain, stored_flop.reset_domains};
             addObservable(metadata, RuntimeObservableKind::FlopD, module_path,
-                          leaf.d_leaf_name, leaf.type, leaf.d_node,
+                          leaf.d_leaf_name, leaf.type, leaf.d_node, flop_sync,
                           std::nullopt, std::nullopt, flop_id, leaf.leaf_index);
             addObservable(metadata, RuntimeObservableKind::FlopQ, module_path,
-                          leaf.q_leaf_name, leaf.type, leaf.q_node,
+                          leaf.q_leaf_name, leaf.type, leaf.q_node, flop_sync,
                           std::nullopt, std::nullopt, flop_id, leaf.leaf_index);
         }
     }
@@ -538,7 +541,7 @@ void collectExternalBoundaryMetadata(const MateIR& ir, MateIRRuntimeMetadata& me
                         RuntimeInputId input_id = runtime_input.id;
                         metadata.input_leaves.push_back(std::move(runtime_input));
                         addObservable(metadata, RuntimeObservableKind::Input, "", leaf_name,
-                                      type, leaf.node, input_id, std::nullopt, std::nullopt,
+                                      type, leaf.node, output.sync_type, input_id, std::nullopt, std::nullopt,
                                       leaf.leaf_index);
                     }
                 });
@@ -573,6 +576,7 @@ void collectExternalBoundaryMetadata(const MateIR& ir, MateIRRuntimeMetadata& me
                             .leaf_index = leaf.leaf_index,
                             .type = type,
                             .node = leaf.node,
+                            .sync_type = input.sync_type,
                         };
                         if (metadata.output_by_leaf_name.contains(leaf_name)) {
                             throw CompilerError(std::format(
@@ -583,7 +587,7 @@ void collectExternalBoundaryMetadata(const MateIR& ir, MateIRRuntimeMetadata& me
                         RuntimeOutputId output_id = runtime_output.id;
                         metadata.output_leaves.push_back(std::move(runtime_output));
                         addObservable(metadata, RuntimeObservableKind::Output, "", leaf_name,
-                                      type, leaf.node, std::nullopt, output_id, std::nullopt,
+                                      type, leaf.node, input.sync_type, std::nullopt, output_id, std::nullopt,
                                       leaf.leaf_index);
                     }
                 });
@@ -643,7 +647,7 @@ MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
             RuntimeInputId input_id = runtime_input.id;
             metadata.input_leaves.push_back(std::move(runtime_input));
             addObservable(metadata, RuntimeObservableKind::Input, "", leaf.leaf_name,
-                          type, leaf.node, input_id, std::nullopt, std::nullopt,
+                          type, leaf.node, input.sync_type, input_id, std::nullopt, std::nullopt,
                           leaf.leaf_index);
         }
     });
@@ -659,6 +663,7 @@ MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
                 .leaf_index = leaf.leaf_index,
                 .type = type,
                 .node = leaf.node,
+                .sync_type = output.sync_type,
             };
             if (metadata.output_by_leaf_name.contains(runtime_output.leaf_name)) {
                 throw CompilerError(std::format(
@@ -669,7 +674,7 @@ MateIRRuntimeMetadata buildMateIRRuntimeMetadata(const MateIR& ir) {
             RuntimeOutputId output_id = runtime_output.id;
             metadata.output_leaves.push_back(std::move(runtime_output));
             addObservable(metadata, RuntimeObservableKind::Output, "", leaf.leaf_name,
-                          type, leaf.node, std::nullopt, output_id, std::nullopt,
+                          type, leaf.node, output.sync_type, std::nullopt, output_id, std::nullopt,
                           leaf.leaf_index);
         }
     });

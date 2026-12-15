@@ -125,6 +125,18 @@ struct AbiObservable {
     bool is_signed = false;
     AbiObservableStorageKind storage_kind = AbiObservableStorageKind::Storage;
     size_t storage_index = 0;
+    // See kGeneratedDomainAsync / kGeneratedDomainStatic (generated_model_metadata.h).
+    int32_t domain = kGeneratedDomainAsync;
+};
+
+// Build identity of the generated model (GeneratedRecordInfo), owned copy.
+struct AbiRecordInfo {
+    std::string module_name;
+    std::string top;
+    std::string top_params;
+    std::string mate_version;
+    std::string ir_hash;
+    int32_t strict_flop_init = 2;
 };
 
 // Compile-time-constant parameter/localparam leaf. Unlike AbiObservable, its
@@ -167,6 +179,7 @@ struct MateModel {
     std::vector<mate::abi::detail::AbiStorageSlot> observable_storage;
     std::vector<mate::abi::detail::AbiObservable> observables;
     std::vector<mate::abi::detail::AbiParam> params;
+    mate::abi::detail::AbiRecordInfo record_info;
     // Parallel to `observables`: each entry's word offset within the
     // mate_get_all_observables buffer (input words, then output words, then
     // storage words — the prefix of the instance word buffer, MateInstance::words).

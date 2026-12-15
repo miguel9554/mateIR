@@ -83,6 +83,8 @@ struct RuntimeOutputLeafMetadata {
     size_t leaf_index = 0;
     Type type;
     const DFGNode* node = nullptr;
+    // Domain of the output's module node (replay: which edge's evaluation shows it).
+    SyncType sync_type = AsyncSignal{};
 };
 
 struct RuntimeClockMetadata {
@@ -147,6 +149,9 @@ struct RuntimeObservableMetadata {
     std::string leaf_name;
     Type type;
     const DFGNode* node = nullptr;
+    // Domain of the module node (or flop) this observable names; replay uses it to decide
+    // which edge's evaluation shows the signal.
+    SyncType sync_type = AsyncSignal{};
     std::optional<RuntimeInputId> input;
     std::optional<RuntimeOutputId> output;
     std::optional<RuntimeFlopId> flop;

@@ -1,0 +1,34 @@
+#pragma once
+
+#include "replay/replay_engine.h"
+
+#include <string>
+
+namespace mate::replay {
+
+struct CompareOptions {
+    std::string recon_vcd;      // written by 'vcd --flat'
+    std::string oracle_vcd;
+    std::string oracle_scope;   // dot path of the scope holding the oracle's signals (e.g. tb.uut)
+    std::string label = "oracle";
+    unsigned max_report = 40;
+    // Checks at or before this time (ps) are excused, not counted as mismatches (0: none). For the Verilator
+    // oracle: RTL flops only take their reset values at the first reset / clock edge (2-state, no time-0 edge),
+    // while the DPI model applies the power-up reset at INIT. Needs a written reason.
+    int64_t settle_ps = 0;
+    std::string settle_reason;
+    // Signals (by recon path prefix or exact path) excluded from the verdict, with a written reason.
+    std::vector<std::pair<std::string, std::string>> ignore;
+    // Signals (path prefix) that may legitimately never be checked, each with a written reason. Any other
+    // mapped signal that was never compared makes the run fail.
+    std::vector<std::pair<std::string, std::string>> allow_unchecked;
+    bool verbose = false;  // also list the name-unmapped signals
+};
+
+// Compares the reconstructed VCD with an oracle VCD at the frame points of the recording: sync
+// signals (and flop Q) just before every EDGE of their domain, async signals at their change times.
+// Prints a report to stdout; returns 0 when every compared signal matched, no mapped signal went
+// unchecked (except written allow_unchecked ones) and at least one was compared.
+int compareVcd(const Replayer& replayer, const CompareOptions& opts);
+
+} // namespace mate::replay

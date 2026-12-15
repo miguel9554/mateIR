@@ -1,5 +1,7 @@
 #include "tracer/vcd_backend.h"
 
+#include "tracer/signal_names.h"
+
 #include <format>
 #include <map>
 #include <optional>
@@ -84,13 +86,6 @@ private:
         dirty_ = false;
         return vcd_tracer::scope_fn::end_sequence;
     }
-};
-
-namespace {
-
-struct ParsedSignal {
-    std::string scope_path; // e.g. "signals.cs_registers_i", "flops", "inputs"
-    std::string leaf_name;
 };
 
 // TracedSignal::full_path is "<kind>:<module_path>.<leaf_name>" (built by
@@ -199,8 +194,6 @@ std::optional<ParsedSignal> parseFullPathFlat(const std::string& full_path,
 
     return ParsedSignal{std::move(module_path), std::move(declared_name)};
 }
-
-} // namespace
 
 // Lazily creates nested vcd_tracer::module scopes for dot-separated paths,
 // same shape as the legacy VcdWriter's getOrCreateNestedScope. Declared in

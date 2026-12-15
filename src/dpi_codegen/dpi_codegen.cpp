@@ -1689,42 +1689,42 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "constexpr unsigned " << name << "Words = " << layout.dpiWords() << ";\n";
         out << "constexpr uint32_t " << name << "TopMask = " << topDpiWordMask(layout.total_bits) << ";\n";
         for (bool rec : {false, true}) {
-        out << "template <typename Vec>\n";
-        out << "inline unsigned apply_" << name << (rec ? "_rec" : "") << "(uint64_t* m, const Vec* v"
-            << (rec ? ", uint64_t* chg" : "") << ") {\n";
-        out << "    uint64_t diff_out = 0;\n";
-        out << "    uint64_t diff_d = 0;\n";
-        for (size_t j = 0; j < leaves.size(); ++j) {
-            const int width = leaves[j]->type.width;
-            const auto* input = model.metadata().findInput(leaves[j]->leaf_name);
-            if (!input) {
-                throw CompilerError(std::format("mate-dpi-codegen: no runtime input '{}'", leaves[j]->leaf_name));
+            out << "template <typename Vec>\n";
+            out << "inline unsigned apply_" << name << (rec ? "_rec" : "") << "(uint64_t* m, const Vec* v"
+                << (rec ? ", uint64_t* chg" : "") << ") {\n";
+            out << "    uint64_t diff_out = 0;\n";
+            out << "    uint64_t diff_d = 0;\n";
+            for (size_t j = 0; j < leaves.size(); ++j) {
+                const int width = leaves[j]->type.width;
+                const auto* input = model.metadata().findInput(leaves[j]->leaf_name);
+                if (!input) {
+                    throw CompilerError(std::format("mate-dpi-codegen: no runtime input '{}'", leaves[j]->leaf_name));
+                }
+                const bool read_out = regions.input_read_by_outputs.at(input->id.value);
+                const bool read_d = regions.input_read_by_d.at(input->id.value);
+                const std::string ident = leafIdentifier(leaves[j]->leaf_name);
+                out << "    {\n";
+                out << "        uint64_t* d = m + kInputWord_" << ident << ";\n";
+                // Recording variant: the same XORs also say whether the leaf changed since it
+                // was last stored; that bit (per ABI input id) is what EDGE records report.
+                const bool mark = rec && rec_sync_leaf_names.contains(leaves[j]->leaf_name);
+                if (mark) out << "        uint64_t changed = 0;\n";
+                for (int k = 0; 64 * k < width; ++k) {
+                    out << "        const uint64_t x" << k << " = dpiBits<" << layout.bit[j] + 64 * k << ", "
+                        << std::min(64, width - 64 * k) << ">(v);\n";
+                    if (read_out) out << "        diff_out |= d[" << k << "] ^ x" << k << ";\n";
+                    if (read_d) out << "        diff_d |= d[" << k << "] ^ x" << k << ";\n";
+                    if (mark) out << "        changed |= d[" << k << "] ^ x" << k << ";\n";
+                    out << "        d[" << k << "] = x" << k << ";\n";
+                }
+                if (mark) {
+                    out << "        chg[kInput_" << ident << " >> 6] |= uint64_t{changed != 0} << (kInput_" << ident
+                        << " & 63);\n";
+                }
+                out << "    }\n";
             }
-            const bool read_out = regions.input_read_by_outputs.at(input->id.value);
-            const bool read_d = regions.input_read_by_d.at(input->id.value);
-            const std::string ident = leafIdentifier(leaves[j]->leaf_name);
-            out << "    {\n";
-            out << "        uint64_t* d = m + kInputWord_" << ident << ";\n";
-            // Recording variant: the same XORs also say whether the leaf changed since it
-            // was last stored; that bit (per ABI input id) is what EDGE records report.
-            const bool mark = rec && rec_sync_leaf_names.contains(leaves[j]->leaf_name);
-            if (mark) out << "        uint64_t changed = 0;\n";
-            for (int k = 0; 64 * k < width; ++k) {
-                out << "        const uint64_t x" << k << " = dpiBits<" << layout.bit[j] + 64 * k << ", "
-                    << std::min(64, width - 64 * k) << ">(v);\n";
-                if (read_out) out << "        diff_out |= d[" << k << "] ^ x" << k << ";\n";
-                if (read_d) out << "        diff_d |= d[" << k << "] ^ x" << k << ";\n";
-                if (mark) out << "        changed |= d[" << k << "] ^ x" << k << ";\n";
-                out << "        d[" << k << "] = x" << k << ";\n";
-            }
-            if (mark) {
-                out << "        chg[kInput_" << ident << " >> 6] |= uint64_t{changed != 0} << (kInput_" << ident
-                    << " & 63);\n";
-            }
-            out << "    }\n";
-        }
-        out << "    return (diff_out != 0 ? detail::kDirtyOutputs : 0U) | (diff_d != 0 ? detail::kDirtyD : 0U);\n";
-        out << "}\n";
+            out << "    return (diff_out != 0 ? detail::kDirtyOutputs : 0U) | (diff_d != 0 ? detail::kDirtyD : 0U);\n";
+            out << "}\n";
         }
     };
     // Per packed output vector: gather_<name> writes EVERY DPI word of the
@@ -2753,11 +2753,11 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // settle would leave them stale in the waveform even though no simulation
     // state depends on them.
     out << "    logic trace_active;\n";
-    // Set when tracing or the eval log is on: the wrapper then calls the _full
-    // (time-stamped, 4-state) variant of every hot entry point; see makeCpp.
+    // Bit 0 is set when tracing or the eval log is on: the wrapper then calls the _full
+    // (time-stamped, 4-state) variant of every hot entry point; see makeCpp. Bit 1 is set by
+    // +MATE_DPI_RECORD (Verilator only): the wrapper then calls the _rec variant of every hot
+    // entry point (bit-typed like the fast path, plus the time on edge calls).
     out << "    logic [1:0] mate_dbg;\n";
-    // Set by +MATE_DPI_RECORD (Verilator only): the wrapper then calls the _rec variant of
-    // every hot entry point (bit-typed like the fast path, plus the time on edge calls).
 
     out << "\n";
     out << "    initial begin\n";
@@ -3016,6 +3016,19 @@ int generatedClockIdForDomain(const RtlRuntimeModel& model, ClockId domain) {
             return static_cast<int>(i);
         }
     }
+    return -1;
+}
+
+// Replay domain of a signal (generated_model_metadata.h kGeneratedDomain*): the ABI clock id of a
+// synchronous signal, -1 async (data, clock, reset), -2 static,
+// -3 (kGeneratedDomainNoClock) synchronous to a domain with no ABI clock: only replay needs the clock, so
+// builds that never replay must not fail on it (replay throws on such a signal).
+int generatedDomainForSync(const RtlRuntimeModel& model, const SyncType& sync_type) {
+    if (const auto* sync = std::get_if<SyncSignal>(&sync_type)) {
+        const int id = generatedClockIdForDomain(model, sync->clock_domain);
+        return id < 0 ? -3 : id;
+    }
+    if (std::holds_alternative<StaticSignal>(sync_type)) return -2;
     return -1;
 }
 
@@ -4397,6 +4410,9 @@ NativeModelCode makeNativeModelCpp(const Config& config,
     out << flop_commit_code.cpp_text;
     out << "extern \"C\" MateStatusCode mate_model_create(const MateModel** out_model, MateStatus* status) {\n";
     out << "    mate::abi::GeneratedModelMetadata metadata;\n";
+    out << "    metadata.record_info = {" << cppString(config.module_name) << ", " << cppString(config.top_module)
+        << ", " << cppString(config.top_params) << ", " << cppString(config.mate_version) << ", "
+        << cppString(config.ir_hash) << ", " << config.strict_flop_init << "};\n";
     out << "    metadata.inputs = {\n";
     for (LeafIndex index : allInputLeaves(ports)) {
         const auto& input = inputLeaf(ports, index);
@@ -4421,7 +4437,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
         out << "        mate::abi::GeneratedOutputMetadata{"
             << cppString(output.leaf_name) << ", "
             << output.type.width << ", "
-            << (output.type.isSigned() ? "true" : "false") << "},\n";
+            << (output.type.isSigned() ? "true" : "false") << ", "
+            << generatedDomainForSync(model, model.metadata().findOutput(output.leaf_name)->sync_type) << "},\n";
     }
     out << "    };\n";
     out << "    metadata.clocks = {\n";
@@ -4475,7 +4492,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
             << cppString(observable.leaf_name) << ", "
             << observable.type.width << ", "
             << (observable.type.isSigned() ? "true" : "false") << ", "
-            << *observable.storage_slot << "},\n";
+            << *observable.storage_slot << ", "
+            << generatedDomainForSync(model, observable.sync_type) << "},\n";
     }
     out << "    };\n";
     // Compile-time-constant params/localparams: each gets its own static

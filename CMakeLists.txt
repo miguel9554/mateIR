@@ -265,6 +265,7 @@ add_library(mate-replay STATIC
     src/replay/rec_index.cpp
     src/replay/replay_engine.cpp
     src/replay/compare.cpp
+    src/replay/query.cpp
     src/replay/replay_main.cpp
 )
 target_include_directories(mate-replay PUBLIC

@@ -1,10 +1,12 @@
 #include "replay/replay_main.h"
 
 #include "replay/compare.h"
+#include "replay/query.h"
 #include "replay/rec_index.h"
 #include "replay/replay_engine.h"
 #include "util/source_loc.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +30,10 @@ void usage() {
         "  compare <rec> --recon R.vcd --oracle O.vcd --oracle-scope SCOPE [--label NAME]\n"
         "          [--ignore PATH::REASON ...] [--allow-unchecked PATH::REASON ...] [--settle-ps N --settle-reason TEXT]\n"
         "          [--hier] [--verbose] [--index PATH]       compare R (from 'vcd --flat', or 'vcd' with --hier) with an oracle VCD\n"
+        "  query   <rec> --signals a,b[,glob*] (--from T0 --to T1 | --around T --cycles N --clock C) [--at-edges CLOCK] [--stats]\n"
+        "          value of each signal at T0 and every change in (T0,T1]; with --at-edges one row per EDGE of CLOCK with the\n"
+        "          values sampled just before it. Times: <number>[fs|ps|ns|us|ms|s], no unit = recording ticks\n"
+        "  list    <rec> [glob] [--hier]                      observable names (flat; --hier: hierarchical), width, domain\n"
         "The binary embeds the generated model; it must have been built from the same IR as the recording.\n",
         stderr);
 }
@@ -42,6 +48,9 @@ struct Args {
     std::string settle_reason;
     std::vector<std::pair<std::string, std::string>> ignore, allow_unchecked;
     bool hier = false, verbose = false;
+    std::string from_s, to_s, around, cycles, clock, at_edges, pattern;
+    std::vector<std::string> signals;
+    bool stats = false;
 };
 
 Args parse(int argc, char** argv) {
@@ -65,8 +74,25 @@ Args parse(int argc, char** argv) {
         else if (o == "--threads") a.threads = static_cast<unsigned>(std::stoul(need(i)));
         else if (o == "--interval") a.interval = static_cast<uint32_t>(std::stoul(need(i)));
         else if (o == "--no-rebuild-index") a.rebuild = false;
-        else if (o == "--from") { a.from = std::stoll(need(i)); a.window = true; }
-        else if (o == "--to") { a.to = std::stoll(need(i)); a.window = true; }
+        else if (o == "--from") { a.from_s = need(i); a.window = true; }
+        else if (o == "--to") { a.to_s = need(i); a.window = true; }
+        else if (o == "--signals") {
+            const std::string v = need(i);
+            size_t b = 0;
+            while (b <= v.size()) {
+                const size_t c = v.find(',', b);
+                const std::string part = v.substr(b, c == std::string::npos ? std::string::npos : c - b);
+                if (!part.empty()) a.signals.push_back(part);
+                if (c == std::string::npos) break;
+                b = c + 1;
+            }
+        }
+        else if (o == "--around") a.around = need(i);
+        else if (o == "--cycles") a.cycles = need(i);
+        else if (o == "--clock") a.clock = need(i);
+        else if (o == "--at-edges") a.at_edges = need(i);
+        else if (o == "--stats") a.stats = true;
+        else if (a.cmd == "list" && !o.empty() && o[0] != '-') a.pattern = o;
         else if (o == "--recon") a.recon = need(i);
         else if (o == "--oracle") a.oracle = need(i);
         else if (o == "--oracle-scope") a.oracle_scope = need(i);
@@ -135,6 +161,34 @@ int replayMain(int argc, char** argv) {
             }
             return 0;
         }
+        if (a.cmd == "list") {
+            Replayer rp(*rec, /*flat=*/true);
+            runList(rp, a.pattern, a.hier);
+            return 0;
+        }
+        if (a.cmd == "query") {
+            const auto t_setup = std::chrono::steady_clock::now();
+            Replayer rp(*rec, /*flat=*/true);
+            const auto t_idx = std::chrono::steady_clock::now();
+            const EnsureResult ens = ensureIndex(*rec, a.index, a.interval, a.rebuild);
+            if (ens.rebuilt) std::fprintf(stderr, "mate-replay: index rebuilt (%s)\n", ens.why.c_str());
+            if (ens.index.truncated) {
+                std::fprintf(stderr, "mate-replay: recording is truncated (no END record or a torn tail): using %llu complete records\n",
+                             static_cast<unsigned long long>(ens.index.n_records));
+            }
+            QueryCli q;
+            q.signals = a.signals;
+            q.from = a.from_s;
+            q.to = a.to_s;
+            q.around = a.around;
+            q.cycles = a.cycles;
+            q.clock = a.clock;
+            q.at_edges = a.at_edges;
+            q.stats = a.stats;
+            using D = std::chrono::duration<double>;
+            runQuery(rp, ens.index, q, D(t_idx - t_setup).count(), D(std::chrono::steady_clock::now() - t_idx).count());
+            return 0;
+        }
         if (a.cmd != "vcd" && a.cmd != "compare") {
             usage();
             throw CompilerError(std::format("mate-replay: unknown command '{}'", a.cmd));
@@ -153,8 +207,8 @@ int replayMain(int argc, char** argv) {
             o.flat = a.flat;
             o.threads = a.threads;
             o.window = a.window;
-            o.from = a.from;
-            o.to = a.window && a.to == 0 && a.from != 0 ? INT64_MAX : a.to;
+            o.from = a.from_s.empty() ? 0 : std::stoll(a.from_s);
+            o.to = a.to_s.empty() ? (a.from_s.empty() ? 0 : INT64_MAX) : std::stoll(a.to_s);
             const ReplayStats s = rp.writeVcd(ens.index, o);
             std::fprintf(stderr,
                          "replay: segments=%llu run=%llu threads=%u index=%.3fs(%s) eval=%.3fs scan+write=%.3fs (cpu, summed) "

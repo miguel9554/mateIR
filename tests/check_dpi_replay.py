@@ -265,6 +265,30 @@ def suite_selftest(args):
             sys.exit(1)
 
 
+QUERY_ACCEPT = ("apb_gpio", "external_clock_divider_dpi", "dpi_async_reset_same_pass")
+QUERY_ERRORS = "apb_gpio"
+
+
+def suite_query_checks(args, out_dir):
+    """Window-query acceptance (tests/check_dpi_query.py) as subprocesses (that script imports this module).
+    Returns the number of failed checks."""
+    script = str(Path(__file__).resolve().parent / "check_dpi_query.py")
+    qdir = str(out_dir / "query")
+    runs = [("accept", t, []) for t in QUERY_ACCEPT] + [("errors", QUERY_ERRORS, ["--no-truncate"])]
+    if getattr(args, "query_ibex", False):
+        runs.append(("accept", "ibex_top:coremark", []))
+    bad = 0
+    for mode, test, extra in runs:
+        print(f"== query {mode} {test} ==", flush=True)
+        rc, out = run([sys.executable, script, mode, "--test", test, "--out", qdir] + extra)
+        print(out[-3000:] if rc != 0 else "\n".join(out.splitlines()[-3:]), flush=True)
+        if rc != 0:
+            print(f"FAIL query {mode} {test}", flush=True)
+            bad += 1
+    print(f"query checks: {len(runs) - bad}/{len(runs)} pass", flush=True)
+    return bad
+
+
 def cmd_suite(args):
     suite_selftest(args)
     cases = [c for c in R.load_test_cases() if c["kind"] == "simulate"]
@@ -295,7 +319,8 @@ def cmd_suite(args):
         print(f"  {o}: params-compared={tot(o, 'params_compared')}/{tot(o, 'params_mapped')} signals={tot(o, 'signals')} mapped={tot(o, 'mapped')} compared={tot(o, 'compared')} "
               f"name-unmapped={tot(o, 'unmapped')} never-checked={tot(o, 'never')} ignored={tot(o, 'ignored')} "
               f"checks={tot(o, 'checks')} mismatching-signals={tot(o, 'bad_sigs')}")
-    sys.exit(1 if bad else 0)
+    qbad = suite_query_checks(args, out_dir)
+    sys.exit(1 if bad or qbad else 0)
 
 
 def vcd_ps_per_tick(lines):
@@ -690,6 +715,7 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--out", default=str(REPO_ROOT / "build" / "replay_accept"))
     ap.add_argument("--threads", type=int, default=2, help="replay threads per case in the suite")
+    ap.add_argument("--query-ibex", action="store_true", help="suite: also run the window-query accept on ibex_top:coremark")
     ap.add_argument("--keep", action="store_true", help="keep the VCDs of passing suite cases")
     ap.add_argument("--cycles", type=int, default=50000)
     ap.add_argument("--full-cycles", action="store_true")

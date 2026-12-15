@@ -178,7 +178,7 @@ struct Replayer::Impl {
     }
 
     void checkHeader();
-    void build(bool flat, std::vector<SigInfo>& sigs, std::string& top_scope);
+    void build(bool flat, std::vector<SigInfo>& sigs, std::string& top_scope, std::vector<QueryName>& qnames);
 };
 
 void Replayer::Impl::checkHeader() {
@@ -217,7 +217,7 @@ void Replayer::Impl::checkHeader() {
     bad(std::format("recording '{}' header differs from the replay model's expected header", rec.path()));
 }
 
-void Replayer::Impl::build(bool flat, std::vector<SigInfo>& sigs, std::string& top_scope) {
+void Replayer::Impl::build(bool flat, std::vector<SigInfo>& sigs, std::string& top_scope, std::vector<QueryName>& qnames) {
     nclk = model->clocks.size();
     snap_words = model->observable_snapshot_words_total;
     imap = instanceStateMap(hdr);
@@ -262,6 +262,26 @@ void Replayer::Impl::build(bool flat, std::vector<SigInfo>& sigs, std::string& t
                 bad(std::format("observable '{}' shares word {} with a signal of another width / domain (stream {} vs {})",
                                 ob.full_path, off, stream, c.stream));
             }
+        }
+        {
+            QueryName qn;
+            qn.cell = it->second;
+            qn.width = static_cast<uint32_t>(ob.width);
+            qn.raw = ob.full_path;
+            auto joined = [](const mate::tracer::ParsedSignal& p) {
+                const std::string scope = sanitizeScopePath(p.scope_path), var = sanitizeVcdName(p.leaf_name);
+                return scope.empty() ? var : scope + "." + var;
+            };
+            if (auto pf = mate::tracer::parseFullPathFlat(ob.full_path, ob.leaf_name)) qn.flat = joined(*pf);
+            qn.hier = joined(mate::tracer::parseFullPath(ob.full_path));
+            auto clockName = [&](int64_t id) {
+                return id >= 0 && static_cast<size_t>(id) < hdr.clocks.size() ? hdr.clocks[static_cast<size_t>(id)].display_name
+                                                                              : std::format("clock{}", id);
+            };
+            if (stream == kStreamQ) qn.domain = clockName(hdr.qslots[q_of_off.at(off)].clock_id);
+            else if (stream == kStreamAsync) qn.domain = ob.domain == mate::abi::kGeneratedDomainStatic ? "static" : "async";
+            else qn.domain = clockName(ob.domain);
+            qnames.push_back(std::move(qn));
         }
         std::optional<mate::tracer::ParsedSignal> parsed;
         if (flat) {
@@ -376,12 +396,25 @@ Replayer::Replayer(const RecFile& rec, bool flat) : rec_(rec), impl_(std::make_u
     }
     impl_->probe = impl_->newInstance();
     impl_->checkHeader();
-    impl_->build(flat, sigs_, top_scope_);
+    impl_->build(flat, sigs_, top_scope_, qnames_);
 }
+
+uint32_t Replayer::cellWidth(uint32_t cell) const { return impl_->cells.at(cell).width; }
 
 Replayer::~Replayer() = default;
 
 namespace {
+
+// Query mode of a SegmentRun: only the requested cells are observed, a stream is scanned (and the model
+// evaluated) only when it holds a requested cell and the scan time is <= 'to'.
+struct QueryCtx {
+    std::vector<uint8_t> want;                    // per stream
+    std::vector<std::vector<uint32_t>> stream_cells;  // per stream: the requested cells
+    std::vector<std::vector<uint32_t>> stream_slot;   // per stream: request index of each cell in stream_cells
+    int64_t to = 0;
+    int clock = -1;
+    QueryResult* res = nullptr;
+};
 
 // One segment's replay: its own instance, 'last written' words and output streams.
 struct SegmentRun {
@@ -398,6 +431,7 @@ struct SegmentRun {
     bool dirty = true;
     double eval_s = 0, total_s = 0;
     uint64_t evals = 0;
+    QueryCtx* q = nullptr;
 
     SegmentRun(const Replayer::Impl& r, const Index& i, MateInstance* in)
         : R(r), rec(r.rec), idx(i), inst(in), W(in->words.data()), cmap(compactStateMap(r.hdr)),
@@ -424,11 +458,37 @@ struct SegmentRun {
     }
 
     void capture(uint32_t sid) {
+        if (q && !q->want[sid]) return;
         for (uint32_t c : R.streams[sid].cells) {
             const auto& cell = R.cells[c];
             std::memcpy(&last[cell.off], W + cell.off, cell.nw * 8);
         }
         known[sid] = 1;
+    }
+
+    // Full mode evaluates once per record; query mode evaluates inside scanQ, only for a wanted stream.
+    void pre() {
+        if (!q) evalNow();
+    }
+
+    void scanQ(uint32_t sid, int64_t time) {
+        if (!q->want[sid] || time > q->to) return;
+        if (sid != kStreamQ) evalNow();  // Q cells are state words: no evaluation needed
+        const bool first = !known[sid];
+        for (size_t i = 0; i < q->stream_cells[sid].size(); ++i) {
+            const auto& cell = R.cells[q->stream_cells[sid][i]];
+            if (!first && std::memcmp(&last[cell.off], W + cell.off, cell.nw * 8) == 0) continue;
+            std::memcpy(&last[cell.off], W + cell.off, cell.nw * 8);
+            QueryTimeline& tl = q->res->tl[q->stream_slot[sid][i]];
+            tl.events.push_back({time, q->res->pool.size()});
+            q->res->pool.insert(q->res->pool.end(), W + cell.off, W + cell.off + cell.nw);
+        }
+        known[sid] = 1;
+    }
+
+    void doScan(uint32_t sid, int64_t time) {
+        if (q) scanQ(sid, time);
+        else scan(sid, time);
     }
 
     void emitCell(uint32_t sid, uint32_t c, int64_t time) {
@@ -490,7 +550,7 @@ struct SegmentRun {
     void run(size_t s) {
         const auto t_start = Clock::now();
         const Keyframe& kf = idx.keyframes[s];
-        const uint64_t end_rec = idx.segmentEndRec(s);
+        const uint64_t end_rec = q ? idx.n_records : idx.segmentEndRec(s);
         for (size_t c = 0; c < R.nclk; ++c) {
             prev_edge[c] = kf.last_edge_time[c] == kNone ? idx.init_time : static_cast<int64_t>(kf.last_edge_time[c]);
         }
@@ -499,6 +559,7 @@ struct SegmentRun {
             // the state-determined streams' those of this keyframe's state.
             for (size_t c = 0; c < R.nclk; ++c) {
                 if (kf.last_edge_rec[c] == kNone) continue;  // never written yet: first scan is unconditional
+                if (q && !q->want[kStreamSync0 + c]) continue;
                 size_t w = s;
                 while (idx.keyframes[w].rec_no > kf.last_edge_rec[c]) --w;
                 const Keyframe& base = idx.keyframes[w];
@@ -508,51 +569,136 @@ struct SegmentRun {
                 capture(static_cast<uint32_t>(kStreamSync0 + c));
             }
             loadState(kf);
-            evalNow();
+            if (!q || q->want[kStreamAsync]) evalNow();
             capture(kStreamAsync);
             capture(kStreamQ);
         }
+        if (q) {
+            // Values written before this replay starts: the 'last written' words of the known streams.
+            for (size_t sid = 0; sid < q->stream_cells.size(); ++sid) {
+                if (!known[sid]) continue;
+                for (size_t i = 0; i < q->stream_cells[sid].size(); ++i) {
+                    const auto& cell = R.cells[q->stream_cells[sid][i]];
+                    QueryTimeline& tl = q->res->tl[q->stream_slot[sid][i]];
+                    tl.has_initial = true;
+                    tl.initial = q->res->pool.size();
+                    q->res->pool.insert(q->res->pool.end(), last.begin() + cell.off, last.begin() + cell.off + cell.nw);
+                }
+            }
+        }
+        std::vector<uint8_t> seen_edge(R.nclk, 0);
+        for (size_t c = 0; c < R.nclk; ++c) seen_edge[c] = kf.last_edge_rec[c] != kNone;
+        // A later EDGE of domain c writes at prev_edge[c]; once every record time and every pending
+        // domain's write time is past 'to', nothing else can matter.
+        auto lagPending = [&] {
+            for (size_t c = 0; c < R.nclk; ++c) {
+                const uint64_t fin = idx.final_last_edge_time[c];
+                if (fin == kNone) continue;
+                const bool more = !seen_edge[c] || prev_edge[c] < static_cast<int64_t>(fin);
+                if (more && prev_edge[c] <= q->to) return true;
+            }
+            return false;
+        };
+        if (q) q->res->seek_s = since(t_start);
+        const auto t_loop = Clock::now();
+        const double eval_before = eval_s;
         Cursor cur{kf.off, kf.rec_no, kf.last_time};
         Rec r;
         while (cur.rec_no < end_rec) {
             if (!rec.next(cur, r)) bad("recording ended inside a segment");
+            if (q) {
+                ++q->res->records;
+                if (r.time > q->to && !lagPending()) break;
+            }
             const Applied ap = applyRecord(R.hdr, R.imap, W, r);
             if (ap.changed) dirty = true;
             switch (r.kind) {
                 case kInit:
-                    evalNow();
-                    scan(kStreamQ, r.time);
-                    scan(kStreamAsync, r.time);
+                    pre();
+                    doScan(kStreamQ, r.time);
+                    doScan(kStreamAsync, r.time);
                     // A domain that never sees an EDGE is shown only by its initial evaluation.
                     for (size_t c = 0; c < R.nclk; ++c) {
-                        if (idx.edge_count[c] == 0) scan(static_cast<uint32_t>(kStreamSync0 + c), r.time);
+                        if (idx.edge_count[c] == 0) doScan(static_cast<uint32_t>(kStreamSync0 + c), r.time);
                     }
                     break;
                 case kEdge:
-                    evalNow();
-                    scan(static_cast<uint32_t>(kStreamSync0 + ap.id), prev_edge[ap.id]);
+                    pre();
+                    doScan(static_cast<uint32_t>(kStreamSync0 + ap.id), prev_edge[ap.id]);
                     prev_edge[ap.id] = r.time;
-                    scan(kStreamAsync, r.time);
+                    seen_edge[ap.id] = 1;
+                    if (q && q->clock == static_cast<int>(ap.id)) q->res->edge_times.push_back(r.time);
+                    doScan(kStreamAsync, r.time);
                     break;
                 case kCommit:
                 case kReset:
-                    evalNow();
-                    scan(kStreamQ, r.time);
-                    scan(kStreamAsync, r.time);
+                    pre();
+                    doScan(kStreamQ, r.time);
+                    doScan(kStreamAsync, r.time);
                     break;
                 case kAsync:
-                    evalNow();
-                    scan(kStreamAsync, r.time);
+                    pre();
+                    doScan(kStreamAsync, r.time);
                     break;
                 default:
                     break;
             }
         }
         total_s = since(t_start);
+        if (q) {
+            q->res->replay_s = since(t_loop) - (eval_s - eval_before);
+            q->res->eval_s = eval_s;
+            q->res->evals = evals;
+        }
     }
 };
 
 } // namespace
+
+QueryResult Replayer::query(const Index& idx, const QueryRequest& req) {
+    const Impl& R = *impl_;
+    QueryResult res;
+    res.tl.resize(req.cells.size());
+    QueryCtx q;
+    q.want.assign(R.streams.size(), 0);
+    q.stream_cells.resize(R.streams.size());
+    q.stream_slot.resize(R.streams.size());
+    q.to = req.to;
+    q.clock = req.clock;
+    q.res = &res;
+    for (size_t i = 0; i < req.cells.size(); ++i) {
+        const auto& cell = R.cells.at(req.cells[i]);
+        q.want[cell.stream] = 1;
+        q.stream_cells[cell.stream].push_back(req.cells[i]);
+        q.stream_slot[cell.stream].push_back(static_cast<uint32_t>(i));
+    }
+    if (req.clock >= 0) {
+        if (static_cast<size_t>(req.clock) >= R.nclk) bad(std::format("clock {} of {}", req.clock, R.nclk));
+    }
+    // The first segment that can write at a time >= from: every earlier segment wrote only before 'from'.
+    size_t lo = idx.segments();
+    for (size_t s = 0; s < idx.segments(); ++s) {
+        if (idx.seg_max_time[s] >= req.from) {
+            lo = s;
+            break;
+        }
+    }
+    if (lo >= idx.segments()) bad(std::format("no record writes at a time >= {}", req.from));
+    res.start_segment = lo;
+    MateInstance* inst = R.newInstance();
+    try {
+        SegmentRun run(R, idx, inst);
+        run.q = &q;
+        run.run(lo);
+    } catch (...) {
+        MateStatus st{};
+        mate_instance_destroy(inst, &st);
+        throw;
+    }
+    MateStatus st{};
+    mate_instance_destroy(inst, &st);
+    return res;
+}
 
 ReplayStats Replayer::writeVcd(const Index& idx, const ReplayOptions& opts) {
     const auto t_wall = Clock::now();

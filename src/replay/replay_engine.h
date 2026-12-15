@@ -47,6 +47,44 @@ struct SigInfo {
     bool param = false;    // a parameter constant (written once at time 0; compared like an async signal)
 };
 
+// One observable name as the VCD shows it (both naming modes), for the query CLI.
+struct QueryName {
+    std::string flat;       // flat-mode path (scope + '.' + var, below the top scope); empty: no flat net (flop_d)
+    std::string hier;       // hierarchical-mode path
+    std::string raw;        // the model's full path (`<kind>:<module path>.<leaf>`)
+    uint32_t cell = 0;      // engine cell (one per distinct snapshot word offset; aliases share)
+    uint32_t width = 0;
+    std::string domain;     // clock display name, "async" or "static"
+};
+
+struct QueryRequest {
+    std::vector<uint32_t> cells;  // distinct cells to observe (QueryName::cell)
+    int64_t from = 0, to = 0;     // ticks of the recording's time unit, from <= to
+    int clock = -1;               // >= 0: also collect the EDGE record times of this clock domain
+};
+
+// Everything the VCD would show for one cell: the value written before the replayed range (if any),
+// then every write in time order (the same times and values as the VCD groups; equal consecutive
+// values included). Words are in QueryResult::pool.
+struct QueryTimeline {
+    bool has_initial = false;
+    size_t initial = 0;  // offset into pool
+    struct Ev {
+        int64_t time;
+        size_t off;
+    };
+    std::vector<Ev> events;
+};
+
+struct QueryResult {
+    std::vector<QueryTimeline> tl;  // parallel to QueryRequest::cells
+    std::vector<uint64_t> pool;
+    std::vector<int64_t> edge_times;  // EDGE record times of QueryRequest::clock seen up to the end of the replay
+    double seek_s = 0, replay_s = 0, eval_s = 0;
+    uint64_t evals = 0, records = 0, warm_records = 0;
+    size_t start_segment = 0;
+};
+
 class Replayer {
 public:
     // Creates the model and an instance; throws unless the model is built from the same IR and
@@ -63,6 +101,13 @@ public:
     const std::string& topScope() const { return top_scope_; }
     const RecFile& recording() const { return rec_; }
 
+    // Query support (src/replay/query.cpp).
+    const std::vector<QueryName>& queryNames() const { return qnames_; }
+    uint32_t cellWidth(uint32_t cell) const;
+    // Replays from the keyframe at / before the window start up to the last record that can write at a
+    // time <= req.to. Evaluates only when a requested cell's stream needs it.
+    QueryResult query(const Index& idx, const QueryRequest& req);
+
     struct Impl;
 
 private:
@@ -70,6 +115,7 @@ private:
     std::unique_ptr<Impl> impl_;
     std::vector<SigInfo> sigs_;
     std::string top_scope_;
+    std::vector<QueryName> qnames_;
 };
 
 } // namespace mate::replay

@@ -189,6 +189,20 @@ typedef enum {
 // Where a flop's synchronizer annotation came from.
 enum class SynchronizerOrigin { CdcYaml, Inferred };
 
+// The source declaration an (already split) flop leaf came from. flop_resolve
+// splits an aggregate flop (struct, unpacked array, array of structs, nested)
+// into one FlopInfo per leaf ("reg_s.data", "reg_s.valid") and the leaf type
+// no longer says what was declared; this record keeps it.
+//   name: declared base name, qualified like FlopInfo::name (e.g. "reg_s",
+//         "g_gen.reg_s"); each leaf's name is name + the path's suffixes.
+//   type: the full declared type (struct fields incl. is_packed, packed and
+//         unpacked dims), exactly the type the unsplit flop had.
+// One record is shared (shared_ptr) by every leaf of the declaration.
+struct FlopDeclaration {
+    std::string name;
+    Type type;
+};
+
 struct FlopInfo {
     std::string name;
     // Declaration site. Always set for a non-external flop after elaboration.
@@ -207,6 +221,14 @@ struct FlopInfo {
     ResetDomains reset_domains;
     // Leaf bindings in declaration order.
     FlopBinding binding;
+    // Declaration this flop is a leaf of. Set by flop_resolve for EVERY flop,
+    // scalars and vectors included: a scalar/vector flop is the one-leaf case
+    // (declaration->name == name, declaration->type == type, empty path).
+    // The leaf's path inside declaration->type is binding.aggregate_leaves[0].path
+    // (flop_resolve leaves exactly one aggregate leaf per flop): Field and Index
+    // elements stay distinct. Null only before flop_resolve;
+    // validateFlopDeclarations throws on a null declaration afterwards.
+    std::shared_ptr<const FlopDeclaration> declaration;
 
     void print(std::ostream& os, int indent = 0) const;
 };
@@ -404,5 +426,12 @@ void validateNoCombLoops(const Module& module);
 // named SIGNAL (instance_path = the instance path, name = the leaf name). Throws CompilerError
 // naming both refs.
 void validateBoundLeafInvariants(const Module& top);
+
+// Post-flop_resolve check, per module of the hierarchy: every flop has a
+// declaration and exactly one aggregate leaf; the leaf's path resolves inside
+// the declared type (collectAggregateLeafPlan), its name and type match; each
+// declaration is present once per module and all of its leaves exist exactly
+// once. Throws CompilerError otherwise.
+void validateFlopDeclarations(const Module& top);
 
 } // namespace mate

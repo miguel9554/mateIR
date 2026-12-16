@@ -558,6 +558,7 @@ void runMateIRPipeline(MateIR& ir,
     ir.lang_metadata = std::move(langMeta);
     validateLangMetadata(ir.lang_metadata, ir.top);
     validateBoundLeafInvariants(ir.top);
+    validateFlopDeclarations(ir.top);
     requireFlopLocs(ir.top, ir.top.name);
     annotateSynchronizers(ir.top, domainFacts,
                           inferSynchronizers ? SynchronizerOrigin::Inferred : SynchronizerOrigin::CdcYaml);

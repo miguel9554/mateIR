@@ -27,6 +27,14 @@
 //  - The DFG name maps (inputs, outputs, constants) are written explicitly as key -> node index:
 //    they are not rebuildable from the nodes (a key can point at a replacement node whose own
 //    instance_path/name differ, and unnamed or pruned entries have no marker on the node).
+//  - Flop declarations: flop_resolve splits an aggregate flop into one flop per leaf. A module's
+//    "flop_declarations" is an array of {"name", "type"} (the declared base name and full declared
+//    type, e.g. {"name": "reg_s", "type": <struct type>}), in first-use order. Every flop has
+//    "declaration": <index into that array>; the leaf's path inside the declared type is its
+//    aggregate_leaves[0].path ({"kind":"field","name"} or {"kind":"index","value"}). A scalar/vector flop is the
+//    one-leaf case: declaration name/type == flop name/type, empty path. The reader checks that
+//    each path resolves in the declared type, name/type match the leaf, and every leaf of every
+//    declaration is present exactly once.
 //  - Derived state (DFGNode::input_cache_, runtime metadata) is not written.
 
 #include "mateir/mateir.h"

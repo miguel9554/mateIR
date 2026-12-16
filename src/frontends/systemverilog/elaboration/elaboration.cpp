@@ -71,6 +71,13 @@ static ModuleNode resolveInterfaceMemberNode(
 // Resolution functions
 // ============================================================================
 
+// "[l:r][l:r]..." in declared order (outermost first); "" for a non-array instance.
+static std::string formatInterfaceArrayDims(const std::vector<Dimension>& dims) {
+    std::string out;
+    for (const auto& d : dims) out += std::format("[{}:{}]", d.left, d.right);
+    return out;
+}
+
 // Unpacked dimensions carried by a typedef (`typedef T name [N];`).
 static std::vector<Dimension> typedefUnpackedDims(
         const UnresolvedTypedef& td, const ParameterContext& ctx,
@@ -4720,6 +4727,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 record.kind = "sv.interface_instance";
                 record.name = instName;
                 record.attrs["interface"] = typeName;
+                record.attrs["array_dims"] = formatInterfaceArrayDims(view.dimensions);
                 auto memberBinding = [&](const std::string& member) {
                     record.bindings.push_back(LangMetaBinding{
                         .role = "member:" + member,

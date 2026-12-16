@@ -28,7 +28,18 @@
 //
 //   kind "sv.interface_instance" — an interface instance inside a module.
 //     name:  the instance name (e.g. "b12")
-//     attrs: interface = source interface type name
+//     attrs: interface  = source interface type name
+//            array_dims = the instance's declared array dimensions in declared
+//                         order (outermost first), each as "[left:right]" with
+//                         the declared range, e.g. "[0:1]" for `bus[2]` and
+//                         "[0:1][3:0]" for `bus[2][4:0]`; "" (always present)
+//                         for a non-array instance. Every member node
+//                         "<inst>.<member>" carries these dims as the LEADING
+//                         unpacked_dims of its type, followed by the member's
+//                         own declared unpacked dims. An interface array is
+//                         ONE parameter context: all elements share the
+//                         param values (the "param:" bindings), mate cannot
+//                         give different elements different parameters.
 //     bindings: role "member:<member>" -> module_node "<inst>.<member>"
 //               role "param:<param>"   -> param       "<inst>.<param>"
 //

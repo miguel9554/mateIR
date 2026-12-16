@@ -241,6 +241,8 @@ private:
         std::string path;  // dotted instance path, for error messages
         std::unordered_map<const DFGNode*, size_t> position;  // empty when the module has no DFG
         const Ctx* parent = nullptr;
+        // Index of each flop declaration in the module's "flop_declarations" (first-use order).
+        std::map<const FlopDeclaration*, size_t> flopDeclIndex;
     };
 
     std::vector<std::string> locFiles_;
@@ -474,6 +476,8 @@ private:
         json inits = json::array();
         for (const auto& v : f.initial_values) inits.push_back(bitVectorToJson(v));
         j["initial_values"] = std::move(inits);
+        if (!f.declaration) fail(std::format("flop '{}' has no declaration", f.name));
+        j["declaration"] = ctx.flopDeclIndex.at(f.declaration.get());
         j["clock_domain"] = f.clock_domain.value;
         j["reset_domains"] = resetDomainsToJson(f.reset_domains);
         j["loc"] = f.loc ? locToJson(*f.loc) : json(nullptr);
@@ -540,6 +544,14 @@ private:
         json nodes = json::array();
         for (const auto& [key, node] : m.nodes) nodes.push_back(moduleNodeToJson(ctx, key, node));
         j["nodes"] = std::move(nodes);
+        json decls = json::array();
+        for (const auto& f : m.flops) {
+            if (!f.declaration) fail(std::format("module '{}': flop '{}' has no declaration", ctx.path, f.name));
+            if (ctx.flopDeclIndex.emplace(f.declaration.get(), decls.size()).second) {
+                decls.push_back({{"name", f.declaration->name}, {"type", typeToJson(f.declaration->type)}});
+            }
+        }
+        j["flop_declarations"] = std::move(decls);
         json flops = json::array();
         for (const auto& f : m.flops) flops.push_back(flopToJson(ctx, f));
         j["flops"] = std::move(flops);
@@ -1179,13 +1191,19 @@ struct MateIRJsonReader {
         return n;
     }
 
-    FlopInfo readFlop(const json& j) const {
+    FlopInfo readFlop(const json& j, const std::vector<std::shared_ptr<const FlopDeclaration>>& decls) const {
         checkKeys(j, "flop", {"name", "type", "flop_type", "reset_value", "initial_values", "clock_domain",
-                              "reset_domains", "aggregate_leaves", "d_leaves", "q_leaves", "loc", "synchronizer"});
+                              "reset_domains", "aggregate_leaves", "d_leaves", "q_leaves", "loc", "synchronizer",
+                              "declaration"});
         FlopInfo f;
         f.name = getStr(j, "name");
         CtxScope scope("flop '" + f.name + "'");
         f.type = readType(needKey(j, "type"));
+        const size_t declIdx = getSize(j, "declaration");
+        if (declIdx >= decls.size()) {
+            readFail(std::format("declaration index {} out of range (flop_declarations has {})", declIdx, decls.size()));
+        }
+        f.declaration = decls[declIdx];
         const std::string ft = getStr(j, "flop_type");
         if (ft == "d") f.flop_type = FLOP_D;
         else readFail(std::format("unknown flop_type '{}'", ft));
@@ -1234,7 +1252,8 @@ struct MateIRJsonReader {
 
     Module readModule(const json& mj, const std::string& parentPath, bool isTop) {
         checkKeys(mj, "module", {"name", "instance_name", "external", "parameters", "localparams", "named_types",
-                                 "nodes", "flops", "instance_bindings", "dfg", "submodules", "instance_loc"});
+                                 "nodes", "flop_declarations", "flops", "instance_bindings", "dfg", "submodules",
+                                 "instance_loc"});
         Module m;
         m.name = getStr(mj, "name");
         m.instance_name = getStr(mj, "instance_name");
@@ -1270,7 +1289,16 @@ struct MateIRJsonReader {
                 readFail(std::format("duplicate module node '{}'", name));
             }
         }
-        for (const auto& f : getArr(mj, "flops")) m.flops.push_back(readFlop(f));
+        std::vector<std::shared_ptr<const FlopDeclaration>> flopDecls;
+        for (const auto& d : getArr(mj, "flop_declarations")) {
+            checkKeys(d, "flop declaration", {"name", "type"});
+            auto decl = std::make_shared<FlopDeclaration>();
+            decl->name = getStr(d, "name");
+            CtxScope declScope("flop declaration '" + decl->name + "'");
+            decl->type = readType(needKey(d, "type"));
+            flopDecls.push_back(std::move(decl));
+        }
+        for (const auto& f : getArr(mj, "flops")) m.flops.push_back(readFlop(f, flopDecls));
         for (const auto& b : getArr(mj, "instance_bindings")) m.instance_bindings.push_back(readInstanceBinding(b));
         for (const auto& s : getArr(mj, "submodules")) m.hierarchyInstantiation.push_back(readModule(s, path, false));
         return m;
@@ -1390,6 +1418,7 @@ MateIR readMateIRJson(std::istream& is, const MateIRReadOptions& options) {
     MateIR ir = reader.read(root, options);
     // The same checks the pipeline runs on its final IR.
     validateLoaded(ir.top);
+    validateFlopDeclarations(ir.top);
     validateNoCombLoops(ir.top);
     validateBoundLeafInvariants(ir.top);
     validateLangMetadata(ir.lang_metadata, ir.top);

@@ -497,6 +497,28 @@ def write_summary(run_logs_dir, summary):
     summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
 
 
+def run_vcd_flavour(args, cases):
+    """tests/regression.py --vcd: see tests/check_dpi_replay.py (vcd_flavour)."""
+    import time
+    sys.modules.setdefault("regression", sys.modules[__name__])  # check_dpi_replay imports this module by name
+    import check_dpi_replay as C
+
+    print("Building simulator...", flush=True)
+    ok, output = ensure_simulator(args.build)
+    if not ok:
+        print(f"{RED}Failed to build simulator{RESET}")
+        print(output)
+        return 1
+    sim_cases = [case for case in cases if case["kind"] == "simulate"]
+    vargs = argparse.Namespace(out=args.vcd_out, jobs=max(1, args.jobs), threads=2, keep=False, cycles=args.vcd_cycles,
+                               full_cycles=False, test=None, build=args.build)
+    print(f"VCD flavour: {len(sim_cases)} PASS tests, {vargs.jobs} worker(s), long cases capped at {vargs.cycles} cycles", flush=True)
+    t0 = time.time()
+    rc = C.vcd_flavour(vargs, sim_cases)
+    print(f"VCD flavour wall time: {time.time() - t0:.0f} s; exit code {rc}")
+    return rc
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run regression tests.")
     parser.add_argument(
@@ -532,6 +554,15 @@ def main():
         "(default: 4; always disabled for --build sanitized, ASan reserves "
         "huge virtual memory)",
     )
+    parser.add_argument(
+        "--vcd",
+        action="store_true",
+        help="VCD flavour instead of the port regression: for every PASS test record the run, reconstruct the VCD "
+        "(mate-replay) and compare it strictly with the Verilator VCD (tests/check_dpi_replay.py; exceptions in "
+        "tests/dpi_replay_exceptions.cfg); long cases are capped at --vcd-cycles cycles",
+    )
+    parser.add_argument("--vcd-cycles", type=int, default=50000, help="--vcd: cycle cap of long cases (default: 50000)")
+    parser.add_argument("--vcd-out", default=str(REPO_ROOT / "build" / "regression_vcd"), help="--vcd: artifact directory")
     args = parser.parse_args()
     GUARD["timeout"] = args.timeout
     GUARD["mem_bytes"] = 0 if args.build == "sanitized" else int(args.mem_limit_gb * (1 << 30))
@@ -554,7 +585,14 @@ def main():
         print(f"{RED}{exc}{RESET}")
         sys.exit(1)
     try:
-        cases = filter_cases_by_name(cases, args.tests)
+        selected = filter_cases_by_name(cases, args.tests)
+        if args.vcd and args.tests:
+            # A requested base test also covers its simulation variants in the VCD flavour.
+            base_dirs = {case["dir"] for case in selected if case["name"] == case["dir"]}
+            selected_names = {case["name"] for case in selected}
+            selected = [case for case in cases if case["name"] in selected_names
+                        or (case["kind"] == "simulate" and case["dir"] in base_dirs)]
+        cases = selected
     except RuntimeError as exc:
         print(f"{RED}{exc}{RESET}")
         sys.exit(1)
@@ -562,6 +600,9 @@ def main():
     if not cases:
         print("No test cases found.")
         sys.exit(1)
+
+    if args.vcd:
+        sys.exit(run_vcd_flavour(args, cases))
 
     summary["selected_tests"] = [case["name"] for case in cases]
     print(f"Writing regression logs under {run_logs_dir.relative_to(REPO_ROOT)}", flush=True)

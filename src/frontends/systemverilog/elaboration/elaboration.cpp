@@ -4430,6 +4430,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             record.name = ip.port_name;
             record.attrs["interface"] = ip.interface_name;
             record.attrs["modport"] = ip.modport_name;
+            record.attrs["array_dims"] = formatInterfaceArrayDims(view.dimensions);
             auto memberBinding = [&](const std::string& member) {
                 record.bindings.push_back(LangMetaBinding{
                     .role = "member:" + member,

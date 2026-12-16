@@ -25,3 +25,4 @@ clock_domains:
     - uc_o
     - vbits_o
     - vy_o
+    - string_o

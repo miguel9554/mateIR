@@ -310,8 +310,8 @@ Type resolveType(
 // else the default: a name of another constant has that constant's type; any other expression
 // its IEEE self-determined type (`3+4` is int, `4'hF+4'h1` is 4-bit unsigned). A bit-vector value
 // of an enum or struct type is taken as a flat integer of its width and sign. A string literal
-// default keeps 32-bit unsigned (strings have no self type in the evaluator yet). An aggregate
-// override value gives its own type.
+// uses its self-determined byte width, including the NUL byte for "". An aggregate override
+// value gives its own type.
 static Type resolveImplicitParamType(const UnresolvedParam& param,
                                      const ConstantValue* overrideValue,
                                      const ParameterContext& ctx, const ConstScope& scope,
@@ -341,8 +341,7 @@ static Type resolveImplicitParamType(const UnresolvedParam& param,
                 expr, Type::makeInteger(32, false), ctx, *pkgRegistry, scope, *sm);
             if (named.type().isUnpackedStruct() && !hasSigning) return named.type();
             if (named.isBits()) valueType = named.type();
-        } else if (expr->kind != SyntaxKind::StringLiteralExpression &&
-                   expr->kind != SyntaxKind::AssignmentPatternExpression) {
+        } else if (expr->kind != SyntaxKind::AssignmentPatternExpression) {
             try {
                 if (auto unpacked = evaluateUnpackedConstant(expr, ctx, pkgRegistry, scope, sm);
                     unpacked && !hasSigning) {

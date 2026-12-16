@@ -25,6 +25,7 @@ struct VcdVar {
     std::string path;  // dot-joined scope path + name
     uint64_t code;
     uint32_t width;
+    std::string range;  // "[7:0]" or "" (none declared)
 };
 
 uint64_t idCode(std::string_view id) {
@@ -130,7 +131,7 @@ private:
         // $dumpvars / $end / $dumpall ...: the value lines inside are read as ordinary lines
     }
     static void canonical(const char* s, const char* e, std::string& out) {
-        while (s + 1 < e && *s == '0') ++s;
+        while (s + 1 < e && *s == '0' && (s[1] == '0' || s[1] == '1')) ++s;
         out.assign(s, static_cast<size_t>(e - s));
         for (char& ch : out) {
             if (ch == 'X') ch = 'x';
@@ -164,8 +165,12 @@ private:
                 v.path += std::string(name);
                 v.code = idCode(id);
                 v.width = static_cast<uint32_t>(std::stoul(std::string(w)));
+                while (true) {
+                    const auto u = token();
+                    if (u == "$end" || u.empty()) break;
+                    if (u[0] == '[') v.range = std::string(u);
+                }
                 vars_.push_back(std::move(v));
-                while (token() != "$end") {}
             } else if (t == "$timescale") {
                 std::string ts;
                 while (true) {
@@ -208,6 +213,9 @@ struct Sig {
     SigClass cls;
     int32_t domain;
     bool q;
+    uint32_t width = 0;
+    uint32_t low = 0;  // bit offset from the LSB of the VCD value
+    bool slice = false;
     bool mapped = false;
     std::string rv, ov;
     bool rset = false, oset = false;
@@ -235,7 +243,9 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
 
     // ---- signal tables ----
     std::vector<Sig> sigs;
+    std::vector<uint32_t> first_part;
     for (const auto& s : rp.signals()) {
+        first_part.push_back(static_cast<uint32_t>(sigs.size()));
         Sig g;
         g.path = s.path;
         g.cls = s.cls;
@@ -265,16 +275,139 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
                 }
             }
         }
-        sigs.push_back(std::move(g));
+        if (s.parts.empty()) {
+            sigs.push_back(std::move(g));
+            continue;
+        }
+        uint32_t remaining = s.width;
+        for (const auto& part : s.parts) {
+            if (part.width == 0 || part.width > remaining) bad(std::format("invalid comparison slices for '{}'", s.path));
+            remaining -= part.width;
+            Sig slice = g;
+            slice.cls = part.cls;
+            slice.domain = part.domain;
+            slice.q = part.q;
+            slice.slice = true;
+            slice.width = part.width;
+            slice.low = remaining;
+            slice.path = std::format("{} (bits {}:{})", s.path, remaining + part.width - 1, remaining);
+            sigs.push_back(std::move(slice));
+        }
+        if (remaining != 0) bad(std::format("incomplete comparison slices for '{}'", s.path));
     }
-    std::map<std::string, std::vector<uint32_t>> by_path;
-    for (uint32_t i = 0; i < sigs.size(); ++i) by_path[sigs[i].path].push_back(i);
-
+    first_part.push_back(static_cast<uint32_t>(sigs.size()));
+    struct StrictReport {
+        size_t ours = 0, oracle = 0, equal = 0, scalar_range = 0, c5 = 0, c6 = 0, missing = 0, extra = 0, shape = 0, excused = 0;
+        std::vector<std::string> missing_l, extra_l, shape_l, excused_l;
+    } sr;
+    // An excused declaration difference (written exception with a reason), or nullptr.
+    auto excusedDecl = [&](const std::string& path) -> const std::string* {
+        for (const auto& [spec, reason] : opts.excuse_decl) {
+            if (path == spec || path.starts_with(spec + ".") || path.starts_with(spec + "[")) return &reason;
+        }
+        return nullptr;
+    };
     std::unordered_map<uint64_t, std::vector<uint32_t>> recon_codes, oracle_codes;
+    const size_t declarations = rp.signals().size();
+    std::vector<uint8_t> recon_seen(declarations, 0), oracle_seen(declarations, 0);
+    auto addCode = [&](auto& codes, uint64_t code, uint32_t decl) {
+        auto& parts = codes[code];
+        for (uint32_t i = first_part[decl]; i < first_part[decl + 1]; ++i) parts.push_back(i);
+    };
+    size_t unmapped = 0, recon_missing = 0;
+    if (opts.strict) {
+        const std::string recon_prefix = rp.topScope() + ".";
+        const std::string oracle_prefix = opts.oracle_scope + ".";
+        auto norm = [](const std::string& r) { return r.empty() ? std::string("[0:0]") : r; };
+        std::unordered_map<std::string, const VcdVar*> recon_by;
+        for (const auto& v : recon.vars()) {
+            if (!v.path.starts_with(recon_prefix)) bad(std::format("unexpected reconstruction declaration '{}'", v.path));
+            if (!recon_by.emplace(v.path.substr(recon_prefix.size()), &v).second) {
+                bad(std::format("duplicate reconstruction declaration '{}'", v.path));
+            }
+        }
+        std::unordered_map<std::string, std::vector<const VcdVar*>> oracle_by;
+        for (const auto& v : oracle.vars()) {
+            if (v.path.starts_with(oracle_prefix)) oracle_by[v.path.substr(oracle_prefix.size())].push_back(&v);
+        }
+        if (oracle_by.empty()) bad(std::format("oracle VCD has no signals under scope '{}'", opts.oracle_scope));
+        std::unordered_map<std::string, uint32_t> ours;
+        for (uint32_t i = 0; i < declarations; ++i) {
+            const auto& s = rp.signals()[i];
+            const auto r = recon_by.find(s.path);
+            if (r == recon_by.end() || r->second->width != s.width || r->second->range != s.range) {
+                bad(std::format("the reconstruction VCD does not declare '{}' as the name table does", s.path));
+            }
+            recon_seen[i] = 1;
+            if (!ours.emplace(s.path, i).second) bad(std::format("duplicate name table declaration '{}'", s.path));
+            ++sr.ours;
+            const auto o = oracle_by.find(s.path);
+            if (o == oracle_by.end()) {
+                if (s.top_iface_port) {
+                    ++sr.c6;
+                } else if (const auto* why = excusedDecl(s.path)) {
+                    ++sr.excused;
+                    sr.excused_l.push_back(std::format("{} (only ours): {}", s.path, *why));
+                } else {
+                    ++sr.missing;
+                    sr.missing_l.push_back(s.path);
+                }
+                continue;
+            }
+            if (o->second.size() != 1) {
+                if (const auto* why = excusedDecl(s.path)) {
+                    ++sr.excused;
+                    sr.excused_l.push_back(std::format("{} (declared {} times by the oracle): {}", s.path, o->second.size(), *why));
+                } else {
+                    ++sr.shape;
+                    sr.shape_l.push_back(std::format("{}: declared {} times by the oracle", s.path, o->second.size()));
+                }
+                continue;
+            }
+            const VcdVar& ov = *o->second[0];
+            if (ov.width != s.width || norm(ov.range) != norm(s.range)) {
+                if (const auto* why = excusedDecl(s.path)) {
+                    ++sr.excused;
+                    sr.excused_l.push_back(std::format("{} (shape: ours {}{} oracle {}{}): {}", s.path, s.width, s.range, ov.width, ov.range, *why));
+                } else {
+                    ++sr.shape;
+                    sr.shape_l.push_back(std::format("{}: ours {}{} oracle {}{}", s.path, s.width, s.range, ov.width, ov.range));
+                }
+                continue;
+            }
+            ++sr.equal;
+            if (ov.range != s.range) ++sr.scalar_range;
+            oracle_seen[i] = 1;
+            addCode(oracle_codes, ov.code, i);
+            addCode(recon_codes, r->second->code, i);
+        }
+        for (const auto& [path, v] : recon_by) {
+            if (!ours.contains(path)) bad(std::format("unexpected reconstruction declaration '{}'", v->path));
+        }
+        for (const auto& [path, vars] : oracle_by) {
+            sr.oracle += vars.size();
+            if (ours.count(path)) continue;
+            bool inside_external = false;
+            for (const auto& ext : rp.externalScopes()) {
+                if (path.starts_with(ext + ".")) inside_external = true;
+            }
+            if (inside_external) {
+                sr.c5 += vars.size();
+            } else if (const auto* why = excusedDecl(path)) {
+                sr.excused += vars.size();
+                sr.excused_l.push_back(std::format("{} (only the oracle): {}", path, *why));
+            } else {
+                sr.extra += vars.size();
+                sr.extra_l.push_back(path);
+            }
+        }
+    } else {
+    std::map<std::string, std::vector<uint32_t>> by_path;
+    for (uint32_t i = 0; i < declarations; ++i) by_path[rp.signals()[i].path].push_back(i);
+
     const std::string recon_prefix = rp.topScope() + ".";
     const std::string oracle_prefix = opts.oracle_scope + ".";
-    size_t recon_matched = 0, oracle_in_scope = 0;
-    std::vector<uint8_t> recon_seen(sigs.size(), 0), oracle_seen(sigs.size(), 0);
+    size_t oracle_in_scope = 0;
     for (const auto& v : recon.vars()) {
         if (!v.path.starts_with(recon_prefix)) continue;
         const auto it = by_path.find(v.path.substr(recon_prefix.size()));
@@ -282,8 +415,7 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         for (uint32_t i : it->second) {
             if (recon_seen[i]) continue;
             recon_seen[i] = 1;
-            recon_codes[v.code].push_back(i);
-            ++recon_matched;
+            addCode(recon_codes, v.code, i);
         }
     }
     for (const auto& v : oracle.vars()) {
@@ -300,17 +432,18 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         for (uint32_t i : it->second) {
             if (oracle_seen[i]) continue;
             oracle_seen[i] = 1;
-            oracle_codes[v.code].push_back(i);
+            addCode(oracle_codes, v.code, i);
         }
     }
     if (oracle_in_scope == 0) bad(std::format("oracle VCD has no signals under scope '{}'", opts.oracle_scope));
-    size_t unmapped = 0, recon_missing = 0;
-    for (uint32_t i = 0; i < sigs.size(); ++i) {
-        sigs[i].mapped = recon_seen[i] && oracle_seen[i];
+    }
+    for (uint32_t i = 0; i < declarations; ++i) {
+        for (uint32_t j = first_part[i]; j < first_part[i + 1]; ++j) {
+            sigs[j].mapped = recon_seen[i] && oracle_seen[i];
+        }
         if (!recon_seen[i]) ++recon_missing;
         else if (!oracle_seen[i]) ++unmapped;
     }
-
     // ---- frame points: EDGE times per domain (ps) ----
     const int64_t ps_per_unit = [&] {
         int64_t e = hdr.time_unit_exp + 12;  // 10^e ps per recording tick
@@ -324,7 +457,7 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         Cursor cur = rec.begin();
         Rec r;
         while (rec.next(cur, r)) {
-            if (r.kind != kEdge) continue;
+            if (r.kind != kEdge || r.time == 0) continue;
             Payload pl{r.p, r.end};
             edges.push_back({r.time * ps_per_unit, static_cast<uint32_t>(pl.varint())});
         }
@@ -381,6 +514,24 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         }
         return differs;
     };
+    auto updateValue = [&](uint32_t i, const std::string& value, bool reconstruction) {
+        Sig& g = sigs[i];
+        std::string sliced;
+        if (g.slice) {
+            // VCD vector values omit leading zeroes (or leading X/Z for an X/Z-prefixed value).
+            const char pad = !value.empty() && (value.front() == 'x' || value.front() == 'z') ? value.front() : '0';
+            const size_t present = value.size() > g.low ? std::min<size_t>(g.width, value.size() - g.low) : 0;
+            sliced.assign(g.width - present, pad);
+            if (present) sliced.append(value, value.size() - g.low - present, present);
+        }
+        const auto& incoming = g.slice ? sliced : value;
+        auto& current = reconstruction ? g.rv : g.ov;
+        auto& set = reconstruction ? g.rset : g.oset;
+        if (set && current == incoming) return;
+        current = incoming;
+        set = true;
+        markDirty(i);
+    };
     uint64_t total_checks = 0;
     size_t ei = 0;
     const int64_t kInf = INT64_MAX;
@@ -411,24 +562,14 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
             recon.consume([&](uint64_t code, const std::string& v) {
                 const auto it = recon_codes.find(code);
                 if (it == recon_codes.end()) return;
-                for (uint32_t i : it->second) {
-                    if (sigs[i].rset && sigs[i].rv == v) continue;
-                    sigs[i].rv = v;
-                    sigs[i].rset = true;
-                    markDirty(i);
-                }
+                for (uint32_t i : it->second) updateValue(i, v, true);
             });
         }
         if (to == t) {
             oracle.consume([&](uint64_t code, const std::string& v) {
                 const auto it = oracle_codes.find(code);
                 if (it == oracle_codes.end()) return;
-                for (uint32_t i : it->second) {
-                    if (sigs[i].oset && sigs[i].ov == v) continue;
-                    sigs[i].ov = v;
-                    sigs[i].oset = true;
-                    markDirty(i);
-                }
+                for (uint32_t i : it->second) updateValue(i, v, false);
             });
         }
         if (any && !dirty_async.empty()) {
@@ -449,24 +590,22 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
     size_t compared = 0, bad_sigs = 0, ignored_bad = 0, ignored_n = 0, never = 0, allowed_never = 0, params_compared = 0, params_mapped = 0;
     std::vector<std::string> never_lines;
     uint64_t mismatches = 0, excused_total = 0;
-    for (const auto& g : sigs) {
-        if (!g.mapped) continue;
-        excused_total += g.excused;
-        if (g.ignored) {
+    for (uint32_t i = 0; i < declarations; ++i) {
+        const auto& first = sigs[first_part[i]];
+        if (!first.mapped) continue;
+        if (first.ignored) {
             ++ignored_n;
-            if (g.mismatches) ++ignored_bad;
             continue;
         }
-        if (g.param) {
-            ++params_mapped;
-            if (g.checks) ++params_compared;
-        }
-        if (g.checks) {
-            ++compared;
-        } else if (g.allow_unchecked) {
-            ++allowed_never;
-        } else {
-            ++never;
+        bool all_checked = true, mismatch = false;
+        for (uint32_t j = first_part[i]; j < first_part[i + 1]; ++j) {
+            const auto& g = sigs[j];
+            excused_total += g.excused;
+            mismatches += g.mismatches;
+            mismatch |= g.mismatches != 0;
+            if (g.checks) continue;
+            all_checked = false;
+            if (g.allow_unchecked) continue;
             const char* why = !g.rset ? "recon VCD never gave it a value"
                               : !g.oset ? "oracle VCD never gave it a value"
                               : g.excused ? "only excused checks (settle window / time-specific ignore)"
@@ -474,13 +613,17 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
             never_lines.push_back(std::format("  NEVER-CHECKED {} [{}{}{} domain {}]: {}", g.path, g.cls == SigClass::Sync ? "sync" : "async",
                                               g.q ? " Q" : "", g.param ? " param" : "", g.domain, why));
         }
-        if (g.mismatches) {
-            ++bad_sigs;
-            mismatches += g.mismatches;
+        if (mismatch) ++bad_sigs;
+        if (first.param) {
+            ++params_mapped;
+            if (all_checked) ++params_compared;
         }
+        if (all_checked) ++compared;
+        else if (first.allow_unchecked) ++allowed_never;
+        else ++never;
     }
     std::printf("compare vs %s: signals=%zu mapped=%zu name-unmapped(in %s)=%zu missing-in-recon=%zu\n", opts.label.c_str(),
-                sigs.size(), sigs.size() - unmapped - recon_missing, opts.label.c_str(), unmapped, recon_missing);
+                declarations, declarations - unmapped - recon_missing, opts.label.c_str(), unmapped, recon_missing);
     std::printf("  compared=%zu never-checked=%zu ignored=%zu (of which mismatching %zu) checks=%llu\n", compared, never,
                 ignored_n, ignored_bad, static_cast<unsigned long long>(total_checks));
     std::printf("  parameters: mapped=%zu compared=%zu; allowed-unchecked (written exceptions)=%zu\n", params_mapped, params_compared,
@@ -493,11 +636,26 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
     }
     if (opts.verbose) {
         unsigned n = 0;
-        for (uint32_t i = 0; i < sigs.size(); ++i) {
-            if (recon_seen[i] && !oracle_seen[i] && n++ < 400) std::printf("  NAME-UNMAPPED %s\n", sigs[i].path.c_str());
+        for (uint32_t i = 0; i < declarations; ++i) {
+            if (recon_seen[i] && !oracle_seen[i] && n++ < 400) std::printf("  NAME-UNMAPPED %s\n", rp.signals()[i].path.c_str());
         }
     }
     std::printf("  mismatching signals=%zu mismatching checks=%llu\n", bad_sigs, static_cast<unsigned long long>(mismatches));
+    if (opts.strict) {
+        std::printf("  strict: ours=%zu oracle=%zu equal=%zu (scalar vs [0:0]: %zu) excluded-C5=%zu excluded-C6=%zu missing=%zu extra=%zu shape-mismatch=%zu excused=%zu\n",
+                    sr.ours, sr.oracle, sr.equal, sr.scalar_range, sr.c5, sr.c6, sr.missing, sr.extra, sr.shape, sr.excused);
+        for (const auto& e : sr.excused_l) std::printf("  EXCUSED-DECL %s\n", e.c_str());
+        std::printf("  mixed-stream variables=%zu\n", static_cast<size_t>(std::count_if(rp.signals().begin(), rp.signals().end(), [](const SigInfo& s) { return s.mixed; })));
+        auto list = [&](const char* tag, const std::vector<std::string>& l) {
+            for (size_t k = 0; k < l.size() && k < opts.max_report; ++k) std::printf("  %s %s\n", tag, l[k].c_str());
+            if (l.size() > opts.max_report) std::printf("  ... %zu more %s\n", l.size() - opts.max_report, tag);
+        };
+        std::printf("  stream-overrides=%zu\n", rp.streamOverrides().size());
+        if (opts.verbose) list("STREAM-OVERRIDE", rp.streamOverrides());
+        list("MISSING-IN-ORACLE", sr.missing_l);
+        list("EXTRA-IN-ORACLE", sr.extra_l);
+        list("SHAPE", sr.shape_l);
+    }
     if (opts.settle_ps > 0 || excused_total) {
         std::printf("  excused checks (differing): %llu (settle <= %lld ps: %s; or time-specific ignores)\n",
                     static_cast<unsigned long long>(excused_total), static_cast<long long>(opts.settle_ps),
@@ -529,7 +687,8 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
             std::printf("  IGNORED-MISMATCH %s: %s\n", g.path.c_str(), g.ignore_reason.c_str());
         }
     }
-    return (bad_sigs == 0 && never == 0 && compared > 0) ? 0 : 1;
+    const bool strict_ok = !opts.strict || (sr.missing == 0 && sr.extra == 0 && sr.shape == 0);
+    return (bad_sigs == 0 && never == 0 && compared > 0 && strict_ok) ? 0 : 1;
 }
 
 } // namespace mate::replay

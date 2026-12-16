@@ -57,6 +57,8 @@ module packed_array_of_structs (
     logic [5:0] vec_from_x;
     rsp_t [1:0] af;
     rsp_t [1:0] nf;
+    logic [5:0] a$q;
+    assign a$q = af;
 
     always_comb begin
         s.done = din[0];
@@ -90,7 +92,7 @@ module packed_array_of_structs (
             af[1].done <= din[9];
             af[1].code <= din[11:10];
             af[0]      <= s;
-            a_q        <= af;
+            a_q        <= a$q;
             lp_q       <= LP;
             lpd_q      <= LPD;
             lp1_code_q <= LP[1].code;

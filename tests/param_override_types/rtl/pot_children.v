@@ -36,3 +36,11 @@ module pot_localparam (output wire [15:0] bits, output wire [15:0] gt, output wi
     assign vb = $bits(V);
     assign vy = -V;
 endmodule
+
+module pot_string_params #(parameter P = "") (output wire [31:0] summary);
+    localparam EMPTY = "";
+    localparam ESCAPED = "A\n";
+    localparam [23:0] TYPED = "B";
+
+    assign summary = {8'($bits(P)), 8'($bits(EMPTY)), 8'($bits(ESCAPED)), 8'($bits(TYPED))};
+endmodule

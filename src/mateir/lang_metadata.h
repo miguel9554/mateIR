@@ -23,6 +23,8 @@
 //     name:  the port name (e.g. "bus")
 //     attrs: interface = source interface type name
 //            modport   = declaration-site modport name
+//            array_dims = the port's declared array dimensions, using the
+//                         same encoding and member layout as interface instances
 //     bindings: role "member:<member>" -> module_node "<port>.<member>"
 //               role "param:<param>"   -> param       "<port>.<param>"
 //

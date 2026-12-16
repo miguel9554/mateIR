@@ -239,6 +239,8 @@ $(OUT): $(GEN_DIR)/tb.sv $(DPI_LIB) | prep
 #   $(REPLAY_BIN) vcd run.rec -o run.vcd   (see src/replay/replay.md)
 REPLAY_ENTRY = $(abspath $(PROJECT_ROOT)/src/replay/replay_entry.cpp)
 REPLAY_LIB_FILE = $(abspath $(BUILD_DIR)/libmate-replay.a)
+# the name table reads the MateIR (mate-replay --ir): the IR reader and the runtime metadata come from these archives
+REPLAY_IR_LIBS = $(abspath $(BUILD_DIR)/libmate-rtl-runtime.a) $(abspath $(BUILD_DIR)/libmate-mateir.a) $(abspath $(BUILD_DIR)/libmate-bit-vector-value.a)
 REPLAY_BIN = $(DPI_GEN_DIR)/mate-replay
 ifeq ($(DPI_OBSERVABLES),0)
 REPLAY_MODEL_DIR = $(DPI_GEN_DIR)/replay
@@ -260,9 +262,9 @@ else
 REPLAY_MODEL_LIB = $(DPI_LIB)
 endif
 
-$(REPLAY_BIN): $(REPLAY_MODEL_LIB) $(REPLAY_LIB_FILE) $(REPLAY_ENTRY)
+$(REPLAY_BIN): $(REPLAY_MODEL_LIB) $(REPLAY_LIB_FILE) $(REPLAY_IR_LIBS) $(REPLAY_ENTRY)
 	c++ -std=c++20 -O2 $(DPI_SANITIZE_FLAGS) -I$(abspath $(PROJECT_ROOT)/src) $(REPLAY_ENTRY) \
-		$(REPLAY_LIB_FILE) $(abspath $(REPLAY_MODEL_LIB)) -pthread -o $@
+		$(REPLAY_LIB_FILE) $(REPLAY_IR_LIBS) $(abspath $(REPLAY_MODEL_LIB)) -pthread -o $@
 
 replay: $(REPLAY_BIN)
 

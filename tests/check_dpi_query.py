@@ -4,7 +4,7 @@
 Run inside the dev container (scripts/docker-run.sh), after 'make dev', from the repo root:
 
   python tests/check_dpi_query.py accept --test CASE [--samples N] [--out DIR]
-      Records CASE (+MATE_DPI_RECORD), builds mate-replay, reconstructs the full flat and hierarchical VCD
+      Records CASE (+MATE_DPI_RECORD), builds mate-replay, reconstructs the full plain and hierarchical VCD
       (single-threaded, the step-2 oracle) and checks N random (signal, window) samples of 'query' against
       it (value at T0 = last VCD change <= T0, then every change in (T0, T1]; windows start mid-segment and
       cross keyframes) plus --at-edges tables (values at t^- of every EDGE of a clock). Keeps the artifacts.
@@ -41,8 +41,22 @@ def art_dir(args):
     return Path(args.out).resolve() / args.test.replace(":", "_")
 
 
+def irof(replay):
+    """The MateIR next to a replay binary (a copy 'model.mateir.json', or the generated '<top>.mateir.json')."""
+    d = Path(replay).parent
+    if (d / "model.mateir.json").exists():
+        return d / "model.mateir.json"
+    files = sorted(d.glob("*.mateir.json"))
+    if len(files) != 1:
+        raise RuntimeError(f"expected one IR file next to {replay}, found {files}")
+    return files[0]
+
+
 def sh(cmd, **kw):
-    return C.run([str(c) for c in cmd], **kw)
+    cmd = [str(c) for c in cmd]
+    if len(cmd) > 1 and cmd[1] in ("query", "list") and "--ir" not in cmd:
+        cmd += ["--ir", str(irof(cmd[0]))]
+    return C.run(cmd, **kw)
 
 
 def hex_of(bits, width):
@@ -145,7 +159,7 @@ def list_names(replay, rec, hier):
 def prepare(args):
     case = case_of(args.test)
     art = art_dir(args)
-    if (art / "mate-replay").exists() and (art / "flat.vcd").exists() and not args.redo:
+    if (art / "mate-replay").exists() and (art / "plain.vcd").exists() and not args.redo:
         return case, art
     shutil.rmtree(art, ignore_errors=True)
     art.mkdir(parents=True)
@@ -153,10 +167,11 @@ def prepare(args):
     with C.LOCKS[case["dir"]]:
         rec, replay = C.record_case(case, art, plus, args)
         shutil.copy(str(replay), str(art / "mate-replay"))
+        shutil.copy(str(C.ir_file(case)), str(art / "model.mateir.json"))
     replay = art / "mate-replay"
     rc, out = sh([replay, "index", rec, "--interval", str(args.interval), "--keyframes"])
     print(out.splitlines()[0] if out else out)
-    for tag, flags in (("flat", ["--flat"]), ("hier", [])):
+    for tag, flags in (("plain", ["--ir", str(art / "model.mateir.json")]), ("hier", ["--hier"])):
         rc, out = sh([replay, "vcd", rec, "-o", art / f"{tag}.vcd", "--threads", "1"] + flags)
         if rc != 0:
             raise RuntimeError(out)
@@ -166,6 +181,38 @@ def prepare(args):
 def run_query(replay, rec, qargs):
     rc, out = sh([replay, "query", rec] + qargs)
     return rc, out
+
+
+def check_packed_members(replay, rec, art, end):
+    # outer_t has a two-bit header, two three-bit responses, and a one-bit trailer.
+    # The ascending array puts element zero at the more significant end.
+    fields = {"o3.arr": (1, 6), "o3.arr[0]": (4, 3), "o3.arr[0].code": (4, 2)}
+    _, series, _ = parse_vcd(art / "plain.vcd", {"o3", "a$q", "a_q"})
+    _, grouped, _ = parse_vcd(art / "hier.vcd", {"flops.a_q.d"})
+    if set(series) != {"o3", "a$q", "a_q"} or "flops.a_q.d" not in grouped:
+        print("FAIL packed member test: missing packed vector, dollar identifier, or grouped flop D oracle")
+        return False
+
+    t0 = end // 2 + 1
+    expected = dict(grouped)
+    expected.update({n: series[n] for n in ("a$q", "a_q")})
+    for name, (lsb, width) in fields.items():
+        expected[name] = [
+            (t, "x" if v == "x" else hex_of(format((int(v, 16) >> lsb) & ((1 << width) - 1), f"0{width}b"), width))
+            for t, v in series["o3"]
+        ]
+    rc, out = run_query(replay, rec, ["--signals", ",".join(expected), "--from", str(t0), "--to", str(end)])
+    if rc != 0:
+        print("FAIL packed member query", out[-500:])
+        return False
+    got, _, _ = parse_query(out)
+    ok = True
+    for name, values in expected.items():
+        want = [(t0, value_at(values, t0, False))] + changes(values, t0, end)
+        if [(t, v) for t, n, v in got if n == name] != want:
+            print(f"FAIL packed member test at {t0}: {name} differs from the VCD")
+            ok = False
+    return ok
 
 
 def cmd_accept(args):
@@ -178,7 +225,7 @@ def cmd_accept(args):
     period = max(1, tot_ticks // max(a for a, b in edges))
     ok = True
     summary = []
-    for tag in ("flat", "hier"):
+    for tag in ("plain", "hier"):
         hier = tag == "hier"
         vcd = art / f"{tag}.vcd"
         names = list_names(replay, rec, hier)
@@ -193,7 +240,7 @@ def cmd_accept(args):
             t0 = rng.randint(0, max(0, end - 1))
             plan.append((sigs, t0, min(end, t0 + width)))
         # edge tables: clocks are the non-async / non-static domains
-        clocks = sorted({d for n, w, d in names if d not in ("async", "static")})
+        clocks = sorted({c for n, w, d in names for c in d.split(",") if c not in ("async", "static")})
         eplan = []
         for _ in range(args.edge_samples if clocks else 0):
             clk = rng.choice(clocks)
@@ -296,6 +343,8 @@ def cmd_accept(args):
                        f"({len(eplan)} tables: {len(eplan) - sum(skip.values())} checked, {sum(skip.values())} skipped ("
                        + ", ".join(f"{k}: {v}" for k, v in skip.items() if v) + "))")
         ok &= bad == 0 and e_bad == 0 and n_ok > 0
+    if args.test == "packed_array_of_structs":
+        ok &= check_packed_members(replay, rec, art, vcd_end(art / "plain.vcd"))
     print(f"{args.test}: " + " | ".join(summary))
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)

@@ -1,8 +1,9 @@
 # mate-replay: offline reconstruction of MATE_DPI_RECORD recordings
 
-Input: a recording (`src/abi/dpi_recording_format.md`). Output: a VCD with every observable of the DPI
-model, with the names and hierarchy of the MATE_DPI_TRACE tracer (`--flat` = MATE_DPI_TRACE_FLAT).
-Plan and rationale: `docs/plan_dpi_recording.md` (local).
+Input: a recording (`src/abi/dpi_recording_format.md`) and the MateIR the model was generated from. Output: a VCD
+that is a serialization of the MateIR (see "Names"). The old grouped hierarchical layout of the MATE_DPI_TRACE tracer
+(`vcd --hier`, no IR needed) still exists until the tracer is removed.
+Plan and rationale: `docs/plan_dpi_recording.md`, `docs/plan_vcd_canonical.md` (local).
 
 ## Getting the model: one binary per design
 
@@ -12,15 +13,62 @@ design's generated archive `<top>_dpi.a` by the per-test make flow:
 
     make -C tests/<name>/work/verilator simulate DPI=1 PLUSARGS=+MATE_DPI_RECORD=run.rec
     make -C tests/<name>/work/verilator replay    DPI=1      # -> tests/<name>/rtl/generated/mate-replay
-    mate-replay vcd run.rec --flat -o run.vcd [--threads N] [--from T --to T]
-    mate-replay query run.rec --signals a,b --from 100ns --to 200ns     # window query, see below
-    mate-replay list  run.rec '*regfile*'                              # observable names
+    IR=tests/<name>/rtl/generated/<top>.mateir.json                    # the IR the model was generated from
+    mate-replay vcd run.rec --ir $IR -o run.vcd [--threads N] [--from T --to T]
+    mate-replay query run.rec --ir $IR --signals a,b --from 100ns --to 200ns     # window query, see below
+    mate-replay list  run.rec --ir $IR '*regfile*'                              # variable names
 
 The archive carries the native ABI (instance, region evaluators) and the tracer name functions, so the
 driver only adds the record reader, the index, the engine and the writer. A recording made with
 `DPI_OBSERVABLES=0` (`--dpi-no-observables`) is replayed by a second archive generated from the same IR with
 observables on (built into `rtl/generated/replay/` by `make replay`); layout and offsets are identical, which
 the header check proves.
+
+## The IR file and the names
+
+`--ir <file>` is required by `vcd`, `query`, `list` and `compare` (not by `vcd --hier`, `index`, `info`). Its FNV-1a hash (the one `mate --ir`
+records) must equal the recording header's `ir_hash`: a different file or a missing one is an error naming both hashes. The
+generated model, the recording format and the recorder are unchanged: the replay builds one **name table** from the IR
+(`src/replay/name_table.cpp`) and maps it onto the model's observables by their full paths.
+
+Every declared variable of the VCD comes from the IR (scope path, name, declared range, width, value source). Root scope =
+the IR's top module name. Rules (all derived from the IR; none copies Verilator's shape):
+
+| what | how it is written | IR source |
+|---|---|---|
+| module hierarchy | one scope per instance (`instance_name`); an instance inside a generate block (`g[0].u`) is one scope per part | `Module::instance_name` |
+| generate scope of a signal | `g[0].x` is scope `g[0]`, variable `x` | dotted node / flop-declaration name |
+| interface instance | scope `bus`, its members and parameters inside. An array `bus[2][3]` (or `[3:0]`) is one scope per element, `bus[0][1]`, in the declared index order; parameters appear under every element | `sv.interface_instance` (`array_dims`, member / param bindings); the members' leading unpacked dimensions are the array |
+| interface port | the same shape as an instance, with one scope per array element | `sv.interface_port` (`array_dims`, member / param bindings) |
+| unpacked array | one variable per element, `mem[3]`, a negative index keeps its sign (`smem[-3]`) | the type's unpacked dimensions |
+| unpacked struct | a scope per struct with one entry per member | the type |
+| packed struct / packed array of structs | ONE vector, fields MSB first (the first field is the MSB, the array element at the left index is the MSB) | the leaf plan of the type |
+| output port that is also a flop | one variable (both names are the same value) | alias root |
+| external (black-box) module | its port nodes, in the instance scope | `Module::external` |
+| parameters, localparams | one constant at `#0` | `Module::parameters / localparams` |
+| flop D pins | never written | |
+
+Declared range: a single packed dimension that describes the width keeps its declared range (`[7:0]`, `[0:15]`, `[3:-4]`);
+a scalar has none; every other packed value (several packed dimensions, struct, enum, `int`-like atom types) is one vector
+written `[W-1:0]`. A scalar and `[0:0]` are one and the same in the IR (class C4).
+
+### Value sources, alias roots and ids
+
+A variable's value is that of the DFG node(s) bound to its leaves. Starting at a leaf node the table follows the driver
+through SIGNAL / OUTPUT nodes of equal width to the **alias root**: the IR proves the values identical. A leaf is shown with
+the observable of its root (a flop's Q, a top input, a named signal, or, for an unnamed operator root, the first named user);
+the root's stream is therefore the leaf's stream (a name that aliases a flop Q is written when Q commits). All variables whose
+leaves resolve to the same cells share ONE VCD id (parameters: one id per parameter; an interface array's parameter is one
+parameter). Values are never compared to decide this. `compare --verbose` lists the leaves shown with another stream than
+their own (`STREAM-OVERRIDE`); in the test suite every one is a sync name that aliases a flop Q.
+
+### Vectors of several cells
+
+A packed struct (or packed array of structs) is one VCD variable but several cells (one per leaf), possibly in different
+streams, which are written at different times. Their cells write "piece" lines (`<piece> <bits>`) into their stream's groups;
+the merge keeps the current bits of each such vector and writes it once per time step, after all groups of that step, with the
+current value of every piece (pieces never written yet are `x`). A window run (`--from/--to`) seeds the pieces with the
+values written before the window, so a window equals the same cut of the full run.
 
 ## Header binding
 
@@ -58,8 +106,8 @@ Values evaluated at EDGE k are valid for the cycle (t_{k-1}, t_k]. A Q cell is e
 (aliases included). Consequence: a flop D (or any sync observable) whose cone reads another domain's Q shows the NEXT-edge
 value of that Q. The cell is evaluated at EDGE k of its own domain, after the other domain's Q was committed,
 and written at t_{k-1}. Example: external_clock_divider_dpi `flops.s.d` (D of a dclk flop reading the clk_i flop
-cnt; the divider raises dclk in the NBA region of the clk_i edge, so the model sees the committed cnt). The flat
-trace oracle cannot see this (it has no flop_d variables), and the hierarchical trace oracle differs: it dumps D
+cnt; the divider raises dclk in the NBA region of the clk_i edge, so the model sees the committed cnt). The plain layout
+has no flop D variable (so the Verilator comparison cannot see this), and the hierarchical trace oracle differs: it dumps D
 before the same-timestep commit, so it holds the old cnt. Hence the `ignore trace flops.s.d` exception in
 tests/dpi_replay_exceptions.cfg (no time bound: the difference recurs at every dclk edge).
 
@@ -87,40 +135,52 @@ the window and writes only the groups with from <= t <= to; this equals the same
 
 ## Comparator (`mate-replay compare`)
 
-Compares a reconstruction (flat, or hierarchical with `--hier` against a hierarchical trace) with an oracle VCD (the
-DPI trace, or the Verilator RTL VCD under `tb.uut`): sync signals and flop Q just before every EDGE of their
-domain (both VCDs sampled at t^-), async signals and parameter constants at the end of every time either side
-changed. A signal stays dirty while the two values differ, even when that check was excused (settle window,
-PATH@PS), so a difference that never changes is re-checked at every later sample point. Names are mapped by
-scope path + sanitized name (an RTL `g[3].x` also maps to the DPI's flattened `g[3]_x`); signals missing in
-the oracle are reported as name-unmapped (coverage). A mapped signal that is never compared fails the run unless
-a written `--allow-unchecked`. `--ignore PATH::REASON` (PATH, PATH@PS, PATH@<=PS), `--settle-ps` and
-`--allow-unchecked` carry the written exceptions of `tests/dpi_replay_exceptions.cfg`.
+**Strict mode** (default; `compare <rec> --ir IR --recon R.vcd --oracle O.vcd --oracle-scope tb.uut`): the reconstruction
+`R` (from `vcd --ir`) against the Verilator VCD under `tb.uut`. No name mapping: a variable is its scope path + name.
+
+1. *Declarations.* The two sets must be equal: same path, same width, same range (a scalar equals `[0:0]`, class C4, counted).
+   Excluded classes, each derived from the IR and counted in the output:
+   * **C5** variables the oracle declares inside an external (black-box) module's instance scope that the IR does not have
+     (the body of the black box; the IR has only its ports);
+   * **C6** members and parameters of a top-level interface port (`sv.interface_port` of the top module) that we declare and the
+     oracle does not.
+   Anything else missing in the oracle (`MISSING-IN-ORACLE`), extra in the oracle (`EXTRA-IN-ORACLE`) or of another width / range
+   (`SHAPE`) fails the run, unless a written `--excuse-decl PATH::REASON` covers it (counted as `excused`).
+2. *Values.* Sync variables and flop Q just before every EDGE of their domain (both VCDs sampled at t^-), async variables and
+   parameter constants at the end of every time either side changed. A variable stays dirty while the two values differ, even when
+   that check was excused (settle window, PATH@PS), so a difference that never changes is re-checked at every later sample
+   point. A compared-name that is never compared (`NEVER-CHECKED`) fails the run unless a written `--allow-unchecked`.
+   `--ignore PATH::REASON` (PATH, PATH@PS, PATH@<=PS), `--settle-ps`, `--allow-unchecked` and `--excuse-decl` carry the written
+   exceptions of `tests/dpi_replay_exceptions.cfg`, each with its reason.
+
+`compare --hier` (old, until the tracer is removed) compares the grouped hierarchical layout with the DPI trace as before:
+names mapped by scope path + sanitized name, signals missing in the oracle reported as name-unmapped.
 
 ## Window query (`mate-replay query` / `list`)
 
 For an agent (or a person) that wants the values of a few signals in a time window without writing a VCD.
 It is a subcommand of the per-test replay binary because it needs the generated evaluator.
 
-    mate-replay query <rec> --signals a,b,glob* (--from T0 --to T1 | --around T --cycles N --clock C)
+    mate-replay query <rec> --ir IR --signals a,b,glob* (--from T0 --to T1 | --around T --cycles N --clock C)
                             [--at-edges CLOCK] [--stats] [--index PATH] [--no-rebuild-index]
-    mate-replay list  <rec> [glob] [--hier]
+    mate-replay list  <rec> --ir IR [glob] [--hier]
 
 * **Times**: `<number>[fs|ps|ns|us|ms|s]`; no unit = ticks of the recording's time unit (the unit is in the
   output header). A unit finer than a tick must still give a whole number of ticks. `--around T --cycles N
   --clock C` is the window from the N-th EDGE of C before T to the N-th after it (edges are found by scanning
   records, no evaluation). A window partly outside the recording is clamped (note on stderr); fully outside, or
   empty, is an error.
-* **Names**: the names the VCD uses, in both naming modes (flat = RTL scope tree, `--hier` form =
-  `inputs./outputs./signals./flops.` prefix), exact or glob (`*` and `?` only; `[` is literal). A leading
-  `<top>.` is optional. An unknown name is an error with the five closest names. When several signals share
-  one flat name (a flop's Q and the signal it drives) all are returned, shown by their hierarchical names
-  (note on stderr). `list` prints `<name> <width> <domain>` (domain: the clock, `async` or `static`).
+* **Names**: the names the VCD uses (the plain layout, packed structs as one vector), and the old grouped `--hier` form
+  (`inputs./outputs./signals./flops.` prefix, per observable), exact or glob (`*` and `?` only; `[` is literal). A leading
+  `<top>.` is optional. An unknown name is an error with the five closest names. A variable of several cells (a packed
+  struct) is returned as one vector (its value is the concatenation of its cells; `x` until all were written; one change per
+  time step). `list` prints `<name> <width> <domain>` (domain: the clock, `async` or `static`; `a,b` for a vector with
+  cells in several streams); `list --hier` the old names.
 * **Changes output**: header lines `# signals: name[width]@domain ...` and `# window ...`, then one line
   `<T0> <signal> <value>` per signal (the value in effect at T0, `x` if never written yet) and one line
   `<time> <signal> <value>` per change in (T0, T1], sorted by time. Values are `0x` + hex (width/4 digits).
   Times and values are those of the VCD (the display rules above; the same engine code replays the records);
-  consecutive equal writes (the first scan of a stream) are collapsed.
+  consecutive equal writes (the first scan of a stream) are collapsed. A parameter is not queryable.
 * **`--at-edges CLOCK`**: a cycle table instead of changes: `# columns: time sig...`, then one row per EDGE of
   CLOCK in the window with the values the VCD holds just before that time (pre-edge samples: what the model
   sampled at the edge).
@@ -137,11 +197,11 @@ It is a subcommand of the per-test replay binary because it needs the generated 
 ### Agent usage
 
     # find names, with width and domain
-    ./mate-replay list run.rec '*rf_reg_q*' | head
+    ./mate-replay list run.rec --ir $IR '*rf_reg_q*' | head
     # what did two signals do in 100 ns after t = 52 us?
-    ./mate-replay query run.rec --signals u_ibex_core.if_stage_i.pc_if_o,'*alu_cmp_result' --from 52us --to 52100ns
+    ./mate-replay query run.rec --ir $IR --signals u_ibex_core.if_stage_i.pc_if_o,'*alu_cmp_result' --from 52us --to 52100ns
     # cycle table: values sampled at each edge of clk_i, 3 edges either side of 52 us
-    ./mate-replay query run.rec --signals u_ibex_core.if_stage_i.pc_if_o,u_ibex_core.id_stage_i.instr_valid_i \
+    ./mate-replay query run.rec --ir $IR --signals u_ibex_core.if_stage_i.pc_if_o,u_ibex_core.id_stage_i.instr_valid_i \
         --around 52us --cycles 3 --at-edges clk_i
 
 Output of the last one (ibex_top coremark):
@@ -157,3 +217,25 @@ Output of the last one (ibex_top coremark):
 Measured (ibex_top coremark, 50k cycles, 171 keyframes at interval 2048 records, build server): 1000-cycle
 single-signal query = 1.6 ms (sync wire), 0.4 ms (flop Q), 6.9 ms (async wire); the ~5 ms model + name setup and
 process start are on top (process wall about 9 to 16 ms). Acceptance: tests/check_dpi_query.py (accept / perf / errors).
+
+
+## Checks and written exceptions
+
+`python tests/regression.py --vcd` (the VCD flavour; the port regression is the same command without the flag): comparator selftest,
+then for every PASS test record -> `make replay` -> `vcd --ir` -> strict `compare` with the Verilator VCD, plus the old hierarchical
+layout against the hierarchical trace (until the tracer is removed). Long cases are capped (`--vcd-cycles`, default 50000 cycles).
+`python tests/check_dpi_replay.py suite|selftest|window|truncate|perf|errors|noobs` and `tests/check_dpi_query.py` run the same pieces.
+The selftest tampers a copy of the Verilator VCD: a wrong value, a missing variable, an extra variable, a wrong range and a
+variable that never gets a value must each fail with their own message; a difference only inside the settle window passes.
+
+Every exception is a line of `tests/dpi_replay_exceptions.cfg` with its reason. Declaration exceptions (`declared rtl PATH reason`):
+
+* `iface_array_dims` (bus2): Verilator rejects multidimensional interface instances ("Unsupported: Multidimensional
+  instances/interfaces"); under VERILATOR the test declares `bus2[6]`. mate accepts `bus2[2][3]` and writes the scopes
+  `bus2[0][0]` .. `bus2[1][2]`. The suite checks the member and parameter declarations in all six scopes directly.
+  It compares every `bus2` data and valid member through `bus2_snapshot`, and compares the descending arrays
+  `busd[3:0]` and `busn[5:4]` directly with Verilator.
+
+### Open points
+
+* Multi-cell vectors in a window run show `x` for a piece that was never written (cannot happen after the first scan of a full run).

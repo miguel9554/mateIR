@@ -117,7 +117,7 @@ def check_iface_params(records):
     for path, modport in (("u_p12", "producer"), ("u_p16", "producer"),
                           ("u_chk", "consumer")):
         r = by_key[("sv.interface_port", path, "bus")]
-        assert r["attrs"] == {"interface": "bus_if", "modport": modport}, r["attrs"]
+        assert r["attrs"] == {"interface": "bus_if", "modport": modport, "array_dims": ""}, r["attrs"]
         assert roles(r) == {
             "member:gain": ("module_node", "bus.gain"),
             "member:data": ("module_node", "bus.data"),
@@ -132,13 +132,13 @@ def check_struct_top_ports(records):
     by_key = index(records)
 
     r = by_key[("sv.interface_port", "", "m_my_if")]
-    assert r["attrs"] == {"interface": "my_if", "modport": "master"}, r["attrs"]
+    assert r["attrs"] == {"interface": "my_if", "modport": "master", "array_dims": ""}, r["attrs"]
     assert roles(r) == {
         "member:my_value": ("module_node", "m_my_if.my_value"),
     }, roles(r)
 
     r = by_key[("sv.interface_port", "", "_my_modport_if")]
-    assert r["attrs"] == {"interface": "my_modport_if", "modport": "master"}, r["attrs"]
+    assert r["attrs"] == {"interface": "my_modport_if", "modport": "master", "array_dims": ""}, r["attrs"]
     assert roles(r) == {
         "member:my_value": ("module_node", "_my_modport_if.my_value"),
         "param:W": ("param", "_my_modport_if.W"),
@@ -305,6 +305,21 @@ def check_inconsistent_rejected(mate_binary):
             print(f"rejected as expected: {label}")
 
 
+def check_interface_array_dims(mate_binary):
+    for test_name, path, port in (
+        ("taxi_arrayed_interface_port_fail", "u_child", "m_bus"),
+        ("module_type_params", "u_iface", "in_if"),
+    ):
+        by_key = index(compile_and_load(mate_binary, test_name))
+        record = by_key[("sv.interface_port", path, port)]
+        assert record["attrs"]["array_dims"] == "[0:1]", record
+
+    by_key = index(compile_and_load(mate_binary, "iface_array_dims"))
+    for name, dims in (("busd", "[3:0]"), ("busn", "[5:4]"), ("bus2", "[0:1][0:2]")):
+        record = by_key[("sv.interface_instance", "", name)]
+        assert record["attrs"]["array_dims"] == dims, record
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
@@ -321,6 +336,7 @@ def main() -> int:
 
     check_struct_packed_flags(mate_binary)
     check_flop_declarations(mate_binary)
+    check_interface_array_dims(mate_binary)
     check_inconsistent_rejected(mate_binary)
 
     print("Language-metadata artifact checks passed.")

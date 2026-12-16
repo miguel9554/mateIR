@@ -154,6 +154,8 @@ module unpacked_struct_ops2 import unpacked_struct_ops2_pkg::*; (
     end
 
     // The same in constant expressions; a cast of a constant compared with a constant.
+    localparam pk_t  K    = '{f: 5'h0B, g: 7'h29};
+    localparam rev_t R    = '{hi: 4'sh5, lo: 8'hA9};
 `ifdef VERILATOR
     localparam logic T_EQ = 1'b1;
     localparam logic T_NE = 1'b1;
@@ -161,8 +163,6 @@ module unpacked_struct_ops2 import unpacked_struct_ops2_pkg::*; (
     localparam logic T_CR = 1'b1;
     localparam logic T_BV = 1'b1;
 `else
-    localparam pk_t  K    = '{f: 5'h0B, g: 7'h29};
-    localparam rev_t R    = '{hi: 4'sh5, lo: 8'hA9};
     localparam logic T_EQ = ((K.f == 5'h0B) ? L : PKG_C) == M;
     localparam logic T_NE = L != ((K.f == 5'h0B) ? PKG_C : L);
     localparam logic T_CV = pt_t'(K) == L;

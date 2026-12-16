@@ -261,6 +261,7 @@ mate_configure_project_target(mate-tracer)
 # per-test generated archive: tests/common/verilator.mk links replay_entry.cpp with this library
 # and <top>_dpi.a (which carries the native ABI and the tracer objects this library calls).
 add_library(mate-replay STATIC
+    src/replay/name_table.cpp
     src/replay/rec_reader.cpp
     src/replay/rec_index.cpp
     src/replay/replay_engine.cpp
@@ -271,7 +272,7 @@ add_library(mate-replay STATIC
 target_include_directories(mate-replay PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(mate-replay PUBLIC mate-tracer Threads::Threads)
+target_link_libraries(mate-replay PUBLIC mate-tracer mate-rtl-runtime mate-mateir mate-bit-vector-value Threads::Threads)
 mate_configure_project_target(mate-replay)
 
 add_library(mate-dpi-codegen STATIC src/dpi_codegen/dpi_codegen.cpp src/dpi_codegen/dpi_lib_link.cpp)

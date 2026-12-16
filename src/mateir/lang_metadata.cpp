@@ -85,14 +85,14 @@ void validateLangMetadata(const LangMetadata& meta, const Module& top) {
                 record.name, record.kind, msg));
         };
 
-        std::vector<Dimension> arrayDims;  // sv.interface_instance only
+        const bool ifacePort = record.kind == "sv.interface_port";
+        const bool iface = ifacePort || record.kind == "sv.interface_instance";
+        std::vector<Dimension> arrayDims;
 
         // Per-kind schema.
-        if (record.kind == "sv.interface_port") {
+        if (iface) {
             if (!record.attrs.contains("interface")) fail("missing attr 'interface'");
-            if (!record.attrs.contains("modport")) fail("missing attr 'modport'");
-        } else if (record.kind == "sv.interface_instance") {
-            if (!record.attrs.contains("interface")) fail("missing attr 'interface'");
+            if (ifacePort && !record.attrs.contains("modport")) fail("missing attr 'modport'");
             if (!record.attrs.contains("array_dims")) fail("missing attr 'array_dims'");
             for (const auto& d : parseArrayDims(record.attrs.at("array_dims"))) arrayDims.push_back(d);
         } else if (record.kind == "sv.port_type") {
@@ -131,8 +131,8 @@ void validateLangMetadata(const LangMetadata& meta, const Module& top) {
                         "anchor module_node '{}' not found in module '{}' (path '{}')",
                         anchor.name, module->name, anchor.module_path));
                 }
-                // The instance's array dims are the leading unpacked dims of every member.
-                if (record.kind == "sv.interface_instance" && isMember) {
+                // The interface array dims are the leading unpacked dims of every member.
+                if (iface && isMember) {
                     const auto& ud = anchored->type.unpacked_dims;
                     if (ud.size() < arrayDims.size() ||
                         !std::equal(arrayDims.begin(), arrayDims.end(), ud.begin())) {

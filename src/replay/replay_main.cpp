@@ -4,6 +4,7 @@
 #include "replay/query.h"
 #include "replay/rec_index.h"
 #include "replay/replay_engine.h"
+#include "mateir/ir_json.h"
 #include "util/source_loc.h"
 
 #include <chrono>
@@ -12,7 +13,10 @@
 #include <cstring>
 #include <exception>
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -25,28 +29,31 @@ void usage() {
         "usage: mate-replay <command> <recording> [options]\n"
         "  index   <rec> [--index PATH] [--interval N]       (re)build the keyframe index (default <rec>.idx)\n"
         "  info    <rec> [--index PATH] [--keyframes]        print the header and the index summary\n"
-        "  vcd     <rec> -o OUT.vcd [--flat] [--threads N]   reconstruct every observable into a VCD\n"
+        "  vcd     <rec> --ir IR.json -o OUT.vcd [--threads N]  reconstruct every variable of the IR into a VCD (plain layout)\n"
         "          [--from T --to T] [--index PATH] [--interval N] [--no-rebuild-index]\n"
-        "  compare <rec> --recon R.vcd --oracle O.vcd --oracle-scope SCOPE [--label NAME]\n"
+        "  vcd     <rec> --hier -o OUT.vcd ...                  old grouped hierarchical layout of the DPI tracer (no IR needed)\n"
+        "  compare <rec> --ir IR.json --recon R.vcd --oracle O.vcd --oracle-scope SCOPE [--label NAME]\n"
         "          [--ignore PATH::REASON ...] [--allow-unchecked PATH::REASON ...] [--settle-ps N --settle-reason TEXT]\n"
-        "          [--hier] [--verbose] [--index PATH]       compare R (from 'vcd --flat', or 'vcd' with --hier) with an oracle VCD\n"
-        "  query   <rec> --signals a,b[,glob*] (--from T0 --to T1 | --around T --cycles N --clock C) [--at-edges CLOCK] [--stats]\n"
+        "          [--excuse-decl PATH::REASON ...] [--verbose] [--index PATH]   strict comparison of R (from 'vcd') with a Verilator VCD\n"
+        "  compare <rec> --hier --recon R.vcd --oracle O.vcd --oracle-scope SCOPE ...   old: grouped layout vs the DPI trace\n"
+        "  query   <rec> --ir IR.json --signals a,b[,glob*] (--from T0 --to T1 | --around T --cycles N --clock C) [--at-edges CLOCK] [--stats]\n"
         "          value of each signal at T0 and every change in (T0,T1]; with --at-edges one row per EDGE of CLOCK with the\n"
         "          values sampled just before it. Times: <number>[fs|ps|ns|us|ms|s], no unit = recording ticks\n"
-        "  list    <rec> [glob] [--hier]                      observable names (flat; --hier: hierarchical), width, domain\n"
+        "  list    <rec> --ir IR.json [glob] [--hier]          variable names (plain; --hier: per-observable grouped names), width, domain\n"
+        "--ir is the MateIR the model was generated from (its hash is checked against the recording).\n"
         "The binary embeds the generated model; it must have been built from the same IR as the recording.\n",
         stderr);
 }
 
 struct Args {
     std::string cmd, rec;
-    std::string out, index, recon, oracle, oracle_scope, label = "oracle";
-    bool flat = false, rebuild = true, window = false, keyframes = false;
+    std::string out, index, recon, oracle, oracle_scope, label = "oracle", ir;
+    bool rebuild = true, window = false, keyframes = false;
     unsigned threads = 0;
     uint32_t interval = 0;
     int64_t from = 0, to = 0, settle_ps = 0;
     std::string settle_reason;
-    std::vector<std::pair<std::string, std::string>> ignore, allow_unchecked;
+    std::vector<std::pair<std::string, std::string>> ignore, allow_unchecked, excuse_decl;
     bool hier = false, verbose = false;
     std::string from_s, to_s, around, cycles, clock, at_edges, pattern;
     std::vector<std::string> signals;
@@ -69,7 +76,7 @@ Args parse(int argc, char** argv) {
         const std::string o = argv[i];
         if (o == "-o" || o == "--out") a.out = need(i);
         else if (o == "--index") a.index = need(i);
-        else if (o == "--flat") a.flat = true;
+        else if (o == "--ir") a.ir = need(i);
         else if (o == "--keyframes") a.keyframes = true;
         else if (o == "--threads") a.threads = static_cast<unsigned>(std::stoul(need(i)));
         else if (o == "--interval") a.interval = static_cast<uint32_t>(std::stoul(need(i)));
@@ -101,11 +108,11 @@ Args parse(int argc, char** argv) {
         else if (o == "--settle-reason") a.settle_reason = need(i);
         else if (o == "--hier") a.hier = true;
         else if (o == "--verbose") a.verbose = true;
-        else if (o == "--ignore" || o == "--allow-unchecked") {
+        else if (o == "--ignore" || o == "--allow-unchecked" || o == "--excuse-decl") {
             const std::string v = need(i);
             const auto eq = v.find("::");  // PATH may itself contain '=' (PATH@<=PS)
             if (eq == std::string::npos) throw CompilerError(std::format("mate-replay: {} needs PATH::REASON", o));
-            (o == "--ignore" ? a.ignore : a.allow_unchecked).push_back({v.substr(0, eq), v.substr(eq + 2)});
+            (o == "--ignore" ? a.ignore : o == "--excuse-decl" ? a.excuse_decl : a.allow_unchecked).push_back({v.substr(0, eq), v.substr(eq + 2)});
         } else {
             usage();
             throw CompilerError(std::format("mate-replay: unknown option '{}'", o));
@@ -113,6 +120,38 @@ Args parse(int argc, char** argv) {
     }
     if (a.index.empty()) a.index = a.rec + ".idx";
     return a;
+}
+
+// The IR identity recorded in the header: 64-bit FNV-1a of the IR file's bytes, lowercase hex (as 'mate --ir' computes it).
+std::string fnv1a64Hex(const std::string& bytes) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char c : bytes) {
+        h ^= c;
+        h *= 0x100000001b3ULL;
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
+// Loads the MateIR the model was generated from and checks it is the recording's.
+std::unique_ptr<MateIR> loadIr(const std::string& path, const RecHeader& h, const char* cmd) {
+    if (path.empty()) {
+        throw CompilerError(std::format("mate-replay: '{}' needs --ir <MateIR file> (the IR the model was generated from, e.g. "
+                                        "rtl/generated/<top>.mateir.json)", cmd));
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw CompilerError(std::format("mate-replay: cannot open the IR file '{}'", path));
+    std::ostringstream text;
+    text << in.rdbuf();
+    const std::string bytes = text.str();
+    const std::string hash = fnv1a64Hex(bytes);
+    if (hash != h.ir_hash) {
+        throw CompilerError(std::format("mate-replay: IR file '{}' (hash {}) is not the IR of the recording (hash {}): pass the file "
+                                        "the model was generated from", path, hash, h.ir_hash));
+    }
+    std::istringstream is(bytes);
+    return std::make_unique<MateIR>(readMateIRJson(is));
 }
 
 void printIndex(const Index& idx, bool keyframes = false) {
@@ -162,13 +201,15 @@ int replayMain(int argc, char** argv) {
             return 0;
         }
         if (a.cmd == "list") {
-            Replayer rp(*rec, /*flat=*/true);
+            const auto ir = loadIr(a.ir, h, "list");
+            Replayer rp(*rec, ir.get());
             runList(rp, a.pattern, a.hier);
             return 0;
         }
         if (a.cmd == "query") {
             const auto t_setup = std::chrono::steady_clock::now();
-            Replayer rp(*rec, /*flat=*/true);
+            const auto ir = loadIr(a.ir, h, "query");
+            Replayer rp(*rec, ir.get());
             const auto t_idx = std::chrono::steady_clock::now();
             const EnsureResult ens = ensureIndex(*rec, a.index, a.interval, a.rebuild);
             if (ens.rebuilt) std::fprintf(stderr, "mate-replay: index rebuilt (%s)\n", ens.why.c_str());
@@ -201,10 +242,10 @@ int replayMain(int argc, char** argv) {
         }
         if (a.cmd == "vcd") {
             if (a.out.empty()) throw CompilerError("mate-replay: vcd needs -o OUT.vcd");
-            Replayer rp(*rec, a.flat);
+            const auto ir = a.hier ? nullptr : loadIr(a.ir, h, "vcd");
+            Replayer rp(*rec, ir.get());
             ReplayOptions o;
             o.out = a.out;
-            o.flat = a.flat;
             o.threads = a.threads;
             o.window = a.window;
             o.from = a.from_s.empty() ? 0 : std::stoll(a.from_s);
@@ -212,17 +253,21 @@ int replayMain(int argc, char** argv) {
             const ReplayStats s = rp.writeVcd(ens.index, o);
             std::fprintf(stderr,
                          "replay: segments=%llu run=%llu threads=%u index=%.3fs(%s) eval=%.3fs scan+write=%.3fs (cpu, summed) "
-                         "merge=%.3fs (of which fwrite %.3fs) wall=%.3fs evals=%llu bytes=%llu\n",
+                         "merge=%.3fs (of which fwrite %.3fs) wall=%.3fs evals=%llu bytes=%llu vars=%llu ids=%llu composites=%llu multistream=%llu\n",
                          static_cast<unsigned long long>(s.segments), static_cast<unsigned long long>(s.segments_run),
                          s.threads, ens.seconds, ens.rebuilt ? "built" : "cached", s.eval_s, s.scan_s, s.merge_s, s.write_s, s.wall_s,
-                         static_cast<unsigned long long>(s.evals), static_cast<unsigned long long>(s.bytes));
+                         static_cast<unsigned long long>(s.evals), static_cast<unsigned long long>(s.bytes),
+                         static_cast<unsigned long long>(s.vars), static_cast<unsigned long long>(s.ids),
+                         static_cast<unsigned long long>(s.composites), static_cast<unsigned long long>(s.multistream));
             return 0;
         }
         if (a.recon.empty() || a.oracle.empty() || a.oracle_scope.empty()) {
             throw CompilerError("mate-replay: compare needs --recon, --oracle and --oracle-scope");
         }
-        Replayer rp(*rec, /*flat=*/!a.hier);
+        const auto ir = a.hier ? nullptr : loadIr(a.ir, h, "compare");
+        Replayer rp(*rec, ir.get());
         CompareOptions c;
+        c.strict = !a.hier;
         c.verbose = a.verbose;
         c.allow_unchecked = a.allow_unchecked;
         c.recon_vcd = a.recon;
@@ -230,6 +275,7 @@ int replayMain(int argc, char** argv) {
         c.oracle_scope = a.oracle_scope;
         c.label = a.label;
         c.ignore = a.ignore;
+        c.excuse_decl = a.excuse_decl;
         c.settle_ps = a.settle_ps;
         c.settle_reason = a.settle_reason;
         return compareVcd(rp, c);

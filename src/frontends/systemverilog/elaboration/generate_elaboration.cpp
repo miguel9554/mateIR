@@ -538,11 +538,12 @@ static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
             symbols.declareTypedef(
                 scope, typeName,
                 composeType(
-                    Type::makeStruct(
+                    buildStructType(
                         typeName,
                         std::format("{}::{}", structScopeName, typeName),
-                        !structSyntax.packed.isMissing(),
-                        std::move(fields)),
+                        structSyntax,
+                        std::move(fields),
+                        typedefLoc),
                     {}, typedefUnpackedDims(), typedefLoc),
                 typedefLoc);
             return;

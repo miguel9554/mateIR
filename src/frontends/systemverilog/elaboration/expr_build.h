@@ -143,6 +143,13 @@ public:
     // constant name or concatenation gets its self type with no DFG node built; anything else
     // falls back to add().
     size_t addConstant(const slang::syntax::ExpressionSyntax* root);
+    // An operand of == / !=: like add(), except that an unpacked struct (or unpacked array) value
+    // is kept whole as an aggregate root (aggregateOperand) instead of failing as a non-integral
+    // chain leaf. A plain operand is built once either way.
+    size_t addComparable(const slang::syntax::ExpressionSyntax* root);
+    // The aggregate value of a root added by addComparable, else null. Such a root has no width:
+    // only aggregateOperand may be called on it.
+    const ExprValue* aggregateOperand(size_t i) const;
     // A root that has no expression: only a self type (a casez pattern, a constant item).
     size_t addTyped(int width, bool isSigned);
 

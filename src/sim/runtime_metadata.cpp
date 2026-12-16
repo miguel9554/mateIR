@@ -229,7 +229,7 @@ void validateResetId(const MateIR& ir, ResetId id, const std::string& context) {
 // collectAggregateLeafPlan, which does, for DFG-leaf-binding purposes) --
 // real RTL/Verilator dumps a packed struct as one net, so param leaves must
 // match that granularity, not the compiler's internal per-field storage
-// granularity.
+// granularity. An unpacked struct has no bit pattern, so it splits per member ("name.member").
 void collectParamLeaves(const Type& type,
                         const ConstantValue& value,
                         const std::string& base_name,
@@ -243,6 +243,14 @@ void collectParamLeaves(const Type& type,
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step, ++position) {
             collectParamLeaves(elem_type, value.element(position),
                                base_name + "[" + std::to_string(i) + "]", out);
+        }
+        return;
+    }
+    if (type.isUnpackedStruct()) {
+        // An unpacked struct has no single bit pattern: one leaf group per member.
+        const auto& fields = type.structInfo().fields;
+        for (size_t i = 0; i < fields.size(); ++i) {
+            collectParamLeaves(*fields[i].type, value.element(i), base_name + "." + fields[i].name, out);
         }
         return;
     }

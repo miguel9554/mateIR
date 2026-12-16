@@ -2473,6 +2473,12 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     "whole-struct assignment requires matching typedef names",
                     assignLoc);
             }
+            if (assignmentTargetType->isStruct() && !assignmentTargetType->isPackedStruct()) {
+                throw CompilerError(
+                    "an integral value cannot be assigned to unpacked struct '" +
+                        assignmentTargetType->structInfo().type_name + "' (IEEE 1800-2023 7.2.1)",
+                    assignLoc);
+            }
             // RHS is a scalar (integer or struct cast) bit-compatible with a packed struct LHS.
             // Slice it into per-field SLICE nodes, MSB-first (declaration order).
             if (!RHSvalue.scalar) {
@@ -2528,6 +2534,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             (!assignmentTargetType ||
              !typeContainsStructValue(*assignmentTargetType))) {
         // Struct RHS assigned to a scalar LHS: concatenate field leaves MSB-first.
+        if (RHSvalue.type.isStruct() && !RHSvalue.type.isPackedStruct()) {
+            throw CompilerError(
+                "an unpacked struct cannot be assigned to a packed vector (IEEE 1800-2023 7.2.1)",
+                assignLoc);
+        }
         if (RHSvalue.leaves.empty()) {
             throw CompilerError("struct/vector assignment is not supported", assignLoc);
         }
@@ -3110,8 +3121,11 @@ SubroutineResult inlineSubroutineCall(
                        actualValue.type.width != formal.type.width) {
                 throw CompilerError(
                     "Argument for struct formal '" + formal.name + "' of function '" + funcName +
-                    "' must be the same struct type or a packed integral of the same width (" +
-                    std::to_string(formal.type.width) + " bits)", actualLoc);
+                    (formal.type.isUnpackedStruct()
+                         ? "' must be a value of unpacked struct '" +
+                               formal.type.structInfo().type_name + "'"
+                         : "' must be the same struct type or a packed integral of the same width (" +
+                               std::to_string(formal.type.width) + " bits)"), actualLoc);
             }
             sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
             declareLocalAggregateValue(sub, formal.name, formal.type);
@@ -4202,7 +4216,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
         namedTypeRegistry[td.name] = composeType(
             resolveStructTypedef(
-                td, *localCtx, unitConstScope, "$unit::" + td.name, &pkgRegistry),
+                td, *localCtx, unitConstScope, "$unit::" + td.name, &pkgRegistry,
+                &sourceManager),
             {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
         symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
     }
@@ -4491,7 +4506,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             requireFreshTypeName(td.name);
             namedTypeRegistry[td.name] = composeType(
                 resolveStructTypedef(
-                    td, *localCtx, modScope, unresolved.name + "::" + td.name, &pkgRegistry),
+                    td, *localCtx, modScope, unresolved.name + "::" + td.name, &pkgRegistry,
+                    &sourceManager),
                 {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
             symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry[td.name],
                                        resolveSourceLoc(*td.syntax, sourceManager));

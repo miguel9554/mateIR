@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/constant_eval.h"
+#include "frontends/systemverilog/elaboration/expr_build.h"
 #include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/elaboration/select_path.h"
 
@@ -543,6 +544,44 @@ int64_t bitstreamWidth(const Type& type) {
     return width;
 }
 
+static std::string describeOperandType(const Type* type) {
+    if (!type) return "an integral value";
+    return type->isUnpackedStruct() ? "unpacked struct '" + type->structInfo().type_name + "'"
+                                    : std::string("an unpacked array");
+}
+
+void requireComparableStructs(const Type* lhs, const Type* rhs,
+                              const std::optional<SourceLoc>& loc) {
+    if (!lhs || !rhs || !lhs->isUnpackedStruct() || !rhs->isUnpackedStruct()) {
+        throwConstantError("cannot compare " + describeOperandType(lhs) + " with " +
+                               describeOperandType(rhs) +
+                               " (only two unpacked structs of the same type can be compared)",
+                           loc);
+    }
+    if (!sameAggregateStructTypedefShape(*lhs, *rhs)) {
+        throwConstantError("cannot compare unpacked structs of different types '" +
+                               lhs->structInfo().type_name + "' and '" +
+                               rhs->structInfo().type_name + "'",
+                           loc);
+    }
+}
+
+void requireBitstreamCastSize(const Type& from, int64_t fromBits, const Type& to, int64_t toBits,
+                              const std::optional<SourceLoc>& loc) {
+    if (fromBits == toBits) return;
+    if (to.isUnpackedStruct()) {
+        throwConstantError("bit-stream cast to " + describeOperandType(&to) + " needs exactly " +
+                               std::to_string(toBits) + " bits, the operand has " +
+                               std::to_string(fromBits) + " (IEEE 1800-2023 6.24.3)",
+                           loc);
+    }
+    throwConstantError("bit-stream cast of " + describeOperandType(&from) +
+                           " needs a target of exactly " + std::to_string(fromBits) +
+                           " bits, the target has " + std::to_string(toBits) +
+                           " (IEEE 1800-2023 6.24.3)",
+                       loc);
+}
+
 const ExpressionSyntax* singleOrderedSystemFunctionArg(
     const InvocationExpressionSyntax& invocation,
     std::string_view functionName) {
@@ -733,7 +772,7 @@ Type scalarConstantType(const ConstantValue& value, const std::string& what,
                         const std::optional<SourceLoc>& loc) {
     const Type& type = value.type();
     if (value.isReal()) throwUnsupported(what + " is a real constant, not an integer", loc);
-    if (!type.unpacked_dims.empty() || (type.isStruct() && !type.isPackedStruct())) {
+    if (!type.unpacked_dims.empty() || type.isUnpackedStruct()) {
         throwUnsupported(what + " is an unpacked aggregate constant, not an integer", loc);
     }
     return Type::makeInteger(type.width, type.integralSigned());
@@ -773,6 +812,10 @@ public:
         const Type type = selfType(expr);
         return at(expr, type.width, type.isSigned());
     }
+    // The type and the value of an expression of unpacked struct (or unpacked array) type: a name,
+    // a cast to an unpacked struct, or a `?:` of those; nullopt for any other expression.
+    std::optional<Type> aggregateType(const ExpressionSyntax* expr) const;
+    std::optional<ConstantValue> aggregateValue(const ExpressionSyntax* expr) const;
 
 private:
     const ParameterContext& ctx_;
@@ -797,6 +840,13 @@ private:
     BitVectorValue concatValue(const ExpressionSyntax* expr) const;
     // A name / qualified name: its stored value (a copy for package enum members).
     ConstantValue namedConstant(const ExpressionSyntax* expr, std::string& what) const;
+    // An unpacked struct as a bit stream, first member in the MSBs (§6.24.3), and back.
+    static BitVectorValue unpackedStructBits(const ConstantValue& value,
+                                             const std::optional<SourceLoc>& at);
+    static ConstantValue unpackedStructFromBits(const Type& type, const BitVectorValue& bits);
+    // Equality of two unpacked struct constants: whether it holds (every leaf equal); nullopt
+    // when neither operand is an unpacked aggregate (the integral path applies).
+    std::optional<bool> aggregateEquality(const ExpressionSyntax* expr) const;
     // IdentifierSelectName: the selected type and, when `value` is set, the selected bits.
     Type selectOf(const IdentifierSelectNameSyntax& sel, BitVectorValue* value) const;
     // A cast's target as a flat integer type (`sizeCast`: an N'(x) cast), and its value.
@@ -933,6 +983,7 @@ BitVectorValue ConstEvaluator::at(const ExpressionSyntax* expr, int width, bool 
         }
         case ieee::OperatorForm::Compare: {
             const auto& binary = expr->as<BinaryExpressionSyntax>();
+            if (const auto same = aggregateEquality(expr)) return bit(*same);
             const Type shared = ieee::compareContext(toString(expr->kind), selfType(binary.left),
                                                      selfType(binary.right), loc(expr));
             const BitVectorValue a = at(binary.left, shared.width, shared.isSigned());
@@ -1067,6 +1118,111 @@ BitVectorValue ConstEvaluator::concatValue(const ExpressionSyntax* expr) const {
     return result;
 }
 
+std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr) const {
+    expr = strip(expr);
+    switch (expr->kind) {
+        case SyntaxKind::IdentifierName:
+        case SyntaxKind::MemberAccessExpression:
+        case SyntaxKind::ScopedName: {
+            std::string what;
+            Type type = namedConstant(expr, what).type();
+            if (!type.isUnpackedStruct() && type.unpacked_dims.empty()) return std::nullopt;
+            return type;
+        }
+        case SyntaxKind::ConditionalExpression: {
+            const auto& cond = expr->as<ConditionalExpressionSyntax>();
+            const auto left = aggregateType(cond.left);
+            const auto right = aggregateType(cond.right);
+            if (!left && !right) return std::nullopt;
+            // Rejects an arm that is not a constant (NotConstant) before calling it integral.
+            if (!left) (void)selfType(cond.left);
+            if (!right) (void)selfType(cond.right);
+            if (!left || !right || !sameAggregateStructTypedefShape(*left, *right)) {
+                throwConstantError("the arms of ?: are not values of the same unpacked type",
+                                   loc(expr));
+            }
+            return left;
+        }
+        case SyntaxKind::CastExpression: {
+            const Type type = resolveCastTarget(*expr->as<CastExpressionSyntax>().left, ctx_,
+                                                pkgRegistry_, scope_, sm_).type;
+            return type.isUnpackedStruct() ? std::optional<Type>(type) : std::nullopt;
+        }
+        default:
+            return std::nullopt;
+    }
+}
+
+std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSyntax* expr) const {
+    expr = strip(expr);
+    const auto type = aggregateType(expr);
+    if (!type) return std::nullopt;
+    if (expr->kind == SyntaxKind::ConditionalExpression) {
+        const auto& cond = expr->as<ConditionalExpressionSyntax>();
+        return aggregateValue(selfValue(conditionOf(cond)).isZero() ? cond.right : cond.left);
+    }
+    if (expr->kind == SyntaxKind::CastExpression) {
+        const ExpressionSyntax* operand = expr->as<CastExpressionSyntax>().right->expression;
+        const auto inner = aggregateValue(operand);
+        if (inner && sameAggregateStructTypedefShape(inner->type(), *type)) return inner;
+        const BitVectorValue bits =
+            inner ? unpackedStructBits(*inner, loc(expr)) : selfValue(operand);
+        requireBitstreamCastSize(inner ? inner->type() : Type::makeInteger(bits.width(), false),
+                                 bits.width(), *type, bitstreamWidth(*type), loc(expr));
+        return unpackedStructFromBits(*type, bits);
+    }
+    std::string what;
+    return namedConstant(expr, what);
+}
+
+BitVectorValue ConstEvaluator::unpackedStructBits(const ConstantValue& value,
+                                                  const std::optional<SourceLoc>& at) {
+    if (!value.type().isUnpackedStruct()) {
+        throwUnsupported("Constant cast of an unpacked array is not supported", at);
+    }
+    std::vector<BitVectorValue> parts;
+    for (const ConstantValue* leaf : value.scalarLeaves()) parts.push_back(leaf->toBitVectorValue());
+    return BitVectorValue::concat(parts);
+}
+
+ConstantValue ConstEvaluator::unpackedStructFromBits(const Type& type, const BitVectorValue& bits) {
+    std::vector<ConstantValue> fields;
+    int low = bits.width();
+    for (const auto& field : type.structInfo().fields) {
+        const int width = static_cast<int>(bitstreamWidth(*field.type));
+        low -= width;
+        const BitVectorValue part = bits.slice(low + width - 1, low);
+        if (field.type->isUnpackedStruct()) {
+            fields.push_back(unpackedStructFromBits(*field.type, part));
+        } else {
+            const auto words = part.words();
+            fields.push_back(ConstantValue::bitWords(
+                *field.type, std::vector<uint64_t>(words.begin(), words.end())));
+        }
+    }
+    return ConstantValue::orderedStruct(type, std::move(fields));
+}
+
+std::optional<bool> ConstEvaluator::aggregateEquality(const ExpressionSyntax* expr) const {
+    const bool negate = expr->kind == SyntaxKind::InequalityExpression ||
+                        expr->kind == SyntaxKind::CaseInequalityExpression;
+    if (!negate && expr->kind != SyntaxKind::EqualityExpression &&
+        expr->kind != SyntaxKind::CaseEqualityExpression) {
+        return std::nullopt;
+    }
+    const auto& binary = expr->as<BinaryExpressionSyntax>();
+    const auto lhs = aggregateValue(binary.left);
+    const auto rhs = aggregateValue(binary.right);
+    if (!lhs && !rhs) return std::nullopt;
+    // Rejects an operand that is not a constant (NotConstant) before calling it integral.
+    if (!lhs) (void)selfType(binary.left);
+    if (!rhs) (void)selfType(binary.right);
+    requireComparableStructs(lhs ? &lhs->type() : nullptr, rhs ? &rhs->type() : nullptr, loc(expr));
+    const bool same =
+        unpackedStructBits(*lhs, loc(expr)).eq(unpackedStructBits(*rhs, loc(expr)));
+    return same != negate;
+}
+
 ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::string& what) const {
     switch (expr->kind) {
         case SyntaxKind::IdentifierName: {
@@ -1182,7 +1338,7 @@ Type ConstEvaluator::castTargetType(const CastExpressionSyntax& cast, bool& size
         return ieee::selfSizeCast(target.width, selfType(cast.right->expression));
     }
     const Type& type = target.type;
-    if (!type.unpacked_dims.empty() || (type.isStruct() && !type.isPackedStruct())) {
+    if (!type.unpacked_dims.empty() || type.isUnpackedStruct()) {
         throwUnsupported("Constant cast to an unpacked aggregate type is not supported",
                          loc(&cast));
     }
@@ -1195,6 +1351,12 @@ BitVectorValue ConstEvaluator::castValue(const CastExpressionSyntax& cast,
     // max(target, its own width) with its own sign, then truncated. A size cast keeps the
     // operand's sign; a type cast takes the type's.
     const ExpressionSyntax* inner = cast.right->expression;
+    if (const auto aggregate = aggregateValue(inner)) {
+        // A bit-stream cast (§6.24.3); a size cast was rejected by castTargetType.
+        const BitVectorValue bits = unpackedStructBits(*aggregate, loc(&cast));
+        requireBitstreamCastSize(aggregate->type(), bits.width(), target, target.width, loc(&cast));
+        return bits.resized(target.width, target.isSigned());
+    }
     const Type own = selfType(inner);
     return at(inner, std::max(target.width, own.width), own.isSigned())
         .resized(target.width, target.isSigned());
@@ -1221,6 +1383,7 @@ BitVectorValue ConstEvaluator::systemCallValue(const InvocationExpressionSyntax&
             throwUnsupported("$bits argument is not a known type or constant expression",
                              loc(&invocation));
         }
+        if (const auto aggregate = aggregateType(argument)) return result(bitstreamWidth(*aggregate));
         return result(selfType(argument).width);
     }
     // $clog2 reads its argument as unsigned (IEEE 1800-2023 §20.8.1).
@@ -1377,6 +1540,14 @@ Type constantSelfType(const ExpressionSyntax* expr, const ParameterContext& ctx,
     return ConstEvaluator(ctx, pkgRegistry, scope, sm).selfType(expr);
 }
 
+std::optional<ConstantValue> evaluateUnpackedConstant(const ExpressionSyntax* expr,
+                                                      const ParameterContext& ctx,
+                                                      const PackageRegistry* pkgRegistry,
+                                                      const ConstScope& scope,
+                                                      const slang::SourceManager* sm) {
+    return ConstEvaluator(ctx, pkgRegistry, scope, sm).aggregateValue(expr);
+}
+
 ConstantValue evaluateConstant(const ExpressionSyntax* expr, const std::optional<Type>& context,
                                const ParameterContext& ctx, const PackageRegistry* pkgRegistry,
                                const ConstScope& scope, const slang::SourceManager* sm) {
@@ -1498,6 +1669,32 @@ ConstantValue lookupConstantValue(const std::string& name, const ParameterContex
     return *resolved.value();
 }
 
+// `'{default: expr}` reaching a member or element that is itself an unpacked struct: `expr` is the
+// whole value when it has that struct type (or is a pattern); otherwise every leaf takes it (IEEE
+// 1800-2023 10.9.2), one value per leaf, at the leaf's own type.
+static ConstantValue evaluateStructDefault(const ExpressionSyntax* defaultExpr,
+                                           const Type& structType,
+                                           const ParameterContext& ctx,
+                                           const PackageRegistry& pkgRegistry,
+                                           const ConstScope& scope,
+                                           const slang::SourceManager& sm) {
+    if (defaultExpr->kind == SyntaxKind::AssignmentPatternExpression) {
+        return evaluateConstantValue(defaultExpr, structType, ctx, pkgRegistry, scope, sm);
+    }
+    if (auto value = evaluateUnpackedConstant(defaultExpr, ctx, &pkgRegistry, scope, &sm);
+        value && sameAggregateStructTypedefShape(value->type(), structType)) {
+        return *value;
+    }
+    std::map<std::string, ConstantValue> values;
+    for (const auto& field : structType.structInfo().fields) {
+        values.emplace(field.name,
+                       field.type->isUnpackedStruct()
+                           ? evaluateStructDefault(defaultExpr, *field.type, ctx, pkgRegistry, scope, sm)
+                           : evaluateConstantValue(defaultExpr, *field.type, ctx, pkgRegistry, scope, sm));
+    }
+    return ConstantValue::namedStruct(structType, std::move(values));
+}
+
 ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                                            const Type& expectedType,
                                            const ParameterContext& ctx,
@@ -1505,6 +1702,17 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                                            const ConstScope& scope,
                                            const slang::SourceManager& sm) {
     if (!expr) throwConstantError("Cannot evaluate null constant expression");
+    if (expectedType.isUnpackedStruct() && expr->kind != SyntaxKind::ParenthesizedExpression &&
+        expr->kind != SyntaxKind::AssignmentPatternExpression) {
+        const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
+        auto value = evaluator.aggregateValue(expr);
+        if (value && sameAggregateStructTypedefShape(value->type(), expectedType)) return *value;
+        if (!value) (void)evaluator.selfType(expr);  // rejects what is not a constant
+        throwConstantError((value ? "a value of another type" : "an integral value") +
+                               std::string(" cannot initialize ") +
+                               describeOperandType(&expectedType) + " (IEEE 1800-2023 7.2.1)",
+                           resolveSourceLoc(*expr, sm));
+    }
     switch (expr->kind) {
         case SyntaxKind::IdentifierName: {
             std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
@@ -1608,7 +1816,10 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     // re-applied one dimension down.
                     const bool itemIsPattern = pattern.items[0]->expr->kind ==
                                                SyntaxKind::AssignmentPatternExpression;
-                    ConstantValue element = (descend && !itemIsPattern)
+                    ConstantValue element = elementType.isUnpackedStruct()
+                        ? evaluateStructDefault(pattern.items[0]->expr, elementType, ctx,
+                                                pkgRegistry, scope, sm)
+                        : (descend && !itemIsPattern)
                         ? evaluateConstantValue(expr, elementType, ctx,
                                                 pkgRegistry, scope, sm)
                         : evaluateConstantValue(pattern.items[0]->expr,
@@ -1748,9 +1959,15 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                             "Struct assignment pattern is missing field: " + field.name,
                             resolveSourceLoc(*expr, sm));
                     }
+                    // Only `default:` descends into an unpacked struct member; an explicit item
+                    // must be a value of that member's type.
+                    const bool descend = it == expressions.end() && field.type->isUnpackedStruct();
                     values.emplace(
                         field.name,
-                        evaluateConstantValue(fieldExpr, *field.type, ctx, pkgRegistry, scope, sm));
+                        descend ? evaluateStructDefault(fieldExpr, *field.type, ctx, pkgRegistry,
+                                                        scope, sm)
+                                : evaluateConstantValue(fieldExpr, *field.type, ctx, pkgRegistry,
+                                                        scope, sm));
                     if (it != expressions.end()) expressions.erase(it);
                 }
                 if (!expressions.empty()) {

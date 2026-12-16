@@ -134,6 +134,20 @@ struct_port_decl_phase2_fail FAIL anonymous struct declarations are not supporte
 struct_anonymous_decl_fail FAIL anonymous struct declarations are not supported
 struct_unpacked_field_fail FAIL struct fields cannot be unpacked arrays
 struct_member_default_fail FAIL struct member initializers/defaults are not supported
+unpacked_struct_ops PASS
+unpacked_struct_ops2 PASS
+unpacked_struct_default_item_fail FAIL an integral value cannot initialize unpacked struct 'pair_t'
+unpacked_struct_from_vector_fail FAIL an integral value cannot be assigned to unpacked struct 'pair_t'
+unpacked_struct_cast_size_fail FAIL bit-stream cast to unpacked struct 'pair_t' needs exactly 12 bits, the operand has 8
+unpacked_struct_to_vector_size_fail FAIL bit-stream cast of unpacked struct 'pair_t' needs a target of exactly 12 bits, the target has 8
+unpacked_struct_eq_type_fail FAIL cannot compare unpacked structs of different types 'pair_t' and 'other_t'
+unpacked_struct_bitsel_fail FAIL Packed bit-select on aggregate-valued expression
+unpacked_struct_partsel_fail FAIL Range-select of an unpacked struct is not allowed
+unpacked_struct_arith_fail FAIL unpacked struct 'pair_t' cannot be used as an integral operand
+unpacked_struct_as_vector_fail FAIL an unpacked struct cannot be assigned to a packed vector
+unpacked_struct_concat_fail FAIL unpacked struct 'pair_t' cannot be used as an integral operand
+unpacked_struct_packed_dim_fail FAIL packed dimensions cannot be applied to an unpacked struct
+unpacked_struct_in_packed_fail FAIL has an unpacked type
 struct_function_local PASS
 struct_formal_member_read PASS
 struct_return_call_member PASS

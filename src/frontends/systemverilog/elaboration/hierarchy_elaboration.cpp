@@ -205,6 +205,9 @@ static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
         return integerConstant(evaluateConstantExpr(expr, evalCtx, &pkgRegistry, scope, &sm));
     }
     try {
+        if (auto unpacked = evaluateUnpackedConstant(expr, evalCtx, &pkgRegistry, scope, &sm)) {
+            return *unpacked;
+        }
         ConstantValue value = evaluateConstant(expr, std::nullopt, evalCtx, &pkgRegistry, scope, &sm);
         // The evaluator takes a cast to an enum type as its base integer; an `E'(x)` override
         // is of that enum type (IEEE 1800-2023 6.19.3).
@@ -809,6 +812,12 @@ static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
         std::format("module-output:{}:{}", binding.instance_name, portName);
 
     const Type* parentType = lookupDeclaredType(netName, ctx);
+    if (parentType && parentType->isStruct() && !parentType->isPackedStruct()) {
+        throw CompilerError("output port '" + portName + "' is an integral value and cannot drive unpacked struct '" +
+                                parentType->structInfo().type_name + "' '" + netName +
+                                "' (IEEE 1800-2023 7.2.1)",
+                            loc);
+    }
     std::optional<Type> netType;  // the net viewed as one integral vector
     if (parentType && parentType->isPackedStruct())
         netType = Type::makeInteger(parentType->width, false);

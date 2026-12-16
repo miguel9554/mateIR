@@ -17,7 +17,7 @@ from pathlib import Path
 TESTS_DIR = Path(__file__).resolve().parent
 
 
-def compile_and_load(mate_binary, test_name):
+def compile_ir(mate_binary, test_name):
     rtl_dir = TESTS_DIR / test_name / "rtl"
     sources = sorted(str(p) for p in rtl_dir.glob("*.v"))
     sources += sorted(str(p) for p in rtl_dir.glob("*.sv"))
@@ -42,7 +42,47 @@ def compile_and_load(mate_binary, test_name):
                 f"{test_name}: mateir.json was not written\n"
                 f"stdout/stderr:\n{result.stdout}{result.stderr}"
             )
-        return json.loads(artifact.read_text())["lang_metadata"]["records"]
+        return json.loads(artifact.read_text())
+
+
+def compile_and_load(mate_binary, test_name):
+    return compile_ir(mate_binary, test_name)["lang_metadata"]["records"]
+
+
+def struct_packed_flags(node, out=None):
+    """type_name -> set of is_packed values over every struct type anywhere in the IR."""
+    if out is None:
+        out = {}
+    if isinstance(node, dict):
+        meta = node.get("metadata")
+        if isinstance(meta, dict) and meta.get("info") == "struct":
+            out.setdefault(meta["type_name"], set()).add(meta["is_packed"])
+        for value in node.values():
+            struct_packed_flags(value, out)
+    elif isinstance(node, list):
+        for value in node:
+            struct_packed_flags(value, out)
+    return out
+
+
+def check_struct_packed_flags(mate_binary):
+    """is_packed follows the `packed` keyword of the typedef: false for plain structs."""
+    expected = {
+        "struct_field_dq_flop": {"u_t": False, "p_t": True},
+        "unpacked_struct_ops": {"pair_t": False, "outer_t": False},
+        "struct_typedef_collection": None,  # every struct in this test is packed
+    }
+    for test_name, want in expected.items():
+        flags = struct_packed_flags(compile_ir(mate_binary, test_name))
+        assert flags, f"{test_name}: no struct types in the IR"
+        for type_name, values in flags.items():
+            assert len(values) == 1, f"{test_name}: {type_name} has mixed is_packed {values}"
+        if want is None:
+            want = {name: True for name in flags}
+        got = {name: next(iter(values)) for name, values in flags.items()}
+        for name, packed in want.items():
+            assert got.get(name) is packed, f"{test_name}: {name} is_packed={got.get(name)}, want {packed}"
+        print(f"struct is_packed check passed: {test_name}")
 
 
 def index(records):
@@ -124,6 +164,8 @@ def main() -> int:
         records = compile_and_load(mate_binary, test_name)
         check(records)
         print(f"lang_metadata check passed: {test_name}")
+
+    check_struct_packed_flags(mate_binary)
 
     print("Language-metadata artifact checks passed.")
     return 0

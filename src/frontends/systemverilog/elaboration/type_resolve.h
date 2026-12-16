@@ -93,11 +93,20 @@ std::vector<StructField> resolveStructFields(
     const ConstScope& scope,
     const PackageRegistry* pkgRegistry);
 
+// Builds the struct type of a struct typedef: packed iff the syntax has the `packed` keyword.
+// Throws if a packed struct has an unpacked member.
+Type buildStructType(const std::string& typeName,
+                     const std::string& typeIdentity,
+                     const slang::syntax::StructUnionTypeSyntax& structSyntax,
+                     std::vector<StructField> fields,
+                     const std::optional<SourceLoc>& loc = std::nullopt);
+
 Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
                           const ParameterContext& ctx,
                           const ConstScope& scope,
                           const std::string& typeIdentity,
-                          const PackageRegistry* pkgRegistry);
+                          const PackageRegistry* pkgRegistry,
+                          const slang::SourceManager* sm = nullptr);
 
 // Resolve all packages into a PackageRegistry
 PackageRegistry resolvePackages(

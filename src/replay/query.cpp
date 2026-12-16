@@ -58,7 +58,7 @@ size_t editDistance(const std::string& a, const std::string& b) {
 }
 
 struct Resolved {
-    std::string name, hier;
+    std::string name;
     std::vector<uint32_t> cells;  // MSB first
     uint32_t width = 0;
     std::string domain;
@@ -77,27 +77,14 @@ struct Names {
         return s;
     }
 
-    // The form of 'qn' that 'matches' accepts (flat first), or "".
-    template <class Fn>
-    std::string form(const QueryName& qn, Fn matches) const {
-        if (!qn.flat.empty()) return matches(qn.flat) ? qn.flat : "";
-        if (matches(qn.hier)) return qn.hier;
-        if (matches(qn.raw)) return qn.hier;
-        return "";
-    }
-
     [[noreturn]] void unknown(const std::string& spec) const {
         const std::string s = strip(spec);
         std::vector<std::pair<size_t, std::string>> cand;
-        std::set<std::string> seen;
         for (const auto& qn : rp.queryNames()) {
-            for (const std::string* n : {&qn.flat, &qn.hier}) {
-                if (n->empty() || !seen.insert(*n).second) continue;
-                // cheap prefilter: names far in length cannot be close
-                const size_t diff = n->size() > s.size() ? n->size() - s.size() : s.size() - n->size();
-                if (diff > 12) continue;
-                cand.push_back({editDistance(s, *n), *n});
-            }
+            const std::string& n = qn.path;
+            const size_t diff = n.size() > s.size() ? n.size() - s.size() : s.size() - n.size();
+            if (diff > 12) continue;
+            cand.push_back({editDistance(s, n), n});
         }
         std::sort(cand.begin(), cand.end());
         std::string msg = std::format("unknown signal '{}'", spec);
@@ -111,37 +98,19 @@ struct Names {
 
     std::vector<Resolved> resolve(const std::vector<std::string>& specs) const {
         std::vector<Resolved> out;
-        std::map<std::string, const QueryName*> have;
-        auto add = [&](const QueryName& qn, const std::string& name) {
-            const auto [it, fresh] = have.emplace(name, &qn);
-            if (!fresh) {
-                if (it->second->cells != qn.cells) {
-                    bad(std::format("ambiguous signal '{}': multiple observables have this query name", name));
-                }
-                return;
-            }
-            out.push_back({name, qn.hier, qn.cells, qn.width, qn.domain});
-        };
+        std::set<std::string> have;
         for (const std::string& spec : specs) {
             const std::string s = strip(spec);
-            if (isGlob(s)) {
-                size_t n = 0;
-                for (const auto& qn : rp.queryNames()) {
-                    const std::string f = form(qn, [&](const std::string& x) { return globMatch(s, x); });
-                    if (!f.empty()) {
-                        add(qn, f);
-                        ++n;
-                    }
-                }
-                if (n == 0) bad(std::format("pattern '{}' matches no observable ('mate-replay list <rec> '*{}*'' to browse)", spec, s));
-            } else {
-                std::vector<std::pair<const QueryName*, std::string>> hits;
-                for (const auto& qn : rp.queryNames()) {
-                    const std::string f = form(qn, [&](const std::string& x) { return x == s; });
-                    if (!f.empty()) hits.push_back({&qn, f});
-                }
-                if (hits.empty()) unknown(spec);
-                for (const auto& h : hits) add(*h.first, h.second);
+            const bool glob = isGlob(s);
+            bool found = false;
+            for (const auto& qn : rp.queryNames()) {
+                if (glob ? !globMatch(s, qn.path) : s != qn.path) continue;
+                found = true;
+                if (have.insert(qn.path).second) out.push_back({qn.path, qn.cells, qn.width, qn.domain});
+            }
+            if (!found) {
+                if (!glob) unknown(spec);
+                bad(std::format("pattern '{}' matches no observable", spec));
             }
         }
         return out;
@@ -245,19 +214,16 @@ std::pair<int64_t, int64_t> edgeWindow(const RecFile& rec, const Index& idx, int
 
 } // namespace
 
-void runList(const Replayer& rp, const std::string& pattern, bool hier) {
+void runList(const Replayer& rp, const std::string& pattern) {
     const Names names(rp);
     const std::string pat = names.strip(pattern.empty() ? "*" : pattern);
-    std::set<std::string> done;
+    bool found = false;
     for (const auto& qn : rp.queryNames()) {
-        if (hier == !qn.flat.empty()) continue;  // --hier: the per-observable (old grouped) names; else the plain ones
-        const std::string f = names.form(qn, [&](const std::string& x) { return globMatch(pat, x); });
-        if (f.empty()) continue;
-        const std::string shown = f;
-        if (!done.insert(shown).second) continue;
-        std::printf("%s %u %s\n", shown.c_str(), qn.width, qn.domain.c_str());
+        if (!globMatch(pat, qn.path)) continue;
+        std::printf("%s %u %s\n", qn.path.c_str(), qn.width, qn.domain.c_str());
+        found = true;
     }
-    if (done.empty()) bad(std::format("pattern '{}' matches no observable", pattern));
+    if (!found) bad(std::format("pattern '{}' matches no observable", pattern));
 }
 
 void runQuery(Replayer& rp, const Index& idx, const QueryCli& cli, double setup_s, double index_s) {

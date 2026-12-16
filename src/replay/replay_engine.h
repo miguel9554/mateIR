@@ -63,11 +63,9 @@ struct SigInfo {
     std::vector<SigPart> parts;  // mixed vectors only, in MSB-first order
 };
 
-// One observable name as the VCD shows it (both naming modes), for the query CLI.
+// An IR declaration or packed member path for the query CLI.
 struct QueryName {
-    std::string flat;       // plain-layout path (scope + '.' + var, below the top scope); empty for a per-observable entry
-    std::string hier;       // hierarchical-mode path (per-observable entries only)
-    std::string raw;        // the model's full path (`<kind>:<module path>.<leaf>`; per-observable entries only)
+    std::string path;  // below the top scope
     std::vector<uint32_t> cells;  // engine cells, MSB first (one per distinct snapshot word offset; aliases share)
     uint32_t width = 0;
     std::string domain;     // clock display name, "async" or "static"
@@ -104,10 +102,8 @@ struct QueryResult {
 class Replayer {
 public:
     // Creates the model and an instance; throws unless the model is built from the same IR and
-    // flags as the recording and has observables enabled. With 'ir' (the IR the model was generated
-    // from) the names are the plain layout derived from the IR (src/replay/name_table.h); without it the
-    // old grouped hierarchical names of the DPI tracer.
-    Replayer(const RecFile& rec, const mate::MateIR* ir);
+    // flags as the recording and has observables enabled. Names come from the IR.
+    Replayer(const RecFile& rec, const mate::MateIR& ir);
     ~Replayer();
     Replayer(const Replayer&) = delete;
     Replayer& operator=(const Replayer&) = delete;

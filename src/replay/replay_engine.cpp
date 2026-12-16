@@ -3,7 +3,6 @@
 #include "abi/abi_native_internal.h"
 #include "mateir/mateir.h"
 #include "replay/name_table.h"
-#include "tracer/signal_names.h"
 #include "util/source_loc.h"
 
 #include <algorithm>
@@ -107,31 +106,6 @@ struct StreamOut {
     std::vector<Group> groups;
 };
 
-// cpp-vcd-tracer's sanitize_vcd_name (scope and variable names): the tracer writes these, so the
-// reconstruction must too.
-std::string sanitizeVcdName(const std::string& name) {
-    std::string r(name);
-    for (char& c : r) {
-        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '[' && c != ']') c = '_';
-    }
-    if (!r.empty() && std::isdigit(static_cast<unsigned char>(r[0]))) r.insert(r.begin(), '_');
-    return r;
-}
-
-std::string sanitizeScopePath(const std::string& path) {
-    std::string out;
-    size_t start = 0;
-    while (start <= path.size() && !path.empty()) {
-        const size_t dot = path.find('.', start);
-        const std::string part = path.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
-        if (!out.empty()) out += '.';
-        out += sanitizeVcdName(part);
-        if (dot == std::string::npos) break;
-        start = dot + 1;
-    }
-    return out;
-}
-
 // Names of the plain layout: the IR's names as they are, except characters a VCD identifier cannot hold. A negative index
 // "[-3]" keeps its '-'.
 std::string sanitizePlain(const std::string& name) {
@@ -224,7 +198,7 @@ struct Replayer::Impl {
     }
 
     void checkHeader();
-    void build(const MateIR* ir, std::vector<SigInfo>& sigs, std::string& top_scope, std::vector<QueryName>& qnames,
+    void build(const MateIR& ir, std::vector<SigInfo>& sigs, std::string& top_scope, std::vector<QueryName>& qnames,
                std::vector<std::string>& external_scopes, uint64_t& var_count, uint64_t& id_count);
 };
 
@@ -264,12 +238,12 @@ void Replayer::Impl::checkHeader() {
     bad(std::format("recording '{}' header differs from the replay model's expected header", rec.path()));
 }
 
-void Replayer::Impl::build(const MateIR* ir, std::vector<SigInfo>& sigs, std::string& top_scope, std::vector<QueryName>& qnames,
+void Replayer::Impl::build(const MateIR& ir, std::vector<SigInfo>& sigs, std::string& top_scope, std::vector<QueryName>& qnames,
                            std::vector<std::string>& external_scopes, uint64_t& var_count, uint64_t& id_count) {
     nclk = model->clocks.size();
     snap_words = model->observable_snapshot_words_total;
     imap = instanceStateMap(hdr);
-    top_scope = ir ? ir->top.name : model->record_info.module_name;
+    top_scope = ir.top.name;
     if (top_scope.empty()) bad("the model carries no module name");
 
     std::unordered_map<uint32_t, uint32_t> q_of_off;
@@ -279,11 +253,6 @@ void Replayer::Impl::build(const MateIR* ir, std::vector<SigInfo>& sigs, std::st
     std::unordered_map<uint32_t, uint32_t> cell_at;
     std::vector<uint32_t> obs_cell(model->observables.size()), obs_stream(model->observables.size());
     std::vector<std::string> cell_dom;  // display name of the domain of each cell
-    struct NameRec {
-        std::string scope, var;
-        uint32_t cell;
-    };
-    std::vector<NameRec> names;  // old hierarchical layout only
     for (size_t i = 0; i < model->observables.size(); ++i) {
         const auto& ob = model->observables[i];
         const uint32_t off = static_cast<uint32_t>(model->observable_snapshot_offset[i]);
@@ -315,29 +284,14 @@ void Replayer::Impl::build(const MateIR* ir, std::vector<SigInfo>& sigs, std::st
         }
         obs_cell[i] = it->second;
         obs_stream[i] = stream;
-        {
-            QueryName qn;
-            qn.cells = {it->second};
-            qn.width = static_cast<uint32_t>(ob.width);
-            qn.raw = ob.full_path;
-            auto joined = [](const mate::tracer::ParsedSignal& p) {
-                const std::string scope = sanitizeScopePath(p.scope_path), var = sanitizeVcdName(p.leaf_name);
-                return scope.empty() ? var : scope + "." + var;
-            };
-            qn.hier = joined(mate::tracer::parseFullPath(ob.full_path));
+        if (fresh) {
             auto clockName = [&](int64_t id) {
-                return id >= 0 && static_cast<size_t>(id) < hdr.clocks.size() ? hdr.clocks[static_cast<size_t>(id)].display_name
-                                                                              : std::format("clock{}", id);
+                return id >= 0 && static_cast<size_t>(id) < hdr.clocks.size()
+                           ? hdr.clocks[static_cast<size_t>(id)].display_name : std::format("clock{}", id);
             };
-            if (stream == kStreamQ) qn.domain = clockName(hdr.qslots[q_of_off.at(off)].clock_id);
-            else if (stream == kStreamAsync) qn.domain = ob.domain == mate::abi::kGeneratedDomainStatic ? "static" : "async";
-            else qn.domain = clockName(ob.domain);
-            if (fresh) cell_dom.push_back(qn.domain);
-            qnames.push_back(std::move(qn));
-        }
-        if (!ir) {
-            const auto parsed = mate::tracer::parseFullPath(ob.full_path);
-            names.push_back({sanitizeScopePath(parsed.scope_path), sanitizeVcdName(parsed.leaf_name), it->second});
+            if (stream == kStreamQ) cell_dom.push_back(clockName(hdr.qslots[q_of_off.at(off)].clock_id));
+            else if (stream == kStreamAsync) cell_dom.push_back(ob.domain == mate::abi::kGeneratedDomainStatic ? "static" : "async");
+            else cell_dom.push_back(clockName(ob.domain));
         }
     }
 
@@ -358,99 +312,79 @@ void Replayer::Impl::build(const MateIR* ir, std::vector<SigInfo>& sigs, std::st
         for (const auto& s : d.scope) p += s + ".";
         return p + d.name;
     };
-    if (!ir) {
-        for (const auto& n : names) {
-            Decl d;
-            d.scope = splitPath(n.scope);
-            d.name = n.var;
-            d.width = cells[n.cell].width;
-            d.cells = {n.cell};
-            decls.push_back(std::move(d));
+    std::unordered_map<std::string, uint32_t> obs_by_path, param_by_key;
+    for (size_t i = 0; i < model->observables.size(); ++i) obs_by_path.emplace(model->observables[i].full_path, static_cast<uint32_t>(i));
+    for (size_t i = 0; i < model->params.size(); ++i) {
+        if (!param_by_key.emplace(model->params[i].module_path + "\n" + model->params[i].leaf_name, static_cast<uint32_t>(i)).second) {
+            bad(std::format("the model has two parameters '{}' in '{}'", model->params[i].leaf_name, model->params[i].module_path));
         }
-        for (size_t pi = 0; pi < model->params.size(); ++pi) {
-            const auto& p = model->params[pi];
-            Decl d;
-            d.scope = splitPath(sanitizeScopePath(p.module_path.empty() ? "params" : p.module_path + ".params"));
-            d.name = sanitizeVcdName(p.leaf_name);
-            d.width = static_cast<uint32_t>(p.width);
-            d.param = static_cast<int32_t>(pi);
-            decls.push_back(std::move(d));
-        }
-    } else {
-        std::unordered_map<std::string, uint32_t> obs_by_path, param_by_key;
-        for (size_t i = 0; i < model->observables.size(); ++i) obs_by_path.emplace(model->observables[i].full_path, static_cast<uint32_t>(i));
-        for (size_t i = 0; i < model->params.size(); ++i) {
-            if (!param_by_key.emplace(model->params[i].module_path + "\n" + model->params[i].leaf_name, static_cast<uint32_t>(i)).second) {
-                bad(std::format("the model has two parameters '{}' in '{}'", model->params[i].leaf_name, model->params[i].module_path));
+    }
+    NameTableInputs in;
+    in.obs_by_path = &obs_by_path;
+    in.param_by_key = &param_by_key;
+    in.stream_of = [&](uint32_t o) { return obs_stream.at(o); };
+    in.stream_name = [&](uint32_t s) {
+        if (s == kStreamQ) return std::string("Q");
+        if (s == kStreamAsync) return std::string("async");
+        const size_t c = s - kStreamSync0;
+        return "sync:" + (c < hdr.clocks.size() ? hdr.clocks[c].display_name : std::format("clock{}", c));
+    };
+    const NameTable table = buildNameTable(ir, in);
+    notes = table.overrides;
+    composite_vars = table.composites;
+    for (const auto& v : table.vars) {
+        if (v.obs.size() < 2) continue;
+        std::set<uint32_t> ss;
+        for (uint32_t o : v.obs) ss.insert(obs_stream[o]);
+        if (ss.size() > 1) ++multistream_vars;
+    }
+    std::map<std::vector<std::string>, std::vector<std::string>> raw_scopes;
+    auto sanitizeScope = [&](const std::vector<std::string>& scope) {
+        std::vector<std::string> clean, raw;
+        for (const auto& name : scope) {
+            raw.push_back(name);
+            clean.push_back(sanitizePlain(name));
+            const auto [it, fresh] = raw_scopes.emplace(clean, raw);
+            if (!fresh && it->second != raw) {
+                Decl location;
+                location.scope.assign(clean.begin(), clean.end() - 1);
+                location.name = clean.back();
+                bad(std::format("scope names '{}' and '{}' both map to '{}'",
+                                it->second.back(), name, pathOf(location)));
             }
         }
-        NameTableInputs in;
-        in.obs_by_path = &obs_by_path;
-        in.param_by_key = &param_by_key;
-        in.stream_of = [&](uint32_t o) { return obs_stream.at(o); };
-        in.stream_name = [&](uint32_t s) {
-            if (s == kStreamQ) return std::string("Q");
-            if (s == kStreamAsync) return std::string("async");
-            const size_t c = s - kStreamSync0;
-            return "sync:" + (c < hdr.clocks.size() ? hdr.clocks[c].display_name : std::format("clock{}", c));
-        };
-        const NameTable table = buildNameTable(*ir, in);
-        notes = table.overrides;
-        composite_vars = table.composites;
-        for (const auto& v : table.vars) {
-            if (v.obs.size() < 2) continue;
-            std::set<uint32_t> ss;
-            for (uint32_t o : v.obs) ss.insert(obs_stream[o]);
-            if (ss.size() > 1) ++multistream_vars;
+        return clean;
+    };
+    for (const auto& sc : table.external_scopes) {
+        Decl location;
+        location.scope = sanitizeScope(sc);
+        std::string path = pathOf(location);
+        if (!path.empty()) path.pop_back();
+        external_scopes.push_back(std::move(path));
+    }
+    for (const auto& v : table.vars) {
+        Decl d;
+        d.scope = sanitizeScope(v.scope);
+        d.name = sanitizePlain(v.name);
+        if (!plain_paths.insert(pathOf(d)).second) {
+            bad(std::format("declaration name collision after sanitizing '{}'", pathOf(d)));
         }
-        std::map<std::vector<std::string>, std::vector<std::string>> raw_scopes;
-        auto sanitizeScope = [&](const std::vector<std::string>& scope) {
-            std::vector<std::string> clean, raw;
-            for (const auto& name : scope) {
-                raw.push_back(name);
-                clean.push_back(sanitizePlain(name));
-                const auto [it, fresh] = raw_scopes.emplace(clean, raw);
-                if (!fresh && it->second != raw) {
-                    Decl location;
-                    location.scope.assign(clean.begin(), clean.end() - 1);
-                    location.name = clean.back();
-                    bad(std::format("scope names '{}' and '{}' both map to '{}'",
-                                    it->second.back(), name, pathOf(location)));
-                }
-            }
-            return clean;
-        };
-        for (const auto& sc : table.external_scopes) {
-            Decl location;
-            location.scope = sanitizeScope(sc);
-            std::string path = pathOf(location);
-            if (!path.empty()) path.pop_back();
-            external_scopes.push_back(std::move(path));
+        d.range = v.range;
+        d.width = v.width;
+        d.param = v.param;
+        d.top_iface_port = v.top_iface_port;
+        d.fields = v.fields;
+        uint32_t sum = 0;
+        for (uint32_t o : v.obs) {
+            d.cells.push_back(obs_cell.at(o));
+            sum += cells[d.cells.back()].width;
         }
-        for (const auto& v : table.vars) {
-            Decl d;
-            d.scope = sanitizeScope(v.scope);
-            d.name = sanitizePlain(v.name);
-            if (!plain_paths.insert(pathOf(d)).second) {
-                bad(std::format("declaration name collision after sanitizing '{}'", pathOf(d)));
-            }
-            d.range = v.range;
-            d.width = v.width;
-            d.param = v.param;
-            d.top_iface_port = v.top_iface_port;
-            d.fields = v.fields;
-            uint32_t sum = 0;
-            for (uint32_t o : v.obs) {
-                d.cells.push_back(obs_cell.at(o));
-                sum += cells[d.cells.back()].width;
-            }
-            if (v.param < 0 && sum != v.width) bad(std::format("'{}': the cells add up to {} bits, declared {}", v.source, sum, v.width));
-            if (v.param >= 0 && static_cast<uint32_t>(model->params[static_cast<size_t>(v.param)].width) != v.width) {
-                bad(std::format("parameter '{}': model width {} differs from the declared {}", v.source,
-                                model->params[static_cast<size_t>(v.param)].width, v.width));
-            }
-            decls.push_back(std::move(d));
+        if (v.param < 0 && sum != v.width) bad(std::format("'{}': the cells add up to {} bits, declared {}", v.source, sum, v.width));
+        if (v.param >= 0 && static_cast<uint32_t>(model->params[static_cast<size_t>(v.param)].width) != v.width) {
+            bad(std::format("parameter '{}': model width {} differs from the declared {}", v.source,
+                            model->params[static_cast<size_t>(v.param)].width, v.width));
         }
+        decls.push_back(std::move(d));
     }
 
     // ---- ids and the cells that are scanned ----
@@ -576,34 +510,32 @@ void Replayer::Impl::build(const MateIR* ir, std::vector<SigInfo>& sigs, std::st
         }
         sigs.push_back(std::move(si));
     }
-    if (ir) {
-        auto addQueryName = [&](std::string path, const Decl& d, size_t first, size_t count) {
-            QueryName qn;
-            qn.flat = std::move(path);
-            qn.cells.assign(d.cells.begin() + first, d.cells.begin() + first + count);
-            std::set<std::string> domains;
-            for (uint32_t c : qn.cells) {
-                qn.width += cells[c].width;
-                if (domains.insert(cell_dom[c]).second) qn.domain += (qn.domain.empty() ? "" : ",") + cell_dom[c];
+    auto addQueryName = [&](std::string path, const Decl& d, size_t first, size_t count) {
+        QueryName qn;
+        qn.path = std::move(path);
+        qn.cells.assign(d.cells.begin() + first, d.cells.begin() + first + count);
+        std::set<std::string> domains;
+        for (uint32_t c : qn.cells) {
+            qn.width += cells[c].width;
+            if (domains.insert(cell_dom[c]).second) qn.domain += (qn.domain.empty() ? "" : ",") + cell_dom[c];
+        }
+        qnames.push_back(std::move(qn));
+    };
+    for (const Decl& d : decls) {
+        if (d.param >= 0) continue;
+        const std::string path = pathOf(d);
+        addQueryName(path, d, 0, d.cells.size());
+        for (const TableField& field : d.fields) {
+            std::string field_path = path;
+            for (const std::string& segment : splitPath(field.suffix)) {
+                if (segment.empty()) continue;
+                if (segment.front() != '[') field_path += '.';
+                field_path += sanitizePlain(segment);
             }
-            qnames.push_back(std::move(qn));
-        };
-        for (const Decl& d : decls) {
-            if (d.param >= 0) continue;
-            const std::string path = pathOf(d);
-            addQueryName(path, d, 0, d.cells.size());
-            for (const TableField& field : d.fields) {
-                std::string field_path = path;
-                for (const std::string& segment : splitPath(field.suffix)) {
-                    if (segment.empty()) continue;
-                    if (segment.front() != '[') field_path += '.';
-                    field_path += sanitizePlain(segment);
-                }
-                if (!plain_paths.insert(field_path).second) {
-                    bad(std::format("packed member name collision after sanitizing '{}'", field_path));
-                }
-                addQueryName(std::move(field_path), d, field.first, field.count);
+            if (!plain_paths.insert(field_path).second) {
+                bad(std::format("packed member name collision after sanitizing '{}'", field_path));
             }
+            addQueryName(std::move(field_path), d, field.first, field.count);
         }
     }
     header_text = "$date\n   replay\n$end\n$timescale\n   " + timescaleString(hdr.time_unit_exp) +
@@ -614,11 +546,11 @@ void Replayer::Impl::build(const MateIR* ir, std::vector<SigInfo>& sigs, std::st
         for (const auto& [k, child] : n.kids) emit(k, child);
         header_text += "$upscope $end\n";
     };
-    emit(ir ? sanitizePlain(top_scope) : sanitizeVcdName(top_scope), root);
+    emit(sanitizePlain(top_scope), root);
     header_text += "$enddefinitions $end\n";
 }
 
-Replayer::Replayer(const RecFile& rec, const mate::MateIR* ir) : rec_(rec), impl_(std::make_unique<Impl>(rec)) {
+Replayer::Replayer(const RecFile& rec, const mate::MateIR& ir) : rec_(rec), impl_(std::make_unique<Impl>(rec)) {
     MateStatus st{};
     if (mate_model_create(&impl_->model, &st) != MATE_STATUS_OK) {
         bad(std::format("mate_model_create failed: {}", st.message ? st.message : "?"));

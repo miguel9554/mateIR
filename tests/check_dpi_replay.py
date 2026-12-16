@@ -5,10 +5,8 @@ Run inside the dev container (scripts/docker-run.sh), after 'make dev', from the
 
   python tests/check_dpi_replay.py suite  [-j N] [--test NAME ...] [--out DIR]
       For every PASS regression case: record (+MATE_DPI_RECORD), build mate-replay ('make replay'),
-      index + reconstruct (plain layout from the IR, and the old hierarchical layout), strictly compare the plain
-      VCD with the Verilator RTL VCD (declaration sets equal on tb.uut except the IR-derived classes C5 / C6, values at
-      the frame points) and compare the hierarchical VCD with the MATE_DPI_TRACE hierarchical oracle (to be removed
-      with the old tracer). Written exceptions: tests/dpi_replay_exceptions.cfg.
+      index and reconstruct a canonical VCD from MateIR, then compare against the Verilator VCD.
+      Written exceptions: tests/dpi_replay_exceptions.cfg.
   python tests/check_dpi_replay.py selftest --test NAME [--out DIR]
       comparator self-tests on a tampered Verilator VCD: a wrong value, a missing variable, an extra variable, a
       wrong range and a never-checked variable must FAIL; a difference only inside the settle window must PASS
@@ -91,7 +89,7 @@ def make_sim(case, plusargs, generate_tb=True, extra=(), *, build="dev"):
 
 
 def load_exceptions():
-    """name, kind, oracle ('trace' | 'rtl' | 'both'), target, reason; kind: 'ignore' (target = signal path prefix),
+    """name, kind, target, reason; kind: 'ignore' (target = signal path prefix),
     'skip' (the oracle is not compared; target '-'), 'settle' (target = ps up to which differing checks are excused),
     'unchecked' (target = signal path prefix that may legitimately never be compared; any other mapped but
     never-checked signal fails the case). An 'ignore' target PATH@<=PS excuses the checks of PATH at t <= PS
@@ -102,9 +100,9 @@ def load_exceptions():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            parts = line.split(maxsplit=4)
-            if len(parts) != 5:
-                raise RuntimeError(f"{EXCEPTIONS}: bad line '{line}' (name ignore|skip oracle target reason)")
+            parts = line.split(maxsplit=3)
+            if len(parts) != 4:
+                raise RuntimeError(f"{EXCEPTIONS}: bad line '{line}' (name kind target reason)")
             ex.append(tuple(parts))
     return ex
 
@@ -170,7 +168,7 @@ def parse_compare(out):
 def case_overrides(case, args):
     plus = case["plusargs"]
     if case["name"] == "ibex_top:coremark" and not args.full_cycles:
-        # trace oracles of the full 569k-cycle run are ~3.6 GB of VCD; 50k cycles is the acceptance size
+        # Verilator VCDs of the full 569k-cycle run are ~3.6 GB of VCD; 50k cycles is the acceptance size
         plus = plus.replace("+MAX_CYCLES=1000000", f"+MAX_CYCLES={args.cycles}")
         case["require"] = None  # a 50k-cycle run ends in IBEX_TIMEOUT, not IBEX_HALT
     return plus
@@ -212,91 +210,53 @@ def suite_case(case, args, exceptions):
         if rc != 0:
             res["notes"].append("index failed:\n" + out[-2000:])
             return res
-        for plain in (True, False):
-            tag = "plain" if plain else "hier"
-            rc, out = run([str(replay), "vcd", str(rec), "-o", str(art / f"recon_{tag}.vcd")]
-                          + (["--ir", str(ir_copy)] if plain else ["--hier"]) + ["--threads", str(args.threads)])
-            if rc != 0:
-                res["notes"].append(f"vcd {tag} failed:\n" + out[-3000:])
-                return res
-            if plain:
-                res["replay_stats"] = out.strip().splitlines()[-1]
-                if name == "iface_array_dims":
-                    error = check_iface_array_vcd(art / "recon_plain.vcd")
-                    if error:
-                        res["notes"].append(error)
-                        return res
-        # oracle 1 (to be removed with the old tracer): the DPI tracer's hierarchical run; same stimulus
-        tr = art / "trace_hier.vcd"
-        ok, out = make_sim(case, f"{plus} +MATE_DPI_TRACE={tr}", generate_tb=False, build=build)
-        if not ok:
-            res["notes"].append("trace hier run failed:\n" + out[-3000:])
+        recon = art / "recon_plain.vcd"
+        rc, out = run([str(replay), "vcd", str(rec), "-o", str(recon),
+                       "--ir", str(ir_copy), "--threads", str(args.threads)])
+        if rc != 0:
+            res["notes"].append("vcd failed:\n" + out[-3000:])
             return res
-        (wd / "waves.vcd").unlink(missing_ok=True)
-        a = header_vars(art / "recon_hier.vcd")
-        b = header_vars(tr)
-        if a != b:
-            only_r = list((a - b).items())[:5]
-            only_t = list((b - a).items())[:5]
-            res["notes"].append(f"names (hier) differ: recon-only {only_r} trace-only {only_t}")
-            res["names_hier"] = False
-        else:
-            res["names_hier"] = True
-    # comparisons need no lock (artifacts only)
-    skips = {(e[2]) for e in exceptions if e[0] == name and e[1] == "skip"}
-    top = f"{name_module(case)}_dpi"
-    # (key, exception oracle, oracle VCD, oracle scope, recon VCD, hierarchical recon)
-    plan = (("trace_hier", "trace", art / "trace_hier.vcd", top, art / "recon_hier.vcd", True),
-            ("rtl", "rtl", art / "rtl.vcd", "tb.uut", art / "recon_plain.vcd", False))
-    for key, orc, vcd, scope, recon, hier in plan:
-        if orc in skips or "both" in skips:
-            res[key] = "skipped"
-            continue
-        if not vcd.exists():
-            res["notes"].append(f"{key} oracle VCD missing")
-            res[key] = None
-            continue
-        cmd = [str(replay), "compare", str(art / "run.rec"), "--recon", str(recon), "--oracle", str(vcd),
-               "--oracle-scope", scope, "--label", key, "--verbose"] + (["--hier"] if hier else ["--ir", str(ir_copy)])
-        for e in exceptions:
-            if e[0] != name or e[2] not in (orc, "both"):
-                continue
-            if e[1] == "ignore":
-                cmd += ["--ignore", f"{e[3]}::{e[4]}"]
-            elif e[1] == "unchecked":
-                cmd += ["--allow-unchecked", f"{e[3]}::{e[4]}"]
-            elif e[1] == "declared":
-                cmd += ["--excuse-decl", f"{e[3]}::{e[4]}"]
-            elif e[1] == "settle":
-                cmd += ["--settle-ps", e[3], "--settle-reason", e[4]]
+        res["replay_stats"] = out.strip().splitlines()[-1]
+        if name == "iface_array_dims":
+            error = check_iface_array_vcd(recon)
+            if error:
+                res["notes"].append(error)
+                return res
+    # Comparison uses only the retained artifacts and needs no lock.
+    case_exceptions = [e for e in exceptions if e[0] == name]
+    if any(e[1] == "skip" for e in case_exceptions):
+        res["rtl"] = "skipped"
+        res["ok"] = True
+    elif not rtl_vcd.exists():
+        res["notes"].append("rtl oracle VCD missing")
+    else:
+        cmd = [str(replay), "compare", str(rec), "--ir", str(ir_copy), "--recon", str(recon),
+               "--oracle", str(rtl_vcd), "--oracle-scope", "tb.uut", "--label", "rtl", "--verbose"]
+        for _, kind, target, reason in case_exceptions:
+            if kind == "ignore":
+                cmd += ["--ignore", f"{target}::{reason}"]
+            elif kind == "unchecked":
+                cmd += ["--allow-unchecked", f"{target}::{reason}"]
+            elif kind == "declared":
+                cmd += ["--excuse-decl", f"{target}::{reason}"]
+            elif kind == "settle":
+                cmd += ["--settle-ps", target, "--settle-reason", reason]
         rc, out = run(cmd)
         info = parse_compare(out)
-        if info is not None and not hier and "equal" not in info:
-            info = None
-        if info is not None:
+        (art / "compare_rtl.txt").write_text(out)
+        res["rtl"] = info
+        if info is not None and "equal" in info:
             info["returncode"] = rc
-        res[key] = info
-        (art / f"compare_{key}.txt").write_text(out)
-        if info is None or rc != 0:
-            res["notes"].append(f"compare {key} failed (rc={rc}):\n" + out[-2500:])
-    keys = [p[0] for p in plan]
-    res["ok"] = (all(res.get(k) is not None for k in keys)
-                 and all(isinstance(res[k], str) or (res[k]["returncode"] == 0 and res[k]["bad_sigs"] == 0
-                                                     and res[k]["never"] == 0 and res[k]["compared"] > 0
-                                                     and res[k].get("missing", 0) == 0 and res[k].get("extra", 0) == 0
-                                                     and res[k].get("shape", 0) == 0)
-                         for k in keys)
-                 and res.get("names_hier"))
+            res["ok"] = (rc == 0 and info["bad_sigs"] == 0 and info["never"] == 0
+                         and info["compared"] > 0 and info["missing"] == 0
+                         and info["extra"] == 0 and info["shape"] == 0)
+        if not res["ok"]:
+            res["notes"].append(f"compare rtl failed (rc={rc}):\n" + out[-2500:])
     res["seconds"] = round(time.time() - t0, 1)
     if res["ok"] and not args.keep:
         for f in art.glob("*.vcd"):
             f.unlink()
     return res
-
-
-def name_module(case):
-    # the DPI wrapper's top scope is <test dir>_dpi (MODULE_NAME in tests/common/verilator.mk)
-    return case["dir"]
 
 
 def suite_selftest(args):
@@ -348,7 +308,7 @@ def result_line(r):
     rt = r.get("rtl")
     strict = (f" strict equal={rt['equal']} C5={rt['c5']} C6={rt['c6']} missing={rt['missing']} extra={rt['extra']} shape={rt['shape']} excused={rt['excused']} mixed={rt['mixed']}"
               if isinstance(rt, dict) and "equal" in rt else "")
-    return (f"{flag} {r['name']}: rtl {cov(rt)}{strict} trace-hier {cov(r.get('trace_hier'))} names hier={r.get('names_hier')} "
+    return (f"{flag} {r['name']}: rtl {cov(rt)}{strict} "
             f"{r.get('replay_stats', '')}")
 
 
@@ -371,10 +331,10 @@ def print_totals(results, exceptions=(), cases=()):
     bad = [r for r in results if not r["ok"]]
     tot = lambda o, k: sum(r[o][k] for r in results if isinstance(r.get(o), dict))
     print(f"\n{len(results) - len(bad)}/{len(results)} cases pass")
-    for o in ("trace_hier", "rtl"):
-        print(f"  {o}: params-compared={tot(o, 'params_compared')}/{tot(o, 'params_mapped')} signals={tot(o, 'signals')} mapped={tot(o, 'mapped')} compared={tot(o, 'compared')} "
-              f"name-unmapped={tot(o, 'unmapped')} never-checked={tot(o, 'never')} ignored={tot(o, 'ignored')} "
-              f"checks={tot(o, 'checks')} mismatching-signals={tot(o, 'bad_sigs')}")
+    o = "rtl"
+    print(f"  {o}: params-compared={tot(o, 'params_compared')}/{tot(o, 'params_mapped')} signals={tot(o, 'signals')} mapped={tot(o, 'mapped')} compared={tot(o, 'compared')} "
+          f"name-unmapped={tot(o, 'unmapped')} never-checked={tot(o, 'never')} ignored={tot(o, 'ignored')} "
+          f"checks={tot(o, 'checks')} mismatching-signals={tot(o, 'bad_sigs')}")
     print(f"  strict (rtl): ours={tot('rtl', 'ours')} oracle={tot('rtl', 'oracle')} equal={tot('rtl', 'equal')} (scalar vs [0:0] {tot('rtl', 'scalar')}) "
           f"excluded C5={tot('rtl', 'c5')} C6={tot('rtl', 'c6')} missing={tot('rtl', 'missing')} extra={tot('rtl', 'extra')} "
           f"shape-mismatch={tot('rtl', 'shape')} excused-declarations={tot('rtl', 'excused')} mixed-stream={tot('rtl', 'mixed')}")
@@ -382,13 +342,13 @@ def print_totals(results, exceptions=(), cases=()):
     used = [e for e in exceptions if e[0] in names]
     print(f"  written exceptions of the run: {len(used)} (tests/dpi_replay_exceptions.cfg)")
     for e in used:
-        print(f"    {e[0]} {e[1]} {e[2]} {e[3]}: {e[4][:150]}")
+        print(f"    {e[0]} {e[1]} {e[2]}: {e[3][:150]}")
     return bad
 
 
 def vcd_flavour(args, cases):
     """The VCD flavour of tests/regression.py (--vcd): comparator selftest, then for every PASS case record -> replay ->
-    strict comparison with the Verilator VCD (plus the hierarchical layout against the old tracer until it is removed).
+    strict comparison with the Verilator VCD.
     Returns the exit code."""
     suite_selftest(args)
     exceptions = load_exceptions()

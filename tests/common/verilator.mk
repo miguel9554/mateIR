@@ -94,10 +94,9 @@ ifeq ($(DPI),1)
 
 # DPI_OBSERVABLES=0 builds a compute-only model (mate --dpi-no-observables):
 # the generated code stops copying every internal node's value into its
-# observable storage slot. That makes the model faster but unreadable -- the
-# DPI tracer and any mate_get_observable call throw -- so it is incompatible
-# with dpi-vcd-compare and only makes sense for speed measurement or for a
-# regression run that only checks port-level DPI-vs-RTL equivalence.
+# observable storage slot. This is useful for port-level DPI-vs-RTL checks
+# and speed measurements. The replay target builds a separate model with
+# observable storage when needed.
 DPI_OBSERVABLES ?= 1
 ifeq ($(DPI_OBSERVABLES),0)
 DPI_OBSERVABLES_ARG = --dpi-no-observables
@@ -141,15 +140,20 @@ FRONTEND_FLAGS_STAMP = $(DPI_GEN_DIR)/.frontend.flags
 # DPI_LINK_LIB_FILES is the space-separated form, used as a real prerequisite
 # of $(GEN_STAMP) below -- mate --dpi-lib extracts these archives' *current*
 # object code into the merged output, so a content change in any of them
-# (e.g. mate-tracer.a rebuilt from an unrelated source edit that doesn't
-# touch mate's own sources) must invalidate the stamp even when $(BUILD_DIR)/
+# must invalidate the stamp even when $(BUILD_DIR)/
 # mate itself didn't change. DPI_LINK_LIBS is the same list joined with
 # commas, matching --dpi-link-libs's expected CLI format.
 empty :=
 space := $(empty) $(empty)
 comma := ,
-DPI_INCLUDE_DIRS = $(abspath $(PROJECT_ROOT)/src),$(abspath $(PROJECT_ROOT)/external/slang/external/ieee1800),$(abspath $(PROJECT_ROOT)/external/cpp-vcd-tracer/src)
-DPI_LINK_LIB_FILES = $(abspath $(BUILD_DIR)/libmate-abi-native.a) $(abspath $(BUILD_DIR)/libmate-tracer.a) $(abspath $(BUILD_DIR)/libmate-vcd-tracer.a)
+# Reference packages carry the archived compiler's headers beside the binary.
+DPI_MODEL_SRC = $(if $(wildcard $(BUILD_DIR)/src/),$(abspath $(BUILD_DIR)/src),$(abspath $(PROJECT_ROOT)/src))
+DPI_INCLUDE_DIRS = $(DPI_MODEL_SRC),$(abspath $(PROJECT_ROOT)/external/slang/external/ieee1800)$(DPI_LEGACY_INCLUDE)
+DPI_LINK_LIB_FILES = $(abspath $(BUILD_DIR)/libmate-abi-native.a)
+ifneq ($(wildcard $(DPI_MODEL_SRC)/tracer/tracer.h),)
+DPI_LEGACY_INCLUDE = ,$(abspath $(PROJECT_ROOT)/external/cpp-vcd-tracer/src)
+DPI_LINK_LIB_FILES += $(abspath $(BUILD_DIR)/libmate-tracer.a) $(abspath $(BUILD_DIR)/libmate-vcd-tracer.a)
+endif
 DPI_LINK_LIBS = $(subst $(space),$(comma),$(DPI_LINK_LIB_FILES))
 
 # Sanitized preset: compile the generated DPI model with the same sanitizer
@@ -310,40 +314,5 @@ $(WAVES): $(OUT) force
 
 simulate:
 	$(MAKE) $(WAVES)
-
-# --- DPI tracer vs Verilator VCD comparison -------------------------------
-# Cross-validates the DPI wrapper's own waveform tracer (src/tracer/,
-# +MATE_DPI_TRACE) against Verilator's native RTL trace produced by this
-# same Makefile, using the compiler's own MateIR JSON (IR_FILE, the file the DPI
-# model was generated from) as the source of truth for what must match.
-# Requires DPI=1. This exercises the DPI model's tracer.
-#
-# DPI_TRACE_FLAT selects the tracer's flat-hierarchy mode (see
-# src/tracer/vcd_backend.h) -- it must stay 1 for this comparison to have a
-# chance of matching the IR hierarchy; grouped mode (0) nests every signal
-# under a synthetic inputs/outputs/signals/flops sub-scope that the IR
-# knows nothing about, so it exists here only to sanity-check that
-# dpi-vcd-compare actually fails against the wrong hierarchy shape.
-VCD_COMPARE_BUILD_TARGET ?= dev
-VCD_COMPARE_BUILD_DIR = $(PROJECT_ROOT)/build/vcd-compare/$(VCD_COMPARE_BUILD_TARGET)
-VCD_COMPARE = $(VCD_COMPARE_BUILD_DIR)/vcd-compare
-DPI_TRACE_VCD ?= dpi_trace.vcd
-DPI_TRACE_FLAT ?= 1
-DPI_TRACE_TOP_SCOPE = $(MODULE_NAME)_dpi
-RTL_TOP_SCOPE = tb.uut
-
-dpi-vcd-compare:
-ifneq ($(DPI),1)
-	$(error dpi-vcd-compare requires DPI=1)
-endif
-ifeq ($(DPI_OBSERVABLES),0)
-	$(error dpi-vcd-compare needs a traceable model; drop DPI_OBSERVABLES=0)
-endif
-	$(MAKE) $(WAVES) PLUSARGS="+MATE_DPI_TRACE=$(DPI_TRACE_VCD) $(if $(filter 1,$(DPI_TRACE_FLAT)),+MATE_DPI_TRACE_FLAT=1) $(PLUSARGS)"
-	cmake --preset $(VCD_COMPARE_BUILD_TARGET) -S $(PROJECT_ROOT)/tools/vcd-compare
-	cmake --build $(VCD_COMPARE_BUILD_DIR) --parallel
-	$(SANITIZER_ENV) $(VCD_COMPARE) --ir $(IR_FILE) \
-		dpi=$(DPI_TRACE_VCD):$(DPI_TRACE_TOP_SCOPE) \
-		verilator=$(WAVES):$(RTL_TOP_SCOPE)
 
 force:

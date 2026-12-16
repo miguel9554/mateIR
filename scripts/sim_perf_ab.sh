@@ -114,9 +114,7 @@ resolve() {
   [ -x "$mate" ] || { echo "sim_perf_ab: $mate is not an executable" >&2; exit 3; }
   local dist; dist="$(dirname "$mate")"
   [ "$(basename "$mate")" = mate ] || { echo "sim_perf_ab: binary must be named 'mate': $mate" >&2; exit 3; }
-  for l in libmate-abi-native.a libmate-tracer.a libmate-vcd-tracer.a; do
-    [ -f "$dist/$l" ] || { echo "sim_perf_ab: $dist/$l missing (DPI libs must sit next to the binary)" >&2; exit 3; }
-  done
+  [ -f "$dist/libmate-abi-native.a" ] || { echo "sim_perf_ab: $dist/libmate-abi-native.a missing (DPI lib must sit next to the binary)" >&2; exit 3; }
   echo "$dist"
 }
 dist_a="$(resolve "$side_a")"
@@ -125,11 +123,9 @@ echo "sim_perf_ab: A=$side_a ($dist_a/mate)  B=$side_b ($dist_b/mate)  test=$tes
 
 # make variables for one side and pass.
 make_vars() {
-  local side="$1" p="$2" dist src
+  local side="$1" p="$2" dist
   if [ "$side" = A ]; then dist="$dist_a"; else dist="$dist_b"; fi
-  src="$ROOT/src"; [ -d "$dist/src" ] && src="$dist/src"
   printf '%s\n' DPI=1 DPI_BUILD_TARGET=noop "PROJECT_ROOT=$ROOT" "BUILD_DIR=$dist" \
-    "DPI_INCLUDE_DIRS=$src,$ROOT/external/slang/external/ieee1800,$ROOT/external/cpp-vcd-tracer/src" \
     "DPI_GEN_DIR=$work/gen-$side-$p" "seed=$seed"
   if [ "$p" = dpi ]; then printf '%s\n' TB_VARIANT=dpi-only DPI_OBSERVABLES=0 WAVES_ENABLE=0; fi
 }

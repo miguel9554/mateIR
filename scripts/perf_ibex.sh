@@ -54,11 +54,7 @@ done
 [ -x "$mate" ] || { echo "perf_ibex: $mate is not an executable" >&2; exit 1; }
 [ "$(basename "$mate")" = mate ] || { echo "perf_ibex: binary must be named 'mate': $mate" >&2; exit 1; }
 dist="$(dirname "$mate")"
-for l in libmate-abi-native.a libmate-tracer.a libmate-vcd-tracer.a; do
-  [ -f "$dist/$l" ] || { echo "perf_ibex: $dist/$l missing (DPI libs must sit next to the binary)" >&2; exit 1; }
-done
-src="$ROOT/src"; [ -d "$dist/src" ] && src="$dist/src"
-inc="$src,$ROOT/external/slang/external/ieee1800,$ROOT/external/cpp-vcd-tracer/src"
+[ -f "$dist/libmate-abi-native.a" ] || { echo "perf_ibex: $dist/libmate-abi-native.a missing (DPI lib must sit next to the binary)" >&2; exit 1; }
 
 cores="$(nproc)"; load="$(cut -d' ' -f1 /proc/loadavg)"
 if awk -v l="$load" -v c="$cores" 'BEGIN{exit !(l > c/2)}'; then
@@ -70,7 +66,7 @@ out="$ROOT/build/perf/out-$$"
 mkdir -p "$out"
 trap 'rm -rf "$out"' EXIT
 mk_n="$(make -n -B -C "$vdir" DPI=1 GENERATE_TB=0 DPI_BUILD_TARGET=noop PROJECT_ROOT="$ROOT" \
-        BUILD_DIR="$dist" DPI_INCLUDE_DIRS="$inc" ../../rtl/generated/.stamp \
+        BUILD_DIR="$dist" ../../rtl/generated/.stamp \
         | sed -e ':a;/\\$/N;s/\\\n//;ta')"
 fe_cmd="$(grep -e '--emit-ir' <<<"$mk_n" | head -1)"
 cmd="$(grep -e '--dpi-lib' <<<"$mk_n" | head -1)"

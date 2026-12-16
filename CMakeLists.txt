@@ -168,11 +168,6 @@ set(ABI_NATIVE_SOURCES
     src/abi/dpi_recorder.cpp
 )
 
-set(TRACER_SOURCES
-    src/tracer/tracer.cpp
-    src/tracer/vcd_backend.cpp
-)
-
 # mate_version recorded in the serialized MateIR (src/mateir/ir_json.cpp). The header is
 # regenerated on every build by cmake/mate_version.cmake.in (priority: -DMATE_VERSION=..., then
 # $MATE_VERSION, then a hash of src/**, never the git HEAD) and only touched when the version
@@ -239,27 +234,9 @@ target_include_directories(mate-abi-native PUBLIC
 )
 mate_configure_project_target(mate-abi-native)
 
-add_library(mate-vcd-tracer STATIC external/cpp-vcd-tracer/src/vcd_tracer.cpp)
-target_include_directories(mate-vcd-tracer PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/external/cpp-vcd-tracer/src
-)
-mate_configure_project_target(mate-vcd-tracer)
-
-# Only depends on the public Mate ABI header (mate_model_abi.h) and
-# mate-vcd-tracer (itself dependency-free), same no-compiler-internals rule
-# as mate-abi-native: any ABI consumer (a Verilator shell, a cocotb/taxi DPI
-# backend, a standalone driver) can link this without pulling in
-# mateir/frontend/yaml-cpp/slang.
-add_library(mate-tracer STATIC ${TRACER_SOURCES})
-target_include_directories(mate-tracer PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_link_libraries(mate-tracer PUBLIC mate-vcd-tracer)
-mate_configure_project_target(mate-tracer)
-
 # Offline reconstruction of +MATE_DPI_RECORD recordings (src/replay). The model comes from the
 # per-test generated archive: tests/common/verilator.mk links replay_entry.cpp with this library
-# and <top>_dpi.a (which carries the native ABI and the tracer objects this library calls).
+# and <top>_dpi.a (which carries the native ABI).
 add_library(mate-replay STATIC
     src/replay/name_table.cpp
     src/replay/rec_reader.cpp
@@ -272,7 +249,7 @@ add_library(mate-replay STATIC
 target_include_directories(mate-replay PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(mate-replay PUBLIC mate-tracer mate-rtl-runtime mate-mateir mate-bit-vector-value Threads::Threads)
+target_link_libraries(mate-replay PUBLIC mate-rtl-runtime mate-mateir mate-bit-vector-value Threads::Threads)
 mate_configure_project_target(mate-replay)
 
 add_library(mate-dpi-codegen STATIC src/dpi_codegen/dpi_codegen.cpp src/dpi_codegen/dpi_lib_link.cpp)

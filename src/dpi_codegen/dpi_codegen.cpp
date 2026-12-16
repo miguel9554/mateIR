@@ -1310,22 +1310,6 @@ size_t countGens(const std::vector<EdgeProcess>& processes) {
     return n;
 }
 
-// Data-input leaves that reach no comb cone (they only feed flop D). Nothing
-// applies them between edges, so while tracing the wrapper records them itself.
-std::vector<LeafIndex> traceOnlyInputs(const WrapperCombAnalysis& analysis,
-                                       const std::vector<LeafIndex>& data_inputs) {
-    std::set<std::pair<size_t, size_t>> in_cone;
-    for (const auto& group : analysis.groups) {
-        for (LeafIndex leaf : group.input_leaves) in_cone.insert({leaf.port, leaf.leaf});
-    }
-    std::vector<LeafIndex> result;
-    for (LeafIndex leaf : data_inputs) {
-        if (!in_cone.contains({leaf.port, leaf.leaf})) result.push_back(leaf);
-    }
-    return result;
-}
-
-
 // Packed-lane layout of a list of leaves crossing DPI as ONE packed vector,
 // densely bit-packed: leaf j occupies bits [bit[j], bit[j] + width) (leaf 0 at
 // bit 0, no padding), so the vector is exactly total_bits wide and every bit
@@ -1513,8 +1497,6 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "#include \"abi/dpi_recorder.h\"\n";
     out << "#include \"abi/mate_model_abi.h\"\n";
     out << "#include \"svdpi.h\"\n";
-    out << "#include \"tracer/tracer.h\"\n";
-    out << "#include \"tracer/vcd_backend.h\"\n\n";
     out << "#include <array>\n";
     out << "#include <cstdint>\n";
     out << "#include <cstdio>\n";
@@ -1522,7 +1504,6 @@ std::string makeCpp(const Config& config, const ModelPorts& ports, const RtlRunt
     out << "#include <cstdlib>\n";
     out << "#include <exception>\n";
     out << "#include <memory>\n";
-    out << "#include <optional>\n";
     out << "#include <type_traits>\n";
     out << "#include <utility>\n\n";
     out << "namespace {\n\n";
@@ -1773,7 +1754,6 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     data_inputs.reserve(ports.async_inputs.size() + ports.sync_inputs.size());
     data_inputs.insert(data_inputs.end(), ports.async_inputs.begin(), ports.async_inputs.end());
     data_inputs.insert(data_inputs.end(), ports.sync_inputs.begin(), ports.sync_inputs.end());
-    const std::vector<LeafIndex> trace_only_inputs = traceOnlyInputs(comb_analysis, data_inputs);
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
         const auto& group = comb_analysis.groups[group_index];
         if (!group.input_leaves.empty()) {
@@ -1782,7 +1762,6 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         emitOutputLanes(std::format("kCone{}Out", group_index), outputLeafPtrs(ports, group.output_leaves));
     }
     if (!data_inputs.empty()) emitInputLanes("kDataIn", inputLeafPtrs(ports, data_inputs));
-    if (!trace_only_inputs.empty()) emitInputLanes("kTraceOnlyIn", inputLeafPtrs(ports, trace_only_inputs));
     // Recording: async data inputs are recorded as ASYNC(t, signal, value) when their
     // value changes; the wrapper's record-mode change block passes their lanes, and the
     // recorder's shadow (last recorded value) is what they are diffed against.
@@ -1821,16 +1800,9 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "    uint64_t* words = nullptr;\n";
     out << "    std::array<int32_t, " << model.metadata().clocks.size() << "> clocks{};\n";
     out << "    std::array<int32_t, " << ports.resets.size() << "> resets{};\n";
-    out << "    // Null unless " << prefix << "_enable_trace was called; "
-        << prefix << "_trace_dump no-ops until then.\n";
-    out << "    std::unique_ptr<mate::tracer::Tracer> tracer;\n";
     out << "    // +MATE_DPI_RECORD: the recorder (created by " << prefix << "_enable_record; the instance's\n";
     out << "    // rec pointer is set from the INIT record on).\n";
     out << "    std::unique_ptr<mate::abi::Recorder> rec;\n";
-    out << "    // Simulation instant whose input changes have been applied (by record\n";
-    out << "    // calls or a cone call) but not yet traced. Flushed when a\n";
-    out << "    // later instant arrives, or on destruction for the final instant.\n";
-    out << "    std::optional<uint64_t> pending_trace_time;\n";
     out << "    // Eval log (+MATE_DPI_EVAL_LOG). Null stream unless enabled.\n";
     out << "    // Deliberately dumb: one line per evaluation, no aggregation, no\n";
     out << "    // instant bookkeeping. Only the DPI layer knows simulation time and\n";
@@ -1845,16 +1817,6 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "\n";
     out << "    ~Context() {\n";
     out << "        MateStatus status{};\n";
-    out << "        // Final settle flush: the last recorded instant never sees a\n";
-    out << "        // \"time advanced\" signal, so trace it here, while the instance\n";
-    out << "        // is still alive. Errors are swallowed: this is a destructor and\n";
-    out << "        // the trace is best-effort at teardown.\n";
-    out << "        if (tracer && pending_trace_time && instance) {\n";
-    out << "            try {\n";
-    out << "                detail::settleAll(*instance);\n";
-    out << "                tracer->dump(*pending_trace_time);\n";
-    out << "            } catch (...) {}\n";
-    out << "        }\n";
     out << "        if (rec) {\n";
     out << "            if (instance) instance->rec = nullptr;\n";
     out << "            rec->finish();\n";
@@ -1898,27 +1860,6 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "mate::abi::Recorder& recorderOf(Context& context, const char* function_name) {\n";
     out << "    if (!context.rec || !context.instance->rec) failDpiCall(function_name, \"recording is not active\");\n";
     out << "    return *context.rec;\n";
-    out << "}\n\n";
-    // Per-instant trace batching. Every call that stores new input values calls
-    // this FIRST (before applying them) and then sets pending_trace_time: a
-    // call arriving with a later time means the pending instant is complete, so
-    // evaluate once with its settled inputs (still in storage) and trace it at
-    // its own timestamp. Only dirty regions are evaluated: every source of a
-    // stale observable word (input, FlopQ, clock/reset level) marks its readers.
-    out << "void flushPendingTraceInstant(Context& context, uint64_t time_ns, const char* function_name) {\n";
-    out << "    if (!context.tracer || !context.pending_trace_time) return;\n";
-    out << "    if (time_ns < *context.pending_trace_time) {\n";
-    out << "        failDpiCall(function_name, \"input recording time went backwards\");\n";
-    out << "    }\n";
-    out << "    if (time_ns == *context.pending_trace_time) return;\n";
-    out << "    detail::settleAll(*context.instance);\n";
-    out << "    // This settle eval belongs to the instant being flushed, not to the one now arriving.\n";
-    out << "    logEvals(context, *context.pending_trace_time, \"settle-flush\");\n";
-    out << "    try {\n";
-    out << "        context.tracer->dump(*context.pending_trace_time);\n";
-    out << "    } catch (const std::exception& e) {\n";
-    out << "        failDpiCall(function_name, e.what());\n";
-    out << "    }\n";
     out << "}\n\n";
     out << "} // namespace\n\n";
     out << "extern \"C\" {\n\n";
@@ -1973,18 +1914,6 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "    delete static_cast<Context*>(context_handle);\n";
     out << "}\n\n";
     out << "void " << prefix
-        << "_enable_trace(void* context_handle, const char* path, svBit flat_hierarchy) {\n";
-    out << "    Context& context = checkedContext(context_handle);\n";
-    out << "    try {\n";
-    out << "        auto backend = std::make_unique<mate::tracer::VcdBackend>(path, "
-        << cppString(config.module_name) << ", flat_hierarchy != 0);\n";
-    out << "        context.tracer = std::make_unique<mate::tracer::Tracer>(\n";
-    out << "            context.model, context.instance, std::move(backend));\n";
-    out << "    } catch (const std::exception& e) {\n";
-    out << "        failDpiCall(\"" << prefix << "_enable_trace\", e.what());\n";
-    out << "    }\n";
-    out << "}\n\n";
-    out << "void " << prefix
         << "_enable_eval_log(void* context_handle, const char* path) {\n";
     out << "    Context& context = checkedContext(context_handle);\n";
     out << "    if (context.eval_log) failDpiCall(\"" << prefix
@@ -2024,37 +1953,6 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     out << "        failDpiCall(\"" << prefix << "_enable_record\", e.what());\n";
     out << "    }\n";
     out << "}\n\n";
-    out << "void " << prefix << "_trace_dump(void* context_handle, uint64_t time_ns" << cGensParams(ngens) << ") {\n";
-    out << "    Context& context = checkedContext(context_handle);\n";
-    out << "    if (!context.tracer) return;\n";
-    out << "    // Make the dump order-independent against the output processes: release\n";
-    out << "    // deferred commits that are due under these gens, then settle both\n";
-    out << "    // regions (dirty only: a clock/reset level store dirties the regions that\n";
-    out << "    // read it, aliased observable seeds included). Same sync / settle\n";
-    out << "    // helpers as the hot entry points.\n";
-    out << cGensArray(ngens);
-    out << "    detail::sync(*context.instance, gens, kGens);\n";
-    out << "    detail::settleAll(*context.instance);\n";
-    out << "    logEvals(context, time_ns, \"trace\");\n";
-    out << "    if (context.pending_trace_time) {\n";
-    out << "        // The wrapper's edge block starts with a record of the current\n";
-    out << "        // instant, so by the time a dump runs, any older pending\n";
-    out << "        // instant has already been flushed and the pending instant must be\n";
-    out << "        // this one. This dump supersedes the pending settle observation:\n";
-    out << "        // the caller just settled at this same instant.\n";
-    out << "        if (*context.pending_trace_time != time_ns) {\n";
-    out << "            failDpiCall(\"" << prefix << "_trace_dump\",\n";
-    out << "                        \"pending recorded instant was never flushed (wrapper event-ordering bug)\");\n";
-    out << "        }\n";
-    out << "        context.pending_trace_time.reset();\n";
-    out << "    }\n";
-    out << "    try {\n";
-    out << "        context.tracer->dump(time_ns);\n";
-    out << "    } catch (const std::exception& e) {\n";
-    out << "        failDpiCall(\"" << prefix << "_trace_dump\", e.what());\n";
-    out << "    }\n";
-    out << "}\n\n";
-
     auto emitPackLeaf = [&](const PortLeaf& input, std::string_view argument) {
         const std::string ident = leafIdentifier(input.leaf_name);
         out << "        std::array<uint64_t, " << abiWordCount(input.type) << "> words_" << ident << "{};\n";
@@ -2126,10 +2024,10 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     // Every hot entry point below has two variants sharing the same detail::
     // helpers (one state machine on the instance):
     //   <name>       bit-typed packed vectors, no time: the Verilator wrapper's
-    //                path while neither tracing nor the eval log is on;
+    //                path while the eval log is off;
     //   <name>_full  logic-typed vectors (bval checked) plus the simulation
-    //                time, with trace batching and eval logging: used by the
-    //                wrapper under tracing / eval log, and always by
+    //                time for evaluation logging. The wrapper uses this
+    //                path when the eval log is on and always for
     //                non-Verilator (4-state) simulators.
     // Both are wrapped so an exception from the model (an invariant the codegen
     // cannot guarantee) aborts loudly instead of unwinding into the simulator.
@@ -2143,7 +2041,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     // After init it stores the group's input lanes (dirtying the regions that
     // read a changed word), releases due deferred commits (sync: a no-op
     // while the gens are unchanged) and evaluates the OUTPUT region only if it
-    // is dirty (the D region is left dirty for the next edge / trace). Outputs
+    // is dirty (the D region is left dirty for the next edge). Outputs
     // are ALWAYS gathered from the instance output storage (the simulator may
     // pass an uninitialised output buffer).
     for (size_t group_index = 0; group_index < comb_analysis.groups.size(); ++group_index) {
@@ -2169,14 +2067,12 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
                 if (full) {
                     out << "        checkKnownLanes(in, kCone" << group_index << "InWords, kCone" << group_index
                         << "InTopMask, kCone" << group_index << "In, \"" << name << "\");\n";
-                    out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
                 }
                 out << "        detail::markDirty(m, apply_kCone" << group_index << "In(context.words, in));\n";
             }
             out << "        detail::sync(m, gens, kGens);\n";
             out << "        detail::settleOutputs(m);\n";
             if (full) {
-                if (has_inputs) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
                 out << "        logEvals(context, time_ns, \"eval-cone\");\n";
             }
             out << "        gather_kCone" << group_index << "Out(context.words, out);\n";
@@ -2197,7 +2093,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     // the wrapper's gen_k <= gen_k + 1). A non-committing edge only stores the
     // signal level, and evaluates nothing. Either way, when the clock/reset
     // level is read as data, the regions reading it are marked dirty (settled
-    // before the next edge snapshot or trace read). Writes no outputs: the comb
+    // before the next edge snapshot). Writes no outputs: the comb
     // processes are their only writers.
     for (const auto& process : edge_processes) {
         const auto& port = ports.inputs[process.port_index];
@@ -2221,7 +2117,8 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         for (bool full : {false, true}) {
             const std::string name = prefix + "_" + edgeFunctionStem(ports, process) + (full ? "_full" : "");
             const char* vec = full ? "svLogicVecVal" : "svBitVecVal";
-            out << "void " << name << "(void* context_handle" << (full ? ", uint64_t time_ns" : "");
+            out << "void " << name << "(void* context_handle";
+            if (full) out << (process.commits ? ", uint64_t time_ns" : ", uint64_t");
             if (process.commits) out << cGensParams(ngens);
             if (!data_inputs.empty()) out << ", const " << vec << "* in";
             out << ") {\n";
@@ -2231,10 +2128,8 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
             if (!data_inputs.empty()) {
                 if (full) {
                     out << "        checkKnownLanes(in, kDataInWords, kDataInTopMask, kDataIn, \"" << name << "\");\n";
-                    out << "        flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
                 }
                 out << "        detail::markDirty(m, apply_kDataIn(context.words, in));\n";
-                if (full) out << "        if (context.tracer) context.pending_trace_time = time_ns;\n";
             }
             if (process.commits) {
                 out << cGensArray(ngens);
@@ -2377,21 +2272,6 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "}\n\n";
     }
 
-    // Inputs that reach no comb cone (they only feed flop D) are not applied
-    // between edges; only the DPI-side trace cares, so the wrapper calls this
-    // (cold, tracing only) whenever one changes. Same lane store and trace
-    // batching as the _full entry points.
-    if (!trace_only_inputs.empty()) {
-        const std::string name = prefix + "_record_trace_inputs";
-        out << "void " << name << "(void* context_handle, uint64_t time_ns, const svLogicVecVal* in) {\n";
-        out << "    Context& context = checkedContext(context_handle);\n";
-        out << "    checkKnownLanes(in, kTraceOnlyInWords, kTraceOnlyInTopMask, kTraceOnlyIn, \"" << name << "\");\n";
-        out << "    flushPendingTraceInstant(context, time_ns, \"" << name << "\");\n";
-        out << "    detail::markDirty(*context.instance, apply_kTraceOnlyIn(context.words, in));\n";
-        out << "    if (context.tracer) context.pending_trace_time = time_ns;\n";
-        out << "}\n\n";
-    }
-
     out << "} // extern \"C\"\n";
     return out.str();
 }
@@ -2451,17 +2331,8 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     out << "    import \"DPI-C\" function chandle " << config.function_prefix << "_create_context();\n";
     out << "    import \"DPI-C\" function void " << config.function_prefix << "_destroy(input chandle ctx);\n\n";
 
-    // Waveform tracing of the DPI model itself: opt-in only (enable_trace is
-    // called once, gated behind a plusarg in the wrapper's initial block),
-    // trace_dump is called at every settle point below and no-ops when
-    // tracing was never enabled.
-    out << "    import \"DPI-C\" function void " << config.function_prefix
-        << "_enable_trace(input chandle ctx, input string path, input bit flat_hierarchy);\n";
     out << "    import \"DPI-C\" function void " << config.function_prefix
         << "_enable_eval_log(input chandle ctx, input string path);\n";
-    out << "    import \"DPI-C\" function void " << config.function_prefix
-        << "_trace_dump(\n        input chandle ctx,\n        input longint unsigned time_ns"
-        << svGensFormals(sv_ngens) << "\n    );\n\n";
 
     out << "    import \"DPI-C\" function void " << config.function_prefix
         << "_enable_record(input chandle ctx, input string path, input int time_unit, input int time_precision);\n\n";
@@ -2477,7 +2348,7 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
     // Every hot entry point comes in two variants (see makeCpp): <name> with
     // bit-typed packed vectors and no time, imported only for Verilator (a
     // 2-state simulator), and <name>_full with logic-typed vectors (bval checked
-    // on the C side) plus the time, used by the wrapper while tracing / eval
+    // on the C side) plus the time, used by the wrapper while eval
     // logging and always by other simulators.
     auto emitImport = [&](const std::string& name, bool full, const std::string& middle_formals,
                           const std::string& lane_formals) {
@@ -2555,16 +2426,6 @@ std::string makeSvPkg(const Config& config, const ModelPorts& ports, const RtlRu
             << laneLayout(inputLeafPtrs(ports, ports.async_inputs)).total_bits - 1 << ":0] in_lanes\n    );\n";
     }
     out << "`endif\n\n";
-    const auto sv_trace_only = traceOnlyInputs(import_analysis, data_inputs);
-    if (!sv_trace_only.empty()) {
-        out << "    import \"DPI-C\" function void " << config.function_prefix << "_record_trace_inputs(\n";
-        out << "        input chandle ctx,\n";
-        out << "        input longint unsigned time_ns,\n";
-        out << "        input logic [" << laneLayout(inputLeafPtrs(ports, sv_trace_only)).total_bits - 1
-            << ":0] in_lanes\n";
-        out << "    );\n\n";
-    }
-
     out << "endpackage\n";
     return out.str();
 }
@@ -2746,14 +2607,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     for (size_t i = 0; i < ngens; ++i) {
         out << "    int unsigned gen_" << i << " = 0;\n";
     }
-    // Set when +MATE_DPI_TRACE enabled the tracer. An edge that commits nothing
-    // still has to settle while tracing: a clock/reset signal is re-registered
-    // as its own internal observable in every submodule scope it enters, and
-    // those alias slots are only refreshed by an evaluation, so skipping the
-    // settle would leave them stale in the waveform even though no simulation
-    // state depends on them.
-    out << "    logic trace_active;\n";
-    // Bit 0 is set when tracing or the eval log is on: the wrapper then calls the _full
+    // Bit 0 is set when the eval log is on: the wrapper then calls the _full
     // (time-stamped, 4-state) variant of every hot entry point; see makeCpp. Bit 1 is set by
     // +MATE_DPI_RECORD (Verilator only): the wrapper then calls the _rec variant of every hot
     // entry point (bit-typed like the fast path, plus the time on edge calls).
@@ -2776,17 +2630,10 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         }
     }
     out << "        ctx = " << config.function_prefix << "_create_context();\n";
-    out << "        trace_active = 1'b0;\n";
     out << "        mate_dbg = 2'b00;\n";
-    out << "        begin\n";
-    out << "            string mate_dpi_trace_path;\n";
-    out << "            if ($value$plusargs(\"MATE_DPI_TRACE=%s\", mate_dpi_trace_path)) begin\n";
-    out << "                " << config.function_prefix
-        << "_enable_trace(ctx, mate_dpi_trace_path, $test$plusargs(\"MATE_DPI_TRACE_FLAT\"));\n";
-    out << "                trace_active = 1'b1;\n";
-    out << "                mate_dbg[0] = 1'b1;\n";
-    out << "            end\n";
-    out << "        end\n";
+    // The in-simulation tracer was retired: fail loudly instead of silently ignoring the plusarg.
+    out << "        if ($test$plusargs(\"MATE_DPI_TRACE\")) $fatal(1, \"" << config.module_name
+        << ": +MATE_DPI_TRACE was removed; record with +MATE_DPI_RECORD=<file> and use mate-replay vcd\");\n";
     out << "        begin\n";
     out << "            string mate_dpi_eval_log_path;\n";
     out << "            if ($value$plusargs(\"MATE_DPI_EVAL_LOG=%s\", mate_dpi_eval_log_path)) begin\n";
@@ -2800,7 +2647,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "            if ($value$plusargs(\"MATE_DPI_RECORD=%s\", mate_dpi_record_path)) begin\n";
     out << "`ifdef VERILATOR\n";
     out << "                if (mate_dbg[0]) $fatal(1, \"" << config.module_name
-        << ": +MATE_DPI_RECORD cannot be combined with +MATE_DPI_TRACE or +MATE_DPI_EVAL_LOG\");\n";
+        << ": +MATE_DPI_RECORD cannot be combined with +MATE_DPI_EVAL_LOG\");\n";
     out << "                " << config.function_prefix
         << "_enable_record(ctx, mate_dpi_record_path, $timeunit, $timeprecision);\n";
     out << "                mate_dbg[1] = 1'b1;\n";
@@ -2816,7 +2663,6 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     out << "        );\n";
     // No output writes here: the output process below is their only writer; it
     // wakes on `initialized` rising and publishes the post-init values.
-    out << "        " << config.function_prefix << "_trace_dump(ctx, $time" << svGensActuals(ngens) << ");\n";
     out << "        initialized = 1'b1;\n";
     out << "    end\n\n";
     out << "    final begin\n";
@@ -2874,14 +2720,14 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // own always_ff, triggered in the Active region of the edge, still samples
     // their pre-edge value.
     // Each process calls the bit-typed hot variant under Verilator unless
-    // mate_dbg (tracing / eval log) is set, and the logic-typed _full variant
+    // mate_dbg (eval log) is set, and the logic-typed _full variant
     // otherwise (4-state simulators always; see makeCpp).
     auto emitDpiCall = [&](std::string_view indent, const std::string& name, const std::string& middle_args,
                            const std::string& lane_args, bool rec_with_time) {
         const std::string fn = config.function_prefix + "_" + name;
         out << "`ifdef VERILATOR\n";
         // One flag test on the hot path, as before recording existed: mate_dbg is nonzero when
-        // tracing / eval log (bit 0) or recording (bit 1) is on.
+        // eval log (bit 0) or recording (bit 1) is on.
         out << indent << "if (mate_dbg != 2'b00) begin\n";
         out << indent << "    if (mate_dbg[0]) " << fn << "_full(ctx, $time" << middle_args << lane_args << ");\n";
         out << indent << "    else " << fn << "_rec(ctx" << (rec_with_time ? ", $time" : "")
@@ -2912,24 +2758,6 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         out << "    end\n\n";
     }
 
-    // Each edge process stores every data input at its edge (see makeCpp) and
-    // the comb cones apply their own support inputs, so there is no
-    // record-only block. Inputs that reach no cone (they only feed flop D) are
-    // not applied between edges; they matter only to the DPI-side trace, whose
-    // internal observables should follow them. While tracing, this process
-    // records them (and does the per-instant trace batching); it writes no
-    // outputs and does nothing when tracing is off.
-    const auto trace_only_inputs = traceOnlyInputs(comb_analysis, data_inputs);
-    if (!trace_only_inputs.empty()) {
-        out << "    always @(";
-        emitSensitivityList(uniquePortNames(trace_only_inputs, nullptr));
-        out << ") begin\n";
-        out << "        if (initialized && trace_active) begin\n";
-        out << "            " << config.function_prefix << "_record_trace_inputs(ctx, $time, "
-            << svLaneConcat(ports, trace_only_inputs, "                ") << ");\n";
-        out << "        end\n";
-        out << "    end\n\n";
-    }
     // Recording (+MATE_DPI_RECORD): async data inputs are recorded when they change
     // (ASYNC records carry their own $time). An unknown (X/Z) value is fatal, like on the
     // _full path.
@@ -2956,7 +2784,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
     // visible exactly after the NBA region. Plain 'always' (not always_ff): it
     // calls DPI. The other edge of each signal commits nothing but still has to
     // publish the signal's level (async-reset priority reads it; clock-as-data
-    // reaches D), so it only stores the level and, when tracing, dumps.
+    // reaches D), so it only stores the level.
     // Edge detection is the event itself (no last_* state); the level is
     // re-checked to be 2-state.
     const std::string data_lane_args =
@@ -2974,9 +2802,6 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
                     process.commits ? svGensActuals(ngens) : "", data_lane_args, true);
         if (process.commits) {
             out << "            gen_" << process.gen_index << " <= gen_" << process.gen_index << " + 1;\n";
-        } else {
-            out << "            if (trace_active) " << config.function_prefix
-                << "_trace_dump(ctx, $time" << svGensActuals(ngens) << ");\n";
         }
         out << "        end\n";
         out << "    end\n\n";
@@ -2986,25 +2811,17 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
         emitEdgeProcess(process.is_clock ? clockNetName(port) : port.name, process);
     }
 
-    // Trace process (writes no outputs): dumps once the NBA region of an edge
-    // has made its commits visible, i.e. when any generation counter changed.
-    // trace_dump itself syncs and evaluates, so it does not depend on running
-    // after the output processes.
-    if (ngens) {
+    // Release due pendings in the NBA of the edge's own timestep when
+    // there is no output process to write the COMMIT / RESET records.
+    if (ngens && comb_analysis.groups.empty()) {
+        out << "`ifdef VERILATOR\n";
         out << "    always @(";
         for (size_t i = 0; i < ngens; ++i) out << (i ? " or " : "") << "gen_" << i;
         out << ") begin\n";
-        out << "        if (initialized && trace_active) " << config.function_prefix
-            << "_trace_dump(ctx, $time" << svGensActuals(ngens) << ");\n";
-        // Recording: release due pendings at the NBA of the edge's own timestep, so their
-        // COMMIT / RESET records are written even when no other call happens.
-        if (comb_analysis.groups.empty()) {
-            out << "`ifdef VERILATOR\n";
-            out << "        if (initialized && mate_dbg[1]) " << config.function_prefix << "_rec_sync(ctx"
-                << svGensActuals(ngens) << ");\n";
-            out << "`endif\n";
-        }
+        out << "        if (initialized && mate_dbg[1]) " << config.function_prefix << "_rec_sync(ctx"
+            << svGensActuals(ngens) << ");\n";
         out << "    end\n\n";
+        out << "`endif\n";
     }
     out << "endmodule\n";
     return out.str();
@@ -3801,9 +3618,9 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
 
             // Internal observables are write-only as far as compute goes:
             // nodeValue() only ever loads back inputs, spills and flop Q, so
-            // these copies exist purely to keep the tracer / mate_get_observable
-            // readable. They are the single largest class of stores in a
-            // generated model, hence the opt-out.
+            // these copies keep mate_get_observable and replay readable.
+            // They are the largest class of stores in a generated model,
+            // hence the opt-out.
             if (emit_observables) {
                 if (auto storage_index = storageIndexForObservable(
                         model, node, RuntimeObservableKind::Internal)) {
@@ -3869,7 +3686,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
     // explicitly, once per run of the seed's region (the underlying
     // input can change every call), independent of chunk boundaries.
     // Skipped entirely when observables are off -- these slots are only ever
-    // read by the tracer / mate_get_observable, which a compute-only model
+    // read by replay or mate_get_observable, which a compute-only model
     // refuses to serve.
     // Each seed runs in its source node's region (see computeEvalRegions).
     std::array<std::ostringstream, 2> seed_out;

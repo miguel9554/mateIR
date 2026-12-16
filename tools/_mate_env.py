@@ -13,7 +13,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DPI_LIBS = ("libmate-abi-native.a", "libmate-tracer.a", "libmate-vcd-tracer.a")
 
 
 def in_docker():

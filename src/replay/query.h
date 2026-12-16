@@ -23,6 +23,6 @@ struct QueryCli {
 void runQuery(Replayer& rp, const Index& idx, const QueryCli& cli, double setup_s, double index_s);
 
 // Prints "<name> <width> <domain>" for every observable matching 'pattern' ("*" when empty).
-void runList(const Replayer& rp, const std::string& pattern, bool hier);
+void runList(const Replayer& rp, const std::string& pattern);
 
 } // namespace mate::replay

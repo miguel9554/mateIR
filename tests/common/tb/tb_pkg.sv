@@ -87,9 +87,7 @@ package tb_pkg;
                  total_sim * US_PER_S, total_real, speed);
     endfunction
 
-// Keep the parameterized class out of the VCD: Verilator emits its
-// specialization as a '$scope module tb_pkg::lfsr__...' entry, and the
-// '::' in that scope name breaks the vcd-compare parser.
+// Keep the testbench's random stimulus generator out of the waveform.
 /* verilator tracing_off */
 class lfsr #(int unsigned WIDTH = 64);
 

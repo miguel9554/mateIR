@@ -27,7 +27,6 @@ struct CompareOptions {
     // (scope, name, width, range; a scalar equals [0:0]) except what the IR derives as excluded: Verilator-only
     // variables inside external modules (C5), ours-only members of top-level interface ports (C6). Anything else
     // missing, extra or of another shape fails.
-    bool strict = false;
     // Strict mode: declaration differences (missing / extra / another shape) under these paths are excused, each
     // with a written reason (e.g. a test whose RTL differs between Verilator and mate by an `ifdef VERILATOR).
     std::vector<std::pair<std::string, std::string>> excuse_decl;

@@ -510,6 +510,9 @@ def run_vcd_flavour(args, cases):
         print(output)
         return 1
     sim_cases = [case for case in cases if case["kind"] == "simulate"]
+    if not sim_cases:
+        print(f"{RED}--vcd selected zero simulate cases: nothing was compared{RESET}")
+        return 1
     vargs = argparse.Namespace(out=args.vcd_out, jobs=max(1, args.jobs), threads=2, keep=False, cycles=args.vcd_cycles,
                                full_cycles=False, test=None, build=args.build)
     print(f"VCD flavour: {len(sim_cases)} PASS tests, {vargs.jobs} worker(s), long cases capped at {vargs.cycles} cycles", flush=True)

@@ -135,9 +135,14 @@ the window and writes only the groups with from <= t <= to; this equals the same
 1. *Declarations.* The two sets must be equal: same path, same width, same range (a scalar equals `[0:0]`, class C4, counted).
    Excluded classes, each derived from the IR and counted in the output:
    * **C5** variables the oracle declares inside an external (black-box) module's instance scope that the IR does not have
-     (the body of the black box; the IR has only its ports);
+     (the body of the black box; the IR has only its ports). The pins are known to the IR: an oracle name below the instance
+     whose first path segment is a pin we declare is NOT excluded (a pin the oracle declares differently is `EXTRA-IN-ORACLE` /
+     `SHAPE`, a pin the oracle lacks is `MISSING-IN-ORACLE`); only names with another first segment (internals) are C5;
    * **C6** members and parameters of a top-level interface port (`sv.interface_port` of the top module) that we declare and the
-     oracle does not.
+     oracle does not declare under the uut scope. With `--oracle-iface-scope tb._if` (the suite always passes it) each one is
+     looked up as `tb._if.<path>` (the testbench's interface instance the generated TB drives): found, it is compared
+     like any variable (same declaration, same values, counted `c6-checked`); not found, it stays excluded and is listed as
+     `C6-UNVERIFIED` (counted `c6-unverified`; nothing else verifies its value).
    Anything else missing in the oracle (`MISSING-IN-ORACLE`), extra in the oracle (`EXTRA-IN-ORACLE`) or of another width / range
    (`SHAPE`) fails the run, unless a written `--excuse-decl PATH::REASON` covers it (counted as `excused`).
 2. *Values.* Sync variables and flop Q just before every EDGE of their domain (both VCDs sampled at t^-), async variables and
@@ -214,17 +219,43 @@ process start are on top (process wall about 9 to 16 ms). Acceptance: tests/chec
 `python tests/regression.py --vcd` (the VCD flavour; the port regression is the same command without the flag): comparator selftest,
 then for every PASS test record -> `make replay` -> `vcd --ir` -> strict `compare` with the Verilator VCD. Long cases are capped (`--vcd-cycles`, default 50000 cycles).
 `python tests/check_dpi_replay.py suite|selftest|window|truncate|perf|errors|noobs` and `tests/check_dpi_query.py` run the same pieces.
-The selftest tampers a copy of the Verilator VCD: a wrong value, a missing variable, an extra variable, a wrong range and a
-variable that never gets a value must each fail with their own message. The self-test also rejects extra and duplicate
-reconstruction declarations. A difference only inside the settle window passes.
+The selftest tampers a copy of the Verilator VCD. Its candidates are chosen deterministically among the variables the untampered
+comparison really compared (`compare --list-compared`), and a tampering that compares clean FAILS the selftest (it never moves on
+to another candidate). Each must fail with its own message naming the variable: a wrong value of a toggling sync signal, of a flop Q,
+of an async signal, one wrong bit inside a packed struct vector, one wrong name of a shared-id alias group (that name gets its own id in
+the tampered file; its un-tampered partners must not be reported), a wrong constant; a missing, an extra, a wrong-range and a never-valued
+variable. Extra and duplicate reconstruction declarations are rejected. A difference only inside the settle window passes. The suite runs it
+on `apb_gpio` (sync, Q, async, const, alias required) and `struct_top_ports` (packed struct required).
+
+`--ignore PATH` (a whole signal) still compares the signal and reports `(of which mismatching N)` and `IGNORED-MISMATCH`; it only
+keeps it out of the verdict.
+
+The suite also runs the `_full` DPI entry points (4-state, time-stamped; what every non-Verilator simulator calls; under Verilator
+only `+MATE_DPI_EVAL_LOG=<file>` selects them) on six cases (`EVALLOG_CASES`: external clocks, async reset, external module,
+comb outputs, opposite clock edges, ibex capped at 3000 cycles): the normal port check must report `PASS: 100% match` and the log
+must hold eval lines.
+
+### Why sync variables are sampled at their own domain's edge
+
+A sync variable is compared just before every EDGE of its own clock domain, not of the top clock. Sampled at the wrong edge, TB-driven
+inputs of other domains differ (verified by sampling the Verilator VCD and the reconstruction at the top clock's edges instead):
+* `global_domains_opposite_edges`: `b` and `u_neg.d` (inputs of the negedge domain) differ at 19 of the 20 `clk` posedge samples and
+  at 0 of the 19 negedge samples.
+* `external_clock_edges_static`: `dp` / `la.d` (domain `g1`, posedge of a gated clock) differ at 44 of 400 `clk` posedges (the
+  gate skips edges) and `dn` / `lb.d` (domain `g2`, negedge of a gated clock) at 204 of 400 posedges and 46 of 399 negedges;
+  at the domain's own edges (303 `g1` posedges, 302 `g2` negedges) all four match (0 differences).
+So the scalars that differed in step 0 were wrong-sampling-edge artifacts of a comparison that did not use the domain's own EDGE
+records, not a model bug.
 
 Every exception is a line of `tests/dpi_replay_exceptions.cfg` with its reason. Declaration exceptions (`declared PATH reason`):
 
 * `iface_array_dims` (bus2): Verilator rejects multidimensional interface instances ("Unsupported: Multidimensional
   instances/interfaces"); under VERILATOR the test declares `bus2[6]`. mate accepts `bus2[2][3]` and writes the scopes
-  `bus2[0][0]` .. `bus2[1][2]`. The suite checks the member and parameter declarations in all six scopes directly.
-  It compares every `bus2` data and valid member through `bus2_snapshot`, and compares the descending arrays
-  `busd[3:0]` and `busn[5:4]` directly with Verilator.
+  `bus2[0][0]` .. `bus2[1][2]`. The suite checks the member and parameter declarations in all six scopes directly (`check_iface_array_vcd`), and
+  every `bus2[i][j].data` / `.valid` value of the reconstruction against its slice of `bus2_snapshot` at the end of every time
+  group (`check_iface_array_values`; the snapshot is the six elements concatenated MSB first and IS compared with Verilator, so a
+  wrong value or id of one `bus2` name is caught). It compares the descending arrays `busd[3:0]` and `busn[5:4]` directly with
+  Verilator.
 
 ### Open points
 

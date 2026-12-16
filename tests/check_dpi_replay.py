@@ -6,11 +6,14 @@ Run inside the dev container (scripts/docker-run.sh), after 'make dev', from the
   python tests/check_dpi_replay.py suite  [-j N] [--test NAME ...] [--out DIR]
       For every PASS regression case: record (+MATE_DPI_RECORD), build mate-replay ('make replay'),
       index and reconstruct a canonical VCD from MateIR, then compare against the Verilator VCD.
-      Written exceptions: tests/dpi_replay_exceptions.cfg.
-  python tests/check_dpi_replay.py selftest --test NAME [--out DIR]
-      comparator self-tests on a tampered Verilator VCD: a wrong value, a missing variable, an extra variable, a
-      wrong range and a never-checked variable must FAIL; a difference only inside the settle window must PASS
-      (excused).
+      Written exceptions: tests/dpi_replay_exceptions.cfg. Also runs the eval-log coverage of the _full DPI entry
+      points (EVALLOG_CASES) and the window-query checks.
+  python tests/check_dpi_replay.py selftest --test NAME [--require KIND ...] [--out DIR]
+      comparator self-tests on a tampered Verilator VCD (candidates chosen deterministically among the really
+      compared variables; a tampering that compares clean fails the selftest): a wrong value of a toggling sync signal,
+      a flop Q, an async signal, one bit inside a packed struct vector, one name of a shared-id alias group and a
+      constant; a missing, an extra, a wrong-range and a never-checked variable must FAIL; a difference only inside
+      the settle window must PASS (excused).
   python tests/check_dpi_replay.py window  --test NAME [--out DIR] [--interval N]
       a window starting mid-segment and crossing >= 2 keyframes equals the same window cut from a full
       single-threaded reconstruction.
@@ -147,6 +150,83 @@ def check_iface_array_vcd(path):
     return None
 
 
+def check_iface_array_values(path):
+    """Values of the bus2[i][j] members, which the oracle does not declare (Verilator rejects multidimensional interface
+    instances): every bus2[i][j].data / .valid must equal its slice of bus2_snapshot (the concatenation of the six
+    elements, MSB first, 9 bits each, which IS compared with Verilator). Evaluated at the end of every time group."""
+    root = "iface_array_dims"
+    scopes, snapshot_id = [], None
+    elem = {}  # (k, "data" | "valid") -> id
+    text = open(path, "r", errors="replace")
+    for line in text:
+        t = line.split()
+        if not t:
+            continue
+        if t[0] == "$scope":
+            scopes.append(t[2])
+        elif t[0] == "$upscope":
+            scopes.pop()
+        elif t[0] == "$var":
+            if scopes == [root] and t[4] == "bus2_snapshot":
+                snapshot_id = t[3]
+            elif len(scopes) == 2 and scopes[0] == root:
+                m = re.fullmatch(r"bus2\[(\d)\]\[(\d)\]", scopes[1])
+                if m and t[4] in ("data", "valid"):
+                    elem[(int(m[1]) * 3 + int(m[2]), t[4])] = t[3]
+        elif t[0] == "$enddefinitions":
+            break
+    if snapshot_id is None or len(elem) != 12:
+        text.close()
+        return f"bus2 value check: found snapshot={snapshot_id} and {len(elem)} of 12 bus2 members"
+    cur = {}
+    checked = 0
+
+    def check_now():
+        nonlocal checked
+        if snapshot_id not in cur or any(i not in cur for i in elem.values()):
+            return None
+        snap = cur[snapshot_id]
+        if not set(snap) <= set("01"):
+            return None
+        snap = snap.rjust(54, "0")
+        for (k, what), i in sorted(elem.items()):
+            want = snap[9 * k:9 * k + 8] if what == "data" else snap[9 * k + 8]
+            have = cur[i]
+            if not set(have) <= set("01"):
+                return None
+            if int(have, 2) != int(want, 2):
+                return f"bus2 value check: bus2[{k // 3}][{k % 3}].{what} = {have} but bus2_snapshot holds {want}"
+        checked += 1
+        return None
+
+    pending = False
+    for line in text:
+        line = line.strip()
+        if not line or line[0] == "$":
+            continue
+        if line[0] == "#":
+            if pending:
+                err = check_now()
+                if err:
+                    return err
+            pending = False
+            continue
+        if line[0] in "bB":
+            v, i = line[1:].split()
+        else:
+            v, i = line[0], line[1:]
+        cur[i] = v
+        pending = True
+    if pending:
+        err = check_now()
+        if err:
+            return err
+    text.close()
+    if checked < 10:
+        return f"bus2 value check: only {checked} time groups could be checked"
+    return None
+
+
 def parse_compare(out):
     m = re.search(r"signals=(\d+) mapped=(\d+) name-unmapped\(in \w+\)=(\d+) missing-in-recon=(\d+)", out)
     n = re.search(r"compared=(\d+) never-checked=(\d+) ignored=(\d+).*checks=(\d+)", out)
@@ -157,8 +237,10 @@ def parse_compare(out):
     st = re.search(r"strict: ours=(\d+) oracle=(\d+) equal=(\d+) \(scalar vs \[0:0\]: (\d+)\) excluded-C5=(\d+) excluded-C6=(\d+) "
                    r"missing=(\d+) extra=(\d+) shape-mismatch=(\d+) excused=(\d+)", out)
     mx = re.search(r"mixed-stream variables=(\d+)", out)
+    c6 = re.search(r"c6-checked=(\d+) c6-unverified=(\d+)", out)
     strict = dict(ours=int(st[1]), oracle=int(st[2]), equal=int(st[3]), scalar=int(st[4]), c5=int(st[5]), c6=int(st[6]),
-                  missing=int(st[7]), extra=int(st[8]), shape=int(st[9]), excused=int(st[10]), mixed=int(mx[1]) if mx else 0) if st else {}
+                  missing=int(st[7]), extra=int(st[8]), shape=int(st[9]), excused=int(st[10]), mixed=int(mx[1]) if mx else 0,
+                  c6_checked=int(c6[1]) if c6 else 0, c6_unverified=int(c6[2]) if c6 else 0) if st else {}
     return dict(**strict, signals=int(m[1]), mapped=int(m[2]), unmapped=int(m[3]), missing_recon=int(m[4]),
                 compared=int(n[1]), never=int(n[2]), ignored=int(n[3]), checks=int(n[4]),
                 params_mapped=int(pm[1]) if pm else 0, params_compared=int(pm[2]) if pm else 0,
@@ -218,7 +300,7 @@ def suite_case(case, args, exceptions):
             return res
         res["replay_stats"] = out.strip().splitlines()[-1]
         if name == "iface_array_dims":
-            error = check_iface_array_vcd(recon)
+            error = check_iface_array_vcd(recon) or check_iface_array_values(recon)
             if error:
                 res["notes"].append(error)
                 return res
@@ -231,7 +313,7 @@ def suite_case(case, args, exceptions):
         res["notes"].append("rtl oracle VCD missing")
     else:
         cmd = [str(replay), "compare", str(rec), "--ir", str(ir_copy), "--recon", str(recon),
-               "--oracle", str(rtl_vcd), "--oracle-scope", "tb.uut", "--label", "rtl", "--verbose"]
+               "--oracle", str(rtl_vcd), "--oracle-scope", "tb.uut", "--oracle-iface-scope", "tb._if", "--label", "rtl", "--verbose"]
         for _, kind, target, reason in case_exceptions:
             if kind == "ignore":
                 cmd += ["--ignore", f"{target}::{reason}"]
@@ -259,17 +341,84 @@ def suite_case(case, args, exceptions):
     return res
 
 
+# (test, tampering kinds that must have a compared candidate there)
+SELFTEST_CASES = (
+    ("apb_gpio", ("sync", "q", "async", "const", "alias")),
+    ("struct_top_ports", ("struct",)),
+)
+
+
 def suite_selftest(args):
-    """The comparator selftest (on apb_gpio) is part of the suite: a comparator that cannot fail proves nothing."""
-    st = argparse.Namespace(**vars(args))
-    st.test = ["apb_gpio"]
-    print("== comparator selftest (apb_gpio) ==", flush=True)
-    try:
-        cmd_selftest(st)
-    except SystemExit as e:
-        if e.code not in (0, None):
-            print("comparator selftest FAILED: suite fails", flush=True)
-            sys.exit(1)
+    """The comparator selftest is part of the suite: a comparator that cannot fail proves nothing."""
+    for test, require in SELFTEST_CASES:
+        st = argparse.Namespace(**vars(args))
+        st.test = [test]
+        st.require = list(require)
+        print(f"== comparator selftest ({test}) ==", flush=True)
+        try:
+            cmd_selftest(st)
+        except SystemExit as e:
+            if e.code not in (0, None):
+                print(f"comparator selftest ({test}) FAILED: suite fails", flush=True)
+                sys.exit(1)
+
+
+# +MATE_DPI_EVAL_LOG selects the _full DPI entry points (4-state, time-stamped; the ones every non-Verilator simulator
+# calls) under Verilator. One case each of: multi-clock external clocks, async reset, external module (struct ports),
+# comb outputs, opposite clock edges, and ibex (capped).
+EVALLOG_CASES = ("external_clock_cross_dpi", "dpi_async_reset_same_pass", "external_struct_ports", "apb_gpio",
+                 "global_domains_opposite_edges", "ibex_top:coremark")
+EVALLOG_IBEX_CYCLES = 3000
+
+
+def evallog_case(case, art, args):
+    """Port check of the DPI model with the eval log on: the normal checker must report 100% match, the log must
+    exist and hold eval lines. Returns an error string or None."""
+    log = art / "eval.log"
+    plus = case["plusargs"]
+    case = dict(case)
+    if case["name"] == "ibex_top:coremark":
+        plus = plus.replace("+MAX_CYCLES=1000000", f"+MAX_CYCLES={EVALLOG_IBEX_CYCLES}")
+        case["require"] = None  # a capped run ends in IBEX_TIMEOUT, not IBEX_HALT
+    with LOCKS[case["dir"]]:
+        R.run_clean(case["dir"])
+        ok, out = make_sim(case, f"{plus} +MATE_DPI_EVAL_LOG={log}", build=getattr(args, "build", "dev"))
+    if not ok:
+        return "port check failed with the eval log on:\n" + out[-2500:]
+    if not log.exists() or log.stat().st_size == 0:
+        return f"eval log {log} is missing or empty"
+    first = log.read_text(errors="replace").splitlines()[0]
+    if not re.match(r"^\d+: eval \S+ (out|d)$", first):
+        return f"unexpected first eval log line: {first!r}"
+    return None
+
+
+def suite_evallog_checks(args, out_dir):
+    """The _full entry points keep committed coverage: returns the number of failed cases."""
+    by_name = {c["name"]: c for c in R.load_test_cases() if c["kind"] == "simulate"}
+    missing = [n for n in EVALLOG_CASES if n not in by_name]
+    if missing:
+        print(f"FAIL eval-log cases not in the regression list: {missing}", flush=True)
+        return len(missing)
+    art = Path(out_dir).resolve() / "evallog"
+    shutil.rmtree(art, ignore_errors=True)
+    art.mkdir(parents=True)
+    print("== eval log (_full DPI entry points) ==", flush=True)
+
+    def one(name):
+        d = art / name.replace(":", "_")
+        d.mkdir()
+        return name, evallog_case(by_name[name], d, args), d / "eval.log"
+    bad = 0
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        for name, err, log in pool.map(one, EVALLOG_CASES):
+            if err:
+                bad += 1
+                print(f"FAIL eval log {name}: {err}", flush=True)
+            else:
+                print(f"PASS eval log {name}: {log.stat().st_size} bytes", flush=True)
+    print(f"eval-log checks: {len(EVALLOG_CASES) - bad}/{len(EVALLOG_CASES)} pass", flush=True)
+    return bad
 
 
 QUERY_ACCEPT = ("apb_gpio", "external_clock_divider_dpi", "dpi_async_reset_same_pass")
@@ -306,7 +455,7 @@ def result_line(r):
             return "-"
         return f"{x['compared']}/{x['signals']} (unmapped {x['unmapped']} never {x['never']} params {x['params_compared']}/{x['params_mapped']})"
     rt = r.get("rtl")
-    strict = (f" strict equal={rt['equal']} C5={rt['c5']} C6={rt['c6']} missing={rt['missing']} extra={rt['extra']} shape={rt['shape']} excused={rt['excused']} mixed={rt['mixed']}"
+    strict = (f" strict equal={rt['equal']} C5={rt['c5']} C6={rt['c6']} missing={rt['missing']} extra={rt['extra']} shape={rt['shape']} excused={rt['excused']} mixed={rt['mixed']} c6-checked={rt['c6_checked']} c6-unverified={rt['c6_unverified']}"
               if isinstance(rt, dict) and "equal" in rt else "")
     return (f"{flag} {r['name']}: rtl {cov(rt)}{strict} "
             f"{r.get('replay_stats', '')}")
@@ -338,6 +487,8 @@ def print_totals(results, exceptions=(), cases=()):
     print(f"  strict (rtl): ours={tot('rtl', 'ours')} oracle={tot('rtl', 'oracle')} equal={tot('rtl', 'equal')} (scalar vs [0:0] {tot('rtl', 'scalar')}) "
           f"excluded C5={tot('rtl', 'c5')} C6={tot('rtl', 'c6')} missing={tot('rtl', 'missing')} extra={tot('rtl', 'extra')} "
           f"shape-mismatch={tot('rtl', 'shape')} excused-declarations={tot('rtl', 'excused')} mixed-stream={tot('rtl', 'mixed')}")
+    print(f"  C6 (top-level interface port members / parameters): checked against the testbench interface instances={tot('rtl', 'c6_checked')} "
+          f"unverified (no counterpart in the oracle)={tot('rtl', 'c6_unverified')}")
     names = {c["name"] for c in cases} or {r["name"] for r in results}
     used = [e for e in exceptions if e[0] in names]
     print(f"  written exceptions of the run: {len(used)} (tests/dpi_replay_exceptions.cfg)")
@@ -351,6 +502,9 @@ def vcd_flavour(args, cases):
     strict comparison with the Verilator VCD.
     Returns the exit code."""
     suite_selftest(args)
+    if not cases:
+        print("FAIL: the VCD flavour selected zero simulate cases (a comparison of nothing proves nothing)", flush=True)
+        return 1
     exceptions = load_exceptions()
     results = run_suite_cases(args, exceptions, cases)
     bad = print_totals(results, exceptions, cases)
@@ -361,12 +515,15 @@ def cmd_suite(args):
     suite_selftest(args)
     cases = [c for c in R.load_test_cases() if c["kind"] == "simulate"]
     cases = R.filter_cases_by_name(cases, args.test)
+    if not cases:
+        sys.exit("FAIL: the suite selected zero simulate cases (a comparison of nothing proves nothing)")
     exceptions = [] if args.no_exceptions else load_exceptions()
     out_dir = Path(args.out)
     results = run_suite_cases(args, exceptions, cases)
     bad = print_totals(results, exceptions, cases)
+    ebad = suite_evallog_checks(args, out_dir)
     qbad = suite_query_checks(args, out_dir)
-    sys.exit(1 if bad or qbad else 0)
+    sys.exit(1 if bad or qbad or ebad else 0)
 
 
 def vcd_ps_per_tick(lines):
@@ -396,12 +553,54 @@ def vcd_value_lines(lines, hdr_end):
     return pos
 
 
+def flip_bit(line, width, bit):
+    """The VCD value line with bit 'bit' (0 = LSB) inverted, or None when the value has x / z."""
+    if line[0] in "bB":
+        v, c = line[1:].split()
+        if not set(v) <= set("01"):
+            return None
+        v = v.rjust(width, "0")
+        i = len(v) - 1 - bit
+        if i < 0:
+            return None
+        return "b" + v[:i] + ("0" if v[i] == "1" else "1") + v[i + 1:] + " " + c
+    if line[0] not in "01":
+        return None
+    return ("0" if line[0] == "1" else "1") + line[1:]
+
+
+def retag(line, new_id):
+    """The VCD value line written for another id."""
+    if line[0] in "bB":
+        return line.split()[0] + " " + new_id
+    return line[0] + new_id
+
+
+def parse_compared(out):
+    """path -> dict(cls, q, param, composite, checks) from the COMPARED lines of 'compare --list-compared'."""
+    res = {}
+    for m in re.finditer(r"^COMPARED (\S+) ([^\n]*?) checks=(\d+)$", out, re.M):
+        tok = m[2].split()
+        res[m[1]] = dict(cls=tok[0], q="Q" in tok[1:], param="param" in tok[1:], composite="composite" in tok[1:], checks=int(m[3]))
+    return res
+
+
+SELFTEST_KINDS = ("sync", "q", "async", "const", "alias", "struct")
+
+
 def cmd_selftest(args):
-    """Comparator self-tests on a tampered copy of the Verilator VCD (the oracle): untampered it must pass; a wrong
-    value (whole run), a missing variable, an extra variable, a wrong range and a variable that never gets a value
-    must each fail with their own message; a difference only up to the end of the settle window must pass (excused),
-    and fail without the window."""
+    """Comparator self-tests on a tampered copy of the Verilator VCD (the oracle). Candidates are chosen
+    deterministically among the variables the untampered comparison really compared ('compare --list-compared'),
+    and a tampering that the comparison does not report is a FAILURE of the selftest (it never moves on to another
+    candidate). Untampered the oracle must pass; every tampering must fail with its own message naming the variable:
+      a wrong value of a toggling sync signal / a flop Q / an async signal / one bit inside a packed struct vector /
+      one name of a shared-id alias group (given its own id in the tampered file) / a constant (whole run; and only up
+      to the end of the settle window, which must pass excused and fail without the window);
+      a missing, an extra, a wrong-range and a never-valued variable; extra and duplicate reconstruction variables.
+    --require KIND (repeatable; kinds: sync q async const alias struct) makes a missing candidate of that kind a
+    failure (a kind without --require and without a candidate in this design is skipped, and said so)."""
     case = one_case(args)
+    require = set(getattr(args, "require", None) or [])
     art = Path(args.out).resolve() / (case["name"].replace(":", "_") + "_selftest")
     shutil.rmtree(art, ignore_errors=True)
     art.mkdir(parents=True)
@@ -436,8 +635,16 @@ def cmd_selftest(args):
         if not ok:
             print("      " + "\n      ".join(out.strip().splitlines()[-6:]))
 
-    rc, out = compare(rtl)
+    def fail(msg):
+        nonlocal good
+        good = False
+        print("FAIL " + msg)
+
+    rc, out = compare(rtl, ("--list-compared",))
     expect("untampered Verilator VCD", rc, out, want_fail=False)
+    compared = parse_compared(out)
+    if not compared:
+        fail("the untampered comparison listed no compared variable")
     lines = rtl.read_text().split("\n")
     ps = vcd_ps_per_tick(lines)
     hdr_end = next(i for i, l in enumerate(lines) if l.startswith("$enddefinitions"))
@@ -452,19 +659,22 @@ def cmd_selftest(args):
         elif t[0] == "$upscope":
             scopes.pop()
         elif t[0] == "$var" and scopes[:2] == ["tb", "uut"]:
-            uut.append(dict(line=i, scope=tuple(scopes), w=int(t[2]), id=t[3], name=t[4], rng=t[5] if t[5] != "$end" else ""))
+            uut.append(dict(line=i, scope=tuple(scopes), w=int(t[2]), id=t[3], name=t[4], rng=t[5] if t[5] != "$end" else "",
+                            path=".".join(scopes[2:] + [t[4]])))
     pos = vcd_value_lines(lines, hdr_end)
     times = [(i, int(l[1:])) for i, l in enumerate(lines) if i > hdr_end and l.startswith("#")]
+    by_path = {v["path"]: v for v in uut}
+    id_names = collections.defaultdict(list)
+    for v in uut:
+        id_names[v["id"]].append(v["path"])
 
-    def flip(l):
-        if l[0] in "bB":
-            v, c = l[1:].split()
-            if not set(v) <= set("01"):
-                return None
-            return "b" + v[:-1] + ("0" if v[-1] == "1" else "1") + " " + c
-        if l[0] not in "01":
-            return None
-        return ("0" if l[0] == "1" else "1") + l[1:]
+    def nl(path):
+        return len(pos.get(by_path[path]["id"], []))
+
+    def cands(pred):
+        """Compared variables of the oracle's uut scope satisfying pred(path, meta), most value lines first, then by name."""
+        c = [p for p, m in compared.items() if p in by_path and pred(p, m)]
+        return sorted(c, key=lambda p: (-nl(p), p))
 
     def variant(name, mutate):
         p = art / name
@@ -472,95 +682,172 @@ def cmd_selftest(args):
         p.write_text("\n".join(new))
         return p
 
-    tried = 0
-    # (1) wrong value for the whole run, and (2) wrong only up to the end of the settle window
+    def flip_index(path, bit):
+        """Index (into the file) of the value line of path's id to tamper: the middle one that has no x / z."""
+        v = by_path[path]
+        ls = pos[v["id"]]
+        mid = len(ls) // 2
+        for k in sorted(range(len(ls)), key=lambda k: (abs(k - mid), k)):
+            if flip_bit(lines[ls[k]], v["w"], bit) is not None:
+                return ls[k]
+        return None
+
+    def tamper_one(kind, label, path, *, expect_text=None):
+        """Flip one bit of the middle value line of path's id: the comparison must report MISMATCH of path."""
+        v = by_path[path]
+        bit = v["w"] // 2 if v["w"] > 1 else 0
+        i0 = flip_index(path, bit)
+        if i0 is None:
+            fail(f"{kind}: {path} has no value line without x / z to tamper")
+            return
+        bad = flip_bit(lines[i0], v["w"], bit)
+        p = variant(f"tamper_{kind}.vcd", lambda L: [bad if k == i0 else x for k, x in enumerate(L)])
+        rc, out = compare(p)
+        expect(f"{label} {path} (width {v['w']}, bit {bit}, {nl(path)} value lines)", rc, out, expect_text or f"MISMATCH {path} [")
+
+    def pick(kind, pred):
+        c = cands(pred)
+        if not c:
+            if kind in require:
+                fail(f"no compared {kind} variable to tamper (required)")
+            else:
+                print(f"SKIP {kind}: no compared candidate in this design")
+            return None
+        return c[0]
+
+    # (1) a toggling sync signal (changes about as often as it is checked, not twice per check like a clock: every change
+    # reaches a frame point),
+    # (2) a flop Q, (3) an async signal, (4) one bit inside a packed struct vector
+    def changes_checked(p, m):
+        return m["cls"] == "async" or nl(p) * 2 <= m["checks"] * 3
+    sync_p = pick("sync", lambda p, m: m["cls"] == "sync" and not m["q"] and not m["param"] and not m["composite"]
+                  and nl(p) >= 3 and changes_checked(p, m))
+    if sync_p:
+        tamper_one("sync", "wrong value of toggling sync signal", sync_p)
+    q_p = pick("q", lambda p, m: m["q"] and not m["composite"] and nl(p) >= 3 and changes_checked(p, m))
+    if q_p:
+        tamper_one("q", "wrong value of flop Q", q_p)
+    async_p = pick("async", lambda p, m: m["cls"] == "async" and not m["param"] and not m["composite"] and nl(p) >= 3)
+    if async_p:
+        tamper_one("async", "wrong value of async signal", async_p)
+    struct_p = pick("struct", lambda p, m: m["composite"] and by_path[p]["w"] >= 2 and nl(p) >= 3 and changes_checked(p, m))
+    if struct_p:
+        tamper_one("struct", "one wrong bit inside packed struct vector", struct_p)
+    # (5) one name of a shared-id alias group: only that name gets another id (and one wrong value) in the oracle
+    groups = sorted(((names, pos.get(by_path[names[0]]["id"], [])) for names in id_names.values() if len(names) > 1),
+                    key=lambda g: (-len(g[1]), sorted(g[0])[0]))
+    alias = None
+    for names, ls in groups:
+        names_c = sorted(n for n in names if n in compared and len(ls) >= 3)
+        if names_c:
+            alias = (names, names_c[-1])
+            break
+    if alias is None:
+        if "alias" in require:
+            fail("no shared-id alias group with a compared name and >= 3 value lines (required)")
+        else:
+            print("SKIP alias: no candidate in this design")
+    else:
+        names, path = alias
+        v = by_path[path]
+        bit = v["w"] // 2 if v["w"] > 1 else 0
+        i0 = flip_index(path, bit)
+        new_id = "~~alias"
+        if i0 is None:
+            fail(f"alias: {path} has no value line without x / z")
+        else:
+            ls = set(pos[v["id"]])
+
+            def alias_mut(L):
+                out_l = []
+                for k, x in enumerate(L):
+                    if k == v["line"]:
+                        tok = x.split()
+                        tok[3] = new_id
+                        x = x[:len(x) - len(x.lstrip())] + " ".join(tok)
+                    out_l.append(x)
+                    if k in ls:
+                        out_l.append(retag(flip_bit(x, v["w"], bit) if k == i0 else x, new_id))
+                return out_l
+            p = variant("tamper_alias.vcd", alias_mut)
+            others = [n for n in names if n != path]
+            rc, out = compare(p)
+            expect(f"wrong value of {path} only (id shared with {', '.join(others)} in the untampered file)", rc, out,
+                   f"MISMATCH {path} [")
+            if rc != 0 and any(f"MISMATCH {o} [" in out for o in others):
+                fail(f"the alias tampering of {path} also reported its un-tampered names {others}")
+    # (6) a constant: wrong for the whole run, and wrong only up to the end of the settle window
     tend = times[-1][1]
     win_i, win_t = next((i, t) for i, t in times if t >= tend // 4 and t > 0)
     settle_ps = win_t * ps
-    wrong = False
-    for v in uut:
-        l_list = pos.get(v["id"], [])
-        if len(l_list) != 1 or tried >= 6:
-            continue
-        i0 = l_list[0]
-        bad_line = flip(lines[i0])
+    const_p = pick("const", lambda p, m: nl(p) == 1)
+    if const_p:
+        v = by_path[const_p]
+        i0 = pos[v["id"]][0]
+        bad_line = flip_bit(lines[i0], v["w"], 0)
         if bad_line is None:
-            continue
-        tried += 1
-        whole = variant("wrong_whole.vcd", lambda L: [bad_line if k == i0 else x for k, x in enumerate(L)])
-        rc1, o1 = compare(whole)
-        if rc1 == 0:
-            continue  # this variable is not compared at a frame point: try the next constant
-        expect(f"wrong value of {v['name']} for the whole run", rc1, o1, "MISMATCH")
-        rc2, o2 = compare(whole, ("--settle-ps", str(settle_ps), "--settle-reason", "selftest"))
-        expect(f"wrong value for the whole run, settle <= {settle_ps} ps", rc2, o2, "MISMATCH")
-        def part_mut(L):
-            L[i0] = bad_line
-            L.insert(win_i + 1, lines[i0])  # restored at the first group of the window end
-            return L
-        part = variant("wrong_part.vcd", part_mut)
-        rc3, o3 = compare(part, ("--settle-ps", str(settle_ps), "--settle-reason", "selftest"))
-        expect(f"wrong only until {settle_ps} ps, settle window", rc3, o3, want_fail=False)
-        rc4, o4 = compare(part)
-        expect(f"wrong only until {settle_ps} ps, no settle window", rc4, o4, "MISMATCH")
-        wrong = True
-        break
-    if not wrong:
-        print("FAIL no constant compared variable found to tamper")
-        good = False
-    top = [v for v in uut if len(v["scope"]) == 2 and pos.get(v["id"])]
+            fail(f"const: the value of {const_p} has x / z")
+        else:
+            whole = variant("wrong_whole.vcd", lambda L: [bad_line if k == i0 else x for k, x in enumerate(L)])
+            rc1, o1 = compare(whole)
+            expect(f"wrong value of {const_p} for the whole run", rc1, o1, f"MISMATCH {const_p} [")
+            rc2, o2 = compare(whole, ("--settle-ps", str(settle_ps), "--settle-reason", "selftest"))
+            expect(f"wrong value for the whole run, settle <= {settle_ps} ps", rc2, o2, f"MISMATCH {const_p} [")
+
+            def part_mut(L):
+                L[i0] = bad_line
+                L.insert(win_i + 1, lines[i0])  # restored at the first group of the window end
+                return L
+            part = variant("wrong_part.vcd", part_mut)
+            rc3, o3 = compare(part, ("--settle-ps", str(settle_ps), "--settle-reason", "selftest"))
+            expect(f"wrong only until {settle_ps} ps, settle window", rc3, o3, want_fail=False)
+            rc4, o4 = compare(part)
+            expect(f"wrong only until {settle_ps} ps, no settle window", rc4, o4, f"MISMATCH {const_p} [")
+    # (7) declarations: missing, extra, wrong range; (8) a compared variable that never gets a value
+    top = cands(lambda p, m: len(by_path[p]["scope"]) == 2)
     if not top:
-        print("FAIL no variable directly under tb.uut")
-        good = False
+        fail("no compared variable directly under tb.uut")
     else:
-        v = top[0]
-        # (3) a variable missing in the oracle
+        v = by_path[top[0]]
         p = variant("missing.vcd", lambda L: [x for k, x in enumerate(L) if k != v["line"]])
         rc, out = compare(p)
-        expect(f"missing variable {v['name']}", rc, out, "MISSING-IN-ORACLE")
-        # (4) an extra variable in the oracle
+        expect(f"missing variable {v['path']}", rc, out, f"MISSING-IN-ORACLE {v['path']}")
+
         def extra_mut(L):
             L.insert(v["line"], "$var wire 1 ~~~~ selftest_extra_var $end")
             return L
         p = variant("extra.vcd", extra_mut)
         rc, out = compare(p)
-        expect("extra variable", rc, out, "EXTRA-IN-ORACLE")
-        recon_lines = recon.read_text().splitlines(keepends=True)
-        decl = next(i for i, line in enumerate(recon_lines) if line.lstrip().startswith("$var "))
-        for label, added in (
-            ("unexpected", "$var wire 1 ~~~~ selftest_extra_var $end\n"),
-            ("duplicate", recon_lines[decl]),
-        ):
-            tampered = art / f"recon_{label}.vcd"
-            tampered.write_text("".join(recon_lines[:decl] + [added] + recon_lines[decl:]))
-            rc, out = compare(rtl, reconstruction=tampered)
-            expect(f"{label} reconstruction variable", rc, out, f"{label} reconstruction declaration")
-        # (5) a wrong range: the same width, another declared range
-        multi = [x for x in top if x["w"] > 1 and x["rng"]]
-        if multi:
-            m = multi[0]
-            hi, lo = m["rng"].strip("[]").split(":")
-            new_rng = f"[{lo}:{hi}]" if hi != lo else "[1:1]"
-            p = variant("range.vcd", lambda L: [x.replace(m["rng"], new_rng, 1) if k == m["line"] else x for k, x in enumerate(L)])
-            rc, out = compare(p)
-            expect(f"wrong range of {m['name']} ({m['rng']} -> {new_rng})", rc, out, "SHAPE")
-        else:
-            print("FAIL no vector directly under tb.uut to change the range of")
-            good = False
-        # (6) a variable that never gets a value in the oracle (compared: its id has values in the untampered VCD)
-        keep = [x for x in uut if pos.get(x["id"])]
-        done_never = False
-        for x in keep[:8]:
-            drop = set(pos[x["id"]])
-            p = variant("never.vcd", lambda L: [e for k, e in enumerate(L) if k not in drop])
-            rc, out = compare(p)
-            if rc != 0 and "NEVER-CHECKED" in out:
-                expect(f"never-checked variable {x['name']}", rc, out, "NEVER-CHECKED")
-                done_never = True
-                break
-        if not done_never:
-            print("FAIL no tampered variable ended up never-checked")
-            good = False
+        expect("extra variable", rc, out, "EXTRA-IN-ORACLE selftest_extra_var")
+    recon_lines = recon.read_text().splitlines(keepends=True)
+    decl = next(i for i, line in enumerate(recon_lines) if line.lstrip().startswith("$var "))
+    for label, added in (
+        ("unexpected", "$var wire 1 ~~~~ selftest_extra_var $end\n"),
+        ("duplicate", recon_lines[decl]),
+    ):
+        tampered = art / f"recon_{label}.vcd"
+        tampered.write_text("".join(recon_lines[:decl] + [added] + recon_lines[decl:]))
+        rc, out = compare(rtl, reconstruction=tampered)
+        expect(f"{label} reconstruction variable", rc, out, f"{label} reconstruction declaration")
+    multi = cands(lambda p, m: by_path[p]["w"] > 1 and by_path[p]["rng"])
+    if multi:
+        m = by_path[multi[0]]
+        hi, lo = m["rng"].strip("[]").split(":")
+        new_rng = f"[{lo}:{hi}]" if hi != lo else "[1:1]"
+        p = variant("range.vcd", lambda L: [x.replace(m["rng"], new_rng, 1) if k == m["line"] else x for k, x in enumerate(L)])
+        rc, out = compare(p)
+        expect(f"wrong range of {m['path']} ({m['rng']} -> {new_rng})", rc, out, f"SHAPE {m['path']}:")
+    else:
+        fail("no compared vector with a declared range to change the range of")
+    never = sorted((p for p in compared if p in by_path and nl(p) >= 1), key=lambda p: (len(id_names[by_path[p]["id"]]) > 1, p))
+    if never:
+        x = by_path[never[0]]
+        drop = set(pos[x["id"]])
+        p = variant("never.vcd", lambda L: [e for k, e in enumerate(L) if k not in drop])
+        rc, out = compare(p)
+        expect(f"never-checked variable {x['path']}", rc, out, f"NEVER-CHECKED {x['path']} [")
+    else:
+        fail("no compared variable with value lines to drop")
     print("SELFTEST " + ("PASS" if good else "FAIL"))
     sys.exit(0 if good else 1)
 
@@ -591,6 +878,11 @@ def record_case(case, art, plus, args, kill_at=None):
                 os.killpg(p.pid, signal.SIGKILL)
                 raise RuntimeError("recording did not reach the kill size")
             time.sleep(0.01)
+        if p.poll() is not None:
+            size = rec.stat().st_size if rec.exists() else 0
+            raise RuntimeError(f"test too short: {case['name']} finished (exit {p.returncode}) with a {size}-byte recording before "
+                               f"reaching the kill size of {kill_at} bytes; the killed-run checks need a longer test "
+                               f"(or lower --kill-bytes)")
         os.killpg(p.pid, signal.SIGKILL)
         p.wait()
     rc, out = run(["make", "replay", "DPI=1", "DPI_BUILD_TARGET=noop", f"DPI_BUILD_PRESET={build}"], cwd=wd)
@@ -848,6 +1140,8 @@ def main():
     ap.add_argument("mode", choices=("suite", "window", "truncate", "perf", "errors", "noobs", "selftest"))
     ap.add_argument("--test", action="append")
     ap.add_argument("--other")
+    ap.add_argument("--require", action="append", choices=SELFTEST_KINDS,
+                    help="selftest: a tampering kind that must have a compared candidate (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--out", default=str(REPO_ROOT / "build" / "replay_accept"))
     ap.add_argument("--threads", type=int, default=2, help="replay threads per case in the suite")
@@ -859,7 +1153,10 @@ def main():
     ap.add_argument("--interval", type=int, default=64)
     ap.add_argument("--kill-bytes", type=int, default=2_000_000)
     args = ap.parse_args()
-    {"suite": cmd_suite, "window": cmd_window, "truncate": cmd_truncate, "perf": cmd_perf, "errors": cmd_errors, "noobs": cmd_noobs, "selftest": cmd_selftest}[args.mode](args)
+    try:
+        {"suite": cmd_suite, "window": cmd_window, "truncate": cmd_truncate, "perf": cmd_perf, "errors": cmd_errors, "noobs": cmd_noobs, "selftest": cmd_selftest}[args.mode](args)
+    except RuntimeError as e:
+        sys.exit(f"FAIL: {e}")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <format>
 #include <map>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 
@@ -330,6 +331,28 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         if (v.path.starts_with(oracle_prefix)) oracle_by[v.path.substr(oracle_prefix.size())].push_back(&v);
     }
     if (oracle_by.empty()) bad(std::format("oracle VCD has no signals under scope '{}'", opts.oracle_scope));
+    // The testbench's top-level interface instances (class C6 counterparts), by path below that scope.
+    std::unordered_map<std::string, std::vector<const VcdVar*>> iface_by;
+    const bool iface_enabled = !opts.oracle_iface_scope.empty();
+    if (iface_enabled) {
+        const std::string iface_prefix = opts.oracle_iface_scope + ".";
+        for (const auto& v : oracle.vars()) {
+            if (v.path.starts_with(iface_prefix)) iface_by[v.path.substr(iface_prefix.size())].push_back(&v);
+        }
+    }
+    // The pins of every external module instance are in the IR: the first path segment of every declared name below the
+    // instance scope. Only what the oracle declares below the instance under another name is an internal (class C5).
+    std::map<std::string, std::set<std::string>> external_pins;
+    for (const auto& ext : rp.externalScopes()) {
+        auto& pins = external_pins[ext];
+        for (const auto& s : rp.signals()) {
+            if (!s.path.starts_with(ext + ".")) continue;
+            const std::string rest = s.path.substr(ext.size() + 1);
+            pins.insert(rest.substr(0, rest.find_first_of(".[")));
+        }
+    }
+    size_t c6_checked = 0;
+    std::vector<std::string> c6_unverified;
     std::unordered_map<std::string, uint32_t> ours;
     for (uint32_t i = 0; i < declarations; ++i) {
         const auto& s = rp.signals()[i];
@@ -340,10 +363,20 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         recon_seen[i] = 1;
         if (!ours.emplace(s.path, i).second) bad(std::format("duplicate name table declaration '{}'", s.path));
         ++sr.ours;
-        const auto o = oracle_by.find(s.path);
-        if (o == oracle_by.end()) {
+        auto o = oracle_by.find(s.path);
+        const std::vector<const VcdVar*>* oracle_vars = o == oracle_by.end() ? nullptr : &o->second;
+        bool via_iface = false;
+        if (!oracle_vars && s.top_iface_port && iface_enabled) {
+            const auto k = iface_by.find(s.path);
+            if (k != iface_by.end()) {
+                oracle_vars = &k->second;
+                via_iface = true;
+            }
+        }
+        if (!oracle_vars) {
             if (s.top_iface_port) {
                 ++sr.c6;
+                if (iface_enabled) c6_unverified.push_back(s.path);
             } else if (const auto* why = excusedDecl(s.path)) {
                 ++sr.excused;
                 sr.excused_l.push_back(std::format("{} (only ours): {}", s.path, *why));
@@ -353,17 +386,17 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
             }
             continue;
         }
-        if (o->second.size() != 1) {
+        if (oracle_vars->size() != 1) {
             if (const auto* why = excusedDecl(s.path)) {
                 ++sr.excused;
-                sr.excused_l.push_back(std::format("{} (declared {} times by the oracle): {}", s.path, o->second.size(), *why));
+                sr.excused_l.push_back(std::format("{} (declared {} times by the oracle): {}", s.path, oracle_vars->size(), *why));
             } else {
                 ++sr.shape;
-                sr.shape_l.push_back(std::format("{}: declared {} times by the oracle", s.path, o->second.size()));
+                sr.shape_l.push_back(std::format("{}: declared {} times by the oracle", s.path, oracle_vars->size()));
             }
             continue;
         }
-        const VcdVar& ov = *o->second[0];
+        const VcdVar& ov = *(*oracle_vars)[0];
         if (ov.width != s.width || norm(ov.range) != norm(s.range)) {
             if (const auto* why = excusedDecl(s.path)) {
                 ++sr.excused;
@@ -375,6 +408,7 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
             continue;
         }
         ++sr.equal;
+        if (via_iface) ++c6_checked;
         if (ov.range != s.range) ++sr.scalar_range;
         oracle_seen[i] = 1;
         addCode(oracle_codes, ov.code, i);
@@ -387,8 +421,10 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         sr.oracle += vars.size();
         if (ours.count(path)) continue;
         bool inside_external = false;
-        for (const auto& ext : rp.externalScopes()) {
-            if (path.starts_with(ext + ".")) inside_external = true;
+        for (const auto& [ext, pins] : external_pins) {
+            if (!path.starts_with(ext + ".")) continue;
+            const std::string rest = path.substr(ext.size() + 1);
+            if (!pins.contains(rest.substr(0, rest.find_first_of(".[")))) inside_external = true;
         }
         if (inside_external) {
             sr.c5 += vars.size();
@@ -433,7 +469,7 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
     std::vector<uint32_t> touched_async;
     auto markDirty = [&](uint32_t i) {
         Sig& g = sigs[i];
-        if (!g.mapped || g.ignored) return;
+        if (!g.mapped) return;  // ignored signals are still checked, only to report whether they differ
         if (g.cls == SigClass::Sync) {
             if (!g.in_dirty) {
                 g.in_dirty = true;
@@ -558,6 +594,12 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         if (!first.mapped) continue;
         if (first.ignored) {
             ++ignored_n;
+            for (uint32_t j = first_part[i]; j < first_part[i + 1]; ++j) {
+                if (sigs[j].mismatches) {
+                    ++ignored_bad;
+                    break;
+                }
+            }
             continue;
         }
         bool all_checked = true, mismatch = false;
@@ -580,6 +622,14 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         if (first.param) {
             ++params_mapped;
             if (all_checked) ++params_compared;
+        }
+        if (all_checked && opts.list_compared) {
+            uint64_t n = 0;
+            for (uint32_t j = first_part[i]; j < first_part[i + 1]; ++j) n += sigs[j].checks;
+            const SigInfo& si = rp.signals()[i];
+            std::printf("COMPARED %s %s%s%s%s checks=%llu\n", si.path.c_str(),
+                        si.mixed ? "mixed" : si.cls == SigClass::Sync ? "sync" : "async", si.q ? " Q" : "",
+                        si.param ? " param" : "", si.composite ? " composite" : "", static_cast<unsigned long long>(n));
         }
         if (all_checked) ++compared;
         else if (first.allow_unchecked) ++allowed_never;
@@ -606,6 +656,11 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
     std::printf("  mismatching signals=%zu mismatching checks=%llu\n", bad_sigs, static_cast<unsigned long long>(mismatches));
     std::printf("  strict: ours=%zu oracle=%zu equal=%zu (scalar vs [0:0]: %zu) excluded-C5=%zu excluded-C6=%zu missing=%zu extra=%zu shape-mismatch=%zu excused=%zu\n",
                 sr.ours, sr.oracle, sr.equal, sr.scalar_range, sr.c5, sr.c6, sr.missing, sr.extra, sr.shape, sr.excused);
+    if (iface_enabled) {
+        std::printf("  c6-checked=%zu c6-unverified=%zu (oracle interface scope %s)\n", c6_checked, c6_unverified.size(),
+                    opts.oracle_iface_scope.c_str());
+        for (const auto& p : c6_unverified) std::printf("  C6-UNVERIFIED %s\n", p.c_str());
+    }
     for (const auto& e : sr.excused_l) std::printf("  EXCUSED-DECL %s\n", e.c_str());
     std::printf("  mixed-stream variables=%zu\n", static_cast<size_t>(std::count_if(rp.signals().begin(), rp.signals().end(), [](const SigInfo& s) { return s.mixed; })));
     auto list = [&](const char* tag, const std::vector<std::string>& l) {

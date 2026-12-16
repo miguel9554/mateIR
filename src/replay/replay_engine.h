@@ -59,6 +59,7 @@ struct SigInfo {
     bool q = false;        // a flop Q cell (shown at COMMIT / RESET time)
     bool param = false;    // a parameter constant (written once at time 0; compared like an async signal)
     bool top_iface_port = false;  // member of an interface port of the top module (class C6, plain layout)
+    bool composite = false;  // one variable made of several leaves (packed struct / packed array of structs)
     bool mixed = false;    // value assembled from leaves with different comparison domains
     std::vector<SigPart> parts;  // mixed vectors only, in MSB-first order
 };

@@ -33,7 +33,7 @@ void usage() {
         "          [--from T --to T] [--index PATH] [--interval N] [--no-rebuild-index]\n"
         "  compare <rec> --ir IR.json --recon R.vcd --oracle O.vcd --oracle-scope SCOPE [--label NAME]\n"
         "          [--ignore PATH::REASON ...] [--allow-unchecked PATH::REASON ...] [--settle-ps N --settle-reason TEXT]\n"
-        "          [--excuse-decl PATH::REASON ...] [--verbose] [--index PATH]   strict comparison of R (from 'vcd') with a Verilator VCD\n"
+        "          [--excuse-decl PATH::REASON ...] [--oracle-iface-scope SCOPE] [--list-compared] [--verbose] [--index PATH]   strict comparison of R (from 'vcd') with a Verilator VCD\n"
         "  query   <rec> --ir IR.json --signals a,b[,glob*] (--from T0 --to T1 | --around T --cycles N --clock C) [--at-edges CLOCK] [--stats]\n"
         "          value of each signal at T0 and every change in (T0,T1]; with --at-edges one row per EDGE of CLOCK with the\n"
         "          values sampled just before it. Times: <number>[fs|ps|ns|us|ms|s], no unit = recording ticks\n"
@@ -45,14 +45,14 @@ void usage() {
 
 struct Args {
     std::string cmd, rec;
-    std::string out, index, recon, oracle, oracle_scope, label = "oracle", ir;
+    std::string out, index, recon, oracle, oracle_scope, oracle_iface_scope, label = "oracle", ir;
     bool rebuild = true, window = false, keyframes = false;
     unsigned threads = 0;
     uint32_t interval = 0;
     int64_t from = 0, to = 0, settle_ps = 0;
     std::string settle_reason;
     std::vector<std::pair<std::string, std::string>> ignore, allow_unchecked, excuse_decl;
-    bool verbose = false;
+    bool verbose = false, list_compared = false;
     std::string from_s, to_s, around, cycles, clock, at_edges, pattern;
     std::vector<std::string> signals;
     bool stats = false;
@@ -101,6 +101,8 @@ Args parse(int argc, char** argv) {
         else if (o == "--recon") a.recon = need(i);
         else if (o == "--oracle") a.oracle = need(i);
         else if (o == "--oracle-scope") a.oracle_scope = need(i);
+        else if (o == "--oracle-iface-scope") a.oracle_iface_scope = need(i);
+        else if (o == "--list-compared") a.list_compared = true;
         else if (o == "--label") a.label = need(i);
         else if (o == "--settle-ps") a.settle_ps = std::stoll(need(i));
         else if (o == "--settle-reason") a.settle_reason = need(i);
@@ -269,6 +271,8 @@ int replayMain(int argc, char** argv) {
         c.recon_vcd = a.recon;
         c.oracle_vcd = a.oracle;
         c.oracle_scope = a.oracle_scope;
+        c.oracle_iface_scope = a.oracle_iface_scope;
+        c.list_compared = a.list_compared;
         c.label = a.label;
         c.ignore = a.ignore;
         c.excuse_decl = a.excuse_decl;

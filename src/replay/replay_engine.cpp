@@ -462,6 +462,7 @@ void Replayer::Impl::build(const MateIR& ir, std::vector<SigInfo>& sigs, std::st
         si.range = d.range;
         si.width = d.width;
         si.top_iface_port = d.top_iface_port;
+        si.composite = d.cells.size() > 1;
         if (d.param >= 0) {
             si.cls = SigClass::Async;
             si.param = true;

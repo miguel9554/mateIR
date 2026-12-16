@@ -10,6 +10,13 @@ struct CompareOptions {
     std::string recon_vcd;      // written by 'vcd'
     std::string oracle_vcd;
     std::string oracle_scope;   // dot path of the scope holding the oracle's signals (e.g. tb.uut)
+    // Dot path of the scope holding the testbench's top-level interface instances (e.g. tb._if). When set, a member or
+    // parameter of a top-level interface port (class C6) that is not declared under oracle_scope is looked up as
+    // <oracle_iface_scope>.<path>: found, it is compared like any other variable; not found, it stays excluded (C6)
+    // and is listed as C6-UNVERIFIED. Empty: every C6 variable is excluded unchecked.
+    std::string oracle_iface_scope;
+    // Print one COMPARED line (path, class, Q, composite, param, checks) per variable that was really compared.
+    bool list_compared = false;
     std::string label = "oracle";
     unsigned max_report = 40;
     // Checks at or before this time (ps) are excused, not counted as mismatches (0: none). For the Verilator

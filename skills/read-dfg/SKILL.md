@@ -11,7 +11,7 @@ Common locations:
 
 Key idea:
 - Use DFG JSON for static structure and lowering state.
-- Use the DPI trace VCD (`read-vcd`) when you need to know what happened at simulation time.
+- Use the VCD reconstructed from a DPI recording (`mate-replay vcd`, `read-vcd`) when you need to know what happened at simulation time.
 
 Useful commands:
 - `python3 tools/dfg_inspect.py <file> node <id-or-name> [--details]`

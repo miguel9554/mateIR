@@ -423,7 +423,11 @@ def cmd_errors(args):
         sys.exit(0 if ok else 1)
     args.full_cycles = True  # the killed run must be the long one
     with C.LOCKS[case["dir"]]:
-        trec, treplay = C.record_case(case, art / "t", C.case_overrides(case, args), args, kill_at=args.kill_bytes)
+        try:
+            trec, treplay = C.record_case(case, art / "t", C.case_overrides(case, args), args, kill_at=args.kill_bytes)
+        except RuntimeError as e:
+            print("FAIL " + str(e))
+            sys.exit(1)
     full = art / "t" / "full.rec"
     sh([treplay, "index", trec])
     rc, out = sh([treplay, "info", trec])

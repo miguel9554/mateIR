@@ -1,0 +1,11 @@
+module_name: tc_clk_xor2
+clock_domains:
+  clk0_i:
+    source: clk0_i
+    polarity: posedge
+    inputs_outputs:
+    - clk1_i
+  clk_o:
+    source: clk_o
+    polarity: posedge
+    derived_from: clk0_i

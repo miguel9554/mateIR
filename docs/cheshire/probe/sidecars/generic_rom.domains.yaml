@@ -1,0 +1,9 @@
+module_name: generic_rom
+clock_domains:
+  CLK:
+    source: CLK
+    polarity: posedge
+    inputs_outputs:
+    - CEN
+    - A
+    - Q

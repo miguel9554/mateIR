@@ -1,0 +1,10 @@
+module_name: tc_clk_inverter
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs: []
+  clk_o:
+    source: clk_o
+    polarity: posedge
+    derived_from: clk_i

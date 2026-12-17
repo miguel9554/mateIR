@@ -1,0 +1,15 @@
+module_name: tc_sram
+resets:
+  rst_ni:
+    polarity: negative
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+      - req_i
+      - we_i
+      - addr_i
+      - wdata_i
+      - be_i
+      - rdata_o

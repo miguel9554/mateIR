@@ -1,0 +1,13 @@
+module_name: generic_memory
+clock_domains:
+  CLK:
+    source: CLK
+    polarity: posedge
+    inputs_outputs:
+    - INITN
+    - CEN
+    - A
+    - WEN
+    - D
+    - BEN
+    - Q

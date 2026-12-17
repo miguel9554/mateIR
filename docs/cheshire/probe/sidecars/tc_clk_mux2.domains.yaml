@@ -1,0 +1,15 @@
+module_name: tc_clk_mux2
+clock_domains:
+  clk0_i:
+    source: clk0_i
+    polarity: posedge
+    inputs_outputs:
+    - clk_sel_i
+  clk1_i:
+    source: clk1_i
+    polarity: posedge
+    inputs_outputs: []
+  clk_o:
+    source: clk_o
+    polarity: posedge
+    derived_from: clk0_i

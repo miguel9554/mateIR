@@ -1,0 +1,12 @@
+module_name: tc_clk_gating
+clock_domains:
+  clk_i:
+    source: clk_i
+    polarity: posedge
+    inputs_outputs:
+    - en_i
+    - test_en_i
+  clk_o:
+    source: clk_o
+    polarity: posedge
+    derived_from: clk_i

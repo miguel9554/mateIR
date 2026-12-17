@@ -1,0 +1,10 @@
+module_name: tc_clk_delay
+clock_domains:
+  in_i:
+    source: in_i
+    polarity: posedge
+    inputs_outputs: []
+  out_o:
+    source: out_o
+    polarity: posedge
+    derived_from: in_i

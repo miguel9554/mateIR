@@ -626,3 +626,14 @@ bits_unevaluated_output_input_fail FAIL bits_unevaluated_output_input_fail.sv:15
 assert_side_effect_fail FAIL assert_side_effect_fail.sv:12:17: Side effect (assignment, ++ or --) in an assertion
 assert_side_effect_args_fail FAIL assert_side_effect_args_fail.sv:12:50: Side effect
 assert_side_effect_cast_fail FAIL assert_side_effect_cast_fail.sv:12:17: Side effect (call of $cast) in an assertion
+
+struct_dims_package_fail FAIL struct_dims_package_fail.sv:2:13: packed dimensions on a struct declaration are not supported
+struct_dims_unit_fail FAIL struct_dims_unit_fail.sv:1:9: packed dimensions on a struct declaration are not supported
+struct_dims_module_fail FAIL struct_dims_module_fail.sv:2:13: packed dimensions on a struct declaration are not supported
+struct_dims_generate_fail FAIL struct_dims_generate_fail.sv:3:17: packed dimensions on a struct declaration are not supported
+struct_dims_interface_fail FAIL struct_dims_interface_fail.sv:2:13: packed dimensions on a struct declaration are not supported
+struct_dims_signal_fail FAIL struct_dims_signal_fail.sv:3:9: packed dimensions on a struct declaration are not supported
+struct_dims_port_fail FAIL struct_dims_port_fail.sv:2:11: packed dimensions on a struct declaration are not supported
+struct_dims_member_fail FAIL struct_dims_member_fail.sv:3:9: packed dimensions on a struct declaration are not supported
+struct_dims_localparam_fail FAIL struct_dims_localparam_fail.sv:2:25: packed dimensions on a struct declaration are not supported
+struct_signed_typedef_fail FAIL struct_signed_typedef_fail.sv:2:13: signed struct declarations are not supported

@@ -117,9 +117,9 @@ private:
 // only an immediate assertion's expression and the task arguments are checked for side effects
 // (a skipped assertion must not drop an assignment or ++ / --). User function calls with output
 // arguments or module writes inside an assertion are not detected.
-class AssertionScanner : public SyntaxVisitor<AssertionScanner> {
+class ExtractionScanner : public SyntaxVisitor<ExtractionScanner> {
 public:
-    AssertionScanner(const slang::SourceManager& sm, const std::set<std::string>& externalModules)
+    ExtractionScanner(const slang::SourceManager& sm, const std::set<std::string>& externalModules)
         : sm(sm), externalModules(externalModules) {}
 
     std::vector<CompilerError> errors;
@@ -128,7 +128,35 @@ public:
     void handle(const ModuleDeclarationSyntax& node) {
         if (node.kind == SyntaxKind::ModuleDeclaration &&
             externalModules.contains(std::string(node.header->as<ModuleHeaderSyntax>().name.valueText()))) {
+            node.header->visit(*this);
             return;
+        }
+        visitDefault(node);
+    }
+
+    void handle(const StructUnionTypeSyntax& node) {
+        using slang::parsing::TokenKind;
+        if (node.kind == SyntaxKind::StructType) {
+            const auto* declaration = node.parent;
+            // Cheshire's TLB declares module-scope arrays of anonymous structs.
+            const bool moduleSignal = declaration && declaration->kind == SyntaxKind::DataDeclaration &&
+                declaration->parent && declaration->parent->kind == SyntaxKind::ModuleDeclaration;
+            if (!node.dimensions.empty() && !moduleSignal) {
+                errors.emplace_back("packed dimensions on a struct declaration are not supported",
+                                    resolveSourceLoc(node, sm));
+            } else if (node.signing.kind == TokenKind::SignedKeyword) {
+                const auto* parent = node.parent;
+                while (parent && (parent->kind == SyntaxKind::EqualsTypeClause ||
+                                  parent->kind == SyntaxKind::TypeAssignment)) {
+                    parent = parent->parent;
+                }
+                const bool localparam = parent && parent->kind == SyntaxKind::TypeParameterDeclaration &&
+                    parent->as<TypeParameterDeclarationSyntax>().keyword.kind == TokenKind::LocalParamKeyword;
+                errors.emplace_back(localparam
+                                        ? "Explicit struct signing in type localparams is not supported"
+                                        : "signed struct declarations are not supported",
+                                    resolveSourceLoc(node, sm));
+            }
         }
         visitDefault(node);
     }
@@ -1101,9 +1129,9 @@ std::optional<std::string> externalPortTypeName(
 
 ExtractedIR buildIR(const SyntaxTree& tree, const std::set<std::string>& externalModules) {
     IRBuilderVisitor visitor(tree.sourceManager(), externalModules);
-    AssertionScanner assertions(tree.sourceManager(), externalModules);
-    tree.root().visit(assertions);
-    visitor.errors.insert(visitor.errors.end(), assertions.errors.begin(), assertions.errors.end());
+    ExtractionScanner scanner(tree.sourceManager(), externalModules);
+    tree.root().visit(scanner);
+    visitor.errors = std::move(scanner.errors);
     try {
         tree.root().visit(visitor);
     } catch (const CompilerError& e) {

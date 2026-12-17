@@ -298,9 +298,34 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
     }
     first_part.push_back(static_cast<uint32_t>(sigs.size()));
     struct StrictReport {
-        size_t ours = 0, oracle = 0, equal = 0, scalar_range = 0, c5 = 0, c6 = 0, missing = 0, extra = 0, shape = 0, excused = 0;
-        std::vector<std::string> missing_l, extra_l, shape_l, excused_l;
+        size_t ours = 0, oracle = 0, equal = 0, scalar_range = 0, c5 = 0, c6 = 0, c7 = 0, missing = 0, extra = 0, shape = 0, excused = 0;
+        std::vector<std::string> missing_l, extra_l, shape_l, excused_l, c7_l;
     } sr;
+    // C7: a declaration only the oracle has, which is a local of a procedural block or of a static subroutine. Verilator dumps
+    // these as their own scopes (`unnamedblk<digits>`) or as `<subroutine>__Vstatic__<var>`; MateIR has no such signals.
+    // Only below the oracle scope (the path is relative to it): an enclosing scope component that is exactly
+    // `unnamedblk<digits>`, or a component (the variable name, or the scope Verilator dumps for a struct-typed static
+    // variable, whose members are the leaves) in the generated static-name form. Never applied to a declaration we also have.
+    // TODO: workaround. The goal is for MateIR to keep procedural block / static subroutine scopes in the hierarchy with their
+    // internal signals living there, so they are recorded and compared; then remove C7.
+    auto isC7 = [](const std::string& path) {
+        constexpr std::string_view blk = "unnamedblk", vs = "__Vstatic__";
+        const size_t last = path.rfind('.');
+        for (size_t b = 0; b < path.size();) {
+            size_t e = path.find('.', b);
+            if (e == std::string::npos) e = path.size();
+            const std::string_view comp = std::string_view(path).substr(b, e - b);
+            const bool is_scope = last != std::string::npos && e <= last;
+            if (is_scope && comp.size() > blk.size() && comp.starts_with(blk) &&
+                comp.substr(blk.size()).find_first_not_of("0123456789") == std::string_view::npos) {
+                return true;
+            }
+            const size_t p = comp.find(vs);
+            if (p != std::string_view::npos && p > 0 && p + vs.size() < comp.size()) return true;
+            b = e + 1;
+        }
+        return false;
+    };
     // An excused declaration difference (written exception with a reason), or nullptr.
     auto excusedDecl = [&](const std::string& path) -> const std::string* {
         for (const auto& [spec, reason] : opts.excuse_decl) {
@@ -428,6 +453,9 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         }
         if (inside_external) {
             sr.c5 += vars.size();
+        } else if (isC7(path)) {
+            sr.c7 += vars.size();
+            sr.c7_l.push_back(path);
         } else if (const auto* why = excusedDecl(path)) {
             sr.excused += vars.size();
             sr.excused_l.push_back(std::format("{} (only the oracle): {}", path, *why));
@@ -654,12 +682,15 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
         }
     }
     std::printf("  mismatching signals=%zu mismatching checks=%llu\n", bad_sigs, static_cast<unsigned long long>(mismatches));
-    std::printf("  strict: ours=%zu oracle=%zu equal=%zu (scalar vs [0:0]: %zu) excluded-C5=%zu excluded-C6=%zu missing=%zu extra=%zu shape-mismatch=%zu excused=%zu\n",
-                sr.ours, sr.oracle, sr.equal, sr.scalar_range, sr.c5, sr.c6, sr.missing, sr.extra, sr.shape, sr.excused);
+    std::printf("  strict: ours=%zu oracle=%zu equal=%zu (scalar vs [0:0]: %zu) excluded-C5=%zu excluded-C6=%zu excluded-C7=%zu missing=%zu extra=%zu shape-mismatch=%zu excused=%zu\n",
+                sr.ours, sr.oracle, sr.equal, sr.scalar_range, sr.c5, sr.c6, sr.c7, sr.missing, sr.extra, sr.shape, sr.excused);
     if (iface_enabled) {
         std::printf("  c6-checked=%zu c6-unverified=%zu (oracle interface scope %s)\n", c6_checked, c6_unverified.size(),
                     opts.oracle_iface_scope.c_str());
         for (const auto& p : c6_unverified) std::printf("  C6-UNVERIFIED %s\n", p.c_str());
+    }
+    if (opts.verbose) {
+        for (const auto& p : sr.c7_l) std::printf("  C7-EXCLUDED %s\n", p.c_str());
     }
     for (const auto& e : sr.excused_l) std::printf("  EXCUSED-DECL %s\n", e.c_str());
     std::printf("  mixed-stream variables=%zu\n", static_cast<size_t>(std::count_if(rp.signals().begin(), rp.signals().end(), [](const SigInfo& s) { return s.mixed; })));

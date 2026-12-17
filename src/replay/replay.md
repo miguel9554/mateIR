@@ -144,6 +144,13 @@ the window and writes only the groups with from <= t <= to; this equals the same
      looked up as `tb._if.<path>` (the testbench's interface instance the generated TB drives): found, it is compared
      like any variable (same declaration, same values, counted `c6-checked`); not found, it stays excluded and is listed as
      `C6-UNVERIFIED` (counted `c6-unverified`; nothing else verifies its value), and with the option given any such path makes `compare` exit nonzero.
+   * **C7** a declaration present only in the oracle that is a local of a procedural block or of a static subroutine: below the
+     oracle scope, one of its enclosing scope components is exactly `unnamedblk<digits>`, or its variable name (or an
+     enclosing scope: the scope Verilator dumps for a struct-typed static variable) contains
+     `__Vstatic__` in the generated form `<subroutine>__Vstatic__<var>` (non-empty on both sides). Never applied to a declaration we
+     also have, to a missing (ours-only) one, or to a shape mismatch. Counted `excluded-C7`; `--verbose` lists the paths (`C7-EXCLUDED`).
+     **Future work:** this is a workaround. The goal is for MateIR to keep procedural block / static subroutine scopes in the
+     hierarchy with their internal signals living there, so that they are recorded and compared, and C7 can be removed.
    Anything else missing in the oracle (`MISSING-IN-ORACLE`), extra in the oracle (`EXTRA-IN-ORACLE`) or of another width / range
    (`SHAPE`) fails the run, unless a written `--excuse-decl PATH::REASON` covers it (counted as `excused`).
 2. *Values.* Sync variables and flop Q just before every EDGE of their domain (both VCDs sampled at t^-), async variables and
@@ -313,8 +320,6 @@ records, not a model bug.
 
 Every exception is a line of `tests/dpi_replay_exceptions.cfg` with its reason. Declaration exceptions (`declared PATH reason`):
 
-* `lifetime_comb_block_local_ok`, `lifetime_shadow_ok`, `lifetime_static_ok`, `unpacked_struct_rba_ok`: Verilator declares
-  variables local to a block (`unnamedblkN`) or to a static subroutine (`f__Vstatic__t`); MateIR has no such signals.
 * `iface_array_dims` (bus2): Verilator rejects multidimensional interface instances ("Unsupported: Multidimensional
   instances/interfaces"); under VERILATOR the test declares `bus2[6]`. mate accepts `bus2[2][3]` and writes the scopes
   `bus2[0][0]` .. `bus2[1][2]`. The suite checks the member and parameter declarations in all six scopes directly (`check_iface_array_vcd`), and

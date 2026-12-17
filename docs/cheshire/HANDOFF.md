@@ -14,6 +14,10 @@ Cheshire yet, so the current work is closing the SystemVerilog frontend gaps tha
 | `1969841` | `mateq` skill: inputs mate needs |
 | `09f6837` | All extraction errors in one run, write-state model for procedural blocks, static functions |
 | `1375b2e` | `translate_off` pragmas, non-ANSI ports, typedef aliases, `localparam type` |
+| `ebb4bd1` | Merge of `main`: canonical VCD and FST replay, `regression.py --vcd`, old tracer removed, unpacked structs |
+
+After the merge: regression 528/528, `regression.py --vcd` 271/271 and the same 29 Cheshire errors.
+The paragraph below describes the state before it.
 
 Full regression on the source and tests of `1375b2e`: 506/506 (server workspace
 `cheshire-frontend-gaps`, job `finish2`). `09f6837` was not run on its own on top of the DPI
@@ -33,13 +37,17 @@ Mate has never reached elaboration on Cheshire, so expect more errors once these
 | 8 | `union packed` | `riscv_pkg.sv:221,821`, `idma_generated.sv` (6) | Approved, not started |
 | 2 | Elaboration `$fatal` / `$error` | `axi_fifo_delay_dyn.sv:279`, `cva6_accel_first_pass_decoder_stub.sv:30` | Approved, not started |
 | 1 | Import inside a package | `cheshire_pkg.sv:13` | Draft patch rejected in review, see below |
-| 5 | Concurrent assertions | `axi_vga.sv:244,250`, `instr_decoder.sv:86`, `acc_dispatcher.sv:386,431` | **Needs a user decision** |
-| 1 | Immediate assertion (`assert final`) | `bus_err_unit_bare.sv:40` | **Needs a user decision** |
-| 1 | `initial` block | `ariane_regfile_fpga.sv:140` | **Needs a user decision** |
+| 5 | Concurrent assertions | `axi_vga.sv:244,250`, `instr_decoder.sv:86`, `acc_dispatcher.sv:386,431` | Decided: skip with a warning, not started |
+| 1 | Immediate assertion (`assert final`) | `bus_err_unit_bare.sv:40` (more at 38, 76) | Decided: skip with a warning, not started |
+| 1 | `initial` block | `ariane_regfile_fpga.sv:140` | Decided: guard in the flattened copy, not started |
 
-The last seven have no guard around them in the source. The user does not want assertion support and
-expected all of these to be guarded, so ask before choosing between ignoring them, making the modules
-external, or something else.
+The last seven have no guard around them in the source. User decisions (2026-12-17):
+
+- **Assertions:** skip concurrent and immediate ones, with one warning per assertion (file and line). No assertion support.
+  A branch that contains anything but message or stop tasks is an error.
+- **`initial`:** mate keeps rejecting it. `probe/flatten.py` must guard this one out.
+- **Undriven struct members** (Known issues): make them an error. Count the affected tests and Cheshire modules first, and
+  ask the user only if something breaks.
 
 ## Scopes the user approved
 
@@ -72,11 +80,18 @@ add the test list entries by hand.
 
 ## Known issues
 
+- Replay comparator rule C7 (src/replay/compare.cpp, src/replay/replay.md) is a workaround: oracle-only `unnamedblk<digits>` scopes and `<subroutine>__Vstatic__<var>` variables are excluded. The goal is for MateIR to keep procedural block / static subroutine scopes in the hierarchy with their internal signals living there, so that they are recorded and compared, and C7 can be removed.
 - Fixed on main (merged): a plain `typedef struct { ... }` used to be recorded as packed
   (`is_packed: true`), because `!syntax.packed.isMissing()` is true for an absent keyword (slang gives
   an empty token). `buildStructType` now tests for the keyword (`packed.kind == TokenKind::PackedKeyword`) and every
   struct type goes through it, including file-scope typedef aliases. Type localparams still reject
   unpacked structs ("Unpacked structs in type localparams are not supported").
+- **`$bits(x)` counts as a read of `x`** (`expr_build.cpp`, `buildExprValue(argument)` in the `$bits` case): legal code
+  that asks for the width of a not yet assigned variable fails with "read before assigned". `main` before the merge
+  accepted it. `buildExprValueRaw` would avoid the check for simple operands.
+- **A struct member that is never driven silently reads 0** (`hierarchy_elaboration.cpp:138-143` connects every leaf to
+  `constant(0)`), packed or unpacked; a plain signal is an error. Verilator also reads 0, so no test sees it. Making it an
+  error may reject designs accepted today: measure on the tests and Cheshire, then ask the user.
 - `tools/gen_tb.py` makes top-level ports with a `$unit` typedef 1 bit wide. Keep test top ports
   explicit.
 
@@ -116,7 +131,7 @@ analysis needs reviewed sidecars.
 
 ## Next steps
 
-1. Get the user's decision on the seven unguarded assertions and `initial` block.
+1. `$bits` fix, assertions, the `initial` guard, undriven struct members (decisions above).
 2. Fix and land package imports.
 3. Interfaces, then packed unions, then elaboration tasks. They overlap in `extractor.cpp`.
 4. Rerun the Cheshire compile after each, and deal with the elaboration errors that appear.

@@ -234,12 +234,12 @@ def parse_compare(out):
     k = re.search(r"mismatching signals=(\d+) mismatching checks=(\d+)", out)
     if not (m and n and k):
         return None
-    st = re.search(r"strict: ours=(\d+) oracle=(\d+) equal=(\d+) \(scalar vs \[0:0\]: (\d+)\) excluded-C5=(\d+) excluded-C6=(\d+) "
+    st = re.search(r"strict: ours=(\d+) oracle=(\d+) equal=(\d+) \(scalar vs \[0:0\]: (\d+)\) excluded-C5=(\d+) excluded-C6=(\d+) excluded-C7=(\d+) "
                    r"missing=(\d+) extra=(\d+) shape-mismatch=(\d+) excused=(\d+)", out)
     mx = re.search(r"mixed-stream variables=(\d+)", out)
     c6 = re.search(r"c6-checked=(\d+) c6-unverified=(\d+)", out)
-    strict = dict(ours=int(st[1]), oracle=int(st[2]), equal=int(st[3]), scalar=int(st[4]), c5=int(st[5]), c6=int(st[6]),
-                  missing=int(st[7]), extra=int(st[8]), shape=int(st[9]), excused=int(st[10]), mixed=int(mx[1]) if mx else 0,
+    strict = dict(ours=int(st[1]), oracle=int(st[2]), equal=int(st[3]), scalar=int(st[4]), c5=int(st[5]), c6=int(st[6]), c7=int(st[7]),
+                  missing=int(st[8]), extra=int(st[9]), shape=int(st[10]), excused=int(st[11]), mixed=int(mx[1]) if mx else 0,
                   c6_checked=int(c6[1]) if c6 else -1, c6_unverified=int(c6[2]) if c6 else -1) if st else {}
     return dict(**strict, signals=int(m[1]), mapped=int(m[2]), unmapped=int(m[3]), missing_recon=int(m[4]),
                 compared=int(n[1]), never=int(n[2]), ignored=int(n[3]), checks=int(n[4]),
@@ -557,7 +557,7 @@ def result_line(r):
             return "-"
         return f"{x['compared']}/{x['signals']} (unmapped {x['unmapped']} never {x['never']} params {x['params_compared']}/{x['params_mapped']})"
     rt = r.get("rtl")
-    strict = (f" strict equal={rt['equal']} C5={rt['c5']} C6={rt['c6']} missing={rt['missing']} extra={rt['extra']} shape={rt['shape']} excused={rt['excused']} mixed={rt['mixed']} c6-checked={rt['c6_checked']} c6-unverified={rt['c6_unverified']}"
+    strict = (f" strict equal={rt['equal']} C5={rt['c5']} C6={rt['c6']} C7={rt['c7']} missing={rt['missing']} extra={rt['extra']} shape={rt['shape']} excused={rt['excused']} mixed={rt['mixed']} c6-checked={rt['c6_checked']} c6-unverified={rt['c6_unverified']}"
               if isinstance(rt, dict) and "equal" in rt else "")
     return (f"{flag} {r['name']}: rtl {cov(rt)}{strict} "
             f"{r.get('replay_stats', '')}")
@@ -587,7 +587,7 @@ def print_totals(results, exceptions=(), cases=()):
           f"name-unmapped={tot(o, 'unmapped')} never-checked={tot(o, 'never')} ignored={tot(o, 'ignored')} "
           f"checks={tot(o, 'checks')} mismatching-signals={tot(o, 'bad_sigs')}")
     print(f"  strict (rtl): ours={tot('rtl', 'ours')} oracle={tot('rtl', 'oracle')} equal={tot('rtl', 'equal')} (scalar vs [0:0] {tot('rtl', 'scalar')}) "
-          f"excluded C5={tot('rtl', 'c5')} C6={tot('rtl', 'c6')} missing={tot('rtl', 'missing')} extra={tot('rtl', 'extra')} "
+          f"excluded C5={tot('rtl', 'c5')} C6={tot('rtl', 'c6')} C7={tot('rtl', 'c7')} missing={tot('rtl', 'missing')} extra={tot('rtl', 'extra')} "
           f"shape-mismatch={tot('rtl', 'shape')} excused-declarations={tot('rtl', 'excused')} mixed-stream={tot('rtl', 'mixed')}")
     print(f"  C6 (top-level interface port members / parameters): checked against the testbench interface instances={tot('rtl', 'c6_checked')} "
           f"unverified (no counterpart in the oracle)={tot('rtl', 'c6_unverified')}")
@@ -923,6 +923,32 @@ def cmd_selftest(args):
         p = variant("extra.vcd", extra_mut)
         rc, out = compare(p)
         expect("extra variable", rc, out, "EXTRA-IN-ORACLE selftest_extra_var")
+        # C7: oracle-only block-local / static-subroutine names are excluded, near misses and ordinary names are not
+        def c7_variant(label, scopes, name):
+            def mut(L):
+                add = [f"$scope module {s} $end\n" for s in scopes] + [f"$var wire 1 ~~~~ {name} $end\n"] + \
+                      ["$upscope $end\n"] * len(scopes)
+                return L[:v["line"]] + add + L[v["line"]:]
+            return compare(variant(f"c7_{label}.vcd", mut))
+        for label, scopes, name, excluded in (
+            ("blk", ["unnamedblk7"], "selftest_c7_var", True),
+            ("static", [], "f__Vstatic__t", True),
+            ("static_struct", ["f__Vstatic__t"], "y", True),
+            ("static_struct_near", ["f__Vstatic_t"], "y", False),
+            ("ordinary", ["selftest_blk"], "selftest_c7_var", False),
+            ("blkx", ["unnamedblkX"], "selftest_c7_var", False),
+            ("blkprefix", ["my_unnamedblk1"], "selftest_c7_var", False),
+            ("blkempty", ["unnamedblk"], "selftest_c7_var", False),
+            ("varname", [], "unnamedblk1", False),
+            ("vstatic_near", [], "f__Vstatic_t", False),
+            ("vstatic_noname", [], "__Vstatic__t", False),
+        ):
+            rc, out = c7_variant(label, scopes, name)
+            path = ".".join(scopes + [name])
+            if excluded:
+                expect(f"C7 oracle-only {path}", rc, out, want_fail=False)
+            else:
+                expect(f"not C7 oracle-only {path}", rc, out, f"EXTRA-IN-ORACLE {path}")
     recon_lines = recon.read_text().splitlines(keepends=True)
     decl = next(i for i, line in enumerate(recon_lines) if line.lstrip().startswith("$var "))
     for label, added in (

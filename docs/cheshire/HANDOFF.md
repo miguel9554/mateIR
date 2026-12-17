@@ -72,6 +72,17 @@ Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire
 | 4. Interfaces: type/body parameters, typedefs, `.name`, `.*` | 616/616 | not run | **10** (8 unions, 2 elaboration tasks) |
 | 5. Struct dimension error; packed unions | 650/650 | not run | **2** (elaboration tasks) |
 | 5b. Reversed part selects; combinational loop crash | 667/667 | not run | 2 |
+| 6. `case inside`; elaboration tasks: UNCOMMITTED in the worktree, review not done | 678/678 | not run | **0**, elaboration starts |
+
+**State 2026-12-17, evening.** Item 6 is in the working tree, uncommitted: `build/part1.patch` is `case inside` (applies on HEAD with
+`git apply --cached`), the rest is the elaboration tasks. Its Opus review was stopped by the user before it reported. Elaboration stops at:
+
+1. `Module 'tc_clk_delay' is declared external, but is not declared in any source file`: `SYNTHESIS` compiles the module out, while
+   `probe/sidecars/` still lists it. A setup problem, to fix in `probe/`, not in mate.
+2. With a stub for it: `flat/0179_obi_pkg.sv:106:43: Unsupported aggregate package constant expression: InvocationExpression`, a user
+   function in a package constant. Needs the user's decision on constant functions (below).
+
+Left after that: `tools/fuzz/check.py` and `scripts/perf_ibex.sh` once, `--vcd` before merging to main, and the domain analysis.
 
 User decisions added 2026-12-17:
 

@@ -142,6 +142,7 @@ set(SYSTEMVERILOG_FRONTEND_SOURCES
     src/frontends/systemverilog/passes/top_io_domains_emit.cpp
     src/frontends/systemverilog/passes/top_io_domains_infer.cpp
     src/frontends/systemverilog/passes/type_propagation.cpp
+    src/frontends/systemverilog/passes/undriven_struct_members.cpp
     src/frontends/systemverilog/passes/vectorize.cpp
     src/frontends/systemverilog/elaboration/type_resolve.cpp
     src/frontends/systemverilog/syntax_helpers.cpp

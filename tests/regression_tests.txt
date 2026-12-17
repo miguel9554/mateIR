@@ -166,6 +166,13 @@ union_typedef_fail FAIL union types are not supported
 submodule_output_bitselect_partial PASS
 submodule_multi_output_partial PASS
 undriven_packed_bits_fail FAIL Undriven bits for packed target 'bus'
+struct_member_undriven_read_fail FAIL struct_member_undriven_read_fail.v:12:12: Struct member 's.b' is never driven
+struct_array_member_undriven_read_fail FAIL struct_array_member_undriven_read_fail.v:12:12: Struct member 'arr[1].b' is never driven
+struct_members_undriven_multi_fail FAIL struct_members_undriven_multi_fail.v:13:12: Struct member 't.b' is never driven
+struct_member_undriven_unread_fail FAIL struct_member_undriven_unread_fail.v:12:12: Struct member 'never.b' is never driven
+struct_member_undriven_generate_fail FAIL struct_member_undriven_generate_fail.v:14:16: Struct member 'g_blk.gs.b' is never driven
+struct_member_undriven_interface_fail FAIL struct_member_undriven_interface_fail.v:8:5: Struct member 'bus.m.b' is never driven
+struct_members_driven_ok PASS
 subword_assign PASS
 task_func_test PASS
 taxi_arrayed_interface_port_fail PASS

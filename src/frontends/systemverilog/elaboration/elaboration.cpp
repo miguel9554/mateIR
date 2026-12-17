@@ -5281,6 +5281,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 resolveSourceLoc(*signal.initializer, sourceManager));
         }
         auto sig = resolveModuleNode(signal, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+        sig.loc = signal.declarator ? std::optional<SourceLoc>(resolveSourceLoc(*signal.declarator, sourceManager))
+                                    : signalLoc(signal);
         addInternalNode(resolved, sig);  // reports collisions before the table sees them
         symbolTable.declare(moduleScope, sig.name, SymKind::Var, sig.type,
                             ModuleNodeRef{sig.name}, signalLoc(signal));
@@ -5417,6 +5419,11 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 ModuleNode memberNode = resolveInterfaceMemberNode(
                     instName + "." + sig.name, sig, view.dimensions, ifaceCtx,
                     ifaceScope, &pkgRegistry, &sourceManager);
+                if (sig.declarator) {
+                    memberNode.loc = resolveSourceLoc(*sig.declarator, sourceManager);
+                } else if (sig.type.syntax) {
+                    memberNode.loc = resolveSourceLoc(*sig.type.syntax, sourceManager);
+                }
                 addInternalNode(resolved, memberNode);
                 symbolTable.declare(moduleScope, memberNode.name, SymKind::Var,
                                     memberNode.type, ModuleNodeRef{memberNode.name});

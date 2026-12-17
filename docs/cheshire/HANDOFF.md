@@ -67,6 +67,7 @@ Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire
 |---|---|---|---|
 | 1. `$bits` operand unevaluated | 531/531 | 273/273 | not rerun (no error of this kind in the 29) |
 | 2a. Assertions skipped, `initial` guarded | 541/541 | 274/274 | **22** (22 assertion warnings) |
+| 2b. Undriven struct members; `always` segfault | 550/550 | 275/275 | 22 |
 
 User decisions added 2026-12-17:
 
@@ -110,12 +111,14 @@ add the test list entries by hand.
   call of a user function that writes an output argument or a module variable is NOT detected: the write is dropped with
   only the skip warning. `expect` is an error. `tests/check_assertion_warnings.py` checks the exact warnings.
 - `if (c) assert (x); else s;`: the else binds to the `if` (LRM, slang, mate); Verilator binds it to the assertion.
-- mate segfaults on an `always` block without timing control (`always begin end`). Older bug, not fixed; the user was asked.
+- `always` without timing control: segfault fixed, normal error now.
 - Legal code mate rejects, found while reviewing `$bits` (not fixed): `v ? u : v` with a multi-bit condition (DFG validate
   error, 1-bit MUX keys), default subroutine arguments, output actuals that are not a simple identifier.
-- **A struct member that is never driven silently reads 0** (`hierarchy_elaboration.cpp:138-143` connects every leaf to
-  `constant(0)`), packed or unpacked; a plain signal is an error. Verilator also reads 0, so no test sees it. Making it an
-  error may reject designs accepted today: measure on the tests and Cheshire, then ask the user.
+- Struct members that are never driven are errors, read or not, like plain signals (`passes/undriven_struct_members.cpp`).
+  Gaps, all older and never a silent value: in an unnamed `if` generate an unread one is not reported and a read one gives
+  the `DFG validateStrict` message without a location; output-port members also give that message. Count on Cheshire: 119 of
+  691 modules compile standalone and none breaks, but none of them has an internal struct signal, so recount when `chs_top`
+  elaborates (script idea: each module as `--top` with the packages it needs; default parameters).
 - `tools/gen_tb.py` makes top-level ports with a `$unit` typedef 1 bit wide. Keep test top ports
   explicit.
 

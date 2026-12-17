@@ -19,6 +19,7 @@
 #include "frontends/systemverilog/passes/top_io_domains_emit.h"
 #include "frontends/systemverilog/passes/top_io_domains_infer.h"
 #include "frontends/systemverilog/passes/type_propagation.h"
+#include "frontends/systemverilog/passes/undriven_struct_members.h"
 #include "frontends/systemverilog/domain_facts.h"
 #include "mateir/dfg_types.h"
 #include "mateir/ir_json.h"
@@ -432,6 +433,7 @@ void runMateIRPipeline(MateIR& ir,
 
         runPass(0, "elaboration", []{});
         runPass(1, "dfg_inline", [&]{ inlineDFGs(module); });
+        rejectUndrivenStructMembers(module);
         auto collectRoots = [&](const ModuleRootSelection& selection) {
             std::unordered_set<DFGNode*> roots;
             collectModuleRoots(module, roots, selection);

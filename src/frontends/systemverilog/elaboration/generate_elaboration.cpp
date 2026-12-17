@@ -400,6 +400,7 @@ static void resolveGenerateScopeDecls(
                 ModuleNode genSig;
                 genSig.name = qualName;
                 genSig.type = type;
+                genSig.loc = resolveSourceLoc(decl, ctx.sm);
                 collectAggregateLeafPlan(type, qualName, {}, genSig.binding.aggregate_leaves);
                 for (size_t i = 0; i < genSig.binding.aggregate_leaves.size(); ++i) {
                     genSig.binding.aggregate_leaves[i].leaf = localLeafPlan[i].leaf;

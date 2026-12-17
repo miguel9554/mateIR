@@ -170,6 +170,8 @@ struct ModuleNode : NamedValueBase {
     SyncType sync_type = AsyncSignal{};
     // Leaf bindings in declaration order. This is the authoritative source.
     ModuleNodeBinding binding;
+    // Declaration site (declarator), set by elaboration for module-level internal signals.
+    std::optional<SourceLoc> loc;
     void print(std::ostream& os) const;
 };
 

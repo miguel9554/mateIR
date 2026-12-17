@@ -55,16 +55,6 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
 // Pre-population helpers for DFG
 // ============================================================================
 
-static bool typeContainsStruct(const Type& type) {
-    if (type.isStruct()) return true;
-    if (!type.unpacked_dims.empty()) {
-        Type elem = type;
-        elem.unpacked_dims.erase(elem.unpacked_dims.begin());
-        return typeContainsStruct(elem);
-    }
-    return false;
-}
-
 enum class AggregateLeafNodeKind {
     Input,
     Output,
@@ -134,14 +124,9 @@ void prePopulateExternalOutput(DFG& graph, ModuleNode& sig) {
 // Only called for plain (non-flop) signals; .d/.q nodes are handled by
 // prePopulateFlopNodes below.
 void prePopulateModuleNode(DFG& graph, ModuleNode& sig) {
+    // A struct member stays undriven until something assigns it; rejectUndrivenStructMembers
+    // reports the ones left undriven, read or not.
     prePopulateAggregateModuleNode(graph, sig, AggregateLeafNodeKind::Signal);
-    if (typeContainsStruct(sig.type)) {
-        for (auto& leaf : sig.binding.aggregate_leaves) {
-            auto* zero = graph.constant(0);
-            zero->type = dfgWidthType(leaf.leaf_type);
-            graph.connectDriver(leaf.leaf, zero);
-        }
-    }
 }
 
 // Pre-populate the DFG .d/.q nodes for a single flop, derived entirely from

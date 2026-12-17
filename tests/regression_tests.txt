@@ -173,6 +173,8 @@ struct_member_undriven_unread_fail FAIL struct_member_undriven_unread_fail.v:12:
 struct_member_undriven_generate_fail FAIL struct_member_undriven_generate_fail.v:14:16: Struct member 'g_blk.gs.b' is never driven
 struct_member_undriven_interface_fail FAIL struct_member_undriven_interface_fail.v:8:5: Struct member 'bus.m.b' is never driven
 struct_members_driven_ok PASS
+always_no_timing_fail FAIL always_no_timing_fail.v:8:5: Procedural block must have timing control.
+always_no_timing_generate_fail FAIL always_no_timing_generate_fail.v:9:9: AlwaysBlock inside generate must have timing control
 subword_assign PASS
 task_func_test PASS
 taxi_arrayed_interface_port_fail PASS

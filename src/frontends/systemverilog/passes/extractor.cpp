@@ -872,7 +872,8 @@ public:
             case SyntaxKind::AlwaysFFBlock:
             case SyntaxKind::AlwaysBlock:{
                 auto& statement = node.statement;
-                if (statement->isKind(SyntaxKind::TimingControlStatement)){
+                // Compare the kind: isKind() is static and tests only its argument, not `statement`.
+                if (statement->kind == SyntaxKind::TimingControlStatement) {
                     auto& timingControl = statement->as<TimingControlStatementSyntax>();
                     currentModule->proceduralTimingBlocks.push_back(&timingControl);
                 } else {

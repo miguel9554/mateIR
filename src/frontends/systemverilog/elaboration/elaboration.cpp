@@ -4327,6 +4327,17 @@ void resolveStatementInPlace(
         case SyntaxKind::EmptyStatement:
             break;
 
+        // Skipped: reported and branch-checked once at extraction (AssertionScanner).
+        case SyntaxKind::AssertPropertyStatement:
+        case SyntaxKind::AssumePropertyStatement:
+        case SyntaxKind::CoverPropertyStatement:
+        case SyntaxKind::CoverSequenceStatement:
+        case SyntaxKind::RestrictPropertyStatement:
+        case SyntaxKind::ImmediateAssertStatement:
+        case SyntaxKind::ImmediateAssumeStatement:
+        case SyntaxKind::ImmediateCoverStatement:
+            break;
+
         default:
             throw CompilerError(
                 "We expect all statements to be expressions. Current: " + std::string(toString(statement->kind)),
@@ -4370,6 +4381,10 @@ public:
         }
         visitDefault(node);
     }
+
+    // A skipped assertion is never looked into.
+    void handle(const ConcurrentAssertionStatementSyntax&) {}
+    void handle(const ImmediateAssertionStatementSyntax&) {}
 
     void handle(const InvocationExpressionSyntax& node) {
         // A $bits operand is never evaluated: calls in it write nothing.

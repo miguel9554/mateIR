@@ -214,6 +214,15 @@ struct UnresolvedModule {
         slang::syntax::SyntaxKind::ForeachLoopStatement,
         slang::syntax::SyntaxKind::TimingControlStatement,
         slang::syntax::SyntaxKind::ExpressionStatement,
+        // Skipped assertions (see AssertionScanner): a sole body contributes nothing.
+        slang::syntax::SyntaxKind::AssertPropertyStatement,
+        slang::syntax::SyntaxKind::AssumePropertyStatement,
+        slang::syntax::SyntaxKind::CoverPropertyStatement,
+        slang::syntax::SyntaxKind::CoverSequenceStatement,
+        slang::syntax::SyntaxKind::RestrictPropertyStatement,
+        slang::syntax::SyntaxKind::ImmediateAssertStatement,
+        slang::syntax::SyntaxKind::ImmediateAssumeStatement,
+        slang::syntax::SyntaxKind::ImmediateCoverStatement,
     };
 
 } // namespace mate

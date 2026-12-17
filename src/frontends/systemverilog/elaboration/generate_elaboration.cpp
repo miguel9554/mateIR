@@ -861,6 +861,11 @@ void resolveGenerateMemberInPlace(
             // Genvars handled by LoopGenerate via params — nothing to do here
             break;
 
+        case SyntaxKind::ConcurrentAssertionMember:
+        case SyntaxKind::ImmediateAssertionMember:
+            // Skipped: reported and branch-checked once at extraction (AssertionScanner).
+            break;
+
         case SyntaxKind::ParameterDeclarationStatement:
             // Pre-scanned by registerGenerateLocalDecls — nothing to do here
             break;

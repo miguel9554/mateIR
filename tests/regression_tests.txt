@@ -541,5 +541,13 @@ unpacked_struct_rba_func_fail FAIL read before assigned
 bits_unevaluated_operand PASS
 bits_unevaluated_operand_fail FAIL bits_unevaluated_operand_fail.sv:14:18
 bits_unevaluated_call PASS
+assert_skip PASS
+assert_branch_assign_fail FAIL assert_branch_assign_fail.sv:9:48: Unsupported statement in an assertion branch
+assert_branch_task_fail FAIL assert_branch_task_fail.sv:13:30: Unsupported statement in an assertion branch
+assert_branch_mixed_fail FAIL assert_branch_mixed_fail.sv:11:9: Unsupported statement in an assertion branch
+assert_expect_fail FAIL assert_expect_fail.sv:11:13: Unsupported statement: ExpectPropertyStatement
 bits_unevaluated_output_param_fail FAIL bits_unevaluated_output_param_fail.sv:16:30: Cannot assign to undeclared: PP
 bits_unevaluated_output_input_fail FAIL bits_unevaluated_output_input_fail.sv:15:30: Cannot assign to undeclared: d
+assert_side_effect_fail FAIL assert_side_effect_fail.sv:12:17: Side effect (assignment, ++ or --) in an assertion
+assert_side_effect_args_fail FAIL assert_side_effect_args_fail.sv:12:50: Side effect
+assert_side_effect_cast_fail FAIL assert_side_effect_cast_fail.sv:12:17: Side effect (call of $cast) in an assertion

@@ -66,6 +66,7 @@ Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire
 | Item | Regression | `--vcd` | Cheshire errors |
 |---|---|---|---|
 | 1. `$bits` operand unevaluated | 531/531 | 273/273 | not rerun (no error of this kind in the 29) |
+| 2a. Assertions skipped, `initial` guarded | 541/541 | 274/274 | **22** (22 assertion warnings) |
 
 User decisions added 2026-12-17:
 
@@ -105,6 +106,11 @@ add the test list entries by hand.
 - `$bits` (fixed on `cheshire-finish`): the operand is unevaluated, so it is no read, and a call in it is not inlined and
   writes nothing. Consequence: errors in the body of a function called only inside `$bits` are not reported, as for a
   function that is never called.
+- Skipped assertions: assignments, `++`/`--` and system calls that write an argument (`$cast`, ...) inside one are errors. A
+  call of a user function that writes an output argument or a module variable is NOT detected: the write is dropped with
+  only the skip warning. `expect` is an error. `tests/check_assertion_warnings.py` checks the exact warnings.
+- `if (c) assert (x); else s;`: the else binds to the `if` (LRM, slang, mate); Verilator binds it to the assertion.
+- mate segfaults on an `always` block without timing control (`always begin end`). Older bug, not fixed; the user was asked.
 - Legal code mate rejects, found while reviewing `$bits` (not fixed): `v ? u : v` with a multi-bit condition (DFG validate
   error, 1-bit MUX keys), default subroutine arguments, output actuals that are not a simple identifier.
 - **A struct member that is never driven silently reads 0** (`hierarchy_elaboration.cpp:138-143` connects every leaf to

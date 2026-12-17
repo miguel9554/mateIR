@@ -20,6 +20,7 @@ MANIFEST = TESTS_DIR / "regression_tests.txt"
 DFG_API_GUARD = TESTS_DIR / "check_dfg_api_surface.py"
 MODULE_NODE_API_GUARD = TESTS_DIR / "check_module_node_api_surface.py"
 LANG_METADATA_CHECK = TESTS_DIR / "check_lang_metadata.py"
+ASSERTION_WARNINGS_CHECK = TESTS_DIR / "check_assertion_warnings.py"
 sys.path.insert(0, str(TESTS_DIR))
 from check_ir_roundtrip import check_roundtrip  # noqa: E402
 import check_mateq  # noqa: E402
@@ -369,6 +370,17 @@ def run_lang_metadata_check(mate_binary):
     return result.returncode == 0, output
 
 
+def run_assertion_warnings_check(mate_binary):
+    """Assert the exact list of skipped-assertion warnings for tests/assert_skip."""
+    result = subprocess.run(
+        [sys.executable, str(ASSERTION_WARNINGS_CHECK), str(mate_binary)],
+        capture_output=True,
+        text=True,
+    )
+    output = result.stdout + result.stderr
+    return result.returncode == 0, output
+
+
 def run_dfg_api_guard():
     """Run source-level API guard checks before build/test."""
     result = subprocess.run(
@@ -704,6 +716,25 @@ def main():
     if not ok:
         write_summary(run_logs_dir, summary)
         print(f"{RED}Language-metadata artifact check failed{RESET}")
+        print(output)
+        sys.exit(1)
+
+    print("Checking skipped-assertion warnings...", flush=True)
+    ok, output = run_assertion_warnings_check(mate_binary)
+    summary["steps"]["assertion_warnings_check"] = {
+        "log": str((run_logs_dir / "assertion_warnings_check.log").relative_to(REPO_ROOT)),
+        "ok": ok,
+    }
+    write_text_log(
+        run_logs_dir / "assertion_warnings_check.log",
+        "Skipped-assertion warnings check",
+        output,
+        ok=ok,
+        metadata={"step": "assertion_warnings_check"},
+    )
+    if not ok:
+        write_summary(run_logs_dir, summary)
+        print(f"{RED}Skipped-assertion warnings check failed{RESET}")
         print(output)
         sys.exit(1)
 

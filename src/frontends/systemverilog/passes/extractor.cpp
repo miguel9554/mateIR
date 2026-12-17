@@ -5,6 +5,7 @@
 #include "util/source_loc_resolve.h"
 
 #include <algorithm>
+#include <iostream>
 #include <memory>
 #include <set>
 #include <span>
@@ -22,6 +23,189 @@ using namespace mate;
 
 namespace {
 
+// Finds side effects in an expression that simulation executes but a skipped assertion would drop:
+// assignments (plain, compound, nonblocking), ++ / --, and system calls that write an argument or
+// have state ($cast, $sscanf, $random, $fopen, ...). `<=` is LessThanEqualExpression, not an
+// assignment kind. Not detected: calls of USER functions with output arguments or module writes.
+class SideEffectFinder : public SyntaxVisitor<SideEffectFinder> {
+public:
+    SideEffectFinder(const slang::SourceManager& sm, std::vector<CompilerError>& errors)
+        : sm(sm), errors(errors) {}
+
+    void handle(const BinaryExpressionSyntax& node) {
+        switch (node.kind) {
+            case SyntaxKind::AssignmentExpression:
+            case SyntaxKind::AddAssignmentExpression:
+            case SyntaxKind::SubtractAssignmentExpression:
+            case SyntaxKind::MultiplyAssignmentExpression:
+            case SyntaxKind::DivideAssignmentExpression:
+            case SyntaxKind::ModAssignmentExpression:
+            case SyntaxKind::AndAssignmentExpression:
+            case SyntaxKind::OrAssignmentExpression:
+            case SyntaxKind::XorAssignmentExpression:
+            case SyntaxKind::LogicalLeftShiftAssignmentExpression:
+            case SyntaxKind::LogicalRightShiftAssignmentExpression:
+            case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
+            case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
+            case SyntaxKind::NonblockingAssignmentExpression:
+                report(node);
+                break;
+            default:
+                break;
+        }
+        visitDefault(node);
+    }
+    // System functions / tasks that write an argument or have state: simulation executes them.
+    void handle(const InvocationExpressionSyntax& node) {
+        if (node.left->kind == SyntaxKind::SystemName) {
+            const std::string name(
+                node.left->as<SystemNameSyntax>().systemIdentifier.valueText());
+            static const std::set<std::string> exact = {
+                "$cast", "$sscanf", "$fscanf", "$sformat", "$fgets", "$fgetc", "$fread",
+                "$value$plusargs", "$random", "$urandom", "$urandom_range", "$fopen", "$fclose"};
+            static const char* const prefixes[] = {"$swrite", "$readmem", "$dist_"};
+            bool stateful = exact.contains(name);
+            for (const char* prefix : prefixes) {
+                if (name.rfind(prefix, 0) == 0) stateful = true;
+            }
+            if (stateful) report(node, "call of " + name);
+        }
+        visitDefault(node);
+    }
+    void handle(const PrefixUnaryExpressionSyntax& node) {
+        if (node.kind == SyntaxKind::UnaryPreincrementExpression ||
+            node.kind == SyntaxKind::UnaryPredecrementExpression) report(node);
+        visitDefault(node);
+    }
+    void handle(const PostfixUnaryExpressionSyntax& node) {
+        if (node.kind == SyntaxKind::PostincrementExpression ||
+            node.kind == SyntaxKind::PostdecrementExpression) report(node);
+        visitDefault(node);
+    }
+
+private:
+    const slang::SourceManager& sm;
+    std::vector<CompilerError>& errors;
+    void report(const SyntaxNode& node, const std::string& what = "assignment, ++ or --") {
+        errors.emplace_back(
+            "Side effect (" + what + ") in an assertion: the assertion is skipped, so "
+            "it would be silently dropped", resolveSourceLoc(node, sm));
+    }
+};
+
+// Assertions are not supported and not elaborated: every concurrent / immediate assertion
+// statement (module item, generate item, procedural statement, function / task body) is skipped
+// with one warning at its source location. The scanner runs over the whole syntax tree once, so
+// the warning is per assertion node in the source, not per instance, generate iteration or call.
+// The pass and failure branches may only call message / stop tasks; anything else is an error
+// (collected like the other extraction errors). The assertion's expression is never elaborated;
+// only an immediate assertion's expression and the task arguments are checked for side effects
+// (a skipped assertion must not drop an assignment or ++ / --). User function calls with output
+// arguments or module writes inside an assertion are not detected.
+class AssertionScanner : public SyntaxVisitor<AssertionScanner> {
+public:
+    AssertionScanner(const slang::SourceManager& sm, const std::set<std::string>& externalModules)
+        : sm(sm), externalModules(externalModules) {}
+
+    std::vector<CompilerError> errors;
+
+    // An external module is extracted header-only: its body is never used.
+    void handle(const ModuleDeclarationSyntax& node) {
+        if (node.kind == SyntaxKind::ModuleDeclaration &&
+            externalModules.contains(std::string(node.header->as<ModuleHeaderSyntax>().name.valueText()))) {
+            return;
+        }
+        visitDefault(node);
+    }
+
+    void handle(const ConcurrentAssertionStatementSyntax& node) {
+        const auto loc = resolveSourceLoc(node, sm);
+        switch (node.kind) {
+            case SyntaxKind::AssertPropertyStatement:
+            case SyntaxKind::AssumePropertyStatement:
+            case SyntaxKind::CoverPropertyStatement:
+            case SyntaxKind::CoverSequenceStatement:
+            case SyntaxKind::RestrictPropertyStatement:
+                break;
+            default:  // expect: a blocking wait on a property, not a checker
+                errors.emplace_back("Unsupported statement: " + std::string(toString(node.kind)) +
+                                    " (assertions are skipped, but this one is not an assertion)",
+                                    loc);
+                return;
+        }
+        skipped(node.keyword.valueText(), node.propertyOrSequence.valueText(), loc);
+        checkActionBlock(*node.action);
+    }
+
+    void handle(const ImmediateAssertionStatementSyntax& node) {
+        const auto loc = resolveSourceLoc(node, sm);
+        std::string form(node.keyword.valueText());
+        if (node.delay) form += node.delay->finalKeyword.valid() ? " final" : " #0";
+        skipped(form, "", loc);
+        SideEffectFinder finder(sm, errors);
+        node.expr->visit(finder);
+        checkActionBlock(*node.action);
+    }
+
+private:
+    const slang::SourceManager& sm;
+    const std::set<std::string>& externalModules;
+
+    void skipped(std::string_view keyword, std::string_view what, const SourceLoc& loc) {
+        std::cerr << "WARNING: " << loc.str() << ": assertion skipped (" << keyword;
+        if (!what.empty()) std::cerr << ' ' << what;
+        std::cerr << "); assertions are not supported\n";
+    }
+
+    void checkActionBlock(const ActionBlockSyntax& action) {
+        if (action.statement) checkBranch(*action.statement);
+        if (action.elseClause) checkBranch(action.elseClause->clause->as<StatementSyntax>());
+    }
+
+    // A branch is message / stop tasks only, possibly in begin/end or empty.
+    void checkBranch(const StatementSyntax& stmt) {
+        switch (stmt.kind) {
+            case SyntaxKind::EmptyStatement:
+                return;
+            case SyntaxKind::SequentialBlockStatement:
+                for (const auto* item : stmt.as<BlockStatementSyntax>().items) {
+                    if (item->kind == SyntaxKind::DataDeclaration) reject(*item);
+                    else checkBranch(item->as<StatementSyntax>());
+                }
+                return;
+            case SyntaxKind::ExpressionStatement: {
+                const ExpressionSyntax* expr = stmt.as<ExpressionStatementSyntax>().expr;
+                std::string_view name;
+                if (expr->kind == SyntaxKind::InvocationExpression &&
+                    expr->as<InvocationExpressionSyntax>().left->kind == SyntaxKind::SystemName) {
+                    name = expr->as<InvocationExpressionSyntax>().left->as<SystemNameSyntax>()
+                               .systemIdentifier.valueText();
+                } else if (expr->kind == SyntaxKind::SystemName) {  // `$stop;`
+                    name = expr->as<SystemNameSyntax>().systemIdentifier.valueText();
+                }
+                static const std::set<std::string_view> allowed = {
+                    "$error", "$fatal", "$warning", "$info", "$display", "$stop", "$finish"};
+                if (allowed.contains(name)) {
+                    SideEffectFinder finder(sm, errors);
+                    expr->visit(finder);
+                    return;
+                }
+                reject(stmt);
+                return;
+            }
+            default:
+                reject(stmt);
+        }
+    }
+
+    void reject(const SyntaxNode& node) {
+        errors.emplace_back(
+            "Unsupported statement in an assertion branch (only $error, $fatal, $warning, $info, "
+            "$display, $stop, $finish calls are allowed): " + std::string(toString(node.kind)),
+            resolveSourceLoc(node, sm));
+    }
+};
+
 // Visitor to find flop names (LHS of non-blocking assignments)
 class FlopFinderVisitor : public SyntaxVisitor<FlopFinderVisitor> {
 public:
@@ -37,6 +221,9 @@ public:
     void handle(const GenerateBlockSyntax&) {}
     // Stop traversal into function/task bodies — their assignments are NOT module-level flops
     void handle(const FunctionDeclarationSyntax&) {}
+    // Skipped assertions are never looked into (see AssertionScanner)
+    void handle(const ConcurrentAssertionStatementSyntax&) {}
+    void handle(const ImmediateAssertionStatementSyntax&) {}
 
     void handle(const BinaryExpressionSyntax& node) {
         if (node.kind == SyntaxKind::NonblockingAssignmentExpression) {
@@ -305,6 +492,8 @@ public:
         SyntaxKind::FunctionDeclaration,
         SyntaxKind::TaskDeclaration,
         SyntaxKind::ContinuousAssign,
+        SyntaxKind::ConcurrentAssertionMember,
+        SyntaxKind::ImmediateAssertionMember,
         SyntaxKind::TypedefDeclaration,
         SyntaxKind::PackageImportDeclaration,
         // SyntaxKind::DefParam,
@@ -670,6 +859,10 @@ public:
         // Do NOT call visitDefault — we store the raw pointer; body elaborated later
     }
 
+    // Assertions are skipped (AssertionScanner reports them); never visited here.
+    void handle(const ConcurrentAssertionStatementSyntax&) {}
+    void handle(const ImmediateAssertionStatementSyntax&) {}
+
     void handle(const ProceduralBlockSyntax& node) {
         if (!currentModule) throw CompilerError(
                 "Procedural block must be inside module.", resolveSourceLoc(node, sm));
@@ -828,6 +1021,9 @@ std::optional<std::string> externalPortTypeName(
 
 ExtractedIR buildIR(const SyntaxTree& tree, const std::set<std::string>& externalModules) {
     IRBuilderVisitor visitor(tree.sourceManager(), externalModules);
+    AssertionScanner assertions(tree.sourceManager(), externalModules);
+    tree.root().visit(assertions);
+    visitor.errors.insert(visitor.errors.end(), assertions.errors.begin(), assertions.errors.end());
     try {
         tree.root().visit(visitor);
     } catch (const CompilerError& e) {

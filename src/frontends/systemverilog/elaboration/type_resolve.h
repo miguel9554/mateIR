@@ -99,6 +99,13 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
                           const std::string& typeIdentity,
                           const PackageRegistry* pkgRegistry);
 
+Type resolveLocalparamType(const UnresolvedParam& param,
+                           const ParameterContext& ctx,
+                           const ConstScope& scope,
+                           const std::string& typeIdentity,
+                           const PackageRegistry& pkgRegistry,
+                           const slang::SourceManager& sourceManager);
+
 // Resolve all packages into a PackageRegistry
 PackageRegistry resolvePackages(
     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,

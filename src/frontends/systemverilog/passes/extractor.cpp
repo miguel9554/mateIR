@@ -9,6 +9,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
@@ -255,8 +256,7 @@ public:
     std::vector<ImportSpec> globalImports;
     // Compilation-unit scope typedefs, visible in every module declared after
     // them.
-    std::vector<UnresolvedTypedef> fileScopeEnumTypedefs;
-    std::vector<UnresolvedTypedef> fileScopeStructTypedefs;
+    std::vector<UnresolvedTypedef> fileScopeTypedefs;
     UnresolvedModule* currentModule = nullptr;
     UnresolvedPackage* currentPackage = nullptr;
 
@@ -284,6 +284,7 @@ public:
     static constexpr SyntaxKind allowedMembers[] = {
         SyntaxKind::DataDeclaration,
         SyntaxKind::NetDeclaration,
+        SyntaxKind::PortDeclaration,
         SyntaxKind::ParameterDeclarationStatement,
         SyntaxKind::GenvarDeclaration,
         SyntaxKind::EmptyMember,
@@ -384,12 +385,14 @@ public:
     }
 
     void handleModule(const ModuleDeclarationSyntax& node) {
-        auto headerInfo = extractModuleHeader(*node.header, sm, /*allowTypeParameters=*/true);
+        std::vector<const MemberSyntax*> bodyMembers(node.members.begin(), node.members.end());
+        auto headerInfo = extractModuleHeader(*node.header, sm, /*allowTypeParameters=*/true,
+                                              bodyMembers);
 
         auto module = std::make_unique<UnresolvedModule>();
         module->name = std::move(headerInfo.name);
-        module->fileScopeEnumTypedefs = fileScopeEnumTypedefs;
-        module->fileScopeStructTypedefs = fileScopeStructTypedefs;
+        module->hasNonAnsiPorts = headerInfo.hasNonAnsiPorts;
+        module->fileScopeTypedefs = fileScopeTypedefs;
         module->parameters = std::move(headerInfo.parameters);
         module->localparams = std::move(headerInfo.localparams);
         module->inputs = std::move(headerInfo.inputs);
@@ -517,11 +520,25 @@ public:
                   std::back_inserter(currentModule->signals));
     }
 
+    void handle(const PortDeclarationSyntax& node) {
+        if (!currentModule) throw CompilerError(
+                "Port declaration must be inside module.", resolveSourceLoc(node, sm));
+        if (!currentModule->hasNonAnsiPorts) {
+            throw CompilerError(
+                "Mixing ANSI and non-ANSI port declarations is not supported",
+                resolveSourceLoc(node, sm));
+        }
+        // Non-ANSI port declarations were already extracted into inputs/outputs
+        // when the module header was processed.
+    }
+
     void handle(const ParameterDeclarationStatementSyntax& node) {
         if (currentPackage) return;
         if (!currentModule) throw CompilerError(
             "Parameter declaration must be inside module or package.", resolveSourceLoc(node, sm));
-        currentModule->localparams = extractParameter(node.parameter, currentModule->localparams, sm);
+        const bool allowType = node.parameter->keyword.kind == slang::parsing::TokenKind::LocalParamKeyword;
+        currentModule->localparams = extractParameter(
+            node.parameter, currentModule->localparams, sm, allowType);
     }
 
     void handle(const DataDeclarationSyntax& node) {
@@ -586,49 +603,45 @@ public:
     }
 
     void handle(const TypedefDeclarationSyntax& node) {
-        // Typedefs outside any module or package have compilation-unit scope:
-        // they are collected here and seeded into every subsequently declared
-        // module (see module creation in handle(ModuleDeclarationSyntax)).
+        // Only direct compilation-unit members seed subsequently declared
+        // modules. In particular, walking a class must not export its typedefs.
         const bool fileScope = !currentModule && !currentPackage;
+        if (fileScope && (!node.parent || node.parent->kind != SyntaxKind::CompilationUnit)) {
+            return;
+        }
         const std::string typeName(node.name.valueText());
+        const UnresolvedTypedef td{.name = typeName, .syntax = node.type,
+                                   .dimensions = &node.dimensions};
+        if (node.type->kind == SyntaxKind::UnionType) {
+            throw CompilerError("union types are not supported", resolveSourceLoc(node, sm));
+        }
+        if (fileScope) {
+            fileScopeTypedefs.push_back(td);
+            return;
+        }
         if (node.type->kind == SyntaxKind::EnumType) {
-            UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
             if (currentPackage) {
                 currentPackage->enumTypedefs.push_back(td);
-            } else if (currentModule) {
-                currentModule->enumTypedefs.push_back(td);
             } else {
-                fileScopeEnumTypedefs.push_back(td);
+                currentModule->enumTypedefs.push_back(td);
             }
             return;
         }
         if (node.type->kind == SyntaxKind::StructType) {
-            UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
             if (currentPackage) {
                 currentPackage->structTypedefs.push_back(td);
-            } else if (currentModule) {
-                currentModule->structTypedefs.push_back(td);
             } else {
-                fileScopeStructTypedefs.push_back(td);
+                currentModule->structTypedefs.push_back(td);
             }
             return;
         }
-        if (fileScope) throw CompilerError(
-            "Only enum and struct typedefs are supported at compilation-unit scope.",
-            resolveSourceLoc(node, sm));
-        if (node.type->kind == SyntaxKind::UnionType) {
-            throw CompilerError(
-                "union types are not supported",
-                resolveSourceLoc(node, sm));
-        }
         // Package members are elaborated in source order from their retained
-        // syntax nodes. Allow aliases of supported underlying types through;
-        // resolvePackages validates the underlying type.
+        // syntax nodes; resolvePackages handles general typedefs there.
         if (currentPackage) return;
-        throw CompilerError(
-            "Only enum and struct typedefs are supported (got " +
-            std::string(toString(node.type->kind)) + ")",
-            resolveSourceLoc(node, sm));
+
+        // General module-scope typedef: resolve it during elaboration so
+        // parameter-dependent dimensions are known.
+        currentModule->typedefs.push_back(td);
     }
 
     void handle(const GenerateRegionSyntax& node) {
@@ -806,11 +819,8 @@ std::optional<std::string> externalPortTypeName(
     if (imported) return imported;
     // Compilation-unit ($unit) scope typedefs are referenceable by their bare
     // name from any file compiled in the same compilation unit.
-    auto inList = [&](const std::vector<UnresolvedTypedef>& tds) {
-        return std::any_of(tds.begin(), tds.end(),
-                           [&](const auto& td) { return td.name == type_name; });
-    };
-    if (inList(module.fileScopeEnumTypedefs) || inList(module.fileScopeStructTypedefs)) {
+    if (std::any_of(module.fileScopeTypedefs.begin(), module.fileScopeTypedefs.end(),
+                    [&](const auto& td) { return td.name == type_name; })) {
         return type_name;
     }
     return std::nullopt;

@@ -8,6 +8,10 @@
 # is a comma-separated list passed to the sim as PLUSARGS.
 # Comment out a line to skip that test.
 
+nonansi_port_ok PASS
+nonansi_ansi_mix_fail FAIL Mixing ANSI and non-ANSI port declarations is not supported
+nonansi_port_unmatched_fail FAIL Body port declaration for 'extra_in' does not match any port in the module header
+
 apb_gpio PASS
 mateq_domains PASS
 array_indexing PASS
@@ -505,3 +509,10 @@ lifetime_static_keywordless_init_fail FAIL Initializer on static variable declar
 lifetime_static_explicit_init_fail FAIL Initializer on static variable declaration 'x'
 always_latch_fail FAIL Disallowed module member: AlwaysLatchBlock
 lifetime_static_override_module_auto_fail FAIL Initializer on static variable declaration 'x'
+pragma_translate_off_pass PASS
+pragma_translate_off_mismatch_fail FAIL Unmatched '// pragma translate_off'
+typedef_unit_alias_ok PASS
+localparam_type_ok PASS
+localparam_type_override_fail FAIL it is a localparam, which cannot be overridden
+localparam_type_struct_sign_fail FAIL Explicit struct signing in type localparams is not supported
+localparam_type_struct_unpacked_fail FAIL Unpacked structs in type localparams are not supported

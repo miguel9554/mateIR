@@ -4,6 +4,7 @@
 #include "util/source_loc_resolve.h"
 
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 #include "slang/syntax/AllSyntax.h"
@@ -22,10 +23,29 @@ UnresolvedType extractDataType(const DataTypeSyntax& syntax) {
 
 std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSyntax* declaration,
                                              std::vector<UnresolvedParam> params,
-                                             const slang::SourceManager& sm) {
+                                             const slang::SourceManager& sm,
+                                             bool allowTypeParameters) {
     if (declaration->kind == SyntaxKind::TypeParameterDeclaration) {
-        throw CompilerError("Type parameters are only supported in module headers",
-                            resolveSourceLoc(*declaration, sm));
+        if (!allowTypeParameters) {
+            throw CompilerError("Type parameters are only supported in module headers",
+                                resolveSourceLoc(*declaration, sm));
+        }
+        const auto& typeDecl = declaration->as<TypeParameterDeclarationSyntax>();
+        if (typeDecl.typeRestriction) {
+            throw CompilerError("Type parameter restrictions are not supported",
+                                resolveSourceLoc(*typeDecl.typeRestriction, sm));
+        }
+        for (const auto* declarator : typeDecl.declarators) {
+            params.push_back(UnresolvedParam{
+                .name = std::string(declarator->name.valueText()),
+                .kind = UnresolvedParam::Kind::Type,
+                .type = {},
+                .dimensions = {},
+                .defaultType = declarator->assignment ? declarator->assignment->type.get() : nullptr,
+                .typeParamLoc = resolveSourceLoc(*declarator, sm),
+            });
+        }
+        return params;
     }
     auto& paramDeclaration = declaration->as<ParameterDeclarationSyntax>();
     UnresolvedType typeInfo = extractDataType(*paramDeclaration.type);
@@ -47,9 +67,138 @@ std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSynt
     return params;
 }
 
+static void extractOnePort(UnresolvedModule& info,
+                           const PortHeaderSyntax& header,
+                           const DeclaratorSyntax& declarator,
+                           const std::string& portName,
+                           TokenKind& prevDir,
+                           const DataTypeSyntax*& prevType,
+                           bool allowInherit) {
+    auto resolveInherited = [&](TokenKind dir, const DataTypeSyntax& dt,
+                                TokenKind& outDir, const DataTypeSyntax*& outType) {
+        outDir = dir;
+        outType = &dt;
+        if (dir != TokenKind::Unknown) return;
+
+        if (!allowInherit) {
+            throw CompilerError(
+                "Port '" + portName + "' has no direction. If this is an "
+                "interface port, a declaration-site modport is required "
+                "(e.g. my_if.master " + portName + ")");
+        }
+
+        // A named type here may be a bare interface port (`my_if p`), which must
+        // keep failing; only implicit types (omitted or dims-only) inherit.
+        if (!prevType || prevDir == TokenKind::Unknown ||
+            dt.kind != SyntaxKind::ImplicitType) {
+            throw CompilerError(
+                "Port '" + portName + "' has no direction. If this is an "
+                "interface port, a declaration-site modport is required "
+                "(e.g. my_if.master " + portName + ")");
+        }
+        outDir = prevDir;
+        if (dt.kind == SyntaxKind::ImplicitType) {
+            auto& imp = dt.as<ImplicitTypeSyntax>();
+            if (!imp.signing && imp.dimensions.empty()) outType = prevType;
+        }
+    };
+
+    if (header.kind == SyntaxKind::InterfacePortHeader) {
+        auto& ifaceHeader = header.as<InterfacePortHeaderSyntax>();
+        if (ifaceHeader.nameOrKeyword.kind == TokenKind::InterfaceKeyword) {
+            throw CompilerError(
+                "Generic 'interface' ports are not supported; name the interface "
+                "type with a modport (e.g. my_if.master " + portName + ")");
+        }
+        if (!ifaceHeader.modport) {
+            throw CompilerError(
+                "Interface port '" + portName + "' requires a declaration-site "
+                "modport (e.g. " +
+                std::string(ifaceHeader.nameOrKeyword.valueText()) +
+                ".<modport> " + portName + ")");
+        }
+        info.interfacePorts.push_back(UnresolvedInterfacePort{
+            .port_name = portName,
+            .interface_name = std::string(ifaceHeader.nameOrKeyword.valueText()),
+            .modport_name = std::string(ifaceHeader.modport->member.valueText()),
+            .dimensions = {&(declarator.dimensions)},
+        });
+    }
+    else if (header.kind == SyntaxKind::VariablePortHeader) {
+        auto& varHeader = header.as<VariablePortHeaderSyntax>();
+        TokenKind dir;
+        const DataTypeSyntax* dtSyn;
+        resolveInherited(varHeader.direction.kind, *varHeader.dataType, dir, dtSyn);
+        prevDir = dir;
+        prevType = dtSyn;
+        UnresolvedType typeInfo = extractDataType(*dtSyn);
+
+        UnresolvedSignal portInfo{
+            .name = portName,
+            .type = typeInfo,
+            .dimensions = {&(declarator.dimensions)},
+            .initializer = declarator.initializer
+                ? declarator.initializer->expr.get()
+                : nullptr,
+            .declarator = &declarator,
+        };
+
+        if (dir == TokenKind::InputKeyword) {
+            if (portInfo.initializer) {
+                throw CompilerError(
+                    "Default values on input ports are not supported: " + portName);
+            }
+            info.inputs.push_back(portInfo);
+        } else if (dir == TokenKind::OutputKeyword) {
+            info.outputs.push_back(portInfo);
+        } else if (dir == TokenKind::Unknown) {
+            throw CompilerError(
+                "Port '" + portName + "' has no direction. If this is an "
+                "interface port, a declaration-site modport is required "
+                "(e.g. my_if.master " + portName + ")");
+        } else {
+            throw CompilerError("Unsupported port direction");
+        }
+    }
+    else if (header.kind == SyntaxKind::NetPortHeader) {
+        auto& netHeader = header.as<NetPortHeaderSyntax>();
+        TokenKind dir;
+        const DataTypeSyntax* dtSyn;
+        resolveInherited(netHeader.direction.kind, *netHeader.dataType, dir, dtSyn);
+        prevDir = dir;
+        prevType = dtSyn;
+        UnresolvedType typeInfo = extractDataType(*dtSyn);
+
+        if (declarator.initializer) {
+            throw CompilerError(
+                "Initializers on net ports are not supported: " + portName);
+        }
+        UnresolvedSignal portInfo{
+            .name = portName,
+            .type = typeInfo,
+            .dimensions = {&(declarator.dimensions)},
+            .declarator = &declarator,
+        };
+
+        if (dir == TokenKind::InputKeyword) {
+            info.inputs.push_back(portInfo);
+        } else if (dir == TokenKind::OutputKeyword) {
+            info.outputs.push_back(portInfo);
+        } else if (dir == TokenKind::Unknown) {
+            throw CompilerError(
+                "Port '" + portName + "' has no direction. If this is an "
+                "interface port, a declaration-site modport is required "
+                "(e.g. my_if.master " + portName + ")");
+        } else {
+            throw CompilerError("Unsupported port direction");
+        }
+    }
+}
+
 UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
                                      const slang::SourceManager& sm,
-                                     bool allowTypeParameters) {
+                                     bool allowTypeParameters,
+                                     const std::vector<const MemberSyntax*>& bodyMembers) {
     UnresolvedModule info;
     info.name = std::string(header.name.valueText());
 
@@ -80,164 +229,108 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
             if (kw == TokenKind::LocalParamKeyword) lastLocal = true;
             else if (kw == TokenKind::ParameterKeyword) lastLocal = false;
             auto& target = lastLocal ? info.localparams : info.parameters;
-            if (allowTypeParameters && declaration->kind == SyntaxKind::TypeParameterDeclaration) {
-                const auto& typeDecl = declaration->as<TypeParameterDeclarationSyntax>();
-                if (typeDecl.typeRestriction) {
-                    throw CompilerError("Type parameter restrictions are not supported",
-                                        resolveSourceLoc(*typeDecl.typeRestriction, sm));
-                }
-                for (const auto* declarator : typeDecl.declarators) {
-                    target.push_back(UnresolvedParam{
-                        .name = std::string(declarator->name.valueText()),
-                        .kind = UnresolvedParam::Kind::Type,
-                        .type = {},
-                        .dimensions = {},
-                        .defaultType = declarator->assignment ? declarator->assignment->type.get() : nullptr,
-                        .typeParamLoc = resolveSourceLoc(*declarator, sm),
-                        .header_order = order++,
-                    });
-                }
-                continue;
-            }
             const size_t before = target.size();
-            target = extractParameter(declaration, std::move(target), sm);
+            target = extractParameter(declaration, std::move(target), sm, allowTypeParameters);
             for (size_t i = before; i < target.size(); ++i) target[i].header_order = order++;
         }
     }
 
     // Extract ports
     if (header.ports) {
-        if (header.ports->kind != SyntaxKind::AnsiPortList) {
-            throw CompilerError("Only ANSI port lists supported");
-        }
-
-        auto& ansiPorts = header.ports->as<AnsiPortListSyntax>();
-        // IEEE 1800-2023 23.2.2.3: a port with no direction inherits direction
-        // (and, if it also has no type, the data type) from the previous port.
-        TokenKind prevDir = TokenKind::Unknown;
-        const DataTypeSyntax* prevType = nullptr;
-        auto resolveInherited = [&](TokenKind dir, const DataTypeSyntax& dt,
-                                    const std::string& portName,
-                                    TokenKind& outDir, const DataTypeSyntax*& outType) {
-            outDir = dir;
-            outType = &dt;
-            if (dir != TokenKind::Unknown) return;
-            // A named type here may be a bare interface port (`my_if p`), which must
-            // keep failing; only implicit types (omitted or dims-only) inherit.
-            if (!prevType || prevDir == TokenKind::Unknown ||
-                dt.kind != SyntaxKind::ImplicitType) {
-                throw CompilerError(
-                    "Port '" + portName + "' has no direction. If this is an "
-                    "interface port, a declaration-site modport is required "
-                    "(e.g. my_if.master " + portName + ")");
-            }
-            outDir = prevDir;
-            if (dt.kind == SyntaxKind::ImplicitType) {
-                auto& imp = dt.as<ImplicitTypeSyntax>();
-                if (!imp.signing && imp.dimensions.empty()) outType = prevType;
-            }
-        };
-        for (auto* member : ansiPorts.ports) {
-            if (member->kind != SyntaxKind::ImplicitAnsiPort) {
-                throw CompilerError("Only implicit ANSI ports supported");
-            }
-
-            auto& port = member->as<ImplicitAnsiPortSyntax>();
-            std::string portName = std::string(port.declarator->name.valueText());
-
-            // Get direction and dataType from header
-            if (port.header->kind == SyntaxKind::InterfacePortHeader) {
-                auto& ifaceHeader = port.header->as<InterfacePortHeaderSyntax>();
-                if (ifaceHeader.nameOrKeyword.kind == TokenKind::InterfaceKeyword) {
-                    throw CompilerError(
-                        "Generic 'interface' ports are not supported; name the interface "
-                        "type with a modport (e.g. my_if.master " + portName + ")");
+        if (header.ports->kind == SyntaxKind::AnsiPortList) {
+            auto& ansiPorts = header.ports->as<AnsiPortListSyntax>();
+            TokenKind prevDir = TokenKind::Unknown;
+            const DataTypeSyntax* prevType = nullptr;
+            for (auto* member : ansiPorts.ports) {
+                if (member->kind != SyntaxKind::ImplicitAnsiPort) {
+                    throw CompilerError("Only implicit ANSI ports supported");
                 }
-                if (!ifaceHeader.modport) {
-                    throw CompilerError(
-                        "Interface port '" + portName + "' requires a declaration-site "
-                        "modport (e.g. " +
-                        std::string(ifaceHeader.nameOrKeyword.valueText()) +
-                        ".<modport> " + portName + ")");
-                }
-                info.interfacePorts.push_back(UnresolvedInterfacePort{
-                    .port_name = portName,
-                    .interface_name = std::string(ifaceHeader.nameOrKeyword.valueText()),
-                    .modport_name = std::string(ifaceHeader.modport->member.valueText()),
-                    .dimensions = {&(port.declarator->dimensions)},
-                });
+
+                auto& port = member->as<ImplicitAnsiPortSyntax>();
+                std::string portName = std::string(port.declarator->name.valueText());
+                extractOnePort(info, *port.header, *port.declarator, portName,
+                               prevDir, prevType, /*allowInherit=*/true);
             }
-            else if (port.header->kind == SyntaxKind::VariablePortHeader) {
-                auto& varHeader = port.header->as<VariablePortHeaderSyntax>();
-                TokenKind dir;
-                const DataTypeSyntax* dtSyn;
-                resolveInherited(varHeader.direction.kind, *varHeader.dataType, portName,
-                                 dir, dtSyn);
-                prevDir = dir;
-                prevType = dtSyn;
-                UnresolvedType typeInfo = extractDataType(*dtSyn);
+        } else if (header.ports->kind == SyntaxKind::NonAnsiPortList) {
+            if (bodyMembers.empty()) {
+                throw CompilerError("Only ANSI port lists supported");
+            }
 
-                UnresolvedSignal portInfo{
-                    .name = portName,
-                    .type = typeInfo,
-                    .dimensions = {&(port.declarator->dimensions)},
-                    .initializer = port.declarator->initializer
-                        ? port.declarator->initializer->expr.get()
-                        : nullptr,
-                    .declarator = port.declarator,
-                };
+            auto& nonAnsiList = header.ports->as<NonAnsiPortListSyntax>();
+            std::vector<std::string> headerNames;
+            for (auto* member : nonAnsiList.ports) {
+                if (member->kind == SyntaxKind::EmptyNonAnsiPort) {
+                    throw CompilerError("Empty non-ANSI ports are not supported",
+                                        resolveSourceLoc(*member, sm));
+                }
+                if (member->kind != SyntaxKind::ImplicitNonAnsiPort) {
+                    throw CompilerError(
+                        "Only simple named non-ANSI ports are supported",
+                        resolveSourceLoc(*member, sm));
+                }
 
-                if (dir == TokenKind::InputKeyword) {
-                    if (portInfo.initializer) {
+                auto& port = member->as<ImplicitNonAnsiPortSyntax>();
+                if (!port.expr || port.expr->kind != SyntaxKind::PortReference) {
+                    throw CompilerError(
+                        "Only simple named non-ANSI ports are supported",
+                        resolveSourceLoc(*member, sm));
+                }
+
+                auto& ref = port.expr->as<PortReferenceSyntax>();
+                if (ref.select) {
+                    throw CompilerError(
+                        "Bit-selects on non-ANSI ports are not supported",
+                        resolveSourceLoc(*ref.select, sm));
+                }
+
+                headerNames.push_back(std::string(ref.name.valueText()));
+            }
+
+            struct BodyPort {
+                const PortHeaderSyntax* header;
+                const DeclaratorSyntax* declarator;
+                bool matched = false;
+            };
+            std::unordered_map<std::string, BodyPort> bodyPorts;
+            for (auto* member : bodyMembers) {
+                if (member->kind != SyntaxKind::PortDeclaration) continue;
+                auto& portDecl = member->as<PortDeclarationSyntax>();
+                for (auto* declarator : portDecl.declarators) {
+                    std::string name = std::string(declarator->name.valueText());
+                    if (bodyPorts.count(name)) {
                         throw CompilerError(
-                            "Default values on input ports are not supported: " + portName);
+                            "Duplicate body declaration for port '" + name + "'",
+                            resolveSourceLoc(*declarator, sm));
                     }
-                    info.inputs.push_back(portInfo);
-                } else if (dir == TokenKind::OutputKeyword) {
-                    info.outputs.push_back(portInfo);
-                } else if (dir == TokenKind::Unknown) {
-                    throw CompilerError(
-                        "Port '" + portName + "' has no direction. If this is an "
-                        "interface port, a declaration-site modport is required "
-                        "(e.g. my_if.master " + portName + ")");
-                } else {
-                    throw CompilerError("Unsupported port direction");
+                    bodyPorts[name] = BodyPort{portDecl.header, declarator, false};
                 }
             }
-            else if (port.header->kind == SyntaxKind::NetPortHeader) {
-                auto& netHeader = port.header->as<NetPortHeaderSyntax>();
-                TokenKind dir;
-                const DataTypeSyntax* dtSyn;
-                resolveInherited(netHeader.direction.kind, *netHeader.dataType, portName,
-                                 dir, dtSyn);
-                prevDir = dir;
-                prevType = dtSyn;
-                UnresolvedType typeInfo = extractDataType(*dtSyn);
 
-                if (port.declarator->initializer) {
+            TokenKind prevDir = TokenKind::Unknown;
+            const DataTypeSyntax* prevType = nullptr;
+            for (const auto& name : headerNames) {
+                auto it = bodyPorts.find(name);
+                if (it == bodyPorts.end()) {
                     throw CompilerError(
-                        "Initializers on net ports are not supported: " + portName);
+                        "Non-ANSI port '" + name + "' has no direction declaration in the body");
                 }
-                UnresolvedSignal portInfo{
-                    .name = portName,
-                    .type = typeInfo,
-                    .dimensions = {&(port.declarator->dimensions)},
-                    .declarator = port.declarator,
-                };
+                it->second.matched = true;
+                extractOnePort(info, *it->second.header, *it->second.declarator, name,
+                               prevDir, prevType, /*allowInherit=*/false);
+            }
 
-                if (dir == TokenKind::InputKeyword) {
-                    info.inputs.push_back(portInfo);
-                } else if (dir == TokenKind::OutputKeyword) {
-                    info.outputs.push_back(portInfo);
-                } else if (dir == TokenKind::Unknown) {
+            for (const auto& [name, bodyPort] : bodyPorts) {
+                if (!bodyPort.matched) {
                     throw CompilerError(
-                        "Port '" + portName + "' has no direction. If this is an "
-                        "interface port, a declaration-site modport is required "
-                        "(e.g. my_if.master " + portName + ")");
-                } else {
-                    throw CompilerError("Unsupported port direction");
+                        "Body port declaration for '" + name +
+                        "' does not match any port in the module header",
+                        resolveSourceLoc(*bodyPort.declarator, sm));
                 }
             }
+
+            info.hasNonAnsiPorts = true;
+        } else {
+            throw CompilerError("Unsupported port list kind");
         }
     }
 

@@ -4779,32 +4779,32 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Compilation-unit scope typedefs are visible to header parameters and
     // ports; register them before either resolves. They can only reference
     // package imports and earlier file-scope typedefs, never module state.
-    for (const auto& td : unresolved.fileScopeEnumTypedefs) {
+    for (const auto& td : unresolved.fileScopeTypedefs) {
+        const auto loc = resolveSourceLoc(*td.syntax, sourceManager);
         if (symbolTable.findInScope(unitScope, td.name)) {
-            throw CompilerError(
-                "Duplicate compilation-unit typedef: " + td.name);
+            throw CompilerError("Duplicate compilation-unit typedef: " + td.name, loc);
         }
-        const Type enumType = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, *localCtx,
-                                              unitConstScope, &pkgRegistry, &sourceManager);
-        namedTypeRegistry[td.name] = composeType(
-            enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
-        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
-        for (const auto& member : enumType.enumInfo().members) {
-            localCtx->values[member.name] = enumMemberConstant(enumType, member);
-            symbolTable.declare(unitScope, member.name, SymKind::EnumMember, enumType,
-                                ParamRef{member.name});
-        }
-    }
-    for (const auto& td : unresolved.fileScopeStructTypedefs) {
-        if (symbolTable.findInScope(unitScope, td.name)) {
-            throw CompilerError(
-                "Duplicate compilation-unit typedef: " + td.name);
+        Type baseType;
+        if (td.syntax->kind == SyntaxKind::EnumType) {
+            baseType = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, *localCtx,
+                                       unitConstScope, &pkgRegistry, &sourceManager);
+        } else if (td.syntax->kind == SyntaxKind::StructType) {
+            baseType = resolveStructTypedef(td, *localCtx, unitConstScope,
+                                           "$unit::" + td.name, &pkgRegistry);
+        } else {
+            baseType = resolveType(*td.syntax, *localCtx, unitConstScope,
+                                   &pkgRegistry, &sourceManager);
         }
         namedTypeRegistry[td.name] = composeType(
-            resolveStructTypedef(
-                td, *localCtx, unitConstScope, "$unit::" + td.name, &pkgRegistry),
-            {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
-        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
+            baseType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope), loc);
+        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name], loc);
+        if (td.syntax->kind == SyntaxKind::EnumType) {
+            for (const auto& member : baseType.enumInfo().members) {
+                localCtx->values[member.name] = enumMemberConstant(baseType, member);
+                symbolTable.declare(unitScope, member.name, SymKind::EnumMember, baseType,
+                                    ParamRef{member.name});
+            }
+        }
     }
 
     // Where a parameter is declared, for errors reported at its declaration.
@@ -5097,10 +5097,31 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                                        resolveSourceLoc(*td.syntax, sourceManager));
             }});
     }
+    for (const auto& td : unresolved.typedefs) {
+        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
+            requireFreshTypeName(td.name);
+            namedTypeRegistry[td.name] = composeType(
+                resolveType(*td.syntax, *localCtx, modScope, &pkgRegistry, &sourceManager),
+                {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
+            symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry[td.name],
+                                       resolveSourceLoc(*td.syntax, sourceManager));
+            }});
+    }
     // Resolve localparams (cannot be overridden by instantiation context)
     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
     for (const auto& param : unresolved.localparams) {
         if (param.header_order >= 0) continue;  // resolved with the header parameters
+        if (param.kind == UnresolvedParam::Kind::Type) {
+            bodyItems.push_back({param.typeParamLoc.value(), [&]() {
+                requireFreshTypeName(param.name);
+                namedTypeRegistry[param.name] = resolveLocalparamType(
+                    param, *localCtx, modScope, unresolved.name + "::" + param.name,
+                    pkgRegistry, sourceManager);
+                symbolTable.declareTypedef(moduleScope, param.name, namedTypeRegistry[param.name],
+                                           param.typeParamLoc);
+            }});
+            continue;
+        }
         if (!param.defaultValue) {
             throw CompilerError("localparam '" + param.name + "' has no value");
         }

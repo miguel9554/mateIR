@@ -700,6 +700,41 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
         typedefDecl.name, typeIdentity, !structSyntax.packed.isMissing(), std::move(fields));
 }
 
+Type resolveLocalparamType(const UnresolvedParam& param,
+                           const ParameterContext& ctx,
+                           const ConstScope& scope,
+                           const std::string& typeIdentity,
+                           const PackageRegistry& pkgRegistry,
+                           const slang::SourceManager& sourceManager) {
+    if (!param.defaultType) {
+        throw CompilerError("Type localparam '" + param.name + "' requires a default type",
+                            param.typeParamLoc);
+    }
+    if (param.defaultType->kind == SyntaxKind::StructType) {
+        const auto& syntax = param.defaultType->as<StructUnionTypeSyntax>();
+        // An absent optional keyword is an empty token, for which isMissing() is false.
+        if (!syntax.packed) {
+            throw CompilerError("Unpacked structs in type localparams are not supported",
+                                param.typeParamLoc);
+        }
+        if (syntax.signing) {
+            throw CompilerError("Explicit struct signing in type localparams is not supported",
+                                param.typeParamLoc);
+        }
+        if (!syntax.dimensions.empty()) {
+            throw CompilerError("Trailing struct dimensions in type localparams are not supported",
+                                param.typeParamLoc);
+        }
+        return resolveStructTypedef({.name = param.name, .syntax = param.defaultType},
+                                    ctx, scope, typeIdentity, &pkgRegistry);
+    }
+    if (param.defaultType->kind == SyntaxKind::EnumType) {
+        throw CompilerError("Inline enums in type localparams are not supported",
+                            param.typeParamLoc);
+    }
+    return resolveType(*param.defaultType, ctx, scope, &pkgRegistry, &sourceManager);
+}
+
 // Resolve all packages into a PackageRegistry
 PackageRegistry resolvePackages(
     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
@@ -719,8 +754,22 @@ PackageRegistry resolvePackages(
         for (const auto* member : pkg->members) {
             if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
                 const auto& statement = member->as<ParameterDeclarationStatementSyntax>();
-                auto params = extractParameter(statement.parameter, {}, sourceManager);
+                const bool allowType =
+                    statement.parameter->keyword.kind == slang::parsing::TokenKind::LocalParamKeyword;
+                auto params = extractParameter(statement.parameter, {}, sourceManager, allowType);
                 for (const auto& param : params) {
+                    if (param.kind == UnresolvedParam::Kind::Type) {
+                        if (entry.namedTypes.contains(param.name)) {
+                            throw CompilerError("Duplicate typedef in package '" + pkg->name +
+                                                "': " + param.name, param.typeParamLoc);
+                        }
+                        const Type type = resolveLocalparamType(
+                            param, packageCtx, scope, pkg->name + "::" + param.name,
+                            registry, sourceManager);
+                        table.declareTypedef(pkgScope, param.name, type, param.typeParamLoc);
+                        entry.namedTypes.emplace(param.name, type);
+                        continue;
+                    }
                     if (!param.defaultValue) {
                         throw CompilerError(
                             "Package constant '" + pkg->name + "::" + param.name +

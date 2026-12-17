@@ -1,0 +1,9 @@
+module_name: typedef_unit_alias_ok
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [a, b, q_1, q_2]

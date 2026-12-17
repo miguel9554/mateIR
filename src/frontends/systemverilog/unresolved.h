@@ -152,6 +152,7 @@ struct UnresolvedModule {
     // (parameters and ports) is extracted, the body is never visited, and the
     // module is never elaborated.
     bool is_external = false;
+    bool hasNonAnsiPorts = false;
     std::vector<UnresolvedTypes::Param> parameters;
     std::vector<UnresolvedTypes::Param> localparams;
     std::vector<UnresolvedTypes::Signal> inputs;
@@ -185,11 +186,11 @@ struct UnresolvedModule {
     // Enum typedef declarations (typedef_name → EnumType syntax pointer)
     std::vector<UnresolvedTypedef> enumTypedefs;
     std::vector<UnresolvedTypedef> structTypedefs;
+    std::vector<UnresolvedTypedef> typedefs;
 
     // Compilation-unit scope typedefs declared before this module. Registered
     // ahead of header parameters and ports, which may use them as types.
-    std::vector<UnresolvedTypedef> fileScopeEnumTypedefs;
-    std::vector<UnresolvedTypedef> fileScopeStructTypedefs;
+    std::vector<UnresolvedTypedef> fileScopeTypedefs;
 
     // Package imports are separated because body imports must not affect the
     // module header namespace (parameters and ports).

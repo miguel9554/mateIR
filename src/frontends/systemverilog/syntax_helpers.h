@@ -28,11 +28,15 @@ std::string getFuncName(const slang::syntax::FunctionDeclarationSyntax& decl);
 UnresolvedType extractDataType(const slang::syntax::DataTypeSyntax& syntax);
 
 // Extract module header information (name, ports, parameters) - all unresolved
-UnresolvedModule extractModuleHeader(const slang::syntax::ModuleHeaderSyntax& header,
-                                     const slang::SourceManager& sm, bool allowTypeParameters);
+UnresolvedModule extractModuleHeader(
+    const slang::syntax::ModuleHeaderSyntax& header,
+    const slang::SourceManager& sm,
+    bool allowTypeParameters,
+    const std::vector<const slang::syntax::MemberSyntax*>& bodyMembers = {});
 
 std::vector<UnresolvedParam> extractParameter(
     const slang::syntax::ParameterDeclarationBaseSyntax* declaration,
-    std::vector<UnresolvedParam> params, const slang::SourceManager& sm);
+    std::vector<UnresolvedParam> params, const slang::SourceManager& sm,
+    bool allowTypeParameters = false);
 
 } // namespace mate

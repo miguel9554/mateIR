@@ -21,6 +21,17 @@ UnresolvedType extractDataType(const DataTypeSyntax& syntax) {
     return UnresolvedType{&syntax};
 }
 
+void appendPackageImports(const PackageImportDeclarationSyntax& declaration,
+                          std::vector<ImportSpec>& imports, const slang::SourceManager& sm) {
+    for (const auto* item : declaration.items) {
+        ImportSpec spec;
+        spec.package_name = std::string(item->package.valueText());
+        if (item->item.kind != TokenKind::Star) spec.item = std::string(item->item.valueText());
+        spec.loc = resolveSourceLoc(*item, sm);
+        imports.push_back(std::move(spec));
+    }
+}
+
 std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSyntax* declaration,
                                              std::vector<UnresolvedParam> params,
                                              const slang::SourceManager& sm,
@@ -61,7 +72,8 @@ std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSynt
             .type = typeInfo,
             .dimensions = {&(declarator->dimensions)},
             .defaultValue = defaultValue,
-            .typeParamLoc = std::nullopt
+            .typeParamLoc = std::nullopt,
+            .valueParamLoc = resolveSourceLoc(*declarator, sm)
         });
     }
     return params;
@@ -207,15 +219,7 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
     // `subroutineIsStatic`).
 
     for (const auto* importDecl : header.imports) {
-        for (const auto* item : importDecl->items) {
-            ImportSpec spec;
-            spec.package_name = std::string(item->package.valueText());
-            bool isWildcard = (item->item.kind == slang::parsing::TokenKind::Star);
-            spec.item = isWildcard ? std::nullopt
-                                   : std::optional<std::string>(item->item.valueText());
-            spec.loc = resolveSourceLoc(*item, sm);
-            info.headerImports.push_back(spec);
-        }
+        appendPackageImports(*importDecl, info.headerImports, sm);
     }
 
     // Extract parameters

@@ -29,12 +29,18 @@ struct UnresolvedTypedef {
     const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>* dimensions = nullptr;
 };
 
+struct UnresolvedFileScopeTypedef {
+    UnresolvedTypedef declaration;
+    size_t importCount;
+};
+
 // ============================================================================
 // Unresolved package - typedef enum declarations inside a package body
 // ============================================================================
 
 struct UnresolvedPackage {
     std::string name;
+    SourceLoc loc;
     // Package declarations must be elaborated in source order because constants
     // can size typedefs and later constants can depend on earlier declarations.
     std::vector<const slang::syntax::MemberSyntax*> members;
@@ -87,9 +93,11 @@ struct UnresolvedParam {
     const slang::syntax::ExpressionSyntax* defaultValue = nullptr;
     const slang::syntax::DataTypeSyntax* defaultType = nullptr;
     std::optional<SourceLoc> typeParamLoc;
+    std::optional<SourceLoc> valueParamLoc;
     // Position among the module header's parameter port list declarations
     // (parameters and header localparams interleaved); -1 for body declarations.
     int header_order = -1;
+    bool isLocalparam = false;
 
     void print(std::ostream& os) const;
 };
@@ -126,6 +134,9 @@ struct UnresolvedModport {
 // parameters, input ports, signal declarations, and modports.
 struct UnresolvedInterface {
     std::string name;
+    std::vector<ImportSpec> unitImports;
+    std::vector<UnresolvedFileScopeTypedef> fileScopeTypedefs;
+    std::vector<ImportSpec> headerImports;
     std::vector<UnresolvedParam> parameters;
     // The interface's own ports. Only inputs are supported (e.g. a clock).
     std::vector<UnresolvedSignal> input_ports;
@@ -190,7 +201,8 @@ struct UnresolvedModule {
 
     // Compilation-unit scope typedefs declared before this module. Registered
     // ahead of header parameters and ports, which may use them as types.
-    std::vector<UnresolvedTypedef> fileScopeTypedefs;
+    std::vector<UnresolvedFileScopeTypedef> fileScopeTypedefs;
+    std::vector<ImportSpec> unitImports;
 
     // Package imports are separated because body imports must not affect the
     // module header namespace (parameters and ports).

@@ -228,6 +228,7 @@ ConstName resolveConstName(const ConstScope& scope, const ParameterContext* ctx,
         case SymKind::Flop:
         case SymKind::SubroutineLocal:
         case SymKind::Function:
+        case SymKind::Task:
             if (requireConstant) throwUnsupported("'" + name + "' is not a constant", loc);
             out.sym = nullptr;
             return out;

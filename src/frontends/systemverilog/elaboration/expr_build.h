@@ -27,11 +27,13 @@ DFGNode* lowerLogicalBinary(DFGOp op,
                                    const std::optional<SourceLoc>& loc);
 
 const Type* lookupDeclaredType(const std::string& baseName,
-                                       const ResolutionContext& ctx);
+                              const ResolutionContext& ctx,
+                              const std::optional<SourceLoc>& loc);
 
 const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,
                                                  const std::string& indexSuffix,
-                                                 const ResolutionContext& ctx);
+                                         const ResolutionContext& ctx,
+                                         const std::optional<SourceLoc>& loc);
 
 int64_t packedSuffixWidth(const Type& type, size_t fromDim);
 

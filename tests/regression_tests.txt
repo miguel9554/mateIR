@@ -93,7 +93,51 @@ module_node_role_collision_fail FAIL duplicate named-value node 'dup' across rol
 module_node_role_collision_input_signal_fail FAIL duplicate named-value node 'dup' across roles 'input' and 'internal'
 module_node_role_collision_output_signal_fail FAIL duplicate named-value node 'dup' across roles 'output' and 'internal'
 overlapping_partial_writes FAIL Overlapping partial writes for target 'bus'
-package_import_fail FAIL Unsupported package member: PackageImportDeclaration
+package_import_fail FAIL package_import_fail.sv:9:5: Unsupported package member: PackageExportDeclaration
+package_import_function_ok PASS
+package_import_wildcard_function_decl_fail FAIL package_import_wildcard_function_decl_fail.sv:10:20: 'Mask' was referenced through a wildcard import before
+package_import_wildcard_const_decl_fail FAIL package_import_wildcard_const_decl_fail.sv:10:20: 'W' was referenced through a wildcard import before
+package_import_wildcard_explicit_fail FAIL package_import_wildcard_explicit_fail.sv:14:12: explicit import of 'b::W' conflicts with an earlier reference through a wildcard import
+package_import_explicit_const_decl_fail FAIL package_import_explicit_const_decl_fail.sv:9:20: explicit import of 'a::W' conflicts with a local declaration
+package_import_explicit_function_decl_fail FAIL package_import_explicit_function_decl_fail.sv:9:5: explicit import of 'helper::f' conflicts with a local declaration
+package_import_ambiguity_fail FAIL package_import_ambiguity_fail.sv:13:20: 'W' is potentially visible from more than one wildcard import
+package_import_nontransitive_fail FAIL package_import_nontransitive_fail.sv:12:12: Package 'p' has no member 'W'
+package_import_qualified_imported_name_fail FAIL package_import_qualified_imported_name_fail.sv:16:20: Unknown package member: p::W
+package_import_enum_literal_fail FAIL package_import_enum_literal_fail.sv:9:20: Parameter 'Enabled' not found in context
+package_import_self_fail FAIL package_import_self_fail.sv:2:12: Package 'p' cannot import itself
+package_import_later_package_fail FAIL package_import_later_package_fail.sv:2:12: package 'a' is used before it is defined; reorder the sources
+package_import_later_const_fail FAIL package_import_later_const_fail.sv:3:20: 'Mask' is used before its declaration in package 'p'
+package_import_module_position_fail FAIL package_import_module_position_fail.sv:18:20: 'W' is used before the import that provides it
+package_import_module_explicit_position_fail FAIL package_import_module_explicit_position_fail.sv:18:20: 'W' is used before the import that provides it
+package_import_duplicate_function_fail FAIL package_import_duplicate_function_fail.sv:5:5: Duplicate symbol declaration 'f'
+package_import_duplicate_package_fail FAIL package_import_duplicate_package_fail.sv:5:1: Duplicate package 'p'
+package_import_function_body_fail FAIL package_import_function_body_fail.sv:9:9: Package imports are not supported inside a function body
+package_import_generate_fail FAIL package_import_generate_fail.sv:13:9: Package imports are not supported inside a generate block
+package_import_return_type_position_fail FAIL package_import_return_type_position_fail.sv:23:31: 'W' is used before the import that provides it
+package_import_pattern_value_position_fail FAIL package_import_pattern_value_position_fail.sv:23:23: 'T' is used before the import that provides it
+package_import_pattern_target_position_fail FAIL package_import_pattern_target_position_fail.sv:24:16: 'T' is used before the import that provides it
+package_import_package_task_shadow_fail FAIL package_import_package_task_shadow_fail.sv:13:16: 'g' is not a function
+package_import_module_wildcard_function_shadow_fail FAIL package_import_module_wildcard_function_shadow_fail.sv:17:20: 'Mask' was referenced through a wildcard import before its local declaration
+package_import_module_wildcard_ff_shadow_fail FAIL package_import_module_wildcard_ff_shadow_fail.sv:18:23: 'Mask' was referenced through a wildcard import before its local declaration
+package_import_function_late_explicit_fail FAIL package_import_function_late_explicit_fail.sv:19:20: 'Mask' was referenced through a wildcard import before
+package_import_later_typedef_fail FAIL package_import_later_typedef_fail.sv:2:24: 'later_t' is used before its declaration
+package_import_redundant_ok PASS
+package_import_unit_position_ok PASS
+package_import_nonansi_ok PASS
+package_import_explicit_outer_ff_fail FAIL package_import_explicit_outer_ff_fail.sv:17:26: 'W' was referenced through an explicit import before its local declaration
+package_import_explicit_outer_function_fail FAIL package_import_explicit_outer_function_fail.sv:16:23: 'W' was referenced through an explicit import before its local declaration
+package_import_enum_shadow_ff_fail FAIL package_import_enum_shadow_ff_fail.sv:16:26: 'S1' was referenced through a wildcard import before its local declaration
+package_import_enum_shadow_function_fail FAIL package_import_enum_shadow_function_fail.sv:15:23: 'S1' was referenced through a wildcard import before its local declaration
+package_import_inline_enum_shadow_fail FAIL package_import_inline_enum_shadow_fail.sv:16:26: 'S1' was referenced through a wildcard import before its local declaration
+package_import_gen_localparam_shadow_fail FAIL package_import_gen_localparam_shadow_fail.sv:17:30: 'W' was referenced through a wildcard import before its local declaration
+package_import_gen_signal_shadow_fail FAIL package_import_gen_signal_shadow_fail.sv:17:27: 'Mask' was referenced through a wildcard import before its local declaration
+package_import_gen_enum_shadow_fail FAIL package_import_gen_enum_shadow_fail.sv:17:30: 'S1' was referenced through a wildcard import before its local declaration
+package_import_enum_param_default_ok PASS
+package_import_nonansi_body_type_ok PASS
+package_import_unit_typedef_position_ok PASS
+package_import_unit_typedef_conflict_fail FAIL package_import_unit_typedef_conflict_fail.sv:15:8: explicit import of 'b::T' conflicts with an earlier reference through a wildcard import
+package_import_interface_ordered_param_ok PASS
+package_import_interface_localparam_fail FAIL package_import_interface_localparam_fail.sv:11:27: Interface 'localparam_width_if' has no parameter 'L' to override: it is a localparam, which cannot be overridden
 partial_then_full_write_conflict FAIL Multiple drivers for target 'bus'
 partial_branch_merge PASS
 phase8_multiclock_cdc_fail FAIL samples Async input without a declared synchronizer

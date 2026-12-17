@@ -58,10 +58,12 @@ SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, T
     sym.qualified = sc.path.empty() ? name : sc.path + "." + name;
     sym.name = name;
     sym.kind = kind;
+    sym.typed = kind != SymKind::Task;
     sym.type = std::move(type);
     sym.scope = scopeId;
     sym.loc = std::move(loc);
     sym.target = std::move(target);
+    sym.order = sc.next_order++;
     sc.names.emplace(std::move(name), sym.id);
     syms_.push_back(std::move(sym));
     return syms_.back().id;
@@ -99,6 +101,23 @@ ScopeId SymbolTable::addPackageScope(const std::string& name) {
     return id;
 }
 
+ScopeId SymbolTable::packageFunctionScope(SymbolId fn) {
+    if (auto it = packageFunctionScopes_.find(fn); it != packageFunctionScopes_.end()) {
+        return it->second;
+    }
+    const Symbol& sym = syms_.at(fn);
+    const Scope& canonical = scopes_.at(sym.scope);
+    if (sym.kind != SymKind::Function || canonical.kind != ScopeKind::Package) {
+        throw CompilerError("Expected a package function", sym.loc);
+    }
+    const ScopeId id = addScope(InvalidScope, ScopeKind::Package, "");
+    scopes_[id].package = canonical.package;
+    scopes_[id].view_of = sym.scope;
+    scopes_[id].limit = sym.order;
+    packageFunctionScopes_.emplace(fn, id);
+    return id;
+}
+
 void SymbolTable::importExplicit(ScopeId into, ScopeId package, const std::string& name,
                                  std::optional<SourceLoc> loc) {
     Scope& sc = scopes_.at(into);
@@ -121,7 +140,13 @@ void SymbolTable::importExplicit(ScopeId into, ScopeId package, const std::strin
                             "' conflicts with the explicit import of '" + other.package +
                             "::" + name + "'", loc);
     }
-    sc.imported.emplace(name, ExplicitImport{pit->second, std::move(loc)});
+    if (auto it = sc.referenced.find(name);
+        it != sc.referenced.end() && it->second.wildcard && it->second.sym != pit->second) {
+        throw CompilerError("explicit import of '" + pkg.package + "::" + name +
+                            "' conflicts with an earlier reference through a wildcard import",
+                            loc);
+    }
+    sc.imported.emplace(name, ExplicitImport{pit->second, std::move(loc), sc.next_order++});
 }
 
 void SymbolTable::importWildcard(ScopeId into, ScopeId package, std::optional<SourceLoc> loc) {
@@ -132,7 +157,7 @@ void SymbolTable::importWildcard(ScopeId into, ScopeId package, std::optional<So
     for (const auto& w : sc.wildcard) {
         if (w.package == package) return;
     }
-    sc.wildcard.push_back(WildcardImport{package, std::move(loc)});
+    sc.wildcard.push_back(WildcardImport{package, std::move(loc), sc.next_order++});
 }
 
 const ExplicitImport* SymbolTable::explicitImport(ScopeId scope, const std::string& name) const {
@@ -174,53 +199,115 @@ const Symbol* SymbolTable::findInScope(ScopeId scopeId, const std::string& name)
 }
 
 void SymbolTable::noteReference(const Scope& sc, const std::string& name,
-                                const std::optional<SourceLoc>& loc, bool wildcard) const {
+                                const std::optional<SourceLoc>& loc, bool wildcard,
+                                SymbolId sym) const {
     // References to enclosing scopes are only recorded when located (see Scope::Reference).
     if (!wildcard && !loc) return;
-    auto [ref, inserted] = sc.referenced.try_emplace(name, Scope::Reference{loc, wildcard});
+    auto [ref, inserted] = sc.referenced.try_emplace(name, Scope::Reference{loc, wildcard, sym});
     // Keep the earliest located reference; an unlocated one never replaces it.
-    if (!inserted && loc && (!ref->second.loc || SourceLoc::before(*loc, *ref->second.loc))) {
-        ref->second.loc = loc;
+    if (!inserted && (wildcard != ref->second.wildcard ? wildcard :
+        loc && (!ref->second.loc || SourceLoc::before(*loc, *ref->second.loc)))) {
+        ref->second = Scope::Reference{loc, wildcard, sym};
     }
 }
 
 const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
-                                  const std::optional<SourceLoc>& loc) const {
+                                  const std::optional<SourceLoc>& loc, bool subroutineCall) const {
+    const Symbol* laterLocal = nullptr;
+    const Symbol* laterProvider = nullptr;
+    const auto wildcardConflict = [&]() {
+        throw CompilerError("'" + name + "' was referenced through a wildcard import before "
+                            "its local declaration or conflicting explicit import", loc);
+    };
+    const auto beforeImport = [&]() {
+        throw CompilerError("'" + name + "' is used before the import that provides it", loc);
+    };
     // `name` resolved in scope `at`: every scope from `from` up to (excluding) `at` lacks a
     // declaration of it, so declaring it there later would change the reference's meaning.
-    const auto resolvedIn = [&](ScopeId at, const Symbol* sym) {
+    const auto resolvedIn = [&](ScopeId at, const Symbol* sym, bool wildcard = false) {
+        if (laterLocal) {
+            if (wildcard) wildcardConflict();
+            if (scopes_[sym->scope].kind == ScopeKind::Package) {
+                throw CompilerError("'" + name + "' was referenced through an explicit import before "
+                                    "its local declaration", loc);
+            }
+            return laterLocal;
+        }
+        if (laterProvider && laterProvider != sym) beforeImport();
         if (loc) {
             for (ScopeId s = from; s != at; s = scopes_[s].parent) {
-                noteReference(scopes_[s], name, loc, false);
+                noteReference(scopes_[s], name, loc, false, sym->id);
             }
         }
         return sym;
     };
     for (ScopeId s = from; s != InvalidScope; s = scopes_[s].parent) {
-        const Scope& sc = scopes_[s];
-        if (auto it = sc.names.find(name); it != sc.names.end()) {
-            return resolvedIn(s, &syms_[it->second]);
+        const Scope& lexical = scopes_[s];
+        const bool isView = lexical.view_of != InvalidScope;
+        const Scope& sc = isView ? scopes_[lexical.view_of] : lexical;
+        const Symbol* local = findInScope(isView ? lexical.view_of : s, name);
+        const bool callable = local && subroutineCall &&
+            (local->kind == SymKind::Function || local->kind == SymKind::Task);
+        if (local && (!isView || local->order < lexical.limit || callable)) {
+            if (isView || !loc || !local->loc || callable ||
+                local->loc->member_path.empty() || !SourceLoc::before(*loc, *local->loc)) {
+                return resolvedIn(s, local);
+            }
+            if (!laterLocal) laterLocal = local;
         }
-        if (auto it = sc.imported.find(name); it != sc.imported.end()) {
-            return resolvedIn(s, &syms_[it->second.sym]);
+        const auto importIsLater = [&](const std::optional<SourceLoc>& importLoc) {
+            if (!loc || !importLoc) {
+                throw CompilerError("Internal error: missing source location for imported name '" +
+                                    name + "'", loc ? loc : importLoc);
+            }
+            return sc.kind == ScopeKind::Module && !importLoc->member_path.empty() &&
+                (loc->member_path.empty() || SourceLoc::before(*loc, *importLoc));
+        };
+        const auto it = sc.imported.find(name);
+        const Symbol* lateExplicit = nullptr;
+        if (it != sc.imported.end()) {
+            const Symbol* imported = &syms_[it->second.sym];
+            if (!importIsLater(it->second.loc) && (!isView || it->second.order < lexical.limit)) {
+                return resolvedIn(s, imported);
+            }
+            lateExplicit = imported;
         }
         const Symbol* found = nullptr;
+        const Symbol* lateWildcard = nullptr;
+        bool lateAmbiguous = false;
         for (const auto& w : sc.wildcard) {
+            if (isView && w.order >= lexical.limit) continue;
             const Scope& pkg = scopes_[w.package];
-            auto it = pkg.names.find(name);
-            if (it == pkg.names.end()) continue;
+            auto member = pkg.names.find(name);
+            if (member == pkg.names.end()) continue;
+            if (importIsLater(w.loc)) {
+                lateAmbiguous |= lateWildcard && lateWildcard != &syms_[member->second];
+                lateWildcard = &syms_[member->second];
+                continue;
+            }
             if (found) {
                 throw CompilerError("'" + name + "' is potentially visible from more than one "
                                     "wildcard import (" + scopes_[found->scope].package + "::" +
                                     name + " and " + pkg.package + "::" + name + ")", loc);
             }
-            found = &syms_[it->second];
+            found = &syms_[member->second];
         }
         if (found) {
-            noteReference(sc, name, loc, true);
-            return resolvedIn(s, found);
+            if ((isView && local) || (lateExplicit && lateExplicit != found)) wildcardConflict();
+            noteReference(lexical, name, loc, true, found->id);
+            return resolvedIn(s, found, true);
+        }
+        if (isView && local) {
+            throw CompilerError("'" + name + "' is used before its declaration in package '" +
+                                sc.package + "'", loc);
+        }
+        if (!isView && !laterLocal && !laterProvider) {
+            if (!lateExplicit && lateAmbiguous) beforeImport();
+            laterProvider = lateExplicit ? lateExplicit : lateWildcard;
         }
     }
+    if (laterLocal) return laterLocal;
+    if (laterProvider) beforeImport();
     return nullptr;
 }
 
@@ -277,13 +364,15 @@ std::optional<Type> stepType(const Type& type, const std::string& step) {
 
 }  // namespace
 
-const Type* SymbolTable::lookupType(ScopeId from, const std::string& name) {
-    return resolveLeaf(from, name).type;
+const Type* SymbolTable::lookupType(ScopeId from, const std::string& name,
+                                   const std::optional<SourceLoc>& loc) {
+    return resolveLeaf(from, name, loc).type;
 }
 
-SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::string& name) {
+SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::string& name,
+                                                      const std::optional<SourceLoc>& loc) {
     if (name.empty()) return {};
-    if (const Symbol* sym = lookup(from, name)) {
+    if (const Symbol* sym = lookup(from, name, loc)) {
         return {sym, "", sym->typed ? &sym->type : nullptr};
     }
 
@@ -291,7 +380,7 @@ SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::st
     // Longest declared prefix wins ("bus.data" is a symbol; "bus.data[1]" is its leaf).
     for (size_t k = tokens.size() - 1; k >= 1; --k) {
         const size_t prefixEnd = tokens[k].begin;
-        const Symbol* base = lookup(from, name.substr(0, prefixEnd));
+        const Symbol* base = lookup(from, name.substr(0, prefixEnd), loc);
         if (!base) continue;
 
         if (!base->typed) return {base, name.substr(prefixEnd), nullptr};
@@ -318,22 +407,24 @@ SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::st
     return {};
 }
 
-std::optional<TargetKey> SymbolTable::resolveTarget(ScopeId from, const std::string& name) {
+std::optional<TargetKey> SymbolTable::resolveTarget(ScopeId from, const std::string& name,
+                                                    const std::optional<SourceLoc>& loc) {
     if (name.size() > 2 && name.ends_with(".d")) {
-        const LeafResolution stem = resolveLeaf(from, name.substr(0, name.size() - 2));
+        const LeafResolution stem = resolveLeaf(from, name.substr(0, name.size() - 2), loc);
         if (stem.base && stem.base->kind == SymKind::Flop && stem.type &&
             !stem.type->isStruct() && !stem.type->hasElementLeaves()) {
             return TargetKey{stem.base->id, stem.suffix, TargetRole::FlopD};
         }
     }
-    const LeafResolution whole = resolveLeaf(from, name);
+    const LeafResolution whole = resolveLeaf(from, name, loc);
     if (!whole.base) return std::nullopt;
     return TargetKey{whole.base->id, whole.suffix, TargetRole::Value};
 }
 
 const Type* SymbolTable::targetType(const TargetKey& key) {
     const Symbol& sym = syms_.at(key.sym);
-    return resolveLeaf(sym.scope, sym.name + key.leaf).type;
+    // The key already identifies the declaration and there is no source use here.
+    return resolveLeaf(sym.scope, sym.name + key.leaf, std::nullopt).type;
 }
 
 static std::string withRoleSuffix(std::string name, TargetRole role) {

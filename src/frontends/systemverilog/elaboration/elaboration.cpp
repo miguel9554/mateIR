@@ -95,7 +95,6 @@ Module resolveModule(const UnresolvedModule& unresolved,
                                     const InterfaceLookup& interfaceLookup,
                                     const slang::SourceManager& sourceManager,
                                     const PackageRegistry& pkgRegistry,
-                                    const std::vector<ImportSpec>& globalImports,
                                     const InstancePath& occurrencePath,
                                     FrontendDomainFacts* domainFacts,
                                     LangMetadata* langMeta,
@@ -118,16 +117,17 @@ InstancePath appendInstancePath(InstancePath path, const std::string& instanceNa
 // Resolves an elaborated write-target name to its TargetKey through the symbol table, the
 // identity of the target's write state. nullopt: the name is not a declared symbol or leaf.
 static std::optional<TargetKey> resolveTargetKey(const ResolutionContext& ctx,
-                                                 const std::string& targetName) {
+                                                 const std::string& targetName,
+                                                 const std::optional<SourceLoc>& loc) {
     if (!ctx.symbols) throw CompilerError("resolveTargetKey: no symbol table in this context");
-    return ctx.symbols->resolveTarget(ctx.current_scope, targetName);
+    return ctx.symbols->resolveTarget(ctx.current_scope, targetName, loc);
 }
 
 // Like resolveTargetKey; a target that is not a declared symbol is an error.
 static TargetKey writeKey(const ResolutionContext& ctx,
                           const std::string& targetName,
                           const std::optional<SourceLoc>& loc) {
-    const auto key = resolveTargetKey(ctx, targetName);
+    const auto key = resolveTargetKey(ctx, targetName, loc);
     if (!key) throw CompilerError("Cannot assign to undeclared: " + targetName, loc);
     // A flop's next state is written through its ".d" leaf, inside its sequential block.
     if (key->role == TargetRole::Value && ctx.symbols->symbol(key->sym).kind == SymKind::Flop) {
@@ -1886,13 +1886,13 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
     // Helper: is this name a flop (module-level or generate-scope)?
     auto isFlopName = [&](const std::string& name) -> bool {
-        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, name);
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, name, assignLoc);
         return sym && sym->kind == SymKind::Flop;
     };
 
     // Helper: key used in frontend-private trigger facts for a flop
     auto flopTriggersKey = [&](const std::string& base) -> std::string {
-        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, base);
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, base, assignLoc);
         if (sym && sym->kind == SymKind::Flop) return sym->qualified;
         return base;
     };
@@ -1982,7 +1982,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         std::string baseName = left
             ? std::string(left->as<IdentifierNameSyntax>().identifier.valueText())
             : *netTarget;
-        const auto* declaredType = lookupDeclaredType(baseName, ctx);
+        const auto* declaredType = lookupDeclaredType(baseName, ctx, assignLoc);
         if (!declaredType || declaredType->unpacked_dims.empty() || typeContainsStructValue(*declaredType)) {
             // Struct-literal assignment patterns are handled below after full LHS normalization.
         } else {
@@ -2305,7 +2305,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     else baseName = *netTarget;
 
     if (selectors.empty()) {
-        if (const auto* declaredType = lookupDeclaredType(baseName, ctx);
+        if (const auto* declaredType = lookupDeclaredType(baseName, ctx, assignLoc);
             declaredType && !declaredType->unpacked_dims.empty()) {
             // Deferred assignment patterns are normally built after full LHS
             // normalization, but this whole-array path returns early — build
@@ -2388,7 +2388,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     // Type of the indexed target (baseName + indexSuffix); rangeLow/rangeHigh
     // are offsets within it. Not narrowed by packed bit/range selects.
     std::optional<Type> indexedTargetType;
-    const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx);
+    const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx, assignLoc);
     if (targetDeclaredType) {
         currentSelectedType = *targetDeclaredType;
         indexedTargetType = *targetDeclaredType;
@@ -2578,7 +2578,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     assignLoc);
             }
             indexSuffix += "[" + std::to_string(*staticIdx) + "]";
-            if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx)) {
+            if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx, assignLoc)) {
                 currentSelectedType = *indexedType;
                 indexedTargetType = *indexedType;
             } else {
@@ -3076,7 +3076,7 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
             throw CompilerError("Initializer on static variable declaration '" + localName +
                                 "': it runs once, not on each call", declLoc);
         }
-        ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType, SymbolTarget{});
+        ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType, SymbolTarget{}, declLoc);
         if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
             declareLocalAggregateValue(ctx, localName, declaredType);
         }
@@ -3105,12 +3105,13 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
 
 // Get the function name from a FunctionDeclarationSyntax
 // The environment a function declared in `scope` evaluates its body in.
-static SubroutineInfo::DeclScope declScopeOf(ScopeId scope, const ResolutionContext& ctx) {
+static SubroutineInfo::DeclScope declScopeOf(const Symbol& sym, const ResolutionContext& ctx) {
+    const ScopeId scope = sym.scope;
     const Scope& sc = ctx.symbols->scope(scope);
     if (sc.kind == ScopeKind::Package) {
         const PackageEntry& entry = ctx.pkgRegistry.at(sc.package);
         return SubroutineInfo::DeclScope{
-            .scope = scope, .params = &entry.paramCtx};
+            .scope = ctx.symbols->packageFunctionScope(sym.id), .params = &entry.paramCtx};
     }
     if (sc.kind == ScopeKind::Module && ctx.module_decl_scope &&
         ctx.module_decl_scope->scope == scope) {
@@ -3124,14 +3125,14 @@ static SubroutineInfo::DeclScope declScopeOf(ScopeId scope, const ResolutionCont
 // Returns the subroutine and sets *outFuncName to a canonical key.
 static SubroutineInfo lookupSubroutine(
         const ExpressionSyntax* nameExpr,
+        const SourceLoc& loc,
         ResolutionContext& ctx,
         std::string* outFuncName)
 {
-    const auto loc = resolveSourceLoc(*nameExpr, ctx.sm);
     const Symbol* sym = nullptr;
     if (nameExpr->kind == SyntaxKind::IdentifierName) {
         std::string name(nameExpr->as<IdentifierNameSyntax>().identifier.valueText());
-        sym = ctx.symbols->lookup(ctx.current_scope, name, loc);
+        sym = ctx.symbols->lookup(ctx.current_scope, name, loc, /*subroutineCall=*/true);
         if (!sym) throw CompilerError("Unknown function: " + name, loc);
         if (sym->kind != SymKind::Function) {
             throw CompilerError("'" + name + "' is not a function", loc);
@@ -3155,7 +3156,7 @@ static SubroutineInfo lookupSubroutine(
     *outFuncName = declaring.kind == ScopeKind::Package ? declaring.package + "::" + sym->name
                                                          : sym->name;
     return SubroutineInfo{.decl = std::get<FunctionRef>(sym->target).decl,
-                          .decl_scope = declScopeOf(sym->scope, ctx)};
+                          .decl_scope = declScopeOf(*sym, ctx)};
 }
 
 // A task/function is static unless declared `automatic` or defined inside a module/interface/
@@ -3208,7 +3209,8 @@ SubroutineResult inlineSubroutineCall(
 {
     // 1. Resolve function name
     std::string funcName;
-    const SubroutineInfo info = lookupSubroutine(invoc.left, ctx, &funcName);
+    const auto callLoc = resolveSourceLoc(invoc, ctx.sm);
+    const SubroutineInfo info = lookupSubroutine(invoc.left, callLoc, ctx, &funcName);
     const FunctionDeclarationSyntax* decl = info.decl;
 
     // 2. Recursion guard
@@ -3242,7 +3244,8 @@ SubroutineResult inlineSubroutineCall(
     {
         const auto& returnType = *decl->prototype->returnType;
         if (returnType.kind != SyntaxKind::VoidType) {
-            returnVarType = resolveType(returnType, sub.params, sub.constScope(), &sub.pkgRegistry);
+            returnVarType = resolveType(returnType, sub.params, sub.constScope(), &sub.pkgRegistry,
+                                        &sub.sm);
         }
     }
     if (declaredReturn) *declaredReturn = returnVarType;
@@ -3255,6 +3258,7 @@ SubroutineResult inlineSubroutineCall(
         std::string name;
         slang::parsing::TokenKind direction;
         Type type;
+        SourceLoc loc;
     };
     std::vector<FormalArg> formals;
 
@@ -3298,7 +3302,8 @@ SubroutineResult inlineSubroutineCall(
                 throw CompilerError("Duplicate function formal: " + formalName,
                                     resolveSourceLoc(invoc, ctx.sm));
             }
-            formals.push_back({formalName, curDir, std::move(formalType)});
+            formals.push_back({formalName, curDir, std::move(formalType),
+                               resolveSourceLoc(*port.declarator, sub.sm)});
         }
     }
 
@@ -3403,7 +3408,8 @@ SubroutineResult inlineSubroutineCall(
                          : "' must be the same struct type or a packed integral of the same width (" +
                                std::to_string(formal.type.width) + " bits)"), actualLoc);
             }
-            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
+            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
+                              formal.loc);
             declareLocalAggregateValue(sub, formal.name, formal.type);
             resolveAssignImpl(nullptr, nullptr, actualLoc, sub, &actualValue, &formal.name);
             continue;
@@ -3432,12 +3438,14 @@ SubroutineResult inlineSubroutineCall(
                                                  formal.type.isSigned(), ctx,
                                                  resolveSourceLoc(*actual, ctx.sm));
             }
-            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{});
+            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{},
+                              formal.loc);
             writeWholeTarget(sub, writeKey(sub, formal.name, std::nullopt), actualValue.scalar,
                              resolveSourceLoc(*actual, ctx.sm));
             continue;
         }
-        sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{});
+        sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
+                          formal.loc);
         if (formal.direction == slang::parsing::TokenKind::OutputKeyword &&
             formal.type.isSingleStruct()) {
             declareLocalAggregateValue(sub, formal.name, formal.type);
@@ -3463,7 +3471,8 @@ SubroutineResult inlineSubroutineCall(
         const Type retVarType = (returnVarType->isStruct() && !returnVarType->isSingleStruct())
                                     ? Type::makeInteger(returnVarType->width, false)
                                     : *returnVarType;
-        sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{});
+        sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{},
+                          resolveSourceLoc(*decl->prototype, sub.sm));
         if (returnVarType->isSingleStruct()) {
             declareLocalAggregateValue(sub, retName, retVarType);
         }
@@ -3474,7 +3483,6 @@ SubroutineResult inlineSubroutineCall(
         // resolved and the actuals above are built (an invalid one is an error), but the body is
         // not inlined and no output is copied out, so nothing is written. The value is an X
         // placeholder of the declared return type.
-        const auto callLoc = resolveSourceLoc(invoc, ctx.sm);
         for (const auto& binding : outputBindings) {
             if (binding.second->kind != SyntaxKind::IdentifierName)
                 throw CompilerError("Output argument must be a simple identifier", callLoc);
@@ -3484,13 +3492,15 @@ SubroutineResult inlineSubroutineCall(
             // flops and generate-scope variables are accepted by their declaring symbol.
             const std::string actualName(
                 binding.second->as<IdentifierNameSyntax>().identifier.valueText());
-            const Symbol* actualSym = ctx.symbols->lookup(ctx.current_scope, actualName);
+            const Symbol* actualSym = ctx.symbols->lookup(
+                ctx.current_scope, actualName, resolveSourceLoc(*binding.second, ctx.sm));
             bool writable = actualSym != nullptr;
             if (actualSym) {
                 switch (actualSym->kind) {
                     case SymKind::Param: case SymKind::Localparam: case SymKind::Genvar:
                     case SymKind::EnumMember: case SymKind::LoopVar: case SymKind::Typedef:
                     case SymKind::Function:
+                    case SymKind::Task:
                         writable = false;
                         break;
                     default:
@@ -3668,7 +3678,8 @@ void resolveExpressionStatementInPlace(
     bool localTarget = false;
     if (ctx.is_sequential && isAssignmentKind(expr->kind)) {
         const std::string root = lhsRootName(expr->as<BinaryExpressionSyntax>().left);
-        const Symbol* sym = root.empty() ? nullptr : ctx.symbols->lookup(ctx.current_scope, root);
+        const Symbol* sym = root.empty() ? nullptr :
+            ctx.symbols->lookup(ctx.current_scope, root, resolveSourceLoc(*expr, ctx.sm));
         if (sym && sym->kind == SymKind::SubroutineLocal) {
             if (expr->kind == SyntaxKind::NonblockingAssignmentExpression) {
                 throw CompilerError("Nonblocking assignment to local variable '" + root +
@@ -4240,7 +4251,9 @@ void resolveForLoopStatementInPlace(
     // The loop's own scope declares the loop variable, where the stop / step expressions
     // resolve it.
     const ScopeId loopScope = ctx.symbols->addScope(ctx.current_scope, ScopeKind::Block, "");
-    ctx.symbols->declare(loopScope, loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar});
+    const SourceLoc loopVarLoc = resolveSourceLoc(*decl.declarator, ctx.sm);
+    ctx.symbols->declare(loopScope, loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar},
+                         loopVarLoc);
     const ConstScope loopConst{ctx.symbols, loopScope};
 
     ParameterContext iterCtx = ctx.params;
@@ -4251,7 +4264,8 @@ void resolveForLoopStatementInPlace(
         guard.enter(iterCtx.values.at(loopVar));
         ResolutionContext iterBodyCtx = ctx.child(iterCtx);
         iterBodyCtx.enterScope(ScopeKind::Block, ctx.instance_path);
-        iterBodyCtx.declareSymbol(loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar});
+        iterBodyCtx.declareSymbol(loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar},
+                                  loopVarLoc);
         resolveStatementInPlace(forLoop->statement.get(), iterBodyCtx);
         // The write environment is shared with the iteration: nothing to copy back.
 
@@ -4294,7 +4308,7 @@ void resolveStatementInPlace(
         case SyntaxKind::ReturnStatement: {
             auto& ret = statement->as<ReturnStatementSyntax>();
             const Type* retType = (ret.returnValue && !ctx.current_return_var.empty())
-                ? lookupDeclaredType(ctx.current_return_var, ctx)
+                ? lookupDeclaredType(ctx.current_return_var, ctx, std::nullopt)
                 : nullptr;
             if (ret.returnValue && retType && retType->isSingleStruct()) {
                 // `return x;` assigns the struct return variable (§13.4.1): the same coercion as
@@ -4516,11 +4530,11 @@ private:
                 break;
             }
         }
-        addPrefix(root, steps);
+        addPrefix(root, steps, resolveSourceLoc(*expr, ctx.sm));
     }
 
-    void addPrefix(const std::string& root, const std::vector<Step>& steps) {
-        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, root);
+    void addPrefix(const std::string& root, const std::vector<Step>& steps, const SourceLoc& loc) {
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, root, loc);
         if (!sym || !sym->typed) return;
         if (sym->kind != SymKind::Net && sym->kind != SymKind::Var && sym->kind != SymKind::Port) return;
         Type cur = sym->type;
@@ -4572,16 +4586,18 @@ private:
     // module-level targets its body writes directly (bodies of module-scope subroutines only).
     void collectOutputActuals(const InvocationExpressionSyntax& invoc) {
         if (invoc.left->kind != SyntaxKind::IdentifierName && invoc.left->kind != SyntaxKind::ScopedName) return;
-        const FunctionDeclarationSyntax* decl = nullptr;
+        SubroutineInfo info;
         try {
             std::string unused;
-            decl = lookupSubroutine(invoc.left, ctx, &unused).decl;
+            info = lookupSubroutine(invoc.left, resolveSourceLoc(invoc, ctx.sm), ctx, &unused);
         } catch (const CompilerError&) {
             return;  // reported when the call itself is elaborated
         }
+        const auto* decl = info.decl;
         if (!decl) return;
         if (invoc.arguments && decl->prototype->portList) collectActuals(invoc, decl);
-        if (invoc.left->kind == SyntaxKind::IdentifierName && entered.insert(decl).second) {
+        if (ctx.symbols->scope(info.decl_scope.scope).kind == ScopeKind::Module &&
+            entered.insert(decl).second) {
             std::set<std::string> own;
             if (decl->prototype->portList) {
                 for (const auto* portBase : decl->prototype->portList->ports) {
@@ -4820,7 +4836,6 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                              const InterfaceLookup& interfaceLookup,
                              const slang::SourceManager& sourceManager,
                              const PackageRegistry& pkgRegistry,
-                             const std::vector<ImportSpec>& globalImports,
                              const InstancePath& occurrencePath,
                              FrontendDomainFacts* domainFacts,
                              LangMetadata* langMeta,
@@ -4860,61 +4875,33 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Constant evaluation and type resolution resolve names through the symbol table from the
     // module scope; the values stay in localCtx / mergedCtx and the package registry.
     const ConstScope modScope{&symbolTable, moduleScope};
-    const ConstScope unitConstScope{&symbolTable, unitScope};
     // The scope an interface's member types resolve in: the interface's parameters (values in
     // `ifaceCtx`) over the compilation unit, never over the instantiating module (an interface
     // does not see its instantiator's names or imports).
     auto interfaceMemberScope = [&](const UnresolvedInterface& idef,
                                     const ParameterContext& ifaceCtx) {
-        const ScopeId id = symbolTable.addScope(unitScope, ScopeKind::Block, "");
+        const ScopeId ifaceUnit = symbolTable.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
+        ParameterContext typedefCtx;
+        declareFileScopeTypedefs(idef.fileScopeTypedefs, idef.unitImports, symbolTable, ifaceUnit,
+                                 typedefCtx, pkgRegistry, sourceManager);
+        const ScopeId id = symbolTable.addScope(ifaceUnit, ScopeKind::Block, "");
+        applyImports(idef.headerImports, pkgRegistry, symbolTable, id);
         for (const auto& p : idef.parameters) {
             symbolTable.declare(id, p.name, SymKind::Param, ifaceCtx.values.at(p.name).type(),
-                                ParamRef{p.name});
+                                ParamRef{p.name}, p.valueParamLoc);
         }
         return ConstScope{&symbolTable, id};
     };
 
     // Seed the header namespace from package imports.
-    applyImports(globalImports, pkgRegistry, symbolTable, unitScope);
     applyImports(unresolved.headerImports, pkgRegistry, symbolTable, moduleScope);
 
     // Compilation-unit scope typedefs are visible to header parameters and
     // ports; register them before either resolves. They can only reference
     // package imports and earlier file-scope typedefs, never module state.
-    for (const auto& td : unresolved.fileScopeTypedefs) {
-        const auto loc = resolveSourceLoc(*td.syntax, sourceManager);
-        if (symbolTable.findInScope(unitScope, td.name)) {
-            throw CompilerError("Duplicate compilation-unit typedef: " + td.name, loc);
-        }
-        Type baseType;
-        if (td.syntax->kind == SyntaxKind::EnumType) {
-            baseType = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, *localCtx,
-                                       unitConstScope, &pkgRegistry, &sourceManager);
-        } else if (td.syntax->kind == SyntaxKind::StructType) {
-            baseType = resolveStructTypedef(td, *localCtx, unitConstScope,
-                                           "$unit::" + td.name, &pkgRegistry,
-                                           &sourceManager);
-        } else {
-            baseType = resolveType(*td.syntax, *localCtx, unitConstScope,
-                                   &pkgRegistry, &sourceManager);
-        }
-        namedTypeRegistry[td.name] = composeType(
-            baseType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope), loc);
-        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name], loc);
-        if (td.syntax->kind == SyntaxKind::EnumType) {
-            for (const auto& member : baseType.enumInfo().members) {
-                localCtx->values[member.name] = enumMemberConstant(baseType, member);
-                symbolTable.declare(unitScope, member.name, SymKind::EnumMember, baseType,
-                                    ParamRef{member.name});
-            }
-        }
-    }
-
-    // Where a parameter is declared, for errors reported at its declaration.
-    auto paramLoc = [&](const UnresolvedParam& param) -> std::optional<SourceLoc> {
-        if (!param.defaultValue) return std::nullopt;
-        return resolveSourceLoc(*param.defaultValue, sourceManager);
-    };
+    namedTypeRegistry = declareFileScopeTypedefs(unresolved.fileScopeTypedefs, unresolved.unitImports,
+                                                symbolTable, unitScope, *localCtx, pkgRegistry,
+                                                sourceManager);
 
     // Resolve header parameters before body imports and body-local typedefs.
     // Header localparams are interleaved with header parameters in declaration order.
@@ -4951,7 +4938,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 param, topCtx, *localCtx, true, modScope, &pkgRegistry, &sourceManager));
             const Param& declared = resolved.localparams.back();
             symbolTable.declare(moduleScope, declared.name, SymKind::Localparam, declared.type,
-                                ParamRef{declared.name}, paramLoc(param));
+                                ParamRef{declared.name}, param.valueParamLoc);
             continue;
         }
         resolved.parameters.push_back(resolveParameter(
@@ -4959,7 +4946,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             overrideSites));
         const Param& declared = resolved.parameters.back();
         symbolTable.declare(moduleScope, declared.name, SymKind::Param, declared.type,
-                            ParamRef{declared.name}, paramLoc(param));
+                            ParamRef{declared.name}, param.valueParamLoc);
     }
 
     auto mergeLocalCtx = [&]() {
@@ -4969,6 +4956,119 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
         return merged;
     };
+    // A module-level typedef hides a wildcard-imported or compilation-unit type of the same
+    // name; a type imported explicitly is a conflict (reported by declareTypedef); another
+    // typedef of this module is a duplicate.
+    auto requireFreshTypeName = [&](const std::string& name) {
+        if (symbolTable.findInScope(moduleScope, name)) {
+            throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + name);
+        }
+    };
+
+    // === Body-local typedefs and localparams, in SOURCE order ===
+    // A later declaration may use an earlier one (a localparam sizing a typedef, a typedef
+    // sizing a localparam), and a local declaration hides a wildcard-imported name of the
+    // same name from its own position on (IEEE 1800-2023 26.3). The extractor groups members
+    // by kind, so each kind becomes items ordered by position here. Signals are not part of
+    // it: a constant expression cannot name a signal.
+    struct BodyItem {
+        SourceLoc loc;
+        std::function<void()> run;
+    };
+    std::vector<BodyItem> bodyItems;
+    // Where a signal is declared (its type, else its dimensions, else its initializer).
+    auto signalLoc = [&](const UnresolvedSignal& sig) -> std::optional<SourceLoc> {
+        if (sig.declarator) return resolveSourceLoc(*sig.declarator, sourceManager);
+        if (sig.type.syntax) return resolveSourceLoc(*sig.type.syntax, sourceManager);
+        if (sig.dimensions.syntax && !sig.dimensions.syntax->empty()) {
+            return resolveSourceLoc(*sig.dimensions.syntax->front(), sourceManager);
+        }
+        if (sig.initializer) return resolveSourceLoc(*sig.initializer, sourceManager);
+        return std::nullopt;
+    };
+
+    for (const auto& td : unresolved.enumTypedefs) {
+        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
+            const auto& typeName = td.name;
+            auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
+            requireFreshTypeName(typeName);
+            const Type enumType = resolveEnumType(*enumSyntax, typeName, *localCtx, modScope,
+                                                  &pkgRegistry, &sourceManager);
+            namedTypeRegistry[typeName] = composeType(
+                enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
+            symbolTable.declareTypedef(moduleScope, typeName, namedTypeRegistry[typeName],
+                                       resolveSourceLoc(*td.syntax, sourceManager));
+
+            // Inject member names as integer constants (for evaluateConstantExpr in localparams)
+            // and as typed entries (for buildExprDFG)
+            for (const auto& member : enumType.enumInfo().members) {
+                localCtx->values[member.name] = enumMemberConstant(enumType, member);
+                symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
+                                    ParamRef{member.name}, resolveSourceLoc(*enumSyntax, sourceManager));
+            }
+            }});
+    }
+    for (const auto& td : unresolved.structTypedefs) {
+        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
+            requireFreshTypeName(td.name);
+            namedTypeRegistry[td.name] = composeType(
+                resolveStructTypedef(
+                    td, *localCtx, modScope, unresolved.name + "::" + td.name, &pkgRegistry,
+                    &sourceManager),
+                {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
+            symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry[td.name],
+                                       resolveSourceLoc(*td.syntax, sourceManager));
+            }});
+    }
+    for (const auto& td : unresolved.typedefs) {
+        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
+            requireFreshTypeName(td.name);
+            namedTypeRegistry[td.name] = composeType(
+                resolveType(*td.syntax, *localCtx, modScope, &pkgRegistry, &sourceManager),
+                {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
+            symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry[td.name],
+                                       resolveSourceLoc(*td.syntax, sourceManager));
+            }});
+    }
+    // Resolve localparams (cannot be overridden by instantiation context)
+    // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
+    for (const auto& param : unresolved.localparams) {
+        if (param.header_order >= 0) continue;  // resolved with the header parameters
+        if (param.kind == UnresolvedParam::Kind::Type) {
+            bodyItems.push_back({param.typeParamLoc.value(), [&]() {
+                requireFreshTypeName(param.name);
+                namedTypeRegistry[param.name] = resolveLocalparamType(
+                    param, *localCtx, modScope, unresolved.name + "::" + param.name,
+                    pkgRegistry, sourceManager);
+                symbolTable.declareTypedef(moduleScope, param.name, namedTypeRegistry[param.name],
+                                           param.typeParamLoc);
+            }});
+            continue;
+        }
+        if (!param.defaultValue) {
+            throw CompilerError("localparam '" + param.name + "' has no value");
+        }
+        bodyItems.push_back({resolveSourceLoc(*param.defaultValue, sourceManager), [&]() {
+            resolved.localparams.push_back(resolveParameter(
+                param, topCtx, *localCtx, true, modScope, &pkgRegistry, &sourceManager));
+            const Param& declared = resolved.localparams.back();
+            symbolTable.declare(moduleScope, declared.name, SymKind::Localparam, declared.type,
+                                ParamRef{declared.name}, param.valueParamLoc);
+            }});
+    }
+
+    for (const auto& item : bodyItems) {
+        if (item.loc.member_path.empty()) {
+            throw CompilerError("Declaration in module '" + unresolved.name +
+                                "' is not a module-body member: cannot order it", item.loc);
+        }
+    }
+    // Syntax-tree member order is source order (includes and macros are already inlined);
+    // declarators of one member (localparam A = 1, B = A;) fall back to line/column.
+    std::stable_sort(bodyItems.begin(), bodyItems.end(), [](const BodyItem& x, const BodyItem& y) {
+        return SourceLoc::before(x.loc, y.loc);
+    });
+    auto nextBodyItem = bodyItems.begin();
     auto mergedCtx = mergeLocalCtx();
 
     std::set<const EnumTypeSyntax*> seenInlineEnums;
@@ -4986,26 +5086,53 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             localCtx->values[member.name] = enumMemberConstant(enumType, member);
             mergedCtx->values[member.name] = localCtx->values[member.name];
             symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
-                                ParamRef{member.name});
+                                ParamRef{member.name}, resolveSourceLoc(*enumSyntax, sourceManager));
         }
     };
 
-    // Ports are resolved before body imports become visible.
-    for (const auto& sig : unresolved.inputs)  registerInlineEnum(sig);
-    for (const auto& sig : unresolved.outputs) registerInlineEnum(sig);
-    for (const auto& input : unresolved.inputs) {
-        ModuleNode node = resolveModuleNode(
-            input, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
-        addInputNode(resolved, node);  // reports name/role collisions before the table sees them
+    const auto resolvePort = [&](const UnresolvedSignal& port) {
+        return resolveModuleNode(port, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+    };
+    const auto declarePort = [&](const UnresolvedSignal& port, const ModuleNode& node) {
         symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
-                            ModuleNodeRef{node.name});
+                            ModuleNodeRef{node.name}, signalLoc(port));
+    };
+    std::map<const UnresolvedSignal*, ModuleNode> nonAnsiPorts;
+    // Resolve non-ANSI port types in body order, while keeping the header's port order.
+    if (unresolved.hasNonAnsiPorts) {
+        applyImports(unresolved.bodyImports, pkgRegistry, symbolTable, moduleScope);
+        std::vector<std::pair<SourceLoc, const UnresolvedSignal*>> ports;
+        for (const auto& port : unresolved.inputs) ports.emplace_back(signalLoc(port).value(), &port);
+        for (const auto& port : unresolved.outputs) ports.emplace_back(signalLoc(port).value(), &port);
+        std::stable_sort(ports.begin(), ports.end(), [](const auto& a, const auto& b) {
+            return SourceLoc::before(a.first, b.first);
+        });
+        for (const auto& [loc, port] : ports) {
+            while (nextBodyItem != bodyItems.end() && SourceLoc::before(nextBodyItem->loc, loc)) {
+                nextBodyItem->run();
+                ++nextBodyItem;
+            }
+            mergedCtx = mergeLocalCtx();
+            registerInlineEnum(*port);
+            ModuleNode node = resolvePort(*port);
+            declarePort(*port, node);
+            nonAnsiPorts.emplace(port, std::move(node));
+        }
+    } else {
+        for (const auto& sig : unresolved.inputs) registerInlineEnum(sig);
+        for (const auto& sig : unresolved.outputs) registerInlineEnum(sig);
+    }
+    for (const auto& input : unresolved.inputs) {
+        ModuleNode node = unresolved.hasNonAnsiPorts
+            ? std::move(nonAnsiPorts.at(&input)) : resolvePort(input);
+        addInputNode(resolved, node);  // reports name/role collisions before the table sees them
+        if (!unresolved.hasNonAnsiPorts) declarePort(input, node);
     }
     for (const auto& output : unresolved.outputs) {
-        ModuleNode node = resolveModuleNode(
-            output, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+        ModuleNode node = unresolved.hasNonAnsiPorts
+            ? std::move(nonAnsiPorts.at(&output)) : resolvePort(output);
         addOutputNode(resolved, node);  // reports name/role collisions before the table sees them
-        symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
-                            ModuleNodeRef{node.name});
+        if (!unresolved.hasNonAnsiPorts) declarePort(output, node);
     }
 
     // External modules carry packed ports: scalars, vectors and packed
@@ -5135,122 +5262,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     }
     if (!unresolved.interfacePorts.empty()) mergedCtx = mergeLocalCtx();
 
-    // The extractor groups body members by kind, so body imports are currently
-    // module-body-wide rather than lexically ordered within the body.
-    applyImports(unresolved.bodyImports, pkgRegistry, symbolTable, moduleScope);
-
-    // A module-level typedef hides a wildcard-imported or compilation-unit type of the same
-    // name; a type imported explicitly is a conflict (reported by declareTypedef); another
-    // typedef of this module is a duplicate.
-    auto requireFreshTypeName = [&](const std::string& name) {
-        if (symbolTable.findInScope(moduleScope, name)) {
-            throw CompilerError("Duplicate typedef in module '" + unresolved.name + "': " + name);
-        }
-    };
-
-    // === Body-local typedefs and localparams, in SOURCE order ===
-    // A later declaration may use an earlier one (a localparam sizing a typedef, a typedef
-    // sizing a localparam), and a local declaration hides a wildcard-imported name of the
-    // same name from its own position on (IEEE 1800-2023 26.3). The extractor groups members
-    // by kind, so each kind becomes items ordered by position here. Signals are not part of
-    // it: a constant expression cannot name a signal.
-    struct BodyItem {
-        SourceLoc loc;
-        std::function<void()> run;
-    };
-    std::vector<BodyItem> bodyItems;
-    // Where a signal is declared (its type, else its dimensions, else its initializer).
-    auto signalLoc = [&](const UnresolvedSignal& sig) -> std::optional<SourceLoc> {
-        if (sig.type.syntax) return resolveSourceLoc(*sig.type.syntax, sourceManager);
-        if (sig.dimensions.syntax && !sig.dimensions.syntax->empty()) {
-            return resolveSourceLoc(*sig.dimensions.syntax->front(), sourceManager);
-        }
-        if (sig.initializer) return resolveSourceLoc(*sig.initializer, sourceManager);
-        return std::nullopt;
-    };
-
-    for (const auto& td : unresolved.enumTypedefs) {
-        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
-            const auto& typeName = td.name;
-            auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
-            requireFreshTypeName(typeName);
-            const Type enumType = resolveEnumType(*enumSyntax, typeName, *localCtx, modScope,
-                                                  &pkgRegistry, &sourceManager);
-            namedTypeRegistry[typeName] = composeType(
-                enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
-            symbolTable.declareTypedef(moduleScope, typeName, namedTypeRegistry[typeName],
-                                       resolveSourceLoc(*td.syntax, sourceManager));
-
-            // Inject member names as integer constants (for evaluateConstantExpr in localparams)
-            // and as typed entries (for buildExprDFG)
-            for (const auto& member : enumType.enumInfo().members) {
-                localCtx->values[member.name] = enumMemberConstant(enumType, member);
-                symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
-                                    ParamRef{member.name});
-            }
-            }});
-    }
-    for (const auto& td : unresolved.structTypedefs) {
-        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
-            requireFreshTypeName(td.name);
-            namedTypeRegistry[td.name] = composeType(
-                resolveStructTypedef(
-                    td, *localCtx, modScope, unresolved.name + "::" + td.name, &pkgRegistry,
-                    &sourceManager),
-                {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
-            symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry[td.name],
-                                       resolveSourceLoc(*td.syntax, sourceManager));
-            }});
-    }
-    for (const auto& td : unresolved.typedefs) {
-        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
-            requireFreshTypeName(td.name);
-            namedTypeRegistry[td.name] = composeType(
-                resolveType(*td.syntax, *localCtx, modScope, &pkgRegistry, &sourceManager),
-                {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));
-            symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry[td.name],
-                                       resolveSourceLoc(*td.syntax, sourceManager));
-            }});
-    }
-    // Resolve localparams (cannot be overridden by instantiation context)
-    // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
-    for (const auto& param : unresolved.localparams) {
-        if (param.header_order >= 0) continue;  // resolved with the header parameters
-        if (param.kind == UnresolvedParam::Kind::Type) {
-            bodyItems.push_back({param.typeParamLoc.value(), [&]() {
-                requireFreshTypeName(param.name);
-                namedTypeRegistry[param.name] = resolveLocalparamType(
-                    param, *localCtx, modScope, unresolved.name + "::" + param.name,
-                    pkgRegistry, sourceManager);
-                symbolTable.declareTypedef(moduleScope, param.name, namedTypeRegistry[param.name],
-                                           param.typeParamLoc);
-            }});
-            continue;
-        }
-        if (!param.defaultValue) {
-            throw CompilerError("localparam '" + param.name + "' has no value");
-        }
-        bodyItems.push_back({resolveSourceLoc(*param.defaultValue, sourceManager), [&]() {
-            resolved.localparams.push_back(resolveParameter(
-                param, topCtx, *localCtx, true, modScope, &pkgRegistry, &sourceManager));
-            const Param& declared = resolved.localparams.back();
-            symbolTable.declare(moduleScope, declared.name, SymKind::Localparam, declared.type,
-                                ParamRef{declared.name}, paramLoc(param));
-            }});
+    // Body imports are applied together. Lookup checks their source positions.
+    if (!unresolved.hasNonAnsiPorts) {
+        applyImports(unresolved.bodyImports, pkgRegistry, symbolTable, moduleScope);
     }
 
-    for (const auto& item : bodyItems) {
-        if (item.loc.member_path.empty()) {
-            throw CompilerError("Declaration in module '" + unresolved.name +
-                                "' is not a module-body member: cannot order it", item.loc);
-        }
-    }
-    // Syntax-tree member order is source order (includes and macros are already inlined);
-    // declarators of one member (localparam A = 1, B = A;) fall back to line/column.
-    std::stable_sort(bodyItems.begin(), bodyItems.end(), [](const BodyItem& x, const BodyItem& y) {
-        return SourceLoc::before(x.loc, y.loc);
-    });
-    for (auto& item : bodyItems) item.run();
+    for (; nextBodyItem != bodyItems.end(); ++nextBodyItem) nextBodyItem->run();
 
     mergedCtx = mergeLocalCtx();
     for (const auto& sig : unresolved.signals) registerInlineEnum(sig);
@@ -5313,7 +5330,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                                       resolvedModuleNode.type, resolved.flops.size());
         } else {
             symbolTable.declare(moduleScope, resolvedModuleNode.name, SymKind::Flop,
-                                resolvedModuleNode.type, FlopIndex{resolved.flops.size()});
+                                resolvedModuleNode.type, FlopIndex{resolved.flops.size()},
+                                signalLoc(flop));
         }
         if (!flop.declarator) {
             throw CompilerError("Flop '" + flop.name + "' has no declaration syntax for its source location");
@@ -5528,7 +5546,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Create resolution context
     ResolutionContext resCtx(
         graph, &resolved, *mergedCtx, sourceManager, domainFacts, occurrence,
-        pkgRegistry, moduleLookup, globalImports);
+        pkgRegistry, moduleLookup);
     resCtx.module_decl_scope = &moduleDeclScope;
     resCtx.symbols = &symbolTable;
     resCtx.current_scope = moduleScope;
@@ -5667,7 +5685,6 @@ Module resolveModules(
     const std::vector<std::unique_ptr<UnresolvedModule>>& modules,
     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
     const std::vector<std::unique_ptr<UnresolvedInterface>>& interfaces,
-    const std::vector<ImportSpec>& globalImports,
     const slang::SourceManager& sourceManager,
     FrontendDomainFacts* domainFacts,
     LangMetadata* langMeta,
@@ -5691,7 +5708,7 @@ Module resolveModules(
     ParameterContext emptyCtx;
     return resolveModule(*modules[0], emptyCtx, moduleLookup, interfaceLookup,
                          sourceManager, pkgRegistry,
-                         globalImports, {}, domainFacts, langMeta,
+                         {}, domainFacts, langMeta,
                          allowFlopInitialValues);
 }
 
@@ -5699,7 +5716,6 @@ Module resolveModules(
     const std::vector<std::unique_ptr<UnresolvedModule>>& modules,
     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
     const std::vector<std::unique_ptr<UnresolvedInterface>>& interfaces,
-    const std::vector<ImportSpec>& globalImports,
     const slang::SourceManager& sourceManager,
     const std::string& topModuleName,
     const ParameterContext& topParams,
@@ -5740,7 +5756,7 @@ Module resolveModules(
 
     return resolveModule(*it->second, topParams, moduleLookup, interfaceLookup,
                          sourceManager, pkgRegistry,
-                         globalImports, {}, domainFacts, langMeta,
+                         {}, domainFacts, langMeta,
                          allowFlopInitialValues);
 }
 

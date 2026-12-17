@@ -564,8 +564,6 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
     if (!isLocal) {
         if (auto it = topCtx.values.find(param.name); it != topCtx.values.end()) {
             overrideValue = &it->second;
-        } else if (auto itL = localCtx.values.find(param.name); itL != localCtx.values.end()) {
-            overrideValue = &itL->second;
         }
     }
     ParameterContext mergedForType = topCtx;
@@ -665,14 +663,15 @@ std::vector<StructField> resolveStructFields(
     const std::string& typeName,
     const ParameterContext& ctx,
     const ConstScope& scope,
-    const PackageRegistry* pkgRegistry) {
+    const PackageRegistry* pkgRegistry,
+    const slang::SourceManager* sm) {
     std::vector<StructField> fields;
     std::set<std::string> seenNames;
     for (const auto* member : structSyntax.members) {
         if (member->type->kind == SyntaxKind::StructType || member->type->kind == SyntaxKind::UnionType) {
             throw CompilerError("anonymous struct declarations are not supported");
         }
-        Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry);
+        Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry, sm);
         for (const auto* declarator : member->declarators) {
             if (declarator->initializer) {
                 throw CompilerError("struct member initializers/defaults are not supported");
@@ -719,7 +718,7 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
         throw CompilerError("Expected struct typedef syntax");
     }
     const auto& structSyntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
-    auto fields = resolveStructFields(structSyntax, typedefDecl.name, ctx, scope, pkgRegistry);
+    auto fields = resolveStructFields(structSyntax, typedefDecl.name, ctx, scope, pkgRegistry, sm);
     return buildStructType(typedefDecl.name, typeIdentity, structSyntax, std::move(fields),
                            sm ? std::optional<SourceLoc>(resolveSourceLoc(*typedefDecl.syntax, *sm))
                               : std::nullopt);
@@ -760,23 +759,90 @@ Type resolveLocalparamType(const UnresolvedParam& param,
     return resolveType(*param.defaultType, ctx, scope, &pkgRegistry, &sourceManager);
 }
 
+NamedTypeRegistry declareFileScopeTypedefs(
+    const std::vector<UnresolvedFileScopeTypedef>& typedefs, std::span<const ImportSpec> imports,
+    SymbolTable& table, ScopeId unitScope,
+    ParameterContext& ctx, const PackageRegistry& registry, const slang::SourceManager& sm) {
+    const ConstScope scope{&table, unitScope};
+    NamedTypeRegistry types;
+    size_t applied = 0;
+    for (const auto& [td, importCount] : typedefs) {
+        applyImports(imports.subspan(applied, importCount - applied), registry, table, unitScope);
+        applied = importCount;
+        const auto loc = resolveSourceLoc(*td.syntax, sm);
+        if (table.findInScope(unitScope, td.name)) {
+            throw CompilerError("Duplicate compilation-unit typedef: " + td.name, loc);
+        }
+        Type base;
+        if (td.syntax->kind == SyntaxKind::EnumType) {
+            base = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, ctx, scope,
+                                   &registry, &sm);
+        } else if (td.syntax->kind == SyntaxKind::StructType) {
+            base = resolveStructTypedef(td, ctx, scope, "$unit::" + td.name, &registry, &sm);
+        } else {
+            base = resolveType(*td.syntax, ctx, scope, &registry, &sm);
+        }
+        auto dims = td.dimensions
+            ? resolveOptionalDimensions(*td.dimensions, ctx, &registry, &sm, scope)
+            : std::vector<Dimension>{};
+        types[td.name] = composeType(base, {}, dims, loc);
+        table.declareTypedef(unitScope, td.name, types.at(td.name), loc);
+        if (td.syntax->kind == SyntaxKind::EnumType) {
+            for (const auto& member : base.enumInfo().members) {
+                ctx.values[member.name] = enumMemberConstant(base, member);
+                table.declare(unitScope, member.name, SymKind::EnumMember, base,
+                              ParamRef{member.name}, loc);
+            }
+        }
+    }
+    applyImports(imports.subspan(applied), registry, table, unitScope);
+    return types;
+}
+
 // Resolve all packages into a PackageRegistry
 PackageRegistry resolvePackages(
     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
     const slang::SourceManager& sourceManager)
 {
     PackageRegistry registry;
+    std::set<std::string> packageNames;
+    for (const auto& pkg : packages) packageNames.insert(pkg->name);
+    SymbolTable table;
     for (const auto& pkg : packages) {
         // Names inside a package resolve lexically in the package (IEEE 1800-2023 26.2): a
         // scope of its own, filled as the declarations are elaborated in order. The entry sits
         // in the registry while it is built, where the evaluator reads package constants.
-        registry[pkg->name] = PackageEntry{};
-        PackageEntry& entry = registry[pkg->name];
-        SymbolTable table;
+        auto [position, inserted] = registry.try_emplace(pkg->name);
+        if (!inserted) throw CompilerError("Duplicate package '" + pkg->name + "'", pkg->loc);
+        PackageEntry& entry = position->second;
         const ScopeId pkgScope = table.addPackageScope(pkg->name);
         const ConstScope scope{&table, pkgScope};
         ParameterContext packageCtx;
+        const auto recordDeclaration = [&](SymbolId id) {
+            const Symbol& sym = table.symbol(id);
+            entry.members.emplace_back(PackageEntry::Declaration{sym.name, sym.kind, sym.loc});
+        };
         for (const auto* member : pkg->members) {
+            if (member->kind == SyntaxKind::PackageImportDeclaration) {
+                std::vector<ImportSpec> imports;
+                appendPackageImports(member->as<PackageImportDeclarationSyntax>(), imports,
+                                     sourceManager);
+                for (const auto& spec : imports) {
+                    if (spec.package_name == pkg->name) {
+                        throw CompilerError("Package '" + pkg->name + "' cannot import itself",
+                                            spec.loc);
+                    }
+                    if (!registry.contains(spec.package_name) &&
+                        packageNames.contains(spec.package_name)) {
+                        throw CompilerError("package '" + spec.package_name +
+                                            "' is used before it is defined; reorder the sources",
+                                            spec.loc);
+                    }
+                }
+                applyImports(imports, registry, table, pkgScope);
+                for (auto& spec : imports) entry.members.emplace_back(std::move(spec));
+                continue;
+            }
             if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
                 const auto& statement = member->as<ParameterDeclarationStatementSyntax>();
                 const bool allowType =
@@ -791,7 +857,8 @@ PackageRegistry resolvePackages(
                         const Type type = resolveLocalparamType(
                             param, packageCtx, scope, pkg->name + "::" + param.name,
                             registry, sourceManager);
-                        table.declareTypedef(pkgScope, param.name, type, param.typeParamLoc);
+                        recordDeclaration(
+                            table.declareTypedef(pkgScope, param.name, type, param.typeParamLoc));
                         entry.namedTypes.emplace(param.name, type);
                         continue;
                     }
@@ -802,7 +869,7 @@ PackageRegistry resolvePackages(
                     }
                     Type type = param.type.syntax->kind == SyntaxKind::ImplicitType
                         ? resolveImplicitParamType(param, nullptr, packageCtx, scope, &registry, &sourceManager)
-                        : resolveType(*param.type.syntax, packageCtx, scope, &registry);
+                        : resolveType(*param.type.syntax, packageCtx, scope, &registry, &sourceManager);
                     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
                         type = composeType(
                             std::move(type), {},
@@ -824,8 +891,9 @@ PackageRegistry resolvePackages(
                     }
                     entry.constants.emplace(param.name, value);
                     packageCtx.values[param.name] = value;
-                    table.declare(pkgScope, param.name, SymKind::Localparam, type,
-                                  ParamRef{param.name});
+                    recordDeclaration(table.declare(
+                        pkgScope, param.name, SymKind::Localparam, type, ParamRef{param.name},
+                        resolveSourceLoc(*param.defaultValue, sourceManager)));
                 }
                 continue;
             }
@@ -851,12 +919,13 @@ PackageRegistry resolvePackages(
                         &sourceManager);
                     entry.namedTypes[td.name] = composeType(
                         enumType, {}, typedefUnpackedDims(), typedefLoc);
-                    table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);
+                    recordDeclaration(
+                        table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc));
                     for (const auto& enumMember : enumType.enumInfo().members) {
                         entry.enumMembers[enumMember.name] = enumMemberConstant(enumType, enumMember);
                         packageCtx.values[enumMember.name] = entry.enumMembers[enumMember.name];
-                        table.declare(pkgScope, enumMember.name, SymKind::EnumMember, enumType,
-                                      ParamRef{enumMember.name});
+                        recordDeclaration(table.declare(pkgScope, enumMember.name,
+                            SymKind::EnumMember, enumType, ParamRef{enumMember.name}, typedefLoc));
                     }
                     continue;
                 }
@@ -866,18 +935,27 @@ PackageRegistry resolvePackages(
                             td, packageCtx, scope, pkg->name + "::" + td.name, &registry,
                             &sourceManager),
                         {}, typedefUnpackedDims(), typedefLoc);
-                    table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);
+                    recordDeclaration(
+                        table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc));
                     continue;
                 }
                 entry.namedTypes[td.name] = composeType(
                     resolveType(*td.syntax, packageCtx, scope, &registry, &sourceManager),
                     {}, typedefUnpackedDims(), typedefLoc);
-                table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);
+                recordDeclaration(
+                    table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc));
                 continue;
             }
             if (member->kind == SyntaxKind::FunctionDeclaration) {
                 const auto* fn = &member->as<FunctionDeclarationSyntax>();
-                entry.functions[getFuncName(*fn)] = fn;
+                const std::string name = getFuncName(*fn);
+                recordDeclaration(table.declareFunction(
+                    pkgScope, name, fn, resolveSourceLoc(*fn, sourceManager)));
+                entry.functions.emplace(name, fn);
+            } else if (member->kind == SyntaxKind::TaskDeclaration) {
+                recordDeclaration(table.declare(
+                    pkgScope, getFuncName(member->as<FunctionDeclarationSyntax>()), SymKind::Task,
+                    Type{}, SymbolTarget{}, resolveSourceLoc(*member, sourceManager)));
             }
         }
         entry.paramCtx = std::move(packageCtx);
@@ -895,14 +973,34 @@ ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry
     if (it == registry.end()) throw CompilerError("Unknown package: " + packageName, loc);
     const PackageEntry& entry = it->second;
     const ScopeId id = symbols.addPackageScope(packageName);
-    for (const auto& [name, value] : entry.constants) {
-        symbols.declare(id, name, SymKind::Localparam, value.type(), ParamRef{name});
+    for (const auto& member : entry.members) {
+        if (const auto* spec = std::get_if<ImportSpec>(&member)) {
+            applyImports(std::span<const ImportSpec>(spec, 1), registry, symbols, id);
+            continue;
+        }
+        const auto& [name, kind, declLoc] = std::get<PackageEntry::Declaration>(member);
+        switch (kind) {
+            case SymKind::Localparam:
+                symbols.declare(id, name, kind, entry.constants.at(name).type(),
+                                ParamRef{name}, declLoc);
+                break;
+            case SymKind::EnumMember:
+                symbols.declare(id, name, kind, entry.enumMembers.at(name).type(),
+                                ParamRef{name}, declLoc);
+                break;
+            case SymKind::Typedef:
+                symbols.declareTypedef(id, name, entry.namedTypes.at(name), declLoc);
+                break;
+            case SymKind::Function:
+                symbols.declareFunction(id, name, entry.functions.at(name), declLoc);
+                break;
+            case SymKind::Task:
+                symbols.declare(id, name, kind, Type{}, SymbolTarget{}, declLoc);
+                break;
+            default:
+                throw CompilerError("Unexpected package declaration '" + name + "'", declLoc);
+        }
     }
-    for (const auto& [name, member] : entry.enumMembers) {
-        symbols.declare(id, name, SymKind::EnumMember, member.type(), ParamRef{name});
-    }
-    for (const auto& [name, type] : entry.namedTypes) symbols.declareTypedef(id, name, type);
-    for (const auto& [name, fn] : entry.functions) symbols.declareFunction(id, name, fn);
     return id;
 }
 
@@ -910,7 +1008,7 @@ ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry
 // imports, resolved lazily at lookup. Constant evaluation and type resolution read the same
 // table, so nothing is copied into a registry.
 void applyImports(
-    const std::vector<ImportSpec>& imports,
+    std::span<const ImportSpec> imports,
     const PackageRegistry& pkgRegistry,
     SymbolTable& symbols,
     ScopeId scope)

@@ -6,6 +6,7 @@
 // Forward declarations for slang types
 namespace slang::syntax {
 struct ModuleHeaderSyntax;
+struct PackageImportDeclarationSyntax;
 struct DataTypeSyntax;
 struct ExpressionSyntax;
 struct FunctionDeclarationSyntax;
@@ -26,6 +27,9 @@ std::string getFuncName(const slang::syntax::FunctionDeclarationSyntax& decl);
 
 // Extract type information - just captures the syntax pointer (no resolution)
 UnresolvedType extractDataType(const slang::syntax::DataTypeSyntax& syntax);
+
+void appendPackageImports(const slang::syntax::PackageImportDeclarationSyntax& declaration,
+                          std::vector<ImportSpec>& imports, const slang::SourceManager& sm);
 
 // Extract module header information (name, ports, parameters) - all unresolved
 UnresolvedModule extractModuleHeader(

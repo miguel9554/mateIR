@@ -668,12 +668,10 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
                 topParams.values[name] = evaluateCliParam(name, value);
             }
             return resolveModules(extracted.modules, extracted.packages, extracted.interfaces,
-                                  extracted.globalImports,
                                   sourceManager, *options.top_module, topParams, &domainFacts,
                                   &langMeta, options.allow_flop_initial_values);
         }
         return resolveModules(extracted.modules, extracted.packages, extracted.interfaces,
-                              extracted.globalImports,
                               sourceManager, &domainFacts, &langMeta,
                               options.allow_flop_initial_values);
     }();
@@ -698,7 +696,7 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
         auto emitPortTypes = [&](const std::vector<UnresolvedSignal>& signals) {
             for (const auto& signal : signals) {
                 auto qualified = externalPortTypeName(
-                    signal, *topUnresolved, extracted.globalImports,
+                    signal, *topUnresolved, topUnresolved->unitImports,
                     extracted.packages);
                 if (!qualified) continue;
                 LangMetaRecord record;

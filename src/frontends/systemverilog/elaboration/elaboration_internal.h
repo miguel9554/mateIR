@@ -19,6 +19,7 @@
 #include <set>
 #include <memory>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include <cstdint>
@@ -49,6 +50,12 @@ struct ConstScope {
 
 // Package registry: package name → its resolved enum types and members
 struct PackageEntry {
+    struct Declaration {
+        std::string name;
+        SymKind kind;
+        std::optional<SourceLoc> loc;
+    };
+    std::vector<std::variant<Declaration, ImportSpec>> members;
     NamedTypeRegistry  namedTypes;
     EnumMemberMap enumMembers;
     std::map<std::string, ConstantValue> constants;
@@ -191,9 +198,11 @@ struct ResolutionState {
         current_scope = symbols->addScope(current_scope, kind, std::move(path));
     }
     // Declares a symbol in current_scope.
-    void declareSymbol(std::string name, SymKind kind, Type type, SymbolTarget target) {
+    void declareSymbol(std::string name, SymKind kind, Type type, SymbolTarget target,
+                       std::optional<SourceLoc> loc = std::nullopt) {
         if (!symbols) throw CompilerError("declareSymbol: no symbol table in this context");
-        symbols->declare(current_scope, std::move(name), kind, std::move(type), std::move(target));
+        symbols->declare(current_scope, std::move(name), kind, std::move(type), std::move(target),
+                         std::move(loc));
     }
     // Generate-scope fields:
     // instance_path: the generate scope path (e.g. "g_lane[0]") — empty for top-level
@@ -282,16 +291,15 @@ struct ResolutionContext : ResolutionState {
     const PackageRegistry& pkgRegistry;
     // Module lookup and global imports (needed for hierarchy instantiation in generate)
     const ModuleLookup& moduleLookup;
-    const std::vector<ImportSpec>& globalImports;
 
     // Root context (module level). Everything not listed is default-initialized.
     ResolutionContext(DFG& graph_, Module* thisModule_,
                       const ParameterContext& params_, const slang::SourceManager& sm_,
                       FrontendDomainFacts* domain_facts_, ModuleOccurrenceKey occurrence_,
                       const PackageRegistry& pkgRegistry_,
-                      const ModuleLookup& moduleLookup_, const std::vector<ImportSpec>& globalImports_)
+                      const ModuleLookup& moduleLookup_)
         : graph(graph_), params(params_), sm(sm_),
-          pkgRegistry(pkgRegistry_), moduleLookup(moduleLookup_), globalImports(globalImports_) {
+          pkgRegistry(pkgRegistry_), moduleLookup(moduleLookup_) {
         thisModule = thisModule_;
         domain_facts = domain_facts_;
         occurrence = std::move(occurrence_);
@@ -311,7 +319,7 @@ private:
     ResolutionContext(const ResolutionContext& p, const ParameterContext& params_)
         : ResolutionState(p), graph(p.graph), params(params_), sm(p.sm),
           pkgRegistry(p.pkgRegistry),
-          moduleLookup(p.moduleLookup), globalImports(p.globalImports) {}
+          moduleLookup(p.moduleLookup) {}
 };
 
 // Returns the member-direction view if baseName names an interface port or an
@@ -491,7 +499,6 @@ Module resolveModule(const UnresolvedModule& unresolved,
                      const InterfaceLookup& interfaceLookup,
                      const slang::SourceManager& sourceManager,
                      const PackageRegistry& pkgRegistry,
-                     const std::vector<ImportSpec>& globalImports,
                      const InstancePath& occurrencePath,
                      FrontendDomainFacts* domainFacts,
                      LangMetadata* langMeta,

@@ -273,7 +273,8 @@ void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
                                     param, ParameterContext{}, iterCtx, true,
                                     ConstScope{&symbols, iterScope}, &pkgRegistry, &sm);
                                 symbols.declare(iterScope, param.name, SymKind::Localparam,
-                                                resolved.type, SymbolTarget{});
+                                                resolved.type, ParamRef{param.name},
+                                                param.valueParamLoc);
                             }
                         }
                     }
@@ -371,7 +372,7 @@ static void resolveGenerateScopeDecls(
                 .leaves = flop.binding.q_leaves,
             };
             ctx.declareSymbol(name, SymKind::Flop, type,
-                              FlopIndex{ctx.thisModule->flops.size()});
+                              FlopIndex{ctx.thisModule->flops.size()}, resolveSourceLoc(decl, ctx.sm));
             ctx.thisModule->flops.push_back(std::move(flop));
         } else {
             // Wire / internal signal
@@ -394,7 +395,8 @@ static void resolveGenerateScopeDecls(
                 name, SymKind::Var, type,
                 ctx.instance_path.empty()
                     ? SymbolTarget{}
-                    : SymbolTarget{ModuleNodeRef{ctx.instance_path + "." + name}});
+                    : SymbolTarget{ModuleNodeRef{ctx.instance_path + "." + name}},
+                resolveSourceLoc(decl, ctx.sm));
             if (!ctx.instance_path.empty()) {
                 std::string qualName = ctx.instance_path + "." + name;
                 ModuleNode genSig;
@@ -587,7 +589,7 @@ static void registerGenerateLocalParam(
                 resolved.name = ctx.instance_path + "." + resolved.name;
             ctx.symbols->declare(ctx.current_scope, localName, SymKind::Localparam,
                                  resolved.type, ParamRef{resolved.name},
-                                 resolveSourceLoc(*param.defaultValue, ctx.sm));
+                                 param.valueParamLoc);
             ctx.thisModule->localparams.push_back(std::move(resolved));
         }
     }

@@ -68,6 +68,7 @@ Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire
 | 1. `$bits` operand unevaluated | 531/531 | 273/273 | not rerun (no error of this kind in the 29) |
 | 2a. Assertions skipped, `initial` guarded | 541/541 | 274/274 | **22** (22 assertion warnings) |
 | 2b. Undriven struct members; `always` segfault | 550/550 | 275/275 | 22 |
+| 3. Package imports, position-aware names | 594/594 | not run (merge gate only) | **21** |
 
 User decisions added 2026-12-17:
 
@@ -75,17 +76,9 @@ User decisions added 2026-12-17:
   will probably block elaboration after the 29 errors. Report what it blocks; do not implement it.
 - `package_import_fail` changes to `export imported_pkg::*;`; its current `import` snippet moves to a PASS test.
 
-Package imports follow `package-imports-design.md`.
-
-## Package imports: why the patch was rejected
-
-`package-imports.rejected.patch` is a starting point, not something to apply as is.
-`addPackageImportView` (`symbol_table.cpp`) copies the package's final name table, so a function that
-uses a wildcard-imported `Mask` silently binds to a package-local `Mask` declared *after* it. The view
-must respect declaration position as well as import position; add a test for that case. The patch was
-never built or run. Its `src/` part still applies:
-`git apply --exclude=tests/regression_tests.txt docs/cheshire/package-imports.rejected.patch`, then
-add the test list entries by hand.
+Package imports are done (`package-imports-design.md`). Interfaces and unions follow `interfaces-unions-design.md`, whose end
+has the user's decisions. Order: interfaces; error on a trailing dimension after a packed struct typedef; unions;
+`case ... inside`; elaboration tasks; then the elaboration errors.
 
 ## Elaboration tasks: design notes (from a read-only analysis, not implemented)
 
@@ -112,6 +105,11 @@ add the test list entries by hand.
   only the skip warning. `expect` is an error. `tests/check_assertion_warnings.py` checks the exact warnings.
 - `if (c) assert (x); else s;`: the else binds to the `if` (LRM, slang, mate); Verilator binds it to the assertion.
 - `always` without timing control: segfault fixed, normal error now.
+- Older limits found while reviewing imports, all explicit errors: ordered parameter overrides on module instances; a body
+  `parameter` of a non-ANSI module cannot be overridden; a non-ANSI output redeclared as `wire`, or as a combinational `reg`
+  ("duplicate named-value node"); `$unit` functions.
+- Verilator resolves some names declared or imported after their use differently from the standard (it takes the later one), so
+  a DPI comparison does not catch mate doing the same. Those cases are FAIL tests.
 - Legal code mate rejects, found while reviewing `$bits` (not fixed): `v ? u : v` with a multi-bit condition (DFG validate
   error, 1-bit MUX keys), default subroutine arguments, output actuals that are not a simple identifier.
 - Struct members that are never driven are errors, read or not, like plain signals (`passes/undriven_struct_members.cpp`).
@@ -153,6 +151,8 @@ analysis needs reviewed sidecars.
 ## Working rules
 
 - Builds, regressions and probes run only on the build server, through `scripts/remote.sh`.
+- Tests (user, 2026-12-17; replaces "both regressions before every commit"): plain `tests/regression.py` once before
+  committing a change of at least mid size, not for small ones. `--vcd` only as the gate for merging to main.
 - Do not push. Do not add a co-author line to commits.
 - The other untracked files in the checkout are unrelated to this task.
 

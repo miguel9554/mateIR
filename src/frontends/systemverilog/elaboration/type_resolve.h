@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -45,7 +46,12 @@ Type resolveType(
     const ParameterContext& ctx,
     const ConstScope& scope,
     const PackageRegistry* pkgRegistry,
-    const slang::SourceManager* sm = nullptr);
+    const slang::SourceManager* sm);
+
+NamedTypeRegistry declareFileScopeTypedefs(
+    const std::vector<UnresolvedFileScopeTypedef>& typedefs, std::span<const ImportSpec> imports,
+    SymbolTable& table, ScopeId unitScope,
+    ParameterContext& ctx, const PackageRegistry& registry, const slang::SourceManager& sm);
 
 Type resolveNamedType(
     const slang::syntax::NameSyntax& syntax,
@@ -91,7 +97,8 @@ std::vector<StructField> resolveStructFields(
     const std::string& typeName,
     const ParameterContext& ctx,
     const ConstScope& scope,
-    const PackageRegistry* pkgRegistry);
+    const PackageRegistry* pkgRegistry,
+    const slang::SourceManager* sm);
 
 // Builds the struct type of a struct typedef: packed iff the syntax has the `packed` keyword.
 // Throws if a packed struct has an unpacked member.
@@ -129,7 +136,7 @@ ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry
 // Apply a list of import specs on `scope`: explicit / wildcard imports go on the scope in the
 // symbol table, and every lookup (constants, types, identifiers) resolves them lazily.
 void applyImports(
-    const std::vector<ImportSpec>& imports,
+    std::span<const ImportSpec> imports,
     const PackageRegistry& pkgRegistry,
     SymbolTable& symbols,
     ScopeId scope);

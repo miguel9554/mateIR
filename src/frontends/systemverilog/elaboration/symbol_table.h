@@ -39,7 +39,7 @@ inline constexpr ScopeId InvalidScope = UINT32_MAX;
 // Typedef and Function are names that are not data objects (target: none / FunctionRef); they are
 // untyped (Symbol::typed is false) so they never report a declared data type.
 enum class SymKind { Net, Var, Port, Flop, Param, Localparam, Genvar, EnumMember, LoopVar,
-                     SubroutineLocal, Typedef, Function };
+                     SubroutineLocal, Typedef, Function, Task };
 
 // CompilationUnit: the parent of every module scope; holds the imports made outside any module.
 // Package: the declarations of one package (never has a parent: names in a package resolve
@@ -73,21 +73,27 @@ struct Symbol {
     ScopeId scope = InvalidScope;
     std::optional<SourceLoc> loc;
     SymbolTarget target;
+    uint32_t order = 0;
 };
 
 // `import pkg::name;` in a scope: the package's symbol is visible in the importing scope.
 struct ExplicitImport {
     SymbolId sym = 0;
     std::optional<SourceLoc> loc;
+    uint32_t order = 0;
 };
 // `import pkg::*;` in a scope: every package name is potentially visible there.
 struct WildcardImport {
     ScopeId package = InvalidScope;
     std::optional<SourceLoc> loc;
+    uint32_t order = 0;
 };
 
 struct Scope {
     ScopeId parent = InvalidScope;
+    ScopeId view_of = InvalidScope;
+    uint32_t limit = 0;
+    uint32_t next_order = 0;
     ScopeKind kind = ScopeKind::Module;
     std::string path;                // generate path ("g[0].h"); empty at module level
     std::string package;             // Package scopes: the package name
@@ -105,6 +111,7 @@ struct Scope {
         // (references to enclosing scopes are only recorded when located).
         std::optional<SourceLoc> loc;
         bool wildcard = false;       // false: resolved to an enclosing scope's declaration
+        SymbolId sym = 0;
     };
     mutable std::unordered_map<std::string, Reference> referenced;
 };
@@ -150,6 +157,7 @@ public:
     ScopeId findPackageScope(const std::string& name) const;
     // Creates the (parentless) Package scope for `name`; throws if it already exists.
     ScopeId addPackageScope(const std::string& name);
+    ScopeId packageFunctionScope(SymbolId fn);
 
     // `import pkg::name;` into `into`. Throws (located) when the package has no such name, when
     // `into` already declares the name, or when the name is explicitly imported from another
@@ -174,8 +182,10 @@ public:
     // explicit imports, then its wildcard imports; nullptr when nothing declares the name.
     // A name provided by two wildcard imports of one scope throws (located at `loc`), but only
     // here, i.e. only when it is referenced.
+    // Internal queries for already-bound locals may pass nullopt. Imports require a use location.
     const Symbol* lookup(ScopeId from, const std::string& name,
-                         const std::optional<SourceLoc>& loc = std::nullopt) const;
+                         const std::optional<SourceLoc>& loc,
+                         bool subroutineCall = false) const;
 
     // Declared type of `name` as seen from `from`. `name` is either a declared symbol, or a
     // leaf of one written the way Module names leaves: "s.f", "a[2]", "a[1].f.g". A leaf is
@@ -183,13 +193,15 @@ public:
     // aggregate level consumed) and must be a scalar leaf; an interior aggregate path, an
     // unknown field or an index outside the declared range is "not declared" (nullptr).
     // Returned pointers stay valid for the table's lifetime.
-    const Type* lookupType(ScopeId from, const std::string& name);
+    const Type* lookupType(ScopeId from, const std::string& name,
+                           const std::optional<SourceLoc>& loc);
 
     // Resolves an elaborated write-target name: a leaf name as for lookupType(), optionally
     // followed by ".d" when it names the next-state leaf of a flop. ".d" is a role only when
     // the rest resolves to a scalar leaf of a Flop symbol; otherwise the whole name is a
     // Value leaf (a struct field "d" of a non-flop). nullopt when the name is not declared.
-    std::optional<TargetKey> resolveTarget(ScopeId from, const std::string& elaboratedName);
+    std::optional<TargetKey> resolveTarget(ScopeId from, const std::string& elaboratedName,
+                                           const std::optional<SourceLoc>& loc);
     // DECLARED type of the target's leaf (role does not change the type); same rules as
     // lookupType. nullptr when the path is not a declared leaf.
     const Type* targetType(const TargetKey& key);
@@ -208,16 +220,18 @@ public:
 
 private:
     void noteReference(const Scope& sc, const std::string& name,
-                       const std::optional<SourceLoc>& loc, bool wildcard) const;
+                       const std::optional<SourceLoc>& loc, bool wildcard, SymbolId sym) const;
     struct LeafResolution {
         const Symbol* base = nullptr;    // nullptr: no declared prefix
         std::string suffix;              // path below base ("" = the symbol itself)
         const Type* type = nullptr;      // nullptr: not a declared leaf
     };
-    LeafResolution resolveLeaf(ScopeId from, const std::string& name);
+    LeafResolution resolveLeaf(ScopeId from, const std::string& name,
+                               const std::optional<SourceLoc>& loc);
 
     std::deque<Scope> scopes_;
     std::unordered_map<std::string, ScopeId> packageScopes_;
+    std::unordered_map<SymbolId, ScopeId> packageFunctionScopes_;
     std::deque<Symbol> syms_;
     // Leaf types derived from a symbol's declared type, keyed by "<symbol id><path suffix>".
     std::deque<Type> derived_;

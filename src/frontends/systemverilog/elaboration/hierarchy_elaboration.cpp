@@ -491,21 +491,26 @@ ParameterContext resolveInterfaceParams(
     ParameterContext ifaceCtx;
     // The interface's own scope: its parameters, declared as their values are known.
     SymbolTable table;
-    const ScopeId ifaceScope = table.addScope(InvalidScope, ScopeKind::Module, "");
+    const ScopeId unitScope = table.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
+    declareFileScopeTypedefs(iface.fileScopeTypedefs, iface.unitImports, table, unitScope,
+                             ifaceCtx, pkgRegistry, sm);
+    const ScopeId ifaceScope = table.addScope(unitScope, ScopeKind::Module, "");
+    applyImports(iface.headerImports, pkgRegistry, table, ifaceScope);
     const ConstScope scope{&table, ifaceScope};
     // Typed as a module's parameters are: overrides converted to the declared type, untyped ones
     // typed by their value (resolveParameter).
     ParameterContext overrideCtx;
     for (const auto& [name, value] : overrides) overrideCtx.values[name] = value;
     for (const auto& p : iface.parameters) {
-        if (!overrides.contains(p.name) && !p.defaultValue) {
+        if ((p.isLocalparam || !overrides.contains(p.name)) && !p.defaultValue) {
             throw CompilerError(
                 "Interface '" + iface.name + "': parameter '" + p.name +
                 "' has no value at '" + useSiteName + "' and no default");
         }
         const Param resolved =
-            resolveParameter(p, overrideCtx, ifaceCtx, false, scope, &pkgRegistry, &sm);
-        table.declare(ifaceScope, p.name, SymKind::Param, resolved.type, ParamRef{p.name});
+            resolveParameter(p, overrideCtx, ifaceCtx, p.isLocalparam, scope, &pkgRegistry, &sm);
+        table.declare(ifaceScope, p.name, p.isLocalparam ? SymKind::Localparam : SymKind::Param,
+                      resolved.type, ParamRef{p.name}, p.valueParamLoc);
     }
     return ifaceCtx;
 }
@@ -532,7 +537,10 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
                     "': ordered parameter assignments cannot follow named ones",
                     resolveSourceLoc(*param, sm));
             }
-            if (position >= iface.parameters.size()) {
+            while (position < iface.parameters.size() && iface.parameters[position].isLocalparam) {
+                ++position;
+            }
+            if (position == iface.parameters.size()) {
                 throw CompilerError(
                     "Too many parameter values for interface '" + iface.name + "'",
                     resolveSourceLoc(*param, sm));
@@ -545,11 +553,14 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
             sawNamed = true;
             const auto& named = param->as<NamedParamAssignmentSyntax>();
             std::string pname(named.name.valueText());
-            bool known = std::any_of(iface.parameters.begin(), iface.parameters.end(),
-                                     [&](const auto& p) { return p.name == pname; });
-            if (!known) {
+            const auto formal = std::find_if(iface.parameters.begin(), iface.parameters.end(),
+                                             [&](const auto& p) { return p.name == pname; });
+            if (formal == iface.parameters.end() || formal->isLocalparam) {
+                const bool isLocal = formal != iface.parameters.end();
                 throw CompilerError(
-                    "Interface '" + iface.name + "' has no parameter '" + pname + "'",
+                    "Interface '" + iface.name + "' has no parameter '" + pname + "'" +
+                        (isLocal ? " to override: it is a localparam, which cannot be overridden"
+                                 : ""),
                     resolveSourceLoc(*param, sm));
             }
             if (!named.expr) {
@@ -713,7 +724,7 @@ static void resolveInterfacePortConnection(
                 }
             }
             if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
-                const Type* parentType = lookupDeclaredType(parentName, ctx);
+                const Type* parentType = lookupDeclaredType(parentName, ctx, loc);
                 if (!parentType) {
                     throw CompilerError(
                         "Cannot find signal '" + parentName + "' for output port connection", loc);
@@ -796,7 +807,7 @@ static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
     const std::string origin =
         std::format("module-output:{}:{}", binding.instance_name, portName);
 
-    const Type* parentType = lookupDeclaredType(netName, ctx);
+    const Type* parentType = lookupDeclaredType(netName, ctx, loc);
     if (parentType && parentType->isStruct() && !parentType->isPackedStruct()) {
         throw CompilerError("output port '" + portName + "' is an integral value and cannot drive unpacked struct '" +
                                 parentType->structInfo().type_name + "' '" + netName +
@@ -959,7 +970,7 @@ void resolveNamedPortConnection(
             if (!outputPort) throw CompilerError("Output port '" + portName + "' not found");
             auto loc = resolveSourceLoc(named, ctx.sm);
             if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
-                const Type* parentType = lookupDeclaredType(portName, ctx);
+                const Type* parentType = lookupDeclaredType(portName, ctx, loc);
                 if (!parentType) {
                     throw CompilerError(
                         "Cannot find signal '" + portName + "' for output port connection", loc);
@@ -978,7 +989,7 @@ void resolveNamedPortConnection(
             expr->kind == SyntaxKind::IdentifierName) {
             connectName = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
             auto eloc = resolveSourceLoc(*expr, ctx.sm);
-            const Type* parentType = lookupDeclaredType(connectName, ctx);
+            const Type* parentType = lookupDeclaredType(connectName, ctx, eloc);
             if (!parentType) {
                 throw CompilerError(
                     "Cannot find signal '" + connectName + "' for output port connection", eloc);
@@ -1012,7 +1023,7 @@ void resolveNamedPortConnection(
                 for (const auto* sel : isel.selectors)
                     allBitSelects = allBitSelects && sel->selector &&
                                     sel->selector->kind == SyntaxKind::BitSelect;
-                const Type* declared = lookupDeclaredType(baseName, ctx);
+                const Type* declared = lookupDeclaredType(baseName, ctx, eloc);
                 if (allBitSelects && declared && declared->hasElementLeaves()) {
                     Type elem = *declared;
                     std::string elemBase = baseName;
@@ -1098,7 +1109,7 @@ void resolveWildcardPortConnection(
         const std::string& name = inp.name;
         if (explicitPorts.contains(name)) return;
         if (inp.type.isStruct() || !inp.type.unpacked_dims.empty()) {
-            if (!lookupDeclaredType(name, ctx)) {
+            if (!lookupDeclaredType(name, ctx, binding.loc)) {
                 throw CompilerError(
                     "Implicit port connection '.*': input port '" + name + "' of '" +
                     resolvedSub.name + "' has no same-named signal in the instantiating scope",
@@ -1139,7 +1150,7 @@ void resolveWildcardPortConnection(
         const std::string& name = out.name;
         if (explicitPorts.contains(name)) return;
         if (out.type.isStruct() || !out.type.unpacked_dims.empty()) {
-            const Type* parentType = lookupDeclaredType(name, ctx);
+            const Type* parentType = lookupDeclaredType(name, ctx, binding.loc);
             if (!parentType) {
                 throw CompilerError(
                     "Cannot find signal '" + name + "' for output port connection", binding.loc);
@@ -1147,7 +1158,7 @@ void resolveWildcardPortConnection(
             connectOutputPortLeaves(graph, binding, out, name, *parentType, ctx, binding.loc);
             return;
         }
-        if (!lookupDeclaredType(name, ctx) && !lookupTargetNode(ctx, name)) {
+        if (!lookupDeclaredType(name, ctx, binding.loc) && !lookupTargetNode(ctx, name)) {
             throw CompilerError(
                 "Implicit port connection '.*': output port '" + name + "' of '" +
                 resolvedSub.name + "' has no same-named signal in the instantiating scope",
@@ -1256,7 +1267,7 @@ void instantiateSubmoduleInstance(
     InterfacePortDimensions interfacePortDimensions;
     auto resolvedSub = resolveModule(unresolvedSubmodule, effectiveCtx,
                                      ctx.moduleLookup, *ctx.interfaceLookup, ctx.sm,
-                                     ctx.pkgRegistry, ctx.globalImports,
+                                     ctx.pkgRegistry,
                                      childOccurrencePath,
                                      ctx.domain_facts, ctx.lang_meta,
                                      ctx.allow_flop_initial_values, &overrides.valueSites,

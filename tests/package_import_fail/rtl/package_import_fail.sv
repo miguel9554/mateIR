@@ -6,7 +6,7 @@ package imported_pkg;
 endpackage
 
 package importing_pkg;
-    import imported_pkg::*;
+    export imported_pkg::*;
 endpackage
 
 module package_import_fail;

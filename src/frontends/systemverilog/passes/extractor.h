@@ -17,7 +17,6 @@ struct ExtractedIR {
     std::vector<std::unique_ptr<UnresolvedModule>> modules;
     std::vector<std::unique_ptr<UnresolvedPackage>> packages;
     std::vector<std::unique_ptr<UnresolvedInterface>> interfaces;
-    std::vector<ImportSpec> globalImports;  // compilation-unit scope
 };
 
 // Build IR from a slang syntax tree. Modules named in `externalModules` are

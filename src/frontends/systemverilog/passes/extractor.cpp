@@ -23,6 +23,21 @@ using namespace mate;
 
 namespace {
 
+class RejectNestedPackageImports : public SyntaxVisitor<RejectNestedPackageImports> {
+public:
+    RejectNestedPackageImports(const slang::SourceManager& sm, const char* context)
+        : sm(sm), context(context) {}
+
+    void handle(const PackageImportDeclarationSyntax& node) {
+        throw CompilerError(std::string("Package imports are not supported inside ") + context,
+                            resolveSourceLoc(node, sm));
+    }
+
+private:
+    const slang::SourceManager& sm;
+    const char* context;
+};
+
 // Finds side effects in an expression that simulation executes but a skipped assertion would drop:
 // assignments (plain, compound, nonblocking), ++ / --, and system calls that write an argument or
 // have state ($cast, $sscanf, $random, $fopen, ...). `<=` is LessThanEqualExpression, not an
@@ -284,9 +299,13 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
 
     UnresolvedInterface iface;
     iface.name = std::move(headerInfo.name);
+    iface.headerImports = std::move(headerInfo.headerImports);
     iface.parameters = std::move(headerInfo.parameters);
     // Interfaces keep header localparams in the parameter list (header order preserved).
-    for (auto& lp : headerInfo.localparams) iface.parameters.push_back(std::move(lp));
+    for (auto& lp : headerInfo.localparams) {
+        lp.isLocalparam = true;
+        iface.parameters.push_back(std::move(lp));
+    }
     std::stable_sort(iface.parameters.begin(), iface.parameters.end(),
                      [](const UnresolvedParam& a, const UnresolvedParam& b) {
                          return a.header_order < b.header_order;
@@ -443,7 +462,7 @@ public:
     std::vector<ImportSpec> globalImports;
     // Compilation-unit scope typedefs, visible in every module declared after
     // them.
-    std::vector<UnresolvedTypedef> fileScopeTypedefs;
+    std::vector<UnresolvedFileScopeTypedef> fileScopeTypedefs;
     UnresolvedModule* currentModule = nullptr;
     UnresolvedPackage* currentPackage = nullptr;
 
@@ -531,8 +550,10 @@ public:
     void handle(const ModuleDeclarationSyntax& node) {
         if (node.kind == SyntaxKind::InterfaceDeclaration) {
             try {
-                interfaces.push_back(std::make_unique<UnresolvedInterface>(
-                    extractInterface(node, sm)));
+                auto iface = extractInterface(node, sm);
+                iface.unitImports = globalImports;
+                iface.fileScopeTypedefs = fileScopeTypedefs;
+                interfaces.push_back(std::make_unique<UnresolvedInterface>(std::move(iface)));
             } catch (const CompilerError& e) {
                 recordError(e, node);
             }
@@ -542,10 +563,12 @@ public:
             auto pkg = std::make_unique<UnresolvedPackage>();
             auto& pkgHeader = node.header->as<ModuleHeaderSyntax>();
             pkg->name = std::string(pkgHeader.name.valueText());
+            pkg->loc = resolveSourceLoc(pkgHeader, sm);
             currentPackage = pkg.get();
             for (auto* member : node.members) {
                 if (member->kind == SyntaxKind::TypedefDeclaration ||
                     member->kind == SyntaxKind::ParameterDeclarationStatement ||
+                    member->kind == SyntaxKind::PackageImportDeclaration ||
                     member->kind == SyntaxKind::FunctionDeclaration ||
                     member->kind == SyntaxKind::TaskDeclaration ||
                     member->kind == SyntaxKind::EmptyMember) {
@@ -582,6 +605,7 @@ public:
         module->name = std::move(headerInfo.name);
         module->hasNonAnsiPorts = headerInfo.hasNonAnsiPorts;
         module->fileScopeTypedefs = fileScopeTypedefs;
+        module->unitImports = globalImports;
         module->parameters = std::move(headerInfo.parameters);
         module->localparams = std::move(headerInfo.localparams);
         module->inputs = std::move(headerInfo.inputs);
@@ -775,20 +799,8 @@ public:
     }
 
     void handle(const PackageImportDeclarationSyntax& node) {
-        auto* destination = currentModule ? &currentModule->bodyImports : &globalImports;
-        if (currentPackage) {
-            throw CompilerError(
-                "Package body imports are not supported.", resolveSourceLoc(node, sm));
-        }
-        for (const auto* item : node.items) {
-            ImportSpec spec;
-            spec.package_name = std::string(item->package.valueText());
-            bool isWildcard = (item->item.kind == slang::parsing::TokenKind::Star);
-            spec.item = isWildcard ? std::nullopt
-                                   : std::optional<std::string>(item->item.valueText());
-            spec.loc = resolveSourceLoc(*item, sm);
-            destination->push_back(std::move(spec));
-        }
+        if (currentPackage) return;  // resolved in order from retained package members
+        appendPackageImports(node, currentModule ? currentModule->bodyImports : globalImports, sm);
     }
 
     void handle(const TypedefDeclarationSyntax& node) {
@@ -805,7 +817,7 @@ public:
             throw CompilerError("union types are not supported", resolveSourceLoc(node, sm));
         }
         if (fileScope) {
-            fileScopeTypedefs.push_back(td);
+            fileScopeTypedefs.push_back({td, globalImports.size()});
             return;
         }
         if (node.type->kind == SyntaxKind::EnumType) {
@@ -836,22 +848,30 @@ public:
     void handle(const GenerateRegionSyntax& node) {
         if (!currentModule) throw CompilerError(
                 "Generate region must be inside module.", resolveSourceLoc(node, sm));
+        RejectNestedPackageImports check(sm, "a generate block");
+        node.visit(check);
         currentModule->generateBlocks.push_back(&node);
     }
 
     void handle(const LoopGenerateSyntax& node) {
         if (!currentModule) throw CompilerError(
                 "Loop generate must be inside module.", resolveSourceLoc(node, sm));
+        RejectNestedPackageImports check(sm, "a generate block");
+        node.visit(check);
         currentModule->generateBlocks.push_back(&node);
     }
 
     void handle(const IfGenerateSyntax& node) {
         if (!currentModule) throw CompilerError(
                 "If generate must be inside module.", resolveSourceLoc(node, sm));
+        RejectNestedPackageImports check(sm, "a generate block");
+        node.visit(check);
         currentModule->generateBlocks.push_back(&node);
     }
 
     void handle(const FunctionDeclarationSyntax& node) {
+        RejectNestedPackageImports check(sm, "a function body");
+        node.visit(check);
         if (currentModule)
             currentModule->functions.push_back(&node);
         else if (currentPackage)
@@ -1009,12 +1029,25 @@ std::optional<std::string> externalPortTypeName(
         return std::nullopt;
     }
     const std::string type_name = *bare_name;
+    if (module.hasNonAnsiPorts) {
+        const auto isBodyTypedef = [&](const UnresolvedTypedef& td) {
+            return td.name == type_name;
+        };
+        if (std::ranges::any_of(module.typedefs, isBodyTypedef) ||
+            std::ranges::any_of(module.enumTypedefs, isBodyTypedef) ||
+            std::ranges::any_of(module.structTypedefs, isBodyTypedef) ||
+            std::ranges::any_of(module.localparams, [&](const UnresolvedParam& param) {
+                return param.kind == UnresolvedParam::Kind::Type && param.name == type_name;
+            })) {
+            return std::nullopt;
+        }
+    }
     auto imported = resolveImportedTypeName(type_name, global_imports, header_imports, packages);
     if (imported) return imported;
     // Compilation-unit ($unit) scope typedefs are referenceable by their bare
     // name from any file compiled in the same compilation unit.
     if (std::any_of(module.fileScopeTypedefs.begin(), module.fileScopeTypedefs.end(),
-                    [&](const auto& td) { return td.name == type_name; })) {
+                    [&](const auto& td) { return td.declaration.name == type_name; })) {
         return type_name;
     }
     return std::nullopt;
@@ -1051,8 +1084,7 @@ ExtractedIR buildIR(const SyntaxTree& tree, const std::set<std::string>& externa
     return ExtractedIR{
         std::move(visitor.modules),
         std::move(visitor.packages),
-        std::move(visitor.interfaces),
-        std::move(visitor.globalImports)
+        std::move(visitor.interfaces)
     };
 }
 

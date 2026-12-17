@@ -176,12 +176,13 @@ DFGNode* lowerLogicalBinary(DFGOp op,
 // Declared types come from the symbol table only (never from DFG node types).
 // nullptr means the name is not declared in this scope chain.
 const Type* lookupDeclaredType(const std::string& baseName,
-                               const ResolutionContext& ctx) {
+                               const ResolutionContext& ctx,
+                               const std::optional<SourceLoc>& loc) {
     if (!ctx.symbols) throw CompilerError("lookupDeclaredType: no symbol table in this context");
-    const Type* type = ctx.symbols->lookupType(ctx.current_scope, baseName);
+    const Type* type = ctx.symbols->lookupType(ctx.current_scope, baseName, loc);
     if (type) return type;
     // A symbol the elaborator leaves untyped (function formal): no declared type to report.
-    if (const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName); sym && !sym->typed) {
+    if (const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName, loc); sym && !sym->typed) {
         return nullptr;
     }
     // Null path only: a name the module knows about must have a table entry.
@@ -204,8 +205,9 @@ const Type* lookupDeclaredType(const std::string& baseName,
 
 const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,
                                          const std::string& indexSuffix,
-                                         const ResolutionContext& ctx) {
-    return lookupDeclaredType(baseName + indexSuffix, ctx);
+                                         const ResolutionContext& ctx,
+                                         const std::optional<SourceLoc>& loc) {
+    return lookupDeclaredType(baseName + indexSuffix, ctx, loc);
 }
 
 int64_t packedSuffixWidth(const Type& type, size_t fromDim) {
@@ -429,6 +431,8 @@ static ExprValue exprValueFromIdentifierRaw(const std::string& baseName,
             throw CompilerError("'" + baseName + "' is a type name, not a value", loc);
         case SymKind::Function:
             throw CompilerError("'" + baseName + "' is a function, not a value", loc);
+        case SymKind::Task:
+            throw CompilerError("'" + baseName + "' is a task, not a value", loc);
     }
 
     const Type* declaredType = sym->typed ? &sym->type : nullptr;
@@ -2315,7 +2319,8 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
         if (!patternExpr.type) {
             throw CompilerError("Struct literal requires assignment context or explicit typedef prefix", loc);
         }
-        Type targetType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry);
+        Type targetType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(),
+                                      &ctx.pkgRegistry, &ctx.sm);
         if (!targetType.isStruct() || !targetType.unpacked_dims.empty()) {
             throw CompilerError("Only struct literals are supported for explicit typed assignment patterns", loc);
         }
@@ -2423,7 +2428,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                                   scoped.left->kind != SyntaxKind::IdentifierName;
         if (!treatAsFieldAccess && scoped.left->kind == SyntaxKind::IdentifierName) {
             std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-            treatAsFieldAccess = lookupDeclaredType(baseName, ctx) != nullptr;
+            treatAsFieldAccess = lookupDeclaredType(baseName, ctx, resolveSourceLoc(*expr, ctx.sm)) != nullptr;
         }
         if (treatAsFieldAccess) {
             // Interface member access ("bus.sig" parses as ScopedName in some
@@ -3002,7 +3007,8 @@ ExprValue buildAssignmentPatternExprValueForTarget(
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc) {
     if (patternExpr.type) {
-        Type explicitType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry);
+        Type explicitType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(),
+                                        &ctx.pkgRegistry, &ctx.sm);
         if (!sameAggregateStructTypedefShape(explicitType, targetType)) {
             throw CompilerError("whole-struct assignment requires matching typedef names", loc);
         }
@@ -3161,7 +3167,8 @@ ExprValue buildExprScalarImpl(
             if (!treatAsFieldAccess && scoped.left->kind == SyntaxKind::IdentifierName) {
                 std::string baseName = std::string(
                     scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-                treatAsFieldAccess = lookupDeclaredType(baseName, ctx) != nullptr;
+                treatAsFieldAccess =
+                    lookupDeclaredType(baseName, ctx, resolveSourceLoc(*expr, ctx.sm)) != nullptr;
             }
             if (treatAsFieldAccess) {
                 return buildScalarExprValue(expr, ctx);

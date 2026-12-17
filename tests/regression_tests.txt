@@ -541,3 +541,5 @@ unpacked_struct_rba_func_fail FAIL read before assigned
 bits_unevaluated_operand PASS
 bits_unevaluated_operand_fail FAIL bits_unevaluated_operand_fail.sv:14:18
 bits_unevaluated_call PASS
+bits_unevaluated_output_param_fail FAIL bits_unevaluated_output_param_fail.sv:16:30: Cannot assign to undeclared: PP
+bits_unevaluated_output_input_fail FAIL bits_unevaluated_output_input_fail.sv:15:30: Cannot assign to undeclared: d

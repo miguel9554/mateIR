@@ -3478,7 +3478,29 @@ SubroutineResult inlineSubroutineCall(
         for (const auto& binding : outputBindings) {
             if (binding.second->kind != SyntaxKind::IdentifierName)
                 throw CompilerError("Output argument must be a simple identifier", callLoc);
-            buildExprValue(binding.second, ctx);  // the actual must exist; it is not written
+            // The actual must be a writable variable, as on the normal write path: an undeclared
+            // name, a constant (parameter, localparam, genvar, enum member, loop variable) or a
+            // module input port is an error. Nothing is written, so aggregates (struct, array),
+            // flops and generate-scope variables are accepted by their declaring symbol.
+            const std::string actualName(
+                binding.second->as<IdentifierNameSyntax>().identifier.valueText());
+            const Symbol* actualSym = ctx.symbols->lookup(ctx.current_scope, actualName);
+            bool writable = actualSym != nullptr;
+            if (actualSym) {
+                switch (actualSym->kind) {
+                    case SymKind::Param: case SymKind::Localparam: case SymKind::Genvar:
+                    case SymKind::EnumMember: case SymKind::LoopVar: case SymKind::Typedef:
+                    case SymKind::Function:
+                        writable = false;
+                        break;
+                    default:
+                        break;
+                }
+                if (const auto* ref = std::get_if<ModuleNodeRef>(&actualSym->target)) {
+                    if (findInputNode(*ctx.thisModule, ref->name)) writable = false;
+                }
+            }
+            if (!writable) throw CompilerError("Cannot assign to undeclared: " + actualName, callLoc);
         }
         DFGNode* placeholder = nullptr;
         std::optional<ExprValue> aggregatePlaceholder;

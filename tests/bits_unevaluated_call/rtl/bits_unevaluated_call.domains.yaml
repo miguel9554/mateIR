@@ -17,5 +17,8 @@ clock_domains:
       - bits_local
       - bits_ff
       - bits_scan
+      - bits_st
+      - bits_gen
+      - bits_sf
       - ff_out
       - data_out

@@ -169,7 +169,8 @@ static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
     }
     if (stripped->kind == SyntaxKind::ScopedName) {
         const auto& scoped = stripped->as<ScopedNameSyntax>();
-        if (scoped.left->kind == SyntaxKind::IdentifierName &&
+        if (isPackageScopedName(scoped) &&
+            scoped.left->kind == SyntaxKind::IdentifierName &&
             scoped.right->kind == SyntaxKind::IdentifierName) {
             std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
             std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
@@ -190,6 +191,15 @@ static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
         return integerConstant(evaluateConstantExpr(expr, evalCtx, &pkgRegistry, scope, &sm));
     }
     try {
+        switch (stripped->kind) {
+            case SyntaxKind::ScopedName:
+            case SyntaxKind::MemberAccessExpression:
+            case SyntaxKind::IdentifierSelectName:
+            case SyntaxKind::ElementSelectExpression:
+                return namedConstantValue(stripped, evalCtx, pkgRegistry, scope, sm);
+            default:
+                break;
+        }
         if (auto unpacked = evaluateUnpackedConstant(expr, evalCtx, &pkgRegistry, scope, &sm)) {
             return *unpacked;
         }

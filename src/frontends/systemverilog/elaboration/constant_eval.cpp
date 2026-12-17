@@ -558,8 +558,10 @@ int64_t bitstreamWidth(const Type& type) {
 
 static std::string describeOperandType(const Type* type) {
     if (!type) return "an integral value";
-    return type->isUnpackedStruct() ? "unpacked struct '" + type->structInfo().type_name + "'"
-                                    : std::string("an unpacked array");
+    if (!type->unpacked_dims.empty()) return "an unpacked array";
+    if (!type->isStruct()) return "an integral value";
+    return std::string(type->isPackedStruct() ? "packed struct '" : "unpacked struct '") +
+           type->structInfo().type_name + "'";
 }
 
 void requireComparableStructs(const Type* lhs, const Type* rhs,
@@ -622,7 +624,9 @@ std::optional<int64_t> staticBitsWidth(
     }
     if (expr->kind == SyntaxKind::ScopedName) {
         const auto& scoped = expr->as<ScopedNameSyntax>();
-        if (scoped.separator.rawText() != "::") return std::nullopt;
+        if (!isPackageScopedName(scoped) ||
+            scoped.left->kind != SyntaxKind::IdentifierName ||
+            scoped.right->kind != SyntaxKind::IdentifierName) return std::nullopt;
         if (!pkgRegistry) return std::nullopt;
         std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
         std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
@@ -828,6 +832,7 @@ public:
     // a cast to an unpacked struct, or a `?:` of those; nullopt for any other expression.
     std::optional<Type> aggregateType(const ExpressionSyntax* expr) const;
     std::optional<ConstantValue> aggregateValue(const ExpressionSyntax* expr) const;
+    ConstantValue namedConstant(const ExpressionSyntax* expr, std::string& what) const;
 
 private:
     const ParameterContext& ctx_;
@@ -850,17 +855,18 @@ private:
     const ExpressionSyntax* conditionOf(const ConditionalExpressionSyntax& cond) const;
     int concatWidth(const ExpressionSyntax* expr) const;
     BitVectorValue concatValue(const ExpressionSyntax* expr) const;
-    // A name / qualified name: its stored value (a copy for package enum members).
-    ConstantValue namedConstant(const ExpressionSyntax* expr, std::string& what) const;
+    ConstantValue memberBase(const ExpressionSyntax* expr) const;
+    ConstantValue applySelect(ConstantValue value, const SelectorSyntax* selector,
+                              const ExpressionSyntax* at) const;
+    ConstantValue applyNameSelects(ConstantValue value, const ExpressionSyntax* name,
+                                   const ExpressionSyntax* at) const;
     // An unpacked struct as a bit stream, first member in the MSBs (§6.24.3), and back.
     static BitVectorValue unpackedStructBits(const ConstantValue& value,
                                              const std::optional<SourceLoc>& at);
     static ConstantValue unpackedStructFromBits(const Type& type, const BitVectorValue& bits);
-    // Equality of two unpacked struct constants: whether it holds (every leaf equal); nullopt
+    // Equality of two unpacked constants: whether it holds (every leaf equal); nullopt
     // when neither operand is an unpacked aggregate (the integral path applies).
     std::optional<bool> aggregateEquality(const ExpressionSyntax* expr) const;
-    // IdentifierSelectName: the selected type and, when `value` is set, the selected bits.
-    Type selectOf(const IdentifierSelectNameSyntax& sel, BitVectorValue* value) const;
     // A cast's target as a flat integer type (`sizeCast`: an N'(x) cast), and its value.
     BitVectorValue castValue(const CastExpressionSyntax& cast, const Type& target) const;
     Type castTargetType(const CastExpressionSyntax& cast, bool& sizeCast) const;
@@ -1130,10 +1136,38 @@ BitVectorValue ConstEvaluator::concatValue(const ExpressionSyntax* expr) const {
     return result;
 }
 
+// Fixed unpacked arrays match by dimension sizes and equivalent element types (§6.22.2).
+bool equivalentConstantTypes(Type lhs, Type rhs) {
+    if (lhs.unpacked_dims.size() != rhs.unpacked_dims.size()) return false;
+    for (size_t i = 0; i < lhs.unpacked_dims.size(); ++i) {
+        if (lhs.unpacked_dims[i].size() != rhs.unpacked_dims[i].size()) return false;
+    }
+    lhs.unpacked_dims.clear();
+    rhs.unpacked_dims.clear();
+    if (lhs.kind != rhs.kind || lhs.width != rhs.width ||
+        lhs.integralSigned() != rhs.integralSigned()) return false;
+    if (lhs.isStruct()) return sameAggregateStructTypedefShape(lhs, rhs);
+    if (lhs.kind == TypeKind::Enum) return lhs.enumInfo().type_name == rhs.enumInfo().type_name;
+    if (lhs.kind == TypeKind::Union) {
+        return lhs.unionInfo().type_identity == rhs.unionInfo().type_identity;
+    }
+    return true;
+}
+
+bool concatElementCompatible(const Type& given, const Type& target) {
+    if (!given.unpacked_dims.empty() || !target.unpacked_dims.empty() ||
+        target.isUnpackedStruct() || target.isEnum()) {
+        return equivalentConstantTypes(given, target);
+    }
+    return !given.isUnpackedStruct();
+}
+
 std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr) const {
     expr = strip(expr);
     switch (expr->kind) {
         case SyntaxKind::IdentifierName:
+        case SyntaxKind::IdentifierSelectName:
+        case SyntaxKind::ElementSelectExpression:
         case SyntaxKind::MemberAccessExpression:
         case SyntaxKind::ScopedName: {
             std::string what;
@@ -1149,7 +1183,7 @@ std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr) 
             // Rejects an arm that is not a constant (NotConstant) before calling it integral.
             if (!left) (void)selfType(cond.left);
             if (!right) (void)selfType(cond.right);
-            if (!left || !right || !sameAggregateStructTypedefShape(*left, *right)) {
+            if (!left || !right || !equivalentConstantTypes(*left, *right)) {
                 throwConstantError("the arms of ?: are not values of the same unpacked type",
                                    loc(expr));
             }
@@ -1171,7 +1205,9 @@ std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSynt
     if (!type) return std::nullopt;
     if (expr->kind == SyntaxKind::ConditionalExpression) {
         const auto& cond = expr->as<ConditionalExpressionSyntax>();
-        return aggregateValue(selfValue(conditionOf(cond)).isZero() ? cond.right : cond.left);
+        return convertConstantToType(
+            *aggregateValue(selfValue(conditionOf(cond)).isZero() ? cond.right : cond.left),
+            *type, loc(expr));
     }
     if (expr->kind == SyntaxKind::CastExpression) {
         const ExpressionSyntax* operand = expr->as<CastExpressionSyntax>().right->expression;
@@ -1229,19 +1265,126 @@ std::optional<bool> ConstEvaluator::aggregateEquality(const ExpressionSyntax* ex
     // Rejects an operand that is not a constant (NotConstant) before calling it integral.
     if (!lhs) (void)selfType(binary.left);
     if (!rhs) (void)selfType(binary.right);
-    requireComparableStructs(lhs ? &lhs->type() : nullptr, rhs ? &rhs->type() : nullptr, loc(expr));
-    const bool same =
-        unpackedStructBits(*lhs, loc(expr)).eq(unpackedStructBits(*rhs, loc(expr)));
+    if ((lhs && !lhs->type().unpacked_dims.empty()) ||
+        (rhs && !rhs->type().unpacked_dims.empty())) {
+        if (!lhs || !rhs || !equivalentConstantTypes(lhs->type(), rhs->type())) {
+            throwConstantError("unpacked array equality requires equivalent operand types", loc(expr));
+        }
+    } else {
+        requireComparableStructs(lhs ? &lhs->type() : nullptr, rhs ? &rhs->type() : nullptr,
+                                 loc(expr));
+    }
+    const auto leftLeaves = lhs->scalarLeaves();
+    const auto rightLeaves = rhs->scalarLeaves();
+    const bool same = std::ranges::equal(leftLeaves, rightLeaves, [](auto* left, auto* right) {
+        if (left->isReal() && right->isReal()) return left->asReal().value == right->asReal().value;
+        return left->toBitVectorValue().eq(right->toBitVectorValue());
+    });
     return same != negate;
 }
 
-ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::string& what) const {
+
+ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr) const {
+    expr = strip(expr);
+    std::string what;
     switch (expr->kind) {
-        case SyntaxKind::IdentifierName: {
-            const std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
+        case SyntaxKind::IdentifierName:
+        case SyntaxKind::IdentifierSelectName:
+        case SyntaxKind::MemberAccessExpression:
+        case SyntaxKind::ElementSelectExpression:
+        case SyntaxKind::ScopedName:
+            return namedConstant(expr, what);
+        case SyntaxKind::CastExpression: {
+            if (auto value = aggregateValue(expr)) return *value;
+            const auto& cast = expr->as<CastExpressionSyntax>();
+            const Type type = resolveCastTarget(*cast.left, ctx_, pkgRegistry_, scope_, sm_).type;
+            if (type.isPackedStruct()) {
+                const auto bits = castValue(cast, type);
+                return ConstantValue::bitWords(type, {bits.words().begin(), bits.words().end()});
+            }
+            break;
+        }
+        case SyntaxKind::ConditionalExpression:
+            if (auto value = aggregateValue(expr)) return *value;
+            break;
+        default:
+            break;
+    }
+    const auto bits = selfValue(expr);
+    return ConstantValue::bitWords(Type::makeInteger(bits.width(), bits.isSigned()),
+                                   {bits.words().begin(), bits.words().end()});
+}
+
+ConstantValue ConstEvaluator::applySelect(ConstantValue value, const SelectorSyntax* selector,
+                                          const ExpressionSyntax* at) const {
+    const Type& type = value.type();
+    if (type.hasElementLeaves() && selector && selector->kind == SyntaxKind::BitSelect) {
+        const int64_t index = evaluateConstantExpr(selector->as<BitSelectSyntax>().expr, ctx_,
+                                                   pkgRegistry_, scope_, sm_);
+        const auto dim = type.outerDim();
+        if (index < std::min(dim.left, dim.right) || index > std::max(dim.left, dim.right)) {
+            throwConstantError(std::format("{} index {} out of bounds [{}:{}]",
+                                          type.unpacked_dims.empty() ? "Packed" : "Unpacked",
+                                          index, dim.left, dim.right), loc(at));
+        }
+        // ConstantValue stores elements from the declared left bound to the right bound.
+        return value.element(static_cast<size_t>(std::abs(index - dim.left)));
+    }
+
+    const SelectStep step = constantSelectStep(type, selector, ctx_, pkgRegistry_, scope_, sm_, at);
+    const Type flat = scalarConstantType(value, "Selected constant", loc(at));
+    const auto bits = scalarConstantBits(value, flat).slice(
+        static_cast<int>(step.lowOffset + step.width - 1), static_cast<int>(step.lowOffset));
+    return ConstantValue::bitWords(step.after, {bits.words().begin(), bits.words().end()});
+}
+
+ConstantValue ConstEvaluator::applyNameSelects(ConstantValue value, const ExpressionSyntax* name,
+                                               const ExpressionSyntax* at) const {
+    if (name->kind == SyntaxKind::IdentifierSelectName) {
+        for (const auto* select : name->as<IdentifierSelectNameSyntax>().selectors) {
+            value = applySelect(std::move(value), select->selector, at);
+        }
+    }
+    return value;
+}
+
+ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::string& what) const {
+    const auto identifier = [&](const ExpressionSyntax* name) -> std::string {
+        if (name->kind == SyntaxKind::IdentifierName) {
+            return std::string(name->as<IdentifierNameSyntax>().identifier.valueText());
+        }
+        if (name->kind == SyntaxKind::IdentifierSelectName) {
+            return std::string(name->as<IdentifierSelectNameSyntax>().identifier.valueText());
+        }
+        throwUnsupported("Unsupported name in constant expression", loc(name));
+    };
+    const auto field = [&](const ExpressionSyntax* base, const std::string& member) {
+        what = "Constant member '" + member + "'";
+        if (base->kind == SyntaxKind::IdentifierName) {
+            const std::string name = identifier(base);
+            const auto resolved = resolveConstName(scope_, &ctx_, pkgRegistry_, name, loc(expr), false);
+            if (!resolved.value()) {
+                // Interface port parameters are stored under their qualified name.
+                if (auto it = ctx_.values.find(name + "." + member); it != ctx_.values.end()) {
+                    return it->second;
+                }
+            }
+        }
+        const ConstantValue value = memberBase(base);
+        try {
+            return ConstantValue(value.field(member));
+        } catch (const CompilerError& error) {
+            if (error.loc) throw;
+            throwConstantError(error.what(), loc(expr));
+        }
+    };
+
+    switch (expr->kind) {
+        case SyntaxKind::IdentifierName:
+        case SyntaxKind::IdentifierSelectName: {
+            const std::string name = identifier(expr);
             what = "Parameter '" + name + "'";
-            const ConstName resolved =
-                resolveConstName(scope_, &ctx_, pkgRegistry_, name, loc(expr), true);
+            const auto resolved = resolveConstName(scope_, &ctx_, pkgRegistry_, name, loc(expr), true);
             if (resolved.type) {
                 throwConstantError("Type name '" + name + "' cannot be used as an integer constant",
                                    loc(expr));
@@ -1249,53 +1392,27 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
             if (!resolved.value()) {
                 throwUnsupported("Parameter '" + name + "' not found in context", loc(expr));
             }
-            return *resolved.value();
+            return applyNameSelects(*resolved.value(), expr, expr);
         }
         case SyntaxKind::MemberAccessExpression: {
-            // Qualified constant access, e.g. an interface port parameter `_my_modport_if.W`
-            // stored in the context as "_my_modport_if.W".
             const auto& member = expr->as<MemberAccessExpressionSyntax>();
-            if (member.left->kind != SyntaxKind::IdentifierName) {
-                throwUnsupported("Unsupported member access in constant expression: " +
-                                     std::string(toString(member.left->kind)),
-                                 loc(expr));
-            }
-            const std::string qualified =
-                std::string(member.left->as<IdentifierNameSyntax>().identifier.valueText()) +
-                "." + std::string(member.name.valueText());
-            what = "Parameter '" + qualified + "'";
-            auto it = ctx_.values.find(qualified);
-            if (it == ctx_.values.end()) {
-                throwUnsupported("Parameter '" + qualified + "' not found in context", loc(expr));
-            }
-            return it->second;
+            return field(member.left, std::string(member.name.valueText()));
+        }
+        case SyntaxKind::ElementSelectExpression: {
+            const auto& select = expr->as<ElementSelectExpressionSyntax>();
+            what = "Selected constant";
+            return applySelect(memberBase(select.left), select.select->selector, expr);
         }
         case SyntaxKind::ScopedName: {
             const auto& scoped = expr->as<ScopedNameSyntax>();
+            const std::string itemName = identifier(scoped.right);
             if (!isPackageScopedName(scoped)) {
-                if (scoped.left->kind == SyntaxKind::IdentifierName &&
-                    scoped.right->kind == SyntaxKind::IdentifierName) {
-                    const std::string baseName(
-                        scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-                    const std::string fieldName(
-                        scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                    what = baseName + "." + fieldName;
-                    const ConstName base = resolveConstName(scope_, &ctx_, pkgRegistry_, baseName,
-                                                            loc(expr), false);
-                    if (base.value()) return base.value()->field(fieldName);
-                    // Qualified constant, e.g. an interface port parameter stored in the
-                    // context as "<port>.<param>".
-                    auto qualifiedIt = ctx_.values.find(baseName + "." + fieldName);
-                    if (qualifiedIt != ctx_.values.end()) return qualifiedIt->second;
-                }
-                throwUnsupported("Unsupported constant field selection", loc(expr));
+                return applyNameSelects(field(scoped.left, itemName), scoped.right, expr);
             }
             if (!pkgRegistry_) {
                 throwUnsupported("Package-qualified constant requires package registry", loc(expr));
             }
-            const std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-            const std::string itemName(
-                scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+            const std::string pkgName = identifier(scoped.left);
             what = "Package constant " + pkgName + "::" + itemName;
             auto pkgIt = pkgRegistry_->find(pkgName);
             if (pkgIt == pkgRegistry_->end()) {
@@ -1303,50 +1420,17 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
             }
             auto memberIt = pkgIt->second.enumMembers.find(itemName);
             if (memberIt != pkgIt->second.enumMembers.end()) {
-                return memberIt->second;
+                return applyNameSelects(memberIt->second, scoped.right, expr);
             }
             auto constantIt = pkgIt->second.constants.find(itemName);
-            if (constantIt != pkgIt->second.constants.end()) return constantIt->second;
+            if (constantIt != pkgIt->second.constants.end()) {
+                return applyNameSelects(constantIt->second, scoped.right, expr);
+            }
             throwConstantError("Unknown package member: " + pkgName + "::" + itemName, loc(expr));
         }
         default:
             throwConstantError("[BUG] namedConstant on a non-name expression", loc(expr));
     }
-}
-
-Type ConstEvaluator::selectOf(const IdentifierSelectNameSyntax& sel, BitVectorValue* value) const {
-    // Bit- or range-selects on a constant identifier, e.g. gi[7:0] or BYTE_INIT_LP[3:0][1].
-    const std::string name(sel.identifier.valueText());
-    const ConstName resolved =
-        resolveConstName(scope_, &ctx_, pkgRegistry_, name, loc(&sel), true);
-    if (!resolved.value()) {
-        throwUnsupported("Parameter '" + name + "' not found in context", loc(&sel));
-    }
-    const ConstantValue& base = *resolved.value();
-    if (!base.type().unpacked_dims.empty() && !sel.selectors.empty()) {
-        const auto* selector = sel.selectors[0]->selector;
-        if (selector && selector->kind == SyntaxKind::SimpleRangeSelect) {
-            constantSelectStep(base.type(), selector, ctx_, pkgRegistry_, scope_, sm_, &sel);
-        }
-    }
-    const Type flat = scalarConstantType(base, "Parameter '" + name + "'", loc(&sel));
-    BitVectorValue bits;
-    if (value) bits = scalarConstantBits(base, flat);
-    Type selectedType = base.type();
-    for (const auto* elementSelect : sel.selectors) {
-        const SelectStep step = constantSelectStep(selectedType, elementSelect->selector, ctx_,
-                                                   pkgRegistry_, scope_, sm_, &sel);
-        if (value) {
-            bits = bits.slice(static_cast<int>(step.lowOffset + step.width - 1),
-                              static_cast<int>(step.lowOffset));
-        }
-        selectedType = step.after;
-    }
-    // A select is unsigned (§11.5.1); an enum element keeps its base sign.
-    const Type result = Type::makeInteger(
-        selectedType.width, selectedType.isEnum() ? selectedType.integralSigned() : false);
-    if (value) *value = bits.resized(result.width, result.isSigned());
-    return result;
 }
 
 Type ConstEvaluator::castTargetType(const CastExpressionSyntax& cast, bool& sizeCast) const {
@@ -1396,13 +1480,16 @@ BitVectorValue ConstEvaluator::systemCallValue(const InvocationExpressionSyntax&
             return result(*width);
         }
         const auto* stripped = strip(argument);
-        if (stripped->kind == SyntaxKind::IdentifierName ||
-            stripped->kind == SyntaxKind::ScopedName) {
+        if (stripped->kind == SyntaxKind::IdentifierName) {
             throwUnsupported("$bits argument is not a known type or constant expression",
                              loc(&invocation));
         }
         if (const auto aggregate = aggregateType(argument)) return result(bitstreamWidth(*aggregate));
         return result(selfType(argument).width);
+    }
+    if (systemName == "$signed" || systemName == "$unsigned") {
+        const auto bits = selfValue(singleOrderedSystemFunctionArg(invocation, systemName));
+        return bits.resized(bits.width(), systemName == "$signed");
     }
     // $clog2 reads its argument as unsigned (IEEE 1800-2023 §20.8.1).
     const auto* argument = singleOrderedSystemFunctionArg(invocation, "$clog2");
@@ -1437,14 +1524,14 @@ Type ConstEvaluator::primaryType(const ExpressionSyntax* expr) const {
             return Type::makeInteger(static_cast<int>(count * 8), false);
         }
         case SyntaxKind::IdentifierName:
+        case SyntaxKind::IdentifierSelectName:
+        case SyntaxKind::ElementSelectExpression:
         case SyntaxKind::MemberAccessExpression:
         case SyntaxKind::ScopedName: {
             std::string what;
             const ConstantValue value = namedConstant(expr, what);
             return scalarConstantType(value, what, loc(expr));
         }
-        case SyntaxKind::IdentifierSelectName:
-            return selectOf(expr->as<IdentifierSelectNameSyntax>(), nullptr);
         case SyntaxKind::CastExpression: {
             bool sizeCast = false;
             return castTargetType(expr->as<CastExpressionSyntax>(), sizeCast);
@@ -1462,6 +1549,10 @@ Type ConstEvaluator::primaryType(const ExpressionSyntax* expr) const {
             }
             const std::string systemName(
                 invocation.left->as<SystemNameSyntax>().systemIdentifier.valueText());
+            if (systemName == "$signed" || systemName == "$unsigned") {
+                return ieee::selfSignCast(systemName == "$signed",
+                    selfType(singleOrderedSystemFunctionArg(invocation, systemName)), loc(expr));
+            }
             if (systemName != "$clog2" && systemName != "$bits") {
                 throwUnsupported(
                     "Only $clog2 and $bits are supported in constant system-function calls",
@@ -1497,16 +1588,13 @@ BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr) const 
                 .toBitVectorValue();
         }
         case SyntaxKind::IdentifierName:
+        case SyntaxKind::IdentifierSelectName:
+        case SyntaxKind::ElementSelectExpression:
         case SyntaxKind::MemberAccessExpression:
         case SyntaxKind::ScopedName: {
             std::string what;
             const ConstantValue value = namedConstant(expr, what);
             return scalarConstantBits(value, scalarConstantType(value, what, loc(expr)));
-        }
-        case SyntaxKind::IdentifierSelectName: {
-            BitVectorValue value;
-            (void)selectOf(expr->as<IdentifierSelectNameSyntax>(), &value);
-            return value;
         }
         case SyntaxKind::CastExpression: {
             const auto& cast = expr->as<CastExpressionSyntax>();
@@ -1752,6 +1840,14 @@ ConstantValue convertConstantToType(const ConstantValue& value, const Type& targ
                                    " (IEEE 1800-2023 10.9)",
                                loc);
         }
+        if (!target.unpacked_dims.empty() && given.unpacked_dims != target.unpacked_dims) {
+            std::vector<ConstantValue> elements;
+            const Type elementType = target.elementType();
+            for (const auto& element : value.asAggregate().elements) {
+                elements.push_back(convertConstantToType(element, elementType, loc));
+            }
+            return ConstantValue::array(target, std::move(elements));
+        }
         return value;
     }
     if (value.isAggregate() && target.isStruct()) {
@@ -1777,61 +1873,9 @@ ConstantValue namedConstantValue(const ExpressionSyntax* expr,
                                  const PackageRegistry& pkgRegistry,
                                  const ConstScope& scope,
                                  const slang::SourceManager& sm) {
-    switch (expr->kind) {
-        case SyntaxKind::IdentifierName: {
-            std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
-            const ConstName resolved = resolveConstName(
-                scope, &ctx, &pkgRegistry, name, resolveSourceLoc(*expr, sm), true);
-            if (!resolved.value()) {
-                throwConstantError(
-                    "Parameter '" + name + "' not found in context",
-                    resolveSourceLoc(*expr, sm));
-            }
-            return *resolved.value();
-        }
-        case SyntaxKind::ScopedName: {
-            const auto& scoped = expr->as<ScopedNameSyntax>();
-            if (!isPackageScopedName(scoped)) {
-                if (scoped.left->kind == SyntaxKind::IdentifierName &&
-                    scoped.right->kind == SyntaxKind::IdentifierName) {
-                    std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-                    std::string fieldName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                    const ConstName base = resolveConstName(
-                        scope, &ctx, &pkgRegistry, baseName, resolveSourceLoc(*expr, sm), false);
-                    if (base.value()) {
-                        return base.value()->field(fieldName);
-                    }
-                    // Qualified constant, e.g. an interface port parameter
-                    // stored in the context as "<port>.<param>".
-                    auto qualifiedIt = ctx.values.find(baseName + "." + fieldName);
-                    if (qualifiedIt != ctx.values.end()) {
-                        return qualifiedIt->second;
-                    }
-                }
-                throwConstantError(
-                    "Unsupported aggregate constant field selection",
-                    resolveSourceLoc(*expr, sm));
-            }
-            std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-            std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-            auto pkgIt = pkgRegistry.find(pkgName);
-            if (pkgIt == pkgRegistry.end()) {
-                throwConstantError("Unknown package: " + pkgName, resolveSourceLoc(*expr, sm));
-            }
-            auto constantIt = pkgIt->second.constants.find(itemName);
-            if (constantIt != pkgIt->second.constants.end()) return constantIt->second;
-            auto enumIt = pkgIt->second.enumMembers.find(itemName);
-            if (enumIt != pkgIt->second.enumMembers.end()) {
-                return enumIt->second;
-            }
-            throwConstantError(
-                "Unknown package member: " + pkgName + "::" + itemName,
-                resolveSourceLoc(*expr, sm));
-        }
-        default:
-            break;
-    }
-    throwConstantError("Not a named constant", resolveSourceLoc(*expr, sm));
+
+    std::string what;
+    return ConstEvaluator(ctx, &pkgRegistry, scope, &sm).namedConstant(expr, what);
 }
 
 ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
@@ -1855,6 +1899,9 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
     switch (expr->kind) {
         case SyntaxKind::IdentifierName:
         case SyntaxKind::ScopedName:
+        case SyntaxKind::MemberAccessExpression:
+        case SyntaxKind::IdentifierSelectName:
+        case SyntaxKind::ElementSelectExpression:
             return convertConstantToType(namedConstantValue(expr, ctx, pkgRegistry, scope, sm),
                                          expectedType, resolveSourceLoc(*expr, sm));
         case SyntaxKind::UnbasedUnsizedLiteralExpression: {
@@ -1871,9 +1918,45 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         }
         case SyntaxKind::ConcatenationExpression:
         case SyntaxKind::MultipleConcatenationExpression: {
+            const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
+            if (!expectedType.unpacked_dims.empty()) {
+                const auto loc = resolveSourceLoc(*expr, sm);
+                if (expr->kind == SyntaxKind::MultipleConcatenationExpression) {
+                    throwConstantError("Unpacked array concatenation cannot use replication", loc);
+                }
+                const Type elementType = expectedType.elementType();
+                std::vector<ConstantValue> elements;
+                for (const auto* item : expr->as<ConcatenationExpressionSyntax>().expressions) {
+                    const auto itemLoc = resolveSourceLoc(*item, sm);
+                    const auto aggregate = evaluator.aggregateValue(item);
+                    if (!aggregate) {
+                        const Type type = evaluator.selfType(item);
+                        if (elementType.unpacked_dims.empty() && !elementType.isUnpackedStruct()) {
+                            elements.push_back(convertConstantToType(
+                                bitsToConstant(evaluator.at(item, type.width, type.isSigned()), type),
+                                elementType, itemLoc));
+                            continue;
+                        }
+                    } else if (concatElementCompatible(aggregate->type(), elementType)) {
+                        elements.push_back(convertConstantToType(*aggregate, elementType, itemLoc));
+                        continue;
+                    } else if (!aggregate->type().unpacked_dims.empty() &&
+                               concatElementCompatible(aggregate->type().elementType(), elementType)) {
+                        for (const auto& element : aggregate->asAggregate().elements) {
+                            elements.push_back(convertConstantToType(element, elementType, itemLoc));
+                        }
+                        continue;
+                    }
+                    throwConstantError("Incompatible unpacked array concatenation item", itemLoc);
+                }
+                if (elements.size() != static_cast<size_t>(expectedType.outerDim().size())) {
+                    throwConstantError("Unpacked array concatenation element count does not match its type",
+                                       loc);
+                }
+                return ConstantValue::array(expectedType, std::move(elements));
+            }
             // The concatenation's self value (ConstEvaluator: items self-determined), then
             // zero-extended or truncated to the expected type.
-            const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
             const BitVectorValue bits = evaluator.selfValue(expr);
             return ConstantValue::resizedBits(
                 bitsToConstant(bits, Type::makeInteger(bits.width(), false)), expectedType);
@@ -2080,7 +2163,11 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         default:
             break;
     }
-    if (expectedType.isAggregate()) {
+    if (!expectedType.unpacked_dims.empty()) {
+        const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
+        if (auto value = evaluator.aggregateValue(expr)) {
+            return convertConstantToType(*value, expectedType, resolveSourceLoc(*expr, sm));
+        }
         throwConstantError(
             "Unsupported aggregate package constant expression: " +
             std::string(toString(expr->kind)),

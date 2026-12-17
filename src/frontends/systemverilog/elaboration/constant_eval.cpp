@@ -1713,24 +1713,70 @@ static ConstantValue evaluateStructDefault(const ExpressionSyntax* defaultExpr,
     return ConstantValue::namedStruct(structType, std::move(values));
 }
 
-ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
-                                           const Type& expectedType,
-                                           const ParameterContext& ctx,
-                                           const PackageRegistry& pkgRegistry,
-                                           const ConstScope& scope,
-                                           const slang::SourceManager& sm) {
-    if (!expr) throwConstantError("Cannot evaluate null constant expression");
-    if (expectedType.isUnpackedStruct() && expr->kind != SyntaxKind::ParenthesizedExpression &&
-        expr->kind != SyntaxKind::AssignmentPatternExpression) {
-        const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
-        auto value = evaluator.aggregateValue(expr);
-        if (value && sameAggregateStructTypedefShape(value->type(), expectedType)) return *value;
-        if (!value) (void)evaluator.selfType(expr);  // rejects what is not a constant
-        throwConstantError((value ? "a value of another type" : "an integral value") +
-                               std::string(" cannot initialize ") +
-                               describeOperandType(&expectedType) + " (IEEE 1800-2023 7.2.1)",
-                           resolveSourceLoc(*expr, sm));
+// IEEE 1800-2023 10.7 / 10.8: `value` converted to the declared type `target`. An integral
+// value (bit vector, packed aggregate, enum) is truncated, or extended by the SOURCE's
+// signedness, and the result has the target's type. An enum target takes an integral value or
+// a member of the same enum (another enum type is an error). An unpacked struct or array
+// target takes only an aggregate of the same shape and struct type. A packed struct target
+// takes an aggregate of the same struct type as is. A real value is kept. Anything else
+// throws a CompilerError at `loc`.
+ConstantValue convertConstantToType(const ConstantValue& value, const Type& target,
+                                    const std::optional<SourceLoc>& loc) {
+    if (value.isReal()) return value;
+    const Type& given = value.type();
+    if (target.isEnum() && given.isEnum() &&
+        given.enumInfo().type_name != target.enumInfo().type_name) {
+        throwConstantError("enum '" + given.enumInfo().type_name + "' cannot be assigned to enum '" +
+                               target.enumInfo().type_name +
+                               "'; an explicit cast is required (IEEE 1800-2023 6.19.3)",
+                           loc);
     }
+    const bool packedTarget = target.unpacked_dims.empty() &&
+                              !(target.isStruct() && !target.isPackedStruct());
+    if (!packedTarget) {
+        bool same = value.isAggregate() && given.isStruct() == target.isStruct() &&
+                    given.unpacked_dims.size() == target.unpacked_dims.size() &&
+                    given.packed_dims == target.packed_dims;
+        for (size_t i = 0; same && i < given.unpacked_dims.size(); ++i) {
+            same = given.unpacked_dims[i].size() == target.unpacked_dims[i].size();
+        }
+        if (same && target.isStruct()) {
+            same = given.structInfo().type_identity == target.structInfo().type_identity;
+        } else if (same) {
+            same = given.kind == target.kind && given.width == target.width;
+        }
+        if (!same) {
+            throwConstantError(std::string(value.isAggregate() ? "an aggregate of another type"
+                                                               : "an integral value") +
+                                   " cannot be assigned to " + describeOperandType(&target) +
+                                   " (IEEE 1800-2023 10.9)",
+                               loc);
+        }
+        return value;
+    }
+    if (value.isAggregate() && target.isStruct()) {
+        if (!given.isStruct() || given.structInfo().type_identity != target.structInfo().type_identity) {
+            throwConstantError("an aggregate of another type cannot be assigned to " +
+                                   describeOperandType(&target) + " (IEEE 1800-2023 10.9)",
+                               loc);
+        }
+        return value;
+    }
+    try {
+        return ConstantValue::resizedBits(value.flattenToBits(), target);
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throwConstantError(std::string("a value cannot be converted to its declared type: ") +
+                               error.what(),
+                           loc);
+    }
+}
+
+ConstantValue namedConstantValue(const ExpressionSyntax* expr,
+                                 const ParameterContext& ctx,
+                                 const PackageRegistry& pkgRegistry,
+                                 const ConstScope& scope,
+                                 const slang::SourceManager& sm) {
     switch (expr->kind) {
         case SyntaxKind::IdentifierName: {
             std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
@@ -1782,6 +1828,35 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 "Unknown package member: " + pkgName + "::" + itemName,
                 resolveSourceLoc(*expr, sm));
         }
+        default:
+            break;
+    }
+    throwConstantError("Not a named constant", resolveSourceLoc(*expr, sm));
+}
+
+ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
+                                           const Type& expectedType,
+                                           const ParameterContext& ctx,
+                                           const PackageRegistry& pkgRegistry,
+                                           const ConstScope& scope,
+                                           const slang::SourceManager& sm) {
+    if (!expr) throwConstantError("Cannot evaluate null constant expression");
+    if (expectedType.isUnpackedStruct() && expr->kind != SyntaxKind::ParenthesizedExpression &&
+        expr->kind != SyntaxKind::AssignmentPatternExpression) {
+        const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
+        auto value = evaluator.aggregateValue(expr);
+        if (value && sameAggregateStructTypedefShape(value->type(), expectedType)) return *value;
+        if (!value) (void)evaluator.selfType(expr);  // rejects what is not a constant
+        throwConstantError((value ? "a value of another type" : "an integral value") +
+                               std::string(" cannot initialize ") +
+                               describeOperandType(&expectedType) + " (IEEE 1800-2023 7.2.1)",
+                           resolveSourceLoc(*expr, sm));
+    }
+    switch (expr->kind) {
+        case SyntaxKind::IdentifierName:
+        case SyntaxKind::ScopedName:
+            return convertConstantToType(namedConstantValue(expr, ctx, pkgRegistry, scope, sm),
+                                         expectedType, resolveSourceLoc(*expr, sm));
         case SyntaxKind::UnbasedUnsizedLiteralExpression: {
             const auto& literal = expr->as<LiteralExpressionSyntax>();
             const auto text = literal.literal.rawText();

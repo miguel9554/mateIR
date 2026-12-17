@@ -47,7 +47,8 @@ public:
     static ConstantValue concatenate(Type type, const std::vector<ConstantValue>& elements);
     static ConstantValue fill(const Type& type, bool one);
     // Bit-vector `source` resized to `type`'s width: sign-extended when the source is
-    // signed, zero-extended otherwise, truncated when narrower.
+    // signed (an enum: when its base type is signed), zero-extended otherwise, truncated when
+    // narrower.
     static ConstantValue resizedBits(const ConstantValue& source, const Type& type);
 
     const Type& type() const { return type_; }

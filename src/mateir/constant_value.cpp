@@ -230,7 +230,10 @@ ConstantValue ConstantValue::resizedBits(const ConstantValue& source, const Type
     const auto& bits = source.asBits();
     const int width = integralWidth(type);
     std::vector<uint64_t> words(wordCount(width), 0);
-    const bool negative = bits.is_signed && ((bits.words[(bits.width - 1) / 64] >> ((bits.width - 1) % 64)) & 1);
+    // An enum's payload is never flagged signed (isSigned() is false for it); its sign is the
+    // base type's (IEEE 1800-2023 6.19.3).
+    const bool srcSigned = bits.is_signed || source.type().integralSigned();
+    const bool negative = srcSigned && ((bits.words[(bits.width - 1) / 64] >> ((bits.width - 1) % 64)) & 1);
     for (int bit = 0; bit < width; ++bit) {
         bool set = negative;
         if (bit < bits.width) set = ((bits.words[bit / 64] >> (bit % 64)) & 1) != 0;

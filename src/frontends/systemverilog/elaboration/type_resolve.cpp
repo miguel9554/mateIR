@@ -337,8 +337,7 @@ static Type resolveImplicitParamType(const UnresolvedParam& param,
                 throw CompilerError(
                     "Untyped parameter '" + param.name + "' needs a package registry and source manager");
             }
-            const ConstantValue named = evaluateConstantValue(
-                expr, Type::makeInteger(32, false), ctx, *pkgRegistry, scope, *sm);
+            const ConstantValue named = namedConstantValue(expr, ctx, *pkgRegistry, scope, *sm);
             if (named.type().isUnpackedStruct() && !hasSigning) return named.type();
             if (named.isBits()) valueType = named.type();
         } else if (expr->kind != SyntaxKind::AssignmentPatternExpression) {
@@ -413,8 +412,7 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
     }
     try {
         if (packed) {
-            if (value.isAggregate() && declared.isStruct()) return value;
-            return ConstantValue::resizedBits(value.flattenToBits(), declared);
+            return convertConstantToType(value, declared, loc());
         }
         if (value.isAggregate()) return value;
     } catch (const CompilerError& error) {

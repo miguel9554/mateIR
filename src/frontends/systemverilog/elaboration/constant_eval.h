@@ -211,6 +211,21 @@ ConstantValue lookupConstantValue(const std::string& name,
                                   const slang::SourceManager& sm,
                                   const slang::syntax::SyntaxNode& at);
 
+// IEEE 1800-2023 10.7 / 10.8: `value` converted to the declared type `target` (integral: truncate
+// or extend by the source's signedness; enum target: integral or the same enum; unpacked
+// aggregates: same shape and struct type). The one conversion for every constant declaration,
+// pattern member, override, and later every constant-function assignment. Throws CompilerError at
+// `loc` for an incompatible value.
+ConstantValue convertConstantToType(const ConstantValue& value, const Type& target,
+                                    const std::optional<SourceLoc>& loc);
+
+// The stored value of a constant name (identifier or scoped name), not converted to any type.
+ConstantValue namedConstantValue(const slang::syntax::ExpressionSyntax* expr,
+                                 const ParameterContext& ctx,
+                                 const PackageRegistry& pkgRegistry,
+                                 const ConstScope& scope,
+                                 const slang::SourceManager& sm);
+
 ConstantValue evaluateConstantValue(const slang::syntax::ExpressionSyntax* expr,
                                     const Type& expectedType,
                                     const ParameterContext& ctx,

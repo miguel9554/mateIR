@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <format>
+#include <iostream>
 #include <map>
 #include <optional>
 #include <set>
@@ -642,10 +643,128 @@ void resolveGenerateMembersInPlace(
     ctx.current_return_var = std::move(scopeCtx.current_return_var);
 }
 
+static std::string packedTaskString(const BitVectorValue& bits) {
+    std::string text;
+    for (int byte = (bits.width() - 1) / 8; byte >= 0; --byte) {
+        unsigned char ch = 0;
+        for (int bit = 0; bit < 8 && byte * 8 + bit < bits.width(); ++bit) {
+            if (bits.getBit(byte * 8 + bit)) ch |= 1u << bit;
+        }
+        if (ch || !text.empty()) text.push_back(static_cast<char>(ch));
+    }
+    return text;
+}
+
+static std::string formatElabTaskValue(std::string_view spec, const BitVectorValue& bits) {
+    if (spec == "s") return packedTaskString(bits);
+    if (spec == "b") return bits.toBinaryString();
+    if (spec == "0d") return bits.toDecimalString();
+    if (spec == "d") {
+        auto widest = BitVectorValue::ones(bits.width(), false);
+        if (bits.isSigned()) {
+            widest = BitVectorValue::zero(bits.width(), true);
+            widest.setBit(bits.width() - 1, true);
+        }
+        return std::format("{:>{}}", bits.toDecimalString(), widest.toDecimalString().size());
+    }
+    const std::string hex = bits.toHexString();
+    if (spec == "0h") return hex;
+    return std::format("{:0>{}}", hex, (bits.width() + 3LL) / 4);
+}
+
+static void resolveElabSystemTask(const ElabSystemTaskSyntax& task, ResolutionContext& ctx) {
+    const auto loc = resolveSourceLoc(task, ctx.sm);
+    const std::string name(task.name.valueText());
+    const bool fatal = name == "$fatal";
+    const bool error = name == "$error";
+    const bool warning = name == "$warning";
+    if (!fatal && !error && !warning && name != "$info") {
+        throw CompilerError("Unsupported elaboration system task " + name, loc);
+    }
+
+    std::vector<const ExpressionSyntax*> args;
+    if (task.arguments) {
+        for (const auto* arg : task.arguments->parameters) {
+            if (arg->kind != SyntaxKind::OrderedArgument) {
+                throw CompilerError(name + " requires ordered constant arguments", loc);
+            }
+            try {
+                const auto* expr = extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr);
+                while (expr->kind == SyntaxKind::ParenthesizedExpression) {
+                    expr = expr->as<ParenthesizedExpressionSyntax>().expression;
+                }
+                args.push_back(expr);
+            } catch (const CompilerError& e) {
+                if (e.loc) throw;
+                throw CompilerError(name + ": " + e.what(), loc);
+            }
+        }
+    }
+    auto constant = [&](size_t index) {
+        try {
+            return evaluateConstant(args.at(index), std::nullopt, ctx.params, &ctx.pkgRegistry,
+                                    ctx.constScope(), &ctx.sm);
+        } catch (const CompilerError& e) {
+            if (e.loc) throw;
+            throw CompilerError(name + ": " + e.what(), loc);
+        }
+    };
+
+    size_t next = 0;
+    if (fatal && !args.empty() && args.front()->kind != SyntaxKind::StringLiteralExpression) {
+        const auto finish = constant(next++).asInt64();
+        if (!finish || *finish < 0 || *finish > 2) {
+            throw CompilerError("$fatal finish number must be 0, 1, or 2", loc);
+        }
+    }
+    std::string message;
+    if (next < args.size()) {
+        if (args[next]->kind != SyntaxKind::StringLiteralExpression) {
+            throw CompilerError(name + " requires a format string", loc);
+        }
+        const std::string format = packedTaskString(constant(next++).toBitVectorValue());
+        for (size_t i = 0; i < format.size();) {
+            if (format[i] != '%') {
+                message += format[i++];
+                continue;
+            }
+            const size_t start = ++i;
+            if (i < format.size() && format[i] == '0') ++i;
+            if (i == format.size()) throw CompilerError(name + ": incomplete format specifier", loc);
+            const std::string_view spec(format.data() + start, ++i - start);
+            if (spec == "%") {
+                message += '%';
+            } else if (spec == "m") {
+                message += ctx.top_module_name;
+                for (const auto& elem : ctx.occurrence.instance_path.elems) message += "." + elem;
+                if (!ctx.instance_path.empty()) message += "." + ctx.instance_path;
+            } else if (spec == "0d" || spec == "d" || spec == "h" || spec == "0h" ||
+                       spec == "x" || spec == "b" || spec == "s") {
+                if (next == args.size()) {
+                    throw CompilerError(name + ": missing argument for %" + std::string(spec), loc);
+                }
+                const auto value = constant(next++);
+                if (!value.isBits()) {
+                    throw CompilerError(name + ": format arguments must be integral or strings", loc);
+                }
+                message += formatElabTaskValue(spec, value.toBitVectorValue());
+            } else {
+                throw CompilerError(name + ": unsupported format specifier %" + std::string(spec), loc);
+            }
+        }
+    }
+    if (next != args.size()) throw CompilerError(name + ": extra format arguments", loc);
+    if (fatal || error) throw CompilerError(name + (message.empty() ? "" : ": " + message), loc);
+    std::cerr << (warning ? "WARNING: " : "INFO: ") << loc.str() << ": " << message << '\n';
+}
+
 void resolveGenerateMemberInPlace(
         const MemberSyntax* member,
         ResolutionContext& ctx) {
     switch (member->kind) {
+        case SyntaxKind::ElabSystemTask:
+            resolveElabSystemTask(member->as<ElabSystemTaskSyntax>(), ctx);
+            break;
 
         case SyntaxKind::GenerateRegion: {
             auto& region = member->as<GenerateRegionSyntax>();

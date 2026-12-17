@@ -56,6 +56,10 @@ void appendDecodedEscape(std::string_view text, size_t& index, std::vector<uint8
 
     const char ch = text[index++];
     switch (ch) {
+        case '\n': return;
+        case '\r':
+            if (index < text.size() && text[index] == '\n') ++index;
+            return;
         case 'n': bytes.push_back('\n'); return;
         case 't': bytes.push_back('\t'); return;
         case 'r': bytes.push_back('\r'); return;

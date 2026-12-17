@@ -267,6 +267,7 @@ public:
     // Stop traversal into generate blocks — their flops are discovered during elaboration
     void handle(const LoopGenerateSyntax&) {}
     void handle(const IfGenerateSyntax&) {}
+    void handle(const CaseGenerateSyntax&) {}
     void handle(const GenerateRegionSyntax&) {}
     void handle(const GenerateBlockSyntax&) {}
     // Stop traversal into function/task bodies — their assignments are NOT module-level flops
@@ -414,6 +415,9 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
 
     for (auto* member : node.members) {
         switch (member->kind) {
+            case SyntaxKind::ElabSystemTask:
+                throw CompilerError("Elaboration system tasks are not supported in interfaces",
+                                    resolveSourceLoc(*member, sm));
             case SyntaxKind::DataDeclaration:
                 extractSignals(member->as<DataDeclarationSyntax>());
                 iface.body_decls.push_back(member);
@@ -585,7 +589,7 @@ public:
         SyntaxKind::GenerateRegion,
         SyntaxKind::LoopGenerate,
         SyntaxKind::IfGenerate,
-        // SyntaxKind::CaseGenerate,
+        SyntaxKind::CaseGenerate,
         // SyntaxKind::GenerateBlock,
         // SyntaxKind::TimeUnitsDeclaration,
         SyntaxKind::HierarchyInstantiation,
@@ -597,7 +601,7 @@ public:
         SyntaxKind::TypedefDeclaration,
         SyntaxKind::PackageImportDeclaration,
         // SyntaxKind::DefParam,
-        // SyntaxKind::ElabSystemTask,
+        SyntaxKind::ElabSystemTask,
         // SyntaxKind::LocalVariableDeclaration,
     };
 
@@ -647,7 +651,10 @@ public:
             pkg->loc = resolveSourceLoc(pkgHeader, sm);
             currentPackage = pkg.get();
             for (auto* member : node.members) {
-                if (member->kind == SyntaxKind::TypedefDeclaration ||
+                if (member->kind == SyntaxKind::ElabSystemTask) {
+                    errors.emplace_back("Elaboration system tasks are not supported in packages",
+                                        resolveSourceLoc(*member, sm));
+                } else if (member->kind == SyntaxKind::TypedefDeclaration ||
                     member->kind == SyntaxKind::ParameterDeclarationStatement ||
                     member->kind == SyntaxKind::PackageImportDeclaration ||
                     member->kind == SyntaxKind::FunctionDeclaration ||
@@ -921,6 +928,20 @@ public:
         // General module-scope typedef: resolve it during elaboration so
         // parameter-dependent dimensions are known.
         currentModule->typedefs.push_back(td);
+    }
+
+    void handle(const ElabSystemTaskSyntax& node) {
+        if (!currentModule) throw CompilerError(
+                "Elaboration system task must be inside a module", resolveSourceLoc(node, sm));
+        currentModule->generateBlocks.push_back(&node);
+    }
+
+    void handle(const CaseGenerateSyntax& node) {
+        if (!currentModule) throw CompilerError(
+                "Case generate must be inside a module", resolveSourceLoc(node, sm));
+        RejectNestedPackageImports check(sm, "a generate block");
+        node.visit(check);
+        currentModule->generateBlocks.push_back(&node);
     }
 
     void handle(const GenerateRegionSyntax& node) {

@@ -180,6 +180,7 @@ struct ResolutionState {
     std::vector<EventTriggerFact> triggers;
     FrontendDomainFacts* domain_facts = nullptr;
     ModuleOccurrenceKey occurrence;
+    std::string_view top_module_name;  // Root of the hierarchy for elaboration-task %m.
 
     // Per-module symbol table (owned by resolveModule) and the scope this context
     // declares into / looks up from. Shadow-only in step 3b.
@@ -500,6 +501,7 @@ Module resolveModule(const UnresolvedModule& unresolved,
                      const slang::SourceManager& sourceManager,
                      const PackageRegistry& pkgRegistry,
                      const InstancePath& occurrencePath,
+                     std::string_view topModuleName,
                      FrontendDomainFacts* domainFacts,
                      LangMetadata* langMeta,
                      bool allowFlopInitialValues,

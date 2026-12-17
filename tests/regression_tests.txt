@@ -684,3 +684,10 @@ case_inside_wildcard_fail FAIL case_inside_wildcard_fail.sv:9:13: inside: wildca
 inside_wildcard_fail FAIL inside_wildcard_fail.sv:8:24: inside: wildcard literals are not supported
 case_matches_fail FAIL case_matches_fail.sv:8:9: case ... matches is not supported
 casez_inside_fail FAIL casez_inside_fail.sv:8:9: inside requires case, not casez or casex
+elab_tasks PASS
+elab_fatal_fail FAIL elab_fatal_fail.sv:7:9: $fatal: negative value -23 in elab_fatal_fail.invalid
+elab_error_fail FAIL elab_error_fail.sv:5:5: $error: unsupported configuration test
+elab_format_fail FAIL elab_format_fail.sv:5:5: $info: unsupported format specifier %f
+elab_interface_fail FAIL elab_interface_fail.sv:2:5: Elaboration system tasks are not supported in interfaces
+elab_package_fail FAIL elab_package_fail.sv:2:5: Elaboration system tasks are not supported in packages
+case_generate_bare_items PASS

@@ -1285,7 +1285,7 @@ void instantiateSubmoduleInstance(
     auto resolvedSub = resolveModule(unresolvedSubmodule, effectiveCtx,
                                      ctx.moduleLookup, *ctx.interfaceLookup, ctx.sm,
                                      ctx.pkgRegistry,
-                                     childOccurrencePath,
+                                     childOccurrencePath, ctx.top_module_name,
                                      ctx.domain_facts, ctx.lang_meta,
                                      ctx.allow_flop_initial_values, &overrides.valueSites,
                                      overrides.typeParams, &interfacePortDimensions);

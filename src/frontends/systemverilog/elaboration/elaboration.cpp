@@ -213,6 +213,7 @@ Module resolveModule(const UnresolvedModule& unresolved,
                                     const slang::SourceManager& sourceManager,
                                     const PackageRegistry& pkgRegistry,
                                     const InstancePath& occurrencePath,
+                                    std::string_view topModuleName,
                                     FrontendDomainFacts* domainFacts,
                                     LangMetadata* langMeta,
                                     bool allowFlopInitialValues,
@@ -5027,6 +5028,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                              const slang::SourceManager& sourceManager,
                              const PackageRegistry& pkgRegistry,
                              const InstancePath& occurrencePath,
+                             std::string_view topModuleName,
                              FrontendDomainFacts* domainFacts,
                              LangMetadata* langMeta,
                              bool allowFlopInitialValues,
@@ -5722,6 +5724,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         graph, &resolved, *mergedCtx, sourceManager, domainFacts, occurrence,
         pkgRegistry, moduleLookup);
     resCtx.module_decl_scope = &moduleDeclScope;
+    resCtx.top_module_name = topModuleName;
     resCtx.symbols = &symbolTable;
     resCtx.current_scope = moduleScope;
     resCtx.interfaceLookup = &interfaceLookup;
@@ -5882,7 +5885,7 @@ Module resolveModules(
     ParameterContext emptyCtx;
     return resolveModule(*modules[0], emptyCtx, moduleLookup, interfaceLookup,
                          sourceManager, pkgRegistry,
-                         {}, domainFacts, langMeta,
+                         {}, modules[0]->name, domainFacts, langMeta,
                          allowFlopInitialValues);
 }
 
@@ -5930,7 +5933,7 @@ Module resolveModules(
 
     return resolveModule(*it->second, topParams, moduleLookup, interfaceLookup,
                          sourceManager, pkgRegistry,
-                         {}, domainFacts, langMeta,
+                         {}, it->second->name, domainFacts, langMeta,
                          allowFlopInitialValues);
 }
 

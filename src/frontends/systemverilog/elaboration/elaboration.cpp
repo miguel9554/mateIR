@@ -23,6 +23,7 @@
 #include "slang/syntax/SyntaxVisitor.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -48,19 +49,9 @@ namespace mate {
 
 static ModuleNode resolveInterfaceMemberNode(
         const std::string& qualifiedName,
-        const UnresolvedSignal& sig,
-        const std::vector<Dimension>& interfaceDims,
-        const ParameterContext& ifaceCtx,
-        const ConstScope& scope,
-        const PackageRegistry* pkgRegistry,
-        const slang::SourceManager* sourceManager) {
-    UnresolvedSignal qualified{
-        .name = qualifiedName,
-        .type = sig.type,
-        .dimensions = sig.dimensions,
-    };
-    ModuleNode node = resolveModuleNode(
-        qualified, ifaceCtx, scope, pkgRegistry, sourceManager);
+        ModuleNode node,
+        const std::vector<Dimension>& interfaceDims) {
+    node.name = qualifiedName;
     if (!interfaceDims.empty()) {
         node.type.unpacked_dims.insert(
             node.type.unpacked_dims.begin(), interfaceDims.begin(), interfaceDims.end());
@@ -86,6 +77,130 @@ static std::vector<Dimension> typedefUnpackedDims(
         const ConstScope& scope) {
     if (!td.dimensions || td.dimensions->empty()) return {};
     return ResolveDimensions(*td.dimensions, ctx, &pkgRegistry, &sm, scope);
+}
+
+struct ElaboratedInterfaceScope {
+    std::vector<Param> parameters;
+    std::vector<Param> localparams;
+    std::map<std::string, ModuleNode> members;
+};
+
+static void appendInterfaceParamIdentity(std::string& identity, const ConstantValue& value) {
+    if (value.isBits()) {
+        const auto bits = value.toBitVectorValue();
+        identity += std::format("b{}{}:{}", value.type().width,
+                                value.type().integralSigned() ? 's' : 'u', bits.toDecimalString());
+    } else if (value.isReal()) {
+        identity += std::format("r{:x}", std::bit_cast<uint64_t>(value.asReal().value));
+    } else {
+        identity += '[';
+        for (const auto& element : value.asAggregate().elements) {
+            appendInterfaceParamIdentity(identity, element);
+            identity += ',';
+        }
+        identity += ']';
+    }
+}
+
+static ElaboratedInterfaceScope elaborateInterfaceScope(
+        const UnresolvedInterface& iface,
+        const std::string& useSiteName,
+        const std::map<std::string, ConstantValue>& overrides,
+        const PackageRegistry& packages,
+        const slang::SourceManager& sm) {
+    ElaboratedInterfaceScope result;
+    SymbolTable table;
+    ParameterContext values, overrideCtx;
+    const ScopeId unit = table.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
+    declareFileScopeTypedefs(iface.fileScopeTypedefs, iface.unitImports, table, unit,
+                             values, packages, sm);
+    const ScopeId id = table.addScope(unit, ScopeKind::Module, "");
+    const ConstScope scope{&table, id};
+    applyImports(iface.headerImports, packages, table, id);
+    for (const auto& [name, value] : overrides) overrideCtx.values[name] = value;
+    std::string specialization = iface.name + "#(";
+    auto typeIdentity = [&](const std::string& name) {
+        return specialization + ")::" + name;
+    };
+
+    auto declareParameter = [&](const UnresolvedParam& param, bool local) {
+        if (param.kind == UnresolvedParam::Kind::Type) {
+            if (!param.defaultType) {
+                throw CompilerError("Interface type parameter '" + param.name +
+                                    "' requires a default", param.typeParamLoc);
+            }
+            Type type = local
+                ? resolveLocalparamType(param, values, scope, typeIdentity(param.name),
+                                        packages, sm)
+                : resolveType(*param.defaultType, values, scope, &packages, &sm);
+            table.declareTypedef(id, param.name, std::move(type), param.typeParamLoc);
+            return;
+        }
+        if ((local || !overrides.contains(param.name)) && !param.defaultValue) {
+            throw CompilerError("Interface '" + iface.name + "': parameter '" + param.name +
+                                "' has no value at '" + useSiteName + "' and no default",
+                                param.valueParamLoc);
+        }
+        Param resolved = resolveParameter(param, overrideCtx, values, local, scope, &packages, &sm);
+        table.declare(id, param.name, local ? SymKind::Localparam : SymKind::Param,
+                      resolved.type, ParamRef{param.name}, param.valueParamLoc);
+        if (!local) {
+            specialization += param.name + '=';
+            appendInterfaceParamIdentity(specialization, resolved.value);
+            specialization += ',';
+        }
+        (local ? result.localparams : result.parameters).push_back(std::move(resolved));
+    };
+    for (const auto& param : iface.parameters) declareParameter(param, param.isLocalparam);
+
+    auto resolveMember = [&](const UnresolvedSignal& signal) {
+        ModuleNode node = resolveModuleNode(signal, values, scope, &packages, &sm);
+        result.members.emplace(signal.name, std::move(node));
+    };
+    for (const auto& port : iface.input_ports) resolveMember(port);
+
+    size_t nextSignal = 0;
+    for (const auto* member : iface.body_decls) {
+        if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
+            const auto& stmt = member->as<ParameterDeclarationStatementSyntax>();
+            const bool allowType =
+                stmt.parameter->keyword.kind == slang::parsing::TokenKind::LocalParamKeyword;
+            for (const auto& param : extractParameter(stmt.parameter, {}, sm, allowType)) {
+                declareParameter(param, true);
+            }
+        } else if (member->kind == SyntaxKind::TypedefDeclaration) {
+            const auto& decl = member->as<TypedefDeclarationSyntax>();
+            const UnresolvedTypedef td{.name = std::string(decl.name.valueText()),
+                                       .syntax = decl.type, .dimensions = &decl.dimensions};
+            const auto loc = resolveSourceLoc(decl, sm);
+            Type base;
+            if (td.syntax->kind == SyntaxKind::EnumType) {
+                base = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), typeIdentity(td.name), values, scope,
+                                       &packages, &sm);
+            } else if (td.syntax->kind == SyntaxKind::StructType) {
+                base = resolveStructTypedef(td, values, scope, typeIdentity(td.name),
+                                            &packages, &sm);
+            } else {
+                base = resolveType(*td.syntax, values, scope, &packages, &sm);
+            }
+            table.declareTypedef(id, td.name,
+                                 composeType(base, {}, typedefUnpackedDims(td, values, packages, sm, scope), loc),
+                                 loc);
+            if (td.syntax->kind == SyntaxKind::EnumType) {
+                for (const auto& enumerator : base.enumInfo().members) {
+                    values.values[enumerator.name] = enumMemberConstant(base, enumerator);
+                    table.declare(id, enumerator.name, SymKind::EnumMember, base,
+                                  ParamRef{enumerator.name}, loc);
+                }
+            }
+        } else {
+            const size_t count = member->kind == SyntaxKind::DataDeclaration
+                ? member->as<DataDeclarationSyntax>().declarators.size()
+                : member->as<NetDeclarationSyntax>().declarators.size();
+            for (size_t i = 0; i < count; ++i) resolveMember(iface.signal_decls.at(nextSignal++));
+        }
+    }
+    return result;
 }
 
 // Forward declaration (defined after the anonymous namespace)
@@ -4875,22 +4990,31 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Constant evaluation and type resolution resolve names through the symbol table from the
     // module scope; the values stay in localCtx / mergedCtx and the package registry.
     const ConstScope modScope{&symbolTable, moduleScope};
-    // The scope an interface's member types resolve in: the interface's parameters (values in
-    // `ifaceCtx`) over the compilation unit, never over the instantiating module (an interface
-    // does not see its instantiator's names or imports).
-    auto interfaceMemberScope = [&](const UnresolvedInterface& idef,
-                                    const ParameterContext& ifaceCtx) {
-        const ScopeId ifaceUnit = symbolTable.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
-        ParameterContext typedefCtx;
-        declareFileScopeTypedefs(idef.fileScopeTypedefs, idef.unitImports, symbolTable, ifaceUnit,
-                                 typedefCtx, pkgRegistry, sourceManager);
-        const ScopeId id = symbolTable.addScope(ifaceUnit, ScopeKind::Block, "");
-        applyImports(idef.headerImports, pkgRegistry, symbolTable, id);
-        for (const auto& p : idef.parameters) {
-            symbolTable.declare(id, p.name, SymKind::Param, ifaceCtx.values.at(p.name).type(),
-                                ParamRef{p.name}, p.valueParamLoc);
+    auto publishInterfaceParams = [&](const std::string& base,
+                                      const ElaboratedInterfaceScope& iface) {
+        auto publish = [&](const std::vector<Param>& params, std::vector<Param>& destination,
+                           SymKind kind) {
+            for (const auto& param : params) {
+                Param qualified = param;
+                qualified.name = base + "." + param.name;
+                localCtx->values[qualified.name] = param.value;
+                symbolTable.declare(moduleScope, qualified.name, kind, qualified.type,
+                                    ParamRef{qualified.name});
+                destination.push_back(std::move(qualified));
+            }
+        };
+        publish(iface.parameters, resolved.parameters, SymKind::Param);
+        publish(iface.localparams, resolved.localparams, SymKind::Localparam);
+    };
+    auto bindInterfaceParams = [&](LangMetaRecord& record, const ElaboratedInterfaceScope& iface) {
+        for (const auto* params : {&iface.parameters, &iface.localparams}) {
+            for (const auto& param : *params) {
+                record.bindings.push_back(LangMetaBinding{
+                    .role = "param:" + param.name,
+                    .anchor = {langMetaModulePath, "param", record.name + "." + param.name},
+                });
+            }
         }
-        return ConstScope{&symbolTable, id};
     };
 
     // Seed the header namespace from package imports.
@@ -5071,6 +5195,36 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     auto nextBodyItem = bodyItems.begin();
     auto mergedCtx = mergeLocalCtx();
 
+    if (resolved.external && !unresolved.interfacePorts.empty()) {
+        throw CompilerError(std::format(
+            "External module '{}': interface ports are not supported", resolved.name));
+    }
+
+    // Ordinary port types may refer to the connected interfaces' parameters.
+    std::map<std::string, ElaboratedInterfaceScope> interfaceScopes;
+    for (const auto& ip : unresolved.interfacePorts) {
+        const auto ifIt = interfaceLookup.find(ip.interface_name);
+        if (ifIt == interfaceLookup.end()) {
+            throw CompilerError(
+                "Module '" + unresolved.name + "': unknown interface '" +
+                ip.interface_name + "' for port '" + ip.port_name + "'");
+        }
+        const auto& idef = *ifIt->second;
+        std::map<std::string, ConstantValue> overrides;
+        for (const auto& p : idef.parameters) {
+            if (p.isLocalparam || p.kind == UnresolvedParam::Kind::Type) continue;
+            if (auto it = mergedCtx->values.find(ip.port_name + "." + p.name);
+                it != mergedCtx->values.end()) {
+                overrides.emplace(p.name, it->second);
+            }
+        }
+        auto iface = elaborateInterfaceScope(idef, ip.port_name, overrides, pkgRegistry,
+                                             sourceManager);
+        publishInterfaceParams(ip.port_name, iface);
+        interfaceScopes.emplace(ip.port_name, std::move(iface));
+    }
+    if (!interfaceScopes.empty()) mergedCtx = mergeLocalCtx();
+
     std::set<const EnumTypeSyntax*> seenInlineEnums;
     auto registerInlineEnum = [&](const UnresolvedSignal& sig) {
         if (!sig.type.syntax || sig.type.syntax->kind != SyntaxKind::EnumType) return;
@@ -5140,11 +5294,6 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // maps each field leaf to its bit range). Unpacked aggregates would need
     // their own boundary handling, so reject them rather than mis-wire them.
     if (resolved.external) {
-        if (!unresolved.interfacePorts.empty()) {
-            throw CompilerError(std::format(
-                "External module '{}': interface ports are not supported",
-                resolved.name));
-        }
         forEachNamedValueNode(resolved, [&](const ModuleNode& port) {
             if (!port.type.unpacked_dims.empty()) {
                 throw CompilerError(std::format(
@@ -5165,13 +5314,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // whose values arrive from the instantiation site (or defaults).
     std::map<std::string, IfacePortView> ifacePortViews;
     for (const auto& ip : unresolved.interfacePorts) {
-        auto ifIt = interfaceLookup.find(ip.interface_name);
-        if (ifIt == interfaceLookup.end()) {
-            throw CompilerError(
-                "Module '" + unresolved.name + "': unknown interface '" +
-                ip.interface_name + "' for port '" + ip.port_name + "'");
-        }
-        const UnresolvedInterface& idef = *ifIt->second;
+        const UnresolvedInterface& idef = *interfaceLookup.at(ip.interface_name);
         const UnresolvedModport* modport = findModport(idef, ip.modport_name);
         if (!modport) {
             throw CompilerError(
@@ -5180,17 +5323,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 ip.modport_name + "'");
         }
 
-        std::map<std::string, ConstantValue> overrides;
-        for (const auto& p : idef.parameters) {
-            if (auto it = mergedCtx->values.find(ip.port_name + "." + p.name);
-                it != mergedCtx->values.end()) {
-                overrides.emplace(p.name, it->second);
-            }
-        }
-        ParameterContext ifaceCtx =
-            resolveInterfaceParams(idef, ip.port_name, overrides, pkgRegistry, sourceManager);
-
-        const ConstScope ifaceScope = interfaceMemberScope(idef, ifaceCtx);
+        const auto& iface = interfaceScopes.at(ip.port_name);
 
         IfacePortView view;
         view.interface_name = ip.interface_name;
@@ -5204,21 +5337,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             interfacePortDimensions->emplace(ip.port_name, view.dimensions);
         }
 
-        for (const auto& p : idef.parameters) {
-            const std::string qname = ip.port_name + "." + p.name;
-            const ConstantValue& value = ifaceCtx.values.at(p.name);
-            Param param;
-            param.name = qname;
-            param.type = value.type();
-            param.value = value;
-            resolved.parameters.push_back(std::move(param));
-            localCtx->values[qname] = value;
-        }
-
         auto addMember = [&](const UnresolvedSignal& sig, bool isOutput) {
             ModuleNode node = resolveInterfaceMemberNode(
-                ip.port_name + "." + sig.name, sig, view.dimensions, ifaceCtx,
-                ifaceScope, &pkgRegistry, &sourceManager);
+                ip.port_name + "." + sig.name, iface.members.at(sig.name), view.dimensions);
             if (isOutput) addOutputNode(resolved, node);
             else addInputNode(resolved, node);
             symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
@@ -5248,19 +5369,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             };
             for (const auto& sig : idef.input_ports) memberBinding(sig.name);
             for (const auto& sig : idef.signal_decls) memberBinding(sig.name);
-            for (const auto& p : idef.parameters) {
-                record.bindings.push_back(LangMetaBinding{
-                    .role = "param:" + p.name,
-                    .anchor = {langMetaModulePath, "param",
-                               ip.port_name + "." + p.name},
-                });
-            }
+            bindInterfaceParams(record, iface);
             langMeta->records.push_back(std::move(record));
         }
 
         ifacePortViews.emplace(ip.port_name, std::move(view));
     }
-    if (!unresolved.interfacePorts.empty()) mergedCtx = mergeLocalCtx();
 
     // Body imports are applied together. Lookup checks their source positions.
     if (!unresolved.hasNonAnsiPorts) {
@@ -5407,10 +5521,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                     "Duplicate interface instance name: " + instName,
                     resolveSourceLoc(*inst, sourceManager));
             }
-            ParameterContext ifaceCtx =
-                resolveInterfaceParams(idef, instName, overrides, pkgRegistry, sourceManager);
-
-            const ConstScope ifaceScope = interfaceMemberScope(idef, ifaceCtx);
+            const auto iface = elaborateInterfaceScope(idef, instName, overrides, pkgRegistry,
+                                                       sourceManager);
 
             IfaceInstanceView view;
             view.interface_name = typeName;
@@ -5419,24 +5531,14 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                                                     &pkgRegistry, &sourceManager,
                                                     modScope);
             }
-            for (const auto& [pname, value] : ifaceCtx.values) {
-                view.param_values.emplace(pname, value);
+            for (const auto& param : iface.parameters) {
+                view.param_values.emplace(param.name, param.value);
             }
-            for (const auto& p : idef.parameters) {
-                const std::string qname = instName + "." + p.name;
-                const ConstantValue& value = ifaceCtx.values.at(p.name);
-                Param param;
-                param.name = qname;
-                param.type = value.type();
-                param.value = value;
-                resolved.parameters.push_back(std::move(param));
-                localCtx->values[qname] = value;
-            }
+            publishInterfaceParams(instName, iface);
 
             auto addMember = [&](const UnresolvedSignal& sig) {
                 ModuleNode memberNode = resolveInterfaceMemberNode(
-                    instName + "." + sig.name, sig, view.dimensions, ifaceCtx,
-                    ifaceScope, &pkgRegistry, &sourceManager);
+                    instName + "." + sig.name, iface.members.at(sig.name), view.dimensions);
                 if (sig.declarator) {
                     memberNode.loc = resolveSourceLoc(*sig.declarator, sourceManager);
                 } else if (sig.type.syntax) {
@@ -5465,13 +5567,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 };
                 for (const auto& sig : idef.input_ports)  memberBinding(sig.name);
                 for (const auto& sig : idef.signal_decls) memberBinding(sig.name);
-                for (const auto& p : idef.parameters) {
-                    record.bindings.push_back(LangMetaBinding{
-                        .role = "param:" + p.name,
-                        .anchor = {langMetaModulePath, "param",
-                                   instName + "." + p.name},
-                    });
-                }
+                bindInterfaceParams(record, iface);
                 langMeta->records.push_back(std::move(record));
             }
 

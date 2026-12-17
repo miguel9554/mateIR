@@ -914,20 +914,21 @@ bool typeContainsStructValue(const Type& type) {
 }
 
 bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs) {
-    if (lhs.hasElementLeaves() || rhs.hasElementLeaves()) {
-        if (!lhs.hasElementLeaves() || !rhs.hasElementLeaves()) return false;
-        if (lhs.outerDim() != rhs.outerDim()) return false;
-        return sameAggregateStructTypedefShape(lhs.elementType(), rhs.elementType());
+    if (lhs.width != rhs.width || lhs.unpacked_dims != rhs.unpacked_dims) {
+        return false;
     }
-    if (lhs.isStruct() || rhs.isStruct()) {
-        if (!lhs.isStruct() || !rhs.isStruct()) return false;
-        if (lhs.structInfo().type_identity != rhs.structInfo().type_identity) return false;
-        if (lhs.structInfo().fields.size() != rhs.structInfo().fields.size()) return false;
-        for (size_t i = 0; i < lhs.structInfo().fields.size(); ++i) {
-            if (!sameAggregateStructTypedefShape(*lhs.structInfo().fields[i].type,
-                                                 *rhs.structInfo().fields[i].type)) {
-                return false;
-            }
+    // Integral elements connect by width even when their packed ranges or signs differ.
+    if (!lhs.isStruct() && !rhs.isStruct()) return true;
+    if (!lhs.isStruct() || !rhs.isStruct() || lhs.packed_dims != rhs.packed_dims) return false;
+
+    const auto& left = lhs.structInfo();
+    const auto& right = rhs.structInfo();
+    if (left.type_identity != right.type_identity || left.is_packed != right.is_packed ||
+        left.fields.size() != right.fields.size()) return false;
+    for (size_t i = 0; i < left.fields.size(); ++i) {
+        if (left.fields[i].name != right.fields[i].name ||
+            !sameAggregateStructTypedefShape(*left.fields[i].type, *right.fields[i].type)) {
+            return false;
         }
     }
     return true;

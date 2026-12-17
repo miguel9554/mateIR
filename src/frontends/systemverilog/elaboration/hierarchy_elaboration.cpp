@@ -482,39 +482,6 @@ const UnresolvedModport* findModport(const UnresolvedInterface& iface,
 
 // Resolve an interface's parameters to concrete values: overrides win, then
 // defaults (evaluated in the interface's own accumulating parameter scope).
-ParameterContext resolveInterfaceParams(
-        const UnresolvedInterface& iface,
-        const std::string& useSiteName,
-        const std::map<std::string, ConstantValue>& overrides,
-        const PackageRegistry& pkgRegistry,
-        const slang::SourceManager& sm) {
-    ParameterContext ifaceCtx;
-    // The interface's own scope: its parameters, declared as their values are known.
-    SymbolTable table;
-    const ScopeId unitScope = table.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
-    declareFileScopeTypedefs(iface.fileScopeTypedefs, iface.unitImports, table, unitScope,
-                             ifaceCtx, pkgRegistry, sm);
-    const ScopeId ifaceScope = table.addScope(unitScope, ScopeKind::Module, "");
-    applyImports(iface.headerImports, pkgRegistry, table, ifaceScope);
-    const ConstScope scope{&table, ifaceScope};
-    // Typed as a module's parameters are: overrides converted to the declared type, untyped ones
-    // typed by their value (resolveParameter).
-    ParameterContext overrideCtx;
-    for (const auto& [name, value] : overrides) overrideCtx.values[name] = value;
-    for (const auto& p : iface.parameters) {
-        if ((p.isLocalparam || !overrides.contains(p.name)) && !p.defaultValue) {
-            throw CompilerError(
-                "Interface '" + iface.name + "': parameter '" + p.name +
-                "' has no value at '" + useSiteName + "' and no default");
-        }
-        const Param resolved =
-            resolveParameter(p, overrideCtx, ifaceCtx, p.isLocalparam, scope, &pkgRegistry, &sm);
-        table.declare(ifaceScope, p.name, p.isLocalparam ? SymKind::Localparam : SymKind::Param,
-                      resolved.type, ParamRef{p.name}, p.valueParamLoc);
-    }
-    return ifaceCtx;
-}
-
 // Parse #(...) parameter overrides at an interface instantiation. Supports
 // both ordered (`#(16)`, zipped against declaration order) and named
 // (`#(.W(16))`) assignments.
@@ -529,6 +496,16 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
     if (!paramAssign) return overrides;
     size_t position = 0;
     bool sawNamed = false;
+    auto rejectTypeOverride = [&](const UnresolvedParam& formal, const SyntaxNode& syntax) {
+        if (formal.kind == UnresolvedParam::Kind::Type) {
+            throw CompilerError("overriding type parameter '" + formal.name + "' of interface '" +
+                                iface.name + "' is not supported", resolveSourceLoc(syntax, sm));
+        }
+    };
+    auto rejectLocalOverride = [&](const std::string& name, const SyntaxNode& syntax) {
+        throw CompilerError("'" + name + "' is a localparam and cannot be overridden",
+                            resolveSourceLoc(syntax, sm));
+    };
     for (const auto* param : paramAssign->parameters) {
         if (param->kind == SyntaxKind::OrderedParamAssignment) {
             if (sawNamed) {
@@ -546,6 +523,7 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
                     resolveSourceLoc(*param, sm));
             }
             const auto& ordered = param->as<OrderedParamAssignmentSyntax>();
+            rejectTypeOverride(iface.parameters[position], ordered);
             overrides[iface.parameters[position].name] =
                 evaluateParamOverride(ordered.expr, evalCtx, pkgRegistry, sm, scope);
             ++position;
@@ -555,14 +533,25 @@ std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
             std::string pname(named.name.valueText());
             const auto formal = std::find_if(iface.parameters.begin(), iface.parameters.end(),
                                              [&](const auto& p) { return p.name == pname; });
-            if (formal == iface.parameters.end() || formal->isLocalparam) {
-                const bool isLocal = formal != iface.parameters.end();
+            if (formal == iface.parameters.end()) {
+                for (const auto* member : iface.body_decls) {
+                    if (member->kind != SyntaxKind::ParameterDeclarationStatement) continue;
+                    const auto& stmt = member->as<ParameterDeclarationStatementSyntax>();
+                    for (const auto& bodyParam : extractParameter(stmt.parameter, {}, sm, true)) {
+                        if (bodyParam.name == pname) rejectLocalOverride(pname, named);
+                    }
+                }
                 throw CompilerError(
-                    "Interface '" + iface.name + "' has no parameter '" + pname + "'" +
-                        (isLocal ? " to override: it is a localparam, which cannot be overridden"
-                                 : ""),
+                    "Interface '" + iface.name + "' has no parameter '" + pname + "'",
                     resolveSourceLoc(*param, sm));
             }
+            if (formal->isLocalparam) {
+                throw CompilerError(
+                    "Interface '" + iface.name + "' has no parameter '" + pname +
+                    "' to override: it is a localparam, which cannot be overridden",
+                    resolveSourceLoc(named, sm));
+            }
+            rejectTypeOverride(*formal, named);
             if (!named.expr) {
                 throw CompilerError(
                     "Named parameter '" + pname + "' has no value",
@@ -628,21 +617,25 @@ static std::string parentIfaceNameOrThrow(const ResolutionContext& ctx,
 // Wire an interface-typed port of a child instance member-by-member:
 // child-input members get drivers from the parent-side member nodes; child
 // output members drive the parent-side member nodes through placeholders.
+static std::string namedInterfaceConnectionBase(const NamedPortConnectionSyntax& named,
+                                                const std::string& portName,
+                                                const slang::SourceManager& sm) {
+    if (named.openParen.kind == slang::parsing::TokenKind::Unknown) return portName;
+    if (!named.expr) {
+        throw CompilerError("Interface port '" + portName + "' requires a connection expression",
+                            resolveSourceLoc(named, sm));
+    }
+    const auto* expr = extractPortExpr(*named.expr);
+    return parseIfaceConnExpr(expr, portName, resolveSourceLoc(*expr, sm));
+}
+
 static void resolveInterfacePortConnection(
-        const NamedPortConnectionSyntax& named,
+        const std::string& portName, const std::string& parentBase,
+        const std::optional<SourceLoc>& loc,
         DFG& graph, ModuleInstanceBinding& binding,
         Module& resolvedSub,
         const SubIfacePortInfo& info,
         ResolutionContext& ctx) {
-    std::string portName(named.name.valueText());
-    if (!named.expr) {
-        throw CompilerError(
-            "Interface port '" + portName + "' requires a connection expression",
-            resolveSourceLoc(named, ctx.sm));
-    }
-    auto* expr = extractPortExpr(*named.expr);
-    auto loc = resolveSourceLoc(*expr, ctx.sm);
-    const std::string parentBase = parseIfaceConnExpr(expr, portName, loc);
     const std::string parentIfaceName = parentIfaceNameOrThrow(ctx, parentBase, portName, loc);
     if (parentIfaceName != info.interface_name) {
         throw CompilerError(
@@ -878,8 +871,9 @@ void resolveNamedPortConnection(
     std::string portName(named.name.valueText());
 
     if (auto ifIt = subIfacePorts.find(portName); ifIt != subIfacePorts.end()) {
-        resolveInterfacePortConnection(named, graph, binding, resolvedSub,
-                                       ifIt->second, ctx);
+        resolveInterfacePortConnection(portName, namedInterfaceConnectionBase(named, portName, ctx.sm),
+                                       resolveSourceLoc(named, ctx.sm), graph, binding,
+                                       resolvedSub, ifIt->second, ctx);
         return;
     }
 
@@ -1099,6 +1093,8 @@ void resolveNamedPortConnection(
 void resolveWildcardPortConnection(
         DFG& graph, ModuleInstanceBinding& binding,
         Module& resolvedSub,
+        const std::set<std::string>& subInputNames,
+        const std::set<std::string>& subOutputNames,
         const std::set<std::string>& explicitPorts,
         ResolutionContext& ctx) {
     // IEEE 1800-2023 23.3.2.4: `.*` connects each port to the same-named signal in
@@ -1107,7 +1103,7 @@ void resolveWildcardPortConnection(
     // without a same-named signal is an error.
     forEachInputNode(resolvedSub, [&](const ModuleNode& inp) {
         const std::string& name = inp.name;
-        if (explicitPorts.contains(name)) return;
+        if (!subInputNames.contains(name) || explicitPorts.contains(name)) return;
         if (inp.type.isStruct() || !inp.type.unpacked_dims.empty()) {
             if (!lookupDeclaredType(name, ctx, binding.loc)) {
                 throw CompilerError(
@@ -1148,7 +1144,7 @@ void resolveWildcardPortConnection(
     });
     forEachOutputNode(resolvedSub, [&](const ModuleNode& out) {
         const std::string& name = out.name;
-        if (explicitPorts.contains(name)) return;
+        if (!subOutputNames.contains(name) || explicitPorts.contains(name)) return;
         if (out.type.isStruct() || !out.type.unpacked_dims.empty()) {
             const Type* parentType = lookupDeclaredType(name, ctx, binding.loc);
             if (!parentType) {
@@ -1185,15 +1181,18 @@ void resolvePortConnection(
                                        subIfacePorts,
                                        ctx);
             break;
-        case SyntaxKind::WildcardPortConnection:
-            if (!subIfacePorts.empty()) {
-                throw CompilerError(
-                    "Wildcard port connections are not supported on modules with "
-                    "interface ports",
-                    resolveSourceLoc(*conn, ctx.sm));
+        case SyntaxKind::WildcardPortConnection: {
+            const auto loc = resolveSourceLoc(*conn, ctx.sm);
+            for (const auto& [name, info] : subIfacePorts) {
+                if (!explicitPorts.contains(name)) {
+                    resolveInterfacePortConnection(name, name, loc, graph, binding,
+                                                   resolvedSub, info, ctx);
+                }
             }
-            resolveWildcardPortConnection(graph, binding, resolvedSub, explicitPorts, ctx);
+            resolveWildcardPortConnection(graph, binding, resolvedSub, subInputNames,
+                                          subOutputNames, explicitPorts, ctx);
             break;
+        }
         default:
             throw CompilerError(
                 "Unsupported port connection kind: " + std::string(toString(conn->kind)));
@@ -1228,22 +1227,24 @@ void instantiateSubmoduleInstance(
     // parameter signature includes each interface port's parameters, whose
     // values flow in from the connected parent-side interface. Inject them as
     // qualified names ("<port>.<param>") before resolving the child.
-    ParameterContext effectiveCtx = overrides.valueParams;
+    std::set<std::string> explicitPorts;
+    const PortConnectionSyntax* wildcard = nullptr;
     for (const auto* conn : instanceSyntax.connections) {
-        if (conn->kind != SyntaxKind::NamedPortConnection) continue;
-        const auto& named = conn->as<NamedPortConnectionSyntax>();
-        std::string portName(named.name.valueText());
-        auto ipIt = subIfacePorts.find(portName);
-        if (ipIt == subIfacePorts.end()) continue;
-        if (!named.expr) {
+        if (conn->kind == SyntaxKind::NamedPortConnection)
+            explicitPorts.emplace(conn->as<NamedPortConnectionSyntax>().name.valueText());
+        else if (conn->kind == SyntaxKind::WildcardPortConnection)
+            wildcard = conn;
+    }
+    ParameterContext effectiveCtx = overrides.valueParams;
+    auto forwardParams = [&](const std::string& portName, const SubIfacePortInfo& info,
+                             const std::string& parentBase, const std::optional<SourceLoc>& loc) {
+        const auto parentName = parentIfaceNameOrThrow(ctx, parentBase, portName, loc);
+        if (parentName != info.interface_name) {
             throw CompilerError(
-                "Interface port '" + portName + "' requires a connection expression",
-                resolveSourceLoc(named, ctx.sm));
+                "Interface port '" + portName + "' expects interface '" +
+                info.interface_name + "' but '" + parentBase + "' is of interface '" +
+                parentName + "'", loc);
         }
-        auto* expr = extractPortExpr(*named.expr);
-        auto loc = resolveSourceLoc(*expr, ctx.sm);
-        const std::string parentBase = parseIfaceConnExpr(expr, portName, loc);
-        parentIfaceNameOrThrow(ctx, parentBase, portName, loc);
         if (const auto* inst = lookupIfaceInstanceView(ctx, parentBase)) {
             for (const auto& [pname, value] : inst->param_values) {
                 effectiveCtx.values[portName + "." + pname] = value;
@@ -1251,7 +1252,8 @@ void instantiateSubmoduleInstance(
         } else {
             // Pass-through of this module's own interface port: forward its
             // qualified parameter values under the child port's name.
-            for (const auto& p : ipIt->second.idef->parameters) {
+            for (const auto& p : info.idef->parameters) {
+                if (p.isLocalparam || p.kind == UnresolvedParam::Kind::Type) continue;
                 auto it = ctx.params.values.find(parentBase + "." + p.name);
                 if (it == ctx.params.values.end()) {
                     throw CompilerError(
@@ -1260,6 +1262,21 @@ void instantiateSubmoduleInstance(
                 }
                 effectiveCtx.values[portName + "." + p.name] = it->second;
             }
+        }
+    };
+    for (const auto* conn : instanceSyntax.connections) {
+        if (conn->kind != SyntaxKind::NamedPortConnection) continue;
+        const auto& named = conn->as<NamedPortConnectionSyntax>();
+        const std::string portName(named.name.valueText());
+        if (const auto it = subIfacePorts.find(portName); it != subIfacePorts.end()) {
+            forwardParams(portName, it->second, namedInterfaceConnectionBase(named, portName, ctx.sm),
+                          resolveSourceLoc(named, ctx.sm));
+        }
+    }
+    if (wildcard) {
+        const auto loc = resolveSourceLoc(*wildcard, ctx.sm);
+        for (const auto& [name, info] : subIfacePorts) {
+            if (!explicitPorts.contains(name)) forwardParams(name, info, name, loc);
         }
     }
 
@@ -1298,11 +1315,6 @@ void instantiateSubmoduleInstance(
         .loc = resolveSourceLoc(instanceSyntax, ctx.sm),
     };
 
-    std::set<std::string> explicitPorts;
-    for (const auto* conn : instanceSyntax.connections) {
-        if (conn->kind == SyntaxKind::NamedPortConnection)
-            explicitPorts.insert(std::string(conn->as<NamedPortConnectionSyntax>().name.valueText()));
-    }
     for (const auto* conn : instanceSyntax.connections) {
         resolvePortConnection(conn, ctx.graph, binding,
                               resolvedSub, subInputNames, subOutputNames,

@@ -337,7 +337,7 @@ def parse_module(filepath: Path) -> ModuleInfo:
 def parse_interfaces(rtl_dir: Path) -> dict:
     """Parse interface declarations in the RTL dir.
 
-    Returns {name: {"signals": [(name, type_str)], "modports": {mp: {sig: dir}}}}.
+    Returns interface members, modports, and header parameter defaults.
     """
     interfaces = {}
     for f in sorted(list(rtl_dir.glob('*.sv')) + list(rtl_dir.glob('*.v'))):
@@ -354,15 +354,18 @@ def parse_interfaces(rtl_dir: Path) -> dict:
                 for decl in header.parameters.declarations:
                     if not hasattr(decl, 'declarators'):
                         continue  # skip comma tokens
+                    if 'TypeParameterDeclaration' in str(decl.kind):
+                        continue  # type parameters are not value dimensions
                     for d in decl.declarators:
                         if d.initializer is not None:
-                            params[d.name.valueText] = str(d.initializer.expr).strip()
+                            default = str(d.initializer.expr).strip()
+                            params[d.name.valueText] = substitute_interface_defaults(default, params)
             for m in member.members:
                 kind = str(m.kind)
                 if 'DataDeclaration' in kind or 'NetDeclaration' in kind:
                     type_str = str(m.type).strip()
                     for decl in m.declarators:
-                        signals.append((decl.name.valueText, type_str))
+                        signals.append((decl.name.valueText, type_str, bool(len(decl.dimensions))))
                 elif 'ModportDeclaration' in kind:
                     for item in m.items:
                         dirs = {}
@@ -376,6 +379,12 @@ def parse_interfaces(rtl_dir: Path) -> dict:
             interfaces[name] = {"signals": signals, "modports": modports,
                                 "params": params}
     return interfaces
+
+
+def substitute_interface_defaults(text: str, params: dict[str, str]) -> str:
+    return re.sub(r"\b[a-zA-Z_$][\w$]*\b",
+                  lambda match: f"({params[match[0]]})" if match[0] in params else match[0],
+                  text)
 
 
 def add_iface_member_ports(module: ModuleInfo, interfaces: dict) -> None:
@@ -392,22 +401,31 @@ def add_iface_member_ports(module: ModuleInfo, interfaces: dict) -> None:
         if iface is None:
             continue
         dirs = iface["modports"].get(port.interface_modport, {})
-        for sig_name, type_str in iface["signals"]:
+        for sig_name, type_str, unpacked in iface["signals"]:
             direction = dirs.get(sig_name)
             if direction not in ('input', 'output'):
                 continue
-            dims_match = re.search(r'\[[^\]]+\]', type_str)
-            dims = dims_match.group(0) if dims_match else ''
-            # The TB instantiates interfaces with default parameters, so
-            # substitute parameter defaults into parameterized member dims
-            # (e.g. "[W-1:0]" with W=8 becomes "[8-1:0]").
-            resolved = dims
-            for pname, pdefault in iface.get("params", {}).items():
-                resolved = re.sub(rf'\b{re.escape(pname)}\b', pdefault, resolved)
+            member_name = f'{port.name}.{sig_name}'
+            kind = re.fullmatch(
+                r'(?:(bit|logic|reg|byte|shortint|int|longint|integer)\b\s*)?'
+                r'(?:(signed|unsigned)\b\s*)?((?:\[[^\[\]]+\]\s*)*)', type_str)
+            if kind is None or unpacked:
+                raise ValueError(f"Cannot resolve type of interface port member '{member_name}' "
+                                 f"in testbench generator (declared type '{type_str}')")
+            primitive, signing, dims = kind.groups()
+            widths = {'byte': 8, 'shortint': 16, 'int': 32, 'longint': 64, 'integer': 32}
+            if primitive in widths:
+                dims = f'[{widths[primitive] - 1}:0]'
+            resolved = substitute_interface_defaults(dims, iface["params"])
+            # Mask based integer literals before checking for unresolved identifiers.
+            numeric_ranges = re.sub(r"'[sS]?[bBoOdDhH][0-9a-fA-F_]+", '0', resolved)
+            if re.search(r'[^0-9_\s\[\]():+*/%~&|^<>!?=\-]', numeric_ranges):
+                raise ValueError(f"Cannot resolve dimensions of interface port member '{member_name}' "
+                                 f"in testbench generator (declared dimensions '{dims}')")
             module.ports.append(Port(
-                name=f'{port.name}.{sig_name}',
+                name=member_name,
                 direction=direction,
-                is_signed=False,
+                is_signed=(signing == 'signed' or (signing is None and primitive in widths)),
                 param_dims=resolved,
                 resolved_dims=resolved,
                 named_struct_type='',

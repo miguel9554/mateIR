@@ -293,9 +293,35 @@ private:
 
 // Extract the supported interface subset: parameters, input ports, signal
 // declarations, and modports. Everything else throws.
+class RejectForwardInterfaceTypes : public SyntaxVisitor<RejectForwardInterfaceTypes> {
+public:
+    RejectForwardInterfaceTypes(const std::set<std::string>& pending,
+                                const slang::SourceManager& sm)
+        : pending(pending), sm(sm) {}
+
+    void handle(const NamedTypeSyntax& type) {
+        const auto& name = *type.name;
+        std::string identifier;
+        if (name.kind == SyntaxKind::IdentifierName) {
+            identifier = name.as<IdentifierNameSyntax>().identifier.valueText();
+        } else if (name.kind == SyntaxKind::IdentifierSelectName) {
+            identifier = name.as<IdentifierSelectNameSyntax>().identifier.valueText();
+        }
+        if (pending.contains(identifier)) {
+            throw CompilerError("Typedef '" + identifier + "' is used before its declaration",
+                                resolveSourceLoc(name, sm));
+        }
+        visitDefault(type);
+    }
+
+private:
+    const std::set<std::string>& pending;
+    const slang::SourceManager& sm;
+};
+
 UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
                                      const slang::SourceManager& sm) {
-    auto headerInfo = extractModuleHeader(*node.header, sm, /*allowTypeParameters=*/false);
+    auto headerInfo = extractModuleHeader(*node.header, sm, /*allowTypeParameters=*/true);
 
     UnresolvedInterface iface;
     iface.name = std::move(headerInfo.name);
@@ -325,7 +351,16 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
             resolveSourceLoc(node, sm));
     }
 
+    std::set<std::string> pendingTypedefs;
+    for (const auto* member : node.members) {
+        if (member->kind == SyntaxKind::TypedefDeclaration)
+            pendingTypedefs.emplace(member->as<TypedefDeclarationSyntax>().name.valueText());
+    }
+    RejectForwardInterfaceTypes checkTypes(pendingTypedefs, sm);
+    for (const auto& input : iface.input_ports) input.type.syntax->visit(checkTypes);
+
     auto extractSignals = [&](const auto& declSyntax) {
+        declSyntax.type->visit(checkTypes);
         const auto type = extractDataType(*declSyntax.type);
         for (auto* declarator : declSyntax.declarators) {
             if (declarator->initializer) {
@@ -337,6 +372,7 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
                 .name = std::string(declarator->name.valueText()),
                 .type = type,
                 .dimensions = {&(declarator->dimensions)},
+                .declarator = declarator,
             });
         }
     };
@@ -345,6 +381,7 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
         switch (member->kind) {
             case SyntaxKind::DataDeclaration:
                 extractSignals(member->as<DataDeclarationSyntax>());
+                iface.body_decls.push_back(member);
                 break;
             case SyntaxKind::NetDeclaration: {
                 auto& net = member->as<NetDeclarationSyntax>();
@@ -353,8 +390,17 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
                 if (net.delay) throw CompilerError(
                         "Delay not allowed.", resolveSourceLoc(net, sm));
                 extractSignals(net);
+                iface.body_decls.push_back(member);
                 break;
             }
+            case SyntaxKind::ParameterDeclarationStatement:
+                iface.body_decls.push_back(member);
+                break;
+            case SyntaxKind::TypedefDeclaration:
+                pendingTypedefs.erase(
+                    std::string(member->as<TypedefDeclarationSyntax>().name.valueText()));
+                iface.body_decls.push_back(member);
+                break;
             case SyntaxKind::ModportDeclaration: {
                 auto& modportDecl = member->as<ModportDeclarationSyntax>();
                 for (auto* item : modportDecl.items) {

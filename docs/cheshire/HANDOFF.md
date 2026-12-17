@@ -69,6 +69,7 @@ Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire
 | 2a. Assertions skipped, `initial` guarded | 541/541 | 274/274 | **22** (22 assertion warnings) |
 | 2b. Undriven struct members; `always` segfault | 550/550 | 275/275 | 22 |
 | 3. Package imports, position-aware names | 594/594 | not run (merge gate only) | **21** |
+| 4. Interfaces: type/body parameters, typedefs, `.name`, `.*` | 616/616 | not run | **10** (8 unions, 2 elaboration tasks) |
 
 User decisions added 2026-12-17:
 
@@ -108,6 +109,9 @@ has the user's decisions. Order: interfaces; error on a trailing dimension after
 - Older limits found while reviewing imports, all explicit errors: ordered parameter overrides on module instances; a body
   `parameter` of a non-ANSI module cannot be overridden; a non-ANSI output redeclared as `wire`, or as a combinational `reg`
   ("duplicate named-value node"); `$unit` functions.
+- Interface limits, all explicit errors, not needed by Cheshire as far as known: `.clk` or `.*` on an interface INSTANCE, array
+  element connections (`.b(a[i])`), interface instances in generate blocks, nonblocking writes to interface port members, and
+  `a.K` in dimensions, localparams, generate conditions or instance parameters of the module that instantiates interface `a`.
 - Verilator resolves some names declared or imported after their use differently from the standard (it takes the later one), so
   a DPI comparison does not catch mate doing the same. Those cases are FAIL tests.
 - Legal code mate rejects, found while reviewing `$bits` (not fixed): `v ? u : v` with a multi-bit condition (DFG validate

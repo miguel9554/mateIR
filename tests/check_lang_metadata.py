@@ -112,6 +112,7 @@ def check_iface_params(records):
             "member:data": ("module_node", f"{inst}.data"),
             "member:valid": ("module_node", f"{inst}.valid"),
             "param:W": ("param", f"{inst}.W"),
+            "param:DATA_W": ("param", f"{inst}.DATA_W"),
         }, roles(r)
 
     for path, modport in (("u_p12", "producer"), ("u_p16", "producer"),
@@ -123,6 +124,7 @@ def check_iface_params(records):
             "member:data": ("module_node", "bus.data"),
             "member:valid": ("module_node", "bus.valid"),
             "param:W": ("param", "bus.W"),
+            "param:DATA_W": ("param", "bus.DATA_W"),
         }, roles(r)
 
     assert len(records) == 5, f"expected 5 records, got {len(records)}"

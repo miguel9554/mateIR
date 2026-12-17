@@ -33,13 +33,6 @@ InstanceParamOverrides parseParameterValueAssignment(
 const UnresolvedModport* findModport(const UnresolvedInterface& iface,
                                      const std::string& modportName);
 
-ParameterContext resolveInterfaceParams(
-        const UnresolvedInterface& iface,
-        const std::string& useSiteName,
-        const std::map<std::string, ConstantValue>& overrides,
-        const PackageRegistry& pkgRegistry,
-        const slang::SourceManager& sm);
-
 std::map<std::string, ConstantValue> parseInterfaceParamOverrides(
         const slang::syntax::ParameterValueAssignmentSyntax* paramAssign,
         const UnresolvedInterface& iface,

@@ -17,6 +17,7 @@ mateq_domains PASS
 array_indexing PASS
 dynamic_lhs_bitselect PASS
 dpi_unpacked_array_ports PASS
+unpacked_array_port_packed_shape PASS
 body_import_header_leak_fail FAIL Parameter 'WIDTH' not found in context
 axi_spi_slave PASS
 cdc_sidecar_async_sync_pass PASS
@@ -215,7 +216,7 @@ struct_array_member_undriven_read_fail FAIL struct_array_member_undriven_read_fa
 struct_members_undriven_multi_fail FAIL struct_members_undriven_multi_fail.v:13:12: Struct member 't.b' is never driven
 struct_member_undriven_unread_fail FAIL struct_member_undriven_unread_fail.v:12:12: Struct member 'never.b' is never driven
 struct_member_undriven_generate_fail FAIL struct_member_undriven_generate_fail.v:14:16: Struct member 'g_blk.gs.b' is never driven
-struct_member_undriven_interface_fail FAIL struct_member_undriven_interface_fail.v:8:5: Struct member 'bus.m.b' is never driven
+struct_member_undriven_interface_fail FAIL struct_member_undriven_interface_fail.v:8:45: Struct member 'bus.m.b' is never driven
 struct_members_driven_ok PASS
 always_no_timing_fail FAIL always_no_timing_fail.v:8:5: Procedural block must have timing control.
 always_no_timing_generate_fail FAIL always_no_timing_generate_fail.v:9:9: AlwaysBlock inside generate must have timing control
@@ -246,6 +247,27 @@ ibex_core PASS
 ibex_top PASS require=IBEX_HALT
 ibex_top:coremark PASS dir=ibex_top require=IBEX_HALT plusargs=+PROG=../../sw/coremark.vmem,+MAX_CYCLES=1000000
 iface_params PASS
+iface_body_params PASS
+iface_struct_equal_params PASS
+iface_struct_different_params_fail FAIL iface_struct_different_params_fail.sv:10:12: whole-struct assignment requires matching typedef names
+iface_body_param_port_width PASS
+iface_body_enum_type PASS
+iface_body_struct_typedef PASS
+iface_type_param_default PASS
+iface_unit_typedef_param PASS
+iface_implicit_conn PASS
+iface_wildcard_conn PASS
+iface_typedef_shadow PASS
+iface_unused_function_param PASS
+iface_type_param_override_fail FAIL iface_type_param_override_fail.sv:5:10: overriding type parameter 'T' of interface 'ii' is not supported
+iface_body_localparam_override_fail FAIL iface_body_localparam_override_fail.sv:6:10: 'S' is a localparam and cannot be overridden
+iface_body_parameter_override_fail FAIL iface_body_parameter_override_fail.sv:6:10: 'S' is a localparam and cannot be overridden
+iface_header_localparam_override_fail FAIL iface_header_localparam_override_fail.sv:5:10: Interface 'ii' has no parameter 'S' to override: it is a localparam, which cannot be overridden
+iface_typedef_forward_fail FAIL iface_typedef_forward_fail.sv:2:5: Typedef 'strb_t' is used before its declaration
+iface_empty_conn_fail FAIL iface_empty_conn_fail.sv:10:13: Interface port 's' requires a connection expression
+iface_implicit_missing_fail FAIL iface_implicit_missing_fail.sv:9:13: Interface port 's': connection 's' does not name an interface instance or interface port in this module
+iface_wildcard_missing_fail FAIL iface_wildcard_missing_fail.sv:9:13: Interface port 's': connection 's' does not name an interface instance or interface port in this module
+iface_instantiated_function_param_fail FAIL iface_instantiated_function_param_fail.sv:8:24: Only $clog2 is supported in constant system-function calls
 iface_top_port PASS
 iface_task_fail FAIL unsupported interface member
 iface_modport_missing_dir_fail FAIL is not assigned a direction in modport

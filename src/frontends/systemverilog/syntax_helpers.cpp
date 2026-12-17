@@ -53,7 +53,9 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
     UnresolvedModule info;
     info.name = std::string(header.name.valueText());
 
-    if (header.lifetime) throw CompilerError("Can't parse lifetime");
+    // A module/interface/program default lifetime (`module automatic`) only changes the default
+    // lifetime of its tasks and functions; elaboration reads it from the syntax (see
+    // `subroutineIsStatic`).
 
     for (const auto* importDecl : header.imports) {
         for (const auto* item : importDecl->items) {

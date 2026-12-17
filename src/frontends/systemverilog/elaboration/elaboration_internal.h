@@ -155,6 +155,15 @@ struct SubroutineInfo {
 
 // All by-value scope state of a ResolutionContext. Split from the reference
 // members (which cannot be reassigned) so a child scope can copy every field.
+// One longest static prefix a combinational block writes: the leaf path below the symbol (the
+// TargetKey leaf format, "" = the symbol itself; a dynamic index stops the path there) and, for a
+// leaf written through constant bit selects, the (high, low) bits of that leaf; nullopt = all of it.
+struct BlockWritePrefix {
+    std::string leaf;
+    std::optional<std::pair<int64_t, int64_t>> bits;
+};
+using BlockWritePrefixes = std::map<SymbolId, std::vector<BlockWritePrefix>>;
+
 struct ResolutionState {
     Module* thisModule = nullptr;
     bool is_sequential = false;
@@ -212,6 +221,7 @@ struct ResolutionState {
     const SubroutineInfo::DeclScope* module_decl_scope = nullptr;
     std::set<std::string> currently_inlining = {};  // recursion guard
     bool is_subroutine_scope = false;               // true when elaborating a function body
+    bool subroutine_is_static = false;              // that function is static (13.4.2); its keyword-less locals are static
     // Name of the implicit return variable for the current function (empty if not in a function).
     // Used to convert 'return expr' inside control flow (case/if arms) into assignments to it.
     std::string current_return_var = {};
@@ -229,6 +239,10 @@ struct ResolutionState {
     // the write state's runs (a whole write is one full-width run); the block resolver drives the
     // graph once, at the end of the block (commitBlockDrivers / combineSequentialFlopWrites).
     bool in_procedural_block = false;
+    // Combinational block being elaborated: what it assigns, as longest static prefixes (LRM
+    // 9.2.2.2) per declared symbol. A read overlapping a prefix before the block has written those
+    // bits is a read before assigned; everything else is another driver's and reads its storage.
+    std::shared_ptr<const BlockWritePrefixes> block_write_prefixes;
 
     // FPGA-style declaration initializers on flops. False = ASIC-strict mode.
     // Set after construction in resolveModule; inherited by child().
@@ -351,6 +365,18 @@ struct ReturnValue {
 // ExprValue — elaboration-time value that can be scalar or array
 // ============================================================================
 
+// Bits of a procedural target's current value that no write of the block covers and that have no
+// base value (a subroutine item, a combinational target): the value holds a placeholder there.
+// A read that selects any of them is an error; selecting only written bits drops the marker.
+struct UnassignedRead {
+    std::string name;
+    Type type;  // the target's declared type (bit numbering of messages)
+    // (high, low), 0-based from the LSB of the value this marker is attached to: the target
+    // itself, or a static select of it (then `offset` is that select's low bit in the target).
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    int64_t offset = 0;
+};
+
 struct ExprValue {
     Type type;
     DFGNode* scalar = nullptr;      // valid when type.unpacked_dims is empty
@@ -363,6 +389,12 @@ struct ExprValue {
     // Set only by an unbased unsized literal ('0/'1/'x/'z): its width is context-determined,
     // so coercion fills the whole target. Any cast clears it.
     bool fill_literal = false;
+    // Set only on a value read straight from a target (before the read's selects are applied):
+    // the bits of `scalar` (or of each leaf in `leaf_unassigned`, parallel to `leaves`, null =
+    // complete) that were never written. Static selects check only the selected bits; every
+    // other use needs the value complete (requireAssigned).
+    std::shared_ptr<const UnassignedRead> unassigned;
+    std::vector<std::shared_ptr<const UnassignedRead>> leaf_unassigned;
 };
 
 // The leaf types of aggregate `type`, in collectAggregateLeafPlan order.
@@ -400,6 +432,23 @@ DFGNode* lookupTargetNode(ResolutionContext& ctx, const std::string& name);
 // last published); nullptr when this block has not written it, then a read takes the target's
 // storage. Covers combinational targets and subroutine locals, shared across inlined calls.
 DFGNode* readCurrent(const ResolutionContext& ctx, const TargetKey& key);
+// The bits of the value readCurrent returns for `key` that no run covers (they have no base
+// value: a sequential flop is never read through its runs); nullptr when all are written.
+// `name` is the source name used in messages.
+// Which bits count as expected: a subroutine local, all of them; a combinational target, the bits
+// the current block assigns (its prefixes; none = nullptr, the block does not write it). Only the
+// current block's own runs cover them (other drivers' bits are not this block's to read as
+// written). `declType` = the target's declared type (width); nullptr = the run state's.
+// `wholeTarget` expects every bit (a dynamic write is a read-modify-write of the whole target).
+std::shared_ptr<const UnassignedRead> unassignedBits(const ResolutionContext& ctx,
+                                                     const TargetKey& key,
+                                                     const std::string& name,
+                                                     const Type* declType = nullptr,
+                                                     bool wholeTarget = false);
+// "bits [h:l] of 'x' read before assigned": `ranges` (high, low) of `read.type`, declared numbering.
+[[noreturn]] void throwReadBeforeAssigned(const UnassignedRead& read,
+                                          const std::vector<std::pair<int64_t, int64_t>>& ranges,
+                                          const std::optional<SourceLoc>& loc);
 
 void writePartialTargetSlice(ResolutionContext& ctx,
                              const std::string& targetName,

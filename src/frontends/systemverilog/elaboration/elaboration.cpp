@@ -20,6 +20,7 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
 #include "slang/syntax/SyntaxNode.h"
+#include "slang/syntax/SyntaxVisitor.h"
 
 #include <algorithm>
 #include <cctype>
@@ -491,6 +492,7 @@ static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
                                        int64_t subHigh,
                                        const std::optional<SourceLoc>& loc);
 static DFGNode* lookupSequentialQNode(ResolutionContext& ctx, const TargetKey& key);
+static bool blockWriteBits(const ResolutionContext& ctx, const TargetKey& key, std::vector<bool>& out);
 static std::string qLeafNameForError(const ResolutionContext& ctx, const TargetKey& key);
 
 // Targets in label order (deterministic node creation), each with its label.
@@ -513,6 +515,7 @@ static void commitBlockDrivers(ResolutionContext& ctx) {
     ctx.in_procedural_block = false;
     std::vector<TargetKey> keys;
     for (const auto& [key, state] : ctx.write_env->targets) {
+        if (isLocalKey(ctx, key)) continue;  // a block-local dies with the block: no node
         for (const auto& run : state.runs.slices) {
             if (run.origin && *run.origin == ctx.current_write_origin) {
                 keys.push_back(key);
@@ -703,8 +706,10 @@ static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
 }
 
 // The driver of a target's runs: the bare expression of a single full-width run, else one CONCAT,
-// MSB first. Bits no run covers are held: q for a sequential flop write, else the target's own
-// node (X when it has none). nullptr when there are no runs.
+// MSB first. Bits no run covers are held: q for a sequential flop write; for a module target the
+// target's own node (the real driver of bits another block writes; an incomplete target at
+// block/module end is an error); for a subroutine local an X placeholder that no read may observe
+// (unassignedBits makes a read of such bits an error). nullptr when there are no runs.
 static DFGNode* materializeTarget(ResolutionContext& ctx,
                                   const TargetKey& key,
                                   PartialTargetState& state,
@@ -726,9 +731,15 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
         holdNode = targetNode(ctx, key);
     }
 
-    auto makeHold = [&](int64_t low, int64_t high) -> DFGNode* {
+    // Bits of a combinational target this block assigns itself (written later, or by a path not
+    // yet merged) are not held by the node: a read of them is an error, and holding them on the
+    // node would loop the driver back onto itself.
+    std::vector<bool> mine(static_cast<size_t>(std::max<int64_t>(state.type.width, 0)), false);
+    const bool anyMine = holdNode && !isSequentialFlopWrite(ctx, key) && blockWriteBits(ctx, key, mine);
+
+    auto makeHoldPiece = [&](int64_t low, int64_t high, bool placeholder) -> DFGNode* {
         DFGNode* held = nullptr;
-        if (holdNode) {
+        if (holdNode && !placeholder) {
             held = ctx.graph.slice(holdNode, ctx.graph.constant(high), ctx.graph.constant(low));
         } else {
             held = ctx.graph.x(Type::makeInteger(static_cast<int>(high - low + 1), state.type.isSigned()));
@@ -736,6 +747,23 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
         held->type = dfgWidthType(static_cast<int>(high - low + 1));
         if (loc) held->loc = *loc;
         return held;
+    };
+    auto makeHold = [&](int64_t low, int64_t high) -> DFGNode* {
+        if (!anyMine) return makeHoldPiece(low, high, false);
+        std::vector<DFGNode*> pieces;  // MSB first
+        int64_t top = high;
+        while (top >= low) {
+            const bool isMine = mine[static_cast<size_t>(top)];
+            int64_t bottom = top;
+            while (bottom - 1 >= low && mine[static_cast<size_t>(bottom - 1)] == isMine) --bottom;
+            pieces.push_back(makeHoldPiece(bottom, top, isMine));
+            top = bottom - 1;
+        }
+        if (pieces.size() == 1) return pieces.front();
+        auto* concat = ctx.graph.concat(pieces);
+        concat->type = dfgWidthType(static_cast<int>(high - low + 1));
+        if (loc) concat->loc = *loc;
+        return concat;
     };
 
     std::vector<DFGNode*> parts;
@@ -850,7 +878,7 @@ static DFGNode* getRetainedDriver(ResolutionContext& ctx,
                                   const DriverSnapshot& baseline,
                                   const std::optional<SourceLoc>& loc) {
     // A local's baseline value is in the baseline's runs; only a sequential flop has a base value.
-    if (!ctx.is_sequential) return nullptr;
+    if (!ctx.is_sequential || isLocalKey(ctx, key)) return nullptr;
 
     DFGNode* qNode = lookupSequentialQNode(ctx, key);
     if (!qNode) {
@@ -1222,16 +1250,70 @@ static void mergeIfBranches(ResolutionContext& ctx,
         });
 }
 
-// Bits [high:low] (0-based from the LSB) of a value of `type`, in its declared numbering when it
-// is a vector with one packed dimension (bits [4:1] of `logic [8:1]` print as [5:2]).
+// The declared index of internal position `idx` (0 = lowest) of a packed dimension.
+static int64_t declaredIndex(const Dimension& dim, int64_t idx) {
+    return dim.left >= dim.right ? dim.right + idx : dim.right - idx;
+}
+
+// Pieces naming bits [lo, hi] (relative to one element of dimension `level` of `dims`) as
+// declared per-dimension selections: `[1][3:0]`, or `[0:1]` for whole elements.
+static void formatPackedPieces(const std::vector<Dimension>& dims, size_t level, int64_t lo,
+                               int64_t hi, const std::string& prefix,
+                               std::vector<std::string>& out) {
+    int64_t elem = 1;  // bits in one element of this dimension
+    for (size_t k = level + 1; k < dims.size(); ++k) elem *= dims[k].size();
+    const Dimension& dim = dims[level];
+    const auto sel = [&](int64_t first, int64_t last) {  // internal element indices, first <= last
+        if (first == last) return "[" + std::to_string(declaredIndex(dim, first)) + "]";
+        return "[" + std::to_string(declaredIndex(dim, last)) + ":" +
+               std::to_string(declaredIndex(dim, first)) + "]";
+    };
+    const int64_t firstIdx = lo / elem;
+    const int64_t lastIdx = hi / elem;
+    const bool headPartial = lo % elem != 0;
+    const bool tailPartial = (hi + 1) % elem != 0;
+    if (firstIdx == lastIdx) {
+        if (!headPartial && !tailPartial) {
+            out.push_back(prefix + sel(firstIdx, firstIdx));
+        } else {
+            formatPackedPieces(dims, level + 1, lo % elem, hi % elem,
+                               prefix + sel(firstIdx, firstIdx), out);
+        }
+        return;
+    }
+    // Most significant bits first, like the 1-D ranges.
+    int64_t first = firstIdx;
+    int64_t last = lastIdx;
+    if (headPartial) ++first;
+    if (tailPartial) --last;
+    if (tailPartial) {
+        formatPackedPieces(dims, level + 1, 0, hi % elem, prefix + sel(lastIdx, lastIdx), out);
+    }
+    if (first <= last) out.push_back(prefix + sel(first, last));
+    if (headPartial) {
+        formatPackedPieces(dims, level + 1, lo % elem, elem - 1, prefix + sel(firstIdx, firstIdx), out);
+    }
+}
+
+// Bits [high:low] (0-based from the LSB) of a value of `type`, in its declared numbering: a
+// vector with one packed dimension prints bits [4:1] of `logic [8:1]` as [5:2]; a multi-dimensional
+// packed value prints the declared selection per dimension (`[1][3:0]`, or `[0:1]` for whole
+// elements, comma-separated when the bits straddle element boundaries).
 static std::string formatBitRange(const Type& type, int64_t high, int64_t low) {
     if (type.packed_dims.size() == 1 && type.packed_dims.front().size() == type.width) {
         const Dimension& dim = type.packed_dims.front();
-        const auto declared = [&](int64_t bit) {
-            return dim.left >= dim.right ? dim.right + bit : dim.right - bit;
-        };
-        high = declared(high);
-        low = declared(low);
+        high = declaredIndex(dim, high);
+        low = declaredIndex(dim, low);
+    } else if (type.packed_dims.size() > 1) {
+        int64_t total = 1;
+        for (const auto& dim : type.packed_dims) total *= dim.size();
+        if (total == type.width) {
+            std::vector<std::string> pieces;
+            formatPackedPieces(type.packed_dims, 0, low, high, "", pieces);
+            std::string joined;
+            for (const auto& piece : pieces) joined += (joined.empty() ? "" : ", ") + piece;
+            return joined;
+        }
     }
     return "[" + std::to_string(high) + ":" + std::to_string(low) + "]";
 }
@@ -1585,6 +1667,105 @@ DFGNode* readCurrent(const ResolutionContext& ctx, const TargetKey& key) {
     const PartialTargetState& runs = it->second.runs;
     if (!runs.current || runs.current_origin != ctx.current_write_origin) return nullptr;
     return runs.current;
+}
+
+// Marks in `out` the bits of leaf `key` the current combinational block assigns (its longest
+// static prefixes); false when it assigns none of them.
+static bool blockWriteBits(const ResolutionContext& ctx, const TargetKey& key, std::vector<bool>& out) {
+    if (!ctx.in_procedural_block || ctx.is_sequential || !ctx.block_write_prefixes) return false;
+    auto it = ctx.block_write_prefixes->find(key.sym);
+    if (it == ctx.block_write_prefixes->end()) return false;
+    bool any = false;
+    for (const auto& prefix : it->second) {
+        const std::string& p = prefix.leaf;
+        const bool covers = key.leaf.starts_with(p) &&
+            (key.leaf.size() == p.size() || p.empty() || key.leaf[p.size()] == '.' ||
+             key.leaf[p.size()] == '[');
+        if (!covers) continue;
+        any = true;
+        int64_t lo = 0, hi = static_cast<int64_t>(out.size()) - 1;
+        if (prefix.bits && p.size() == key.leaf.size()) {
+            hi = std::min<int64_t>(prefix.bits->first, hi);
+            lo = std::max<int64_t>(prefix.bits->second, 0);
+        }
+        for (int64_t bit = lo; bit <= hi; ++bit) out[static_cast<size_t>(bit)] = true;
+    }
+    return any;
+}
+
+std::shared_ptr<const UnassignedRead> unassignedBits(const ResolutionContext& ctx,
+                                                     const TargetKey& key,
+                                                     const std::string& name,
+                                                     const Type* declType,
+                                                     bool wholeTarget) {
+    const PartialTargetState* runs = nullptr;
+    if (auto it = ctx.write_env->targets.find(key); it != ctx.write_env->targets.end()) {
+        runs = &it->second.runs;
+    }
+    const bool haveRuns = runs && !runs->slices.empty();
+    const Type* type = declType ? declType : (haveRuns ? &runs->type : nullptr);
+    if (!type || type->width <= 0) return nullptr;
+    const bool local = isLocalKey(ctx, key);
+    std::vector<bool> expected(static_cast<size_t>(type->width), false);
+    if (local || wholeTarget) {
+        expected.assign(expected.size(), true);
+    } else if (!blockWriteBits(ctx, key, expected)) {
+        return nullptr;
+    }
+    std::vector<bool> written(expected.size(), false);
+    if (haveRuns) {
+        for (const auto& slice : runs->slices) {
+            // A local has no other writer; a combinational target is covered only by this block.
+            if (!local && !(slice.origin && *slice.origin == ctx.current_write_origin)) continue;
+            for (int64_t bit = std::max<int64_t>(slice.low, 0);
+                 bit <= std::min<int64_t>(slice.high, type->width - 1); ++bit) {
+                written[static_cast<size_t>(bit)] = true;
+            }
+        }
+    }
+    auto out = std::make_shared<UnassignedRead>();
+    out->name = name;
+    out->type = *type;
+    int64_t bit = type->width - 1;
+    auto missing = [&](int64_t b) { return expected[static_cast<size_t>(b)] && !written[static_cast<size_t>(b)]; };
+    while (bit >= 0) {
+        if (!missing(bit)) {
+            --bit;
+            continue;
+        }
+        const int64_t high = bit;
+        while (bit >= 0 && missing(bit)) --bit;
+        out->ranges.emplace_back(high, bit + 1);
+    }
+    if (out->ranges.empty()) return nullptr;
+    return out;
+}
+
+void throwReadBeforeAssigned(const UnassignedRead& read,
+                             const std::vector<std::pair<int64_t, int64_t>>& ranges,
+                             const std::optional<SourceLoc>& loc) {
+    std::string bits;
+    for (const auto& [high, low] : ranges) {
+        if (!bits.empty()) bits += ", ";
+        bits += formatBitRange(read.type, high + read.offset, low + read.offset);
+    }
+    throw CompilerError("bits " + bits + " of '" + read.name + "' read before assigned", loc);
+}
+
+// A dynamic select on the left side is a read-modify-write of the whole target: the bits the
+// index may not hit keep their earlier value, so every bit must already be written by this
+// block / call (a flop keeps q instead).
+static void requireWholeBeforeDynamicWrite(const ResolutionContext& ctx, const TargetKey& key,
+                                           const std::string& name,
+                                           const std::optional<SourceLoc>& loc) {
+    if (isSequentialFlopWrite(ctx, key)) return;
+    const Type* type = lookupKeyType(ctx, key);
+    if (auto unassigned = unassignedBits(ctx, key, name, type, /*wholeTarget=*/true)) {
+        // Nothing written at all is reported by the caller's "no prior value" error.
+        if (hasRuns(const_cast<ResolutionContext&>(ctx), key)) {
+            throwReadBeforeAssigned(*unassigned, unassigned->ranges, loc);
+        }
+    }
 }
 
 void writePartialTargetSlice(ResolutionContext& ctx,
@@ -2560,6 +2741,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         // Get the current driver (may come from a whole assignment or a materialized partial state).
         const TargetKey outputKey = writeKey(ctx, outputName, assignLoc);
+        requireWholeBeforeDynamicWrite(ctx, outputKey, outputName, assignLoc);
         DFGNode* currentDriver = envDriver(ctx, outputKey);
         if (!currentDriver && ctx.is_sequential) {
             currentDriver = lookupSequentialQNode(ctx, outputKey);
@@ -2637,6 +2819,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         // Previous value: earlier accumulation in this block, else the flop's
         // old value for sequential targets.
         const TargetKey outputKey = writeKey(ctx, outputName, assignLoc);
+        requireWholeBeforeDynamicWrite(ctx, outputKey, outputName, assignLoc);
         DFGNode* currentDriver = envDriver(ctx, outputKey);
         if (!currentDriver && ctx.is_sequential) {
             currentDriver = lookupSequentialQNode(ctx, outputKey);
@@ -2833,6 +3016,71 @@ void resolveAssignInPlace(
     }
 }
 
+// While active, a sequential block elaborates a statement that writes a local variable as a
+// blocking write (locals are temporaries, not flops).
+struct LocalWriteScope {
+    ResolutionContext& ctx;
+    bool active;
+    LocalWriteScope(ResolutionContext& c, bool on) : ctx(c), active(on && c.is_sequential) {
+        if (active) ctx.is_sequential = false;
+    }
+    ~LocalWriteScope() { if (active) ctx.is_sequential = true; }
+    LocalWriteScope(const LocalWriteScope&) = delete;
+    LocalWriteScope& operator=(const LocalWriteScope&) = delete;
+};
+
+// Declare the variables of a DataDeclaration inside a task/function body or a procedural block
+// (always_comb / always @* / always_ff). A variable's lifetime is its own `static`/`automatic`
+// keyword, else its enclosing subroutine's or block's (IEEE 1800-2023 6.21): subroutine bodies
+// take the subroutine's effective lifetime (`subroutine_is_static`), procedural blocks are static. An automatic initializer is a whole-target write at the
+// declaration, on every entry; a static initializer runs once (it would be storage), so it is
+// an error, as is a static variable in always_ff.
+static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, ResolutionContext& ctx) {
+    bool isStatic = !ctx.is_subroutine_scope || ctx.subroutine_is_static;
+    for (const auto& mod : dataDecl.modifiers) {
+        if (mod.kind == slang::parsing::TokenKind::StaticKeyword) isStatic = true;
+        if (mod.kind == slang::parsing::TokenKind::AutomaticKeyword) isStatic = false;
+    }
+    Type localType = resolveType(*dataDecl.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
+    for (auto* d : dataDecl.declarators) {
+        Type declaredType = localType;
+        auto unpacked = ResolveDimensions(d->dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
+        if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
+            unpacked.clear();
+        declaredType = composeType(std::move(declaredType), {}, unpacked);
+        std::string localName(d->name.valueText());
+        const SourceLoc declLoc = resolveSourceLoc(*d, ctx.sm);
+        if (isStatic && ctx.is_sequential) {
+            throw CompilerError("Static variable declaration '" + localName +
+                                "' in always_ff would be storage: declare it automatic", declLoc);
+        }
+        if (isStatic && d->initializer) {
+            throw CompilerError("Initializer on static variable declaration '" + localName +
+                                "': it runs once, not on each call", declLoc);
+        }
+        ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType, SymbolTarget{});
+        if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
+            declareLocalAggregateValue(ctx, localName, declaredType);
+        }
+        if (!d->initializer) continue;
+        if (!declaredType.unpacked_dims.empty() || declaredType.width <= 0 ||
+            (declaredType.isStruct() && !declaredType.isSingleStruct())) {
+            throw CompilerError("Initializer on automatic variable declaration '" + localName +
+                                "' is supported only for scalar and single-struct variables", declLoc);
+        }
+        const ExpressionSyntax* init = d->initializer->expr;
+        const SourceLoc initLoc = resolveSourceLoc(*init, ctx.sm);
+        // Built exactly like the right side of a blocking assignment to the variable.
+        ExprValue value = buildValueForTargetType(init, declaredType, ctx, initLoc, false);
+        LocalWriteScope blocking(ctx, true);
+        if (declaredType.isStruct()) {
+            resolveAssignImpl(nullptr, nullptr, initLoc, ctx, &value, &localName);
+        } else {
+            writeWholeTarget(ctx, writeKey(ctx, localName, std::nullopt), value.scalar, initLoc);
+        }
+    }
+}
+
 // ============================================================================
 // Subroutine inlining (automatic functions)
 // ============================================================================
@@ -2892,6 +3140,23 @@ static SubroutineInfo lookupSubroutine(
                           .decl_scope = declScopeOf(sym->scope, ctx)};
 }
 
+// A task/function is static unless declared `automatic` or defined inside a module/interface/
+// program/package declared `automatic` (IEEE 1800-2023 13.4.2). Static subroutines are accepted
+// only because their keyword-less locals can have no storage (checked at declaration and at reads).
+static bool subroutineIsStatic(const FunctionDeclarationSyntax& decl) {
+    using slang::parsing::TokenKind;
+    const TokenKind own = decl.prototype->lifetime.kind;
+    if (own == TokenKind::AutomaticKeyword) return false;
+    if (own == TokenKind::StaticKeyword) return true;
+    for (const slang::syntax::SyntaxNode* n = decl.parent; n; n = n->parent) {
+        if (n->kind == SyntaxKind::ModuleDeclaration || n->kind == SyntaxKind::InterfaceDeclaration ||
+            n->kind == SyntaxKind::ProgramDeclaration || n->kind == SyntaxKind::PackageDeclaration) {
+            return n->as<ModuleDeclarationSyntax>().header->lifetime.kind != TokenKind::AutomaticKeyword;
+        }
+    }
+    return true;
+}
+
 // Inline an automatic function call into the current DFG context.
 // Returns the result DFGNode* (nullptr for void functions).
 // The value of aggregate local `name` (a struct formal or return variable) of `sub`: every leaf
@@ -2907,6 +3172,9 @@ static ExprValue readLocalAggregate(ResolutionContext& sub, const std::string& n
         if (!node) {
             throw CompilerError(what + " '" + leaf.name + "' not assigned in the function body",
                                 loc);
+        }
+        if (auto unassigned = unassignedBits(sub, writeKey(sub, leaf.name, std::nullopt), leaf.name)) {
+            throwReadBeforeAssigned(*unassigned, unassigned->ranges, loc);
         }
         value.leaves.push_back(node);
         value.leaf_paths.push_back(leaf.path);
@@ -2946,6 +3214,7 @@ SubroutineResult inlineSubroutineCall(
     sub.triggers = {};
     sub.is_sequential = false;
     sub.is_subroutine_scope = true;
+    sub.subroutine_is_static = subroutineIsStatic(*decl);
     sub.currently_inlining.insert(funcName);
     sub.enterScope(ScopeKind::Function, sub.instance_path);
     sub.current_write_origin = ctx.current_write_origin;
@@ -3183,21 +3452,7 @@ SubroutineResult inlineSubroutineCall(
     try {
         for (const auto* item : decl->items) {
             if (item->kind == SyntaxKind::DataDeclaration) {
-                auto& dataDecl = item->as<DataDeclarationSyntax>();
-                Type localType = resolveType(*dataDecl.type, sub.params, sub.constScope(), &sub.pkgRegistry);
-                for (auto* d : dataDecl.declarators) {
-                    Type declaredType = localType;
-                    auto unpacked = ResolveDimensions(d->dimensions, sub.params, &sub.pkgRegistry, &sub.sm, sub.constScope());
-                    if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
-                        unpacked.clear();
-                    declaredType = composeType(std::move(declaredType), {}, unpacked);
-                    std::string localName(d->name.valueText());
-                    sub.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
-                                      SymbolTarget{});
-                    if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
-                        declareLocalAggregateValue(sub, localName, declaredType);
-                    }
-                }
+                declareProceduralLocals(item->as<DataDeclarationSyntax>(), sub);
             } else {
                 resolveStatementInPlace(&item->as<StatementSyntax>(), sub);
             }
@@ -3205,6 +3460,10 @@ SubroutineResult inlineSubroutineCall(
         // No explicit return: read the implicit function-name variable (declared for non-void)
         if (returnVarType && !returnVarType->isSingleStruct()) {
             result = readCurrent(sub, writeKey(sub, retName, std::nullopt));
+            if (auto unassigned = unassignedBits(sub, writeKey(sub, retName, std::nullopt), retName)) {
+                throwReadBeforeAssigned(*unassigned, unassigned->ranges,
+                                        resolveSourceLoc(invoc, ctx.sm));
+            }
         }
     } catch (const ReturnValue& r) {
         result = r.value;
@@ -3244,6 +3503,9 @@ SubroutineResult inlineSubroutineCall(
         if (!outValue)
             throw CompilerError("Output argument '" + formalOut + "' not assigned in task body",
                                 resolveSourceLoc(invoc, ctx.sm));
+        if (auto unassigned = unassignedBits(sub, writeKey(sub, formalOut, std::nullopt), formalOut)) {
+            throwReadBeforeAssigned(*unassigned, unassigned->ranges, resolveSourceLoc(invoc, ctx.sm));
+        }
         // A struct array formal is the flattened unsigned integer.
         const Type outType = formalArg->type.isStruct()
                                  ? Type::makeInteger(formalArg->type.width, false)
@@ -3266,6 +3528,47 @@ SubroutineResult inlineSubroutineCall(
     return SubroutineResult{result, std::move(aggregateResult)};
 }
 
+// Assignment expression kinds (blocking, nonblocking, compound).
+static bool isAssignmentKind(SyntaxKind kind) {
+    switch (kind) {
+        case SyntaxKind::AssignmentExpression:
+        case SyntaxKind::NonblockingAssignmentExpression:
+        case SyntaxKind::AddAssignmentExpression:
+        case SyntaxKind::SubtractAssignmentExpression:
+        case SyntaxKind::MultiplyAssignmentExpression:
+        case SyntaxKind::AndAssignmentExpression:
+        case SyntaxKind::OrAssignmentExpression:
+        case SyntaxKind::XorAssignmentExpression:
+        case SyntaxKind::LogicalLeftShiftAssignmentExpression:
+        case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
+        case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// The root identifier of an assignment target (`x`, `x[i]`, `x.f`, `x[i].f`); empty otherwise.
+static std::string lhsRootName(const ExpressionSyntax* expr) {
+    while (expr) {
+        switch (expr->kind) {
+            case SyntaxKind::IdentifierName:
+                return std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
+            case SyntaxKind::IdentifierSelectName:
+                return std::string(expr->as<IdentifierSelectNameSyntax>().identifier.valueText());
+            case SyntaxKind::ElementSelectExpression:
+                expr = expr->as<ElementSelectExpressionSyntax>().left;
+                break;
+            case SyntaxKind::MemberAccessExpression:
+                expr = expr->as<MemberAccessExpressionSyntax>().left;
+                break;
+            default:
+                return {};
+        }
+    }
+    return {};
+}
+
 void resolveExpressionStatementInPlace(
         const ExpressionStatementSyntax* exprStatement,
         ResolutionContext& ctx){
@@ -3276,6 +3579,24 @@ void resolveExpressionStatementInPlace(
         inlineSubroutineCall(expr->as<InvocationExpressionSyntax>(), ctx);
         return;
     }
+
+    // In a sequential block, a local variable is a temporary: it is written by blocking
+    // assignments (like a subroutine local), never by nonblocking ones (IEEE 1800-2023 10.4.2).
+    // Module targets stay nonblocking-only.
+    bool localTarget = false;
+    if (ctx.is_sequential && isAssignmentKind(expr->kind)) {
+        const std::string root = lhsRootName(expr->as<BinaryExpressionSyntax>().left);
+        const Symbol* sym = root.empty() ? nullptr : ctx.symbols->lookup(ctx.current_scope, root);
+        if (sym && sym->kind == SymKind::SubroutineLocal) {
+            if (expr->kind == SyntaxKind::NonblockingAssignmentExpression) {
+                throw CompilerError("Nonblocking assignment to local variable '" + root +
+                                        "': a local variable is assigned with '='",
+                                    resolveSourceLoc(*exprStatement, ctx.sm));
+            }
+            localTarget = true;
+        }
+    }
+    LocalWriteScope blocking(ctx, localTarget);
 
     const auto expectedKind = ctx.is_sequential ? SyntaxKind::NonblockingAssignmentExpression :
                                                   SyntaxKind::AssignmentExpression;
@@ -3770,31 +4091,11 @@ void resolveSequentialBlockStatementInPlace(
     bool blockScopeOpened = false;
     for (const auto* item: seqStatement->items){
         if (item->kind == SyntaxKind::DataDeclaration) {
-            if (!ctx.is_subroutine_scope) {
-                throw CompilerError(
-                    "DataDeclaration inside procedural block not supported outside function body",
-                    resolveSourceLoc(*item, ctx.sm));
-            }
             if (!blockScopeOpened) {
                 ctx.enterScope(ScopeKind::Block, ctx.instance_path);
                 blockScopeOpened = true;
             }
-            auto& dataDecl = item->as<DataDeclarationSyntax>();
-            Type localType = resolveType(
-                *dataDecl.type, ctx.params, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
-            for (auto* decl : dataDecl.declarators) {
-                Type declaredType = localType;
-                auto unpacked = ResolveDimensions(decl->dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
-                if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
-                    unpacked.clear();
-                declaredType = composeType(std::move(declaredType), {}, unpacked);
-                std::string localName(decl->name.valueText());
-                ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType,
-                                  SymbolTarget{});
-                if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
-                    declareLocalAggregateValue(ctx, localName, declaredType);
-                }
-            }
+            declareProceduralLocals(item->as<DataDeclarationSyntax>(), ctx);
             continue;
         }
         const auto& statement = item->as<StatementSyntax>();
@@ -3958,21 +4259,316 @@ static std::string proceduralBlockOrigin(const ResolutionContext& ctx, const voi
         ctx, std::format("procedural-block:{}", reinterpret_cast<uintptr_t>(node)));
 }
 
+namespace {
+// The longest static prefixes a block assigns (LRM 9.2.2.2): the left side of every blocking and
+// compound assignment, and the actual of every output/inout/ref formal of a user subroutine call.
+// A constant index into an unpacked array or a struct field extends the leaf path, a constant bit
+// select narrows the bits; a dynamic index stops there (the prefix is everything below it).
+class BlockWriteScan : public SyntaxVisitor<BlockWriteScan> {
+public:
+    explicit BlockWriteScan(ResolutionContext& ctx) : ctx(ctx) {}
+    BlockWritePrefixes prefixes;
+
+    void handle(const BinaryExpressionSyntax& node) {
+        switch (node.kind) {
+            case SyntaxKind::AssignmentExpression:
+            case SyntaxKind::AddAssignmentExpression:
+            case SyntaxKind::SubtractAssignmentExpression:
+            case SyntaxKind::MultiplyAssignmentExpression:
+            case SyntaxKind::AndAssignmentExpression:
+            case SyntaxKind::OrAssignmentExpression:
+            case SyntaxKind::XorAssignmentExpression:
+            case SyntaxKind::LogicalLeftShiftAssignmentExpression:
+            case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
+            case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
+                collect(node.left);
+                break;
+            default:
+                break;
+        }
+        visitDefault(node);
+    }
+
+    void handle(const InvocationExpressionSyntax& node) {
+        collectOutputActuals(node);
+        visitDefault(node);
+    }
+
+    // A block's own declarations shadow outer names while its items are visited.
+    void handle(const BlockStatementSyntax& node) {
+        std::set<std::string> names;
+        for (const auto* item : node.items) {
+            if (item->kind != SyntaxKind::DataDeclaration) continue;
+            for (const auto* d : item->as<DataDeclarationSyntax>().declarators) {
+                names.insert(std::string(d->name.valueText()));
+            }
+        }
+        scopes.push_back(std::move(names));
+        visitDefault(node);
+        scopes.pop_back();
+    }
+
+    void handle(const ForLoopStatementSyntax& node) {
+        std::set<std::string> names;
+        for (const auto* init : node.initializers) {
+            if (init->kind == SyntaxKind::ForVariableDeclaration) {
+                names.insert(std::string(init->as<ForVariableDeclarationSyntax>().declarator->name.valueText()));
+            }
+        }
+        scopes.push_back(std::move(names));
+        visitDefault(node);
+        scopes.pop_back();
+    }
+
+private:
+    struct Step {
+        const SelectorSyntax* select = nullptr;  // a select, else a member access:
+        std::string member;
+    };
+    ResolutionContext& ctx;
+    // While scanning a callee body: its formals and locals (not targets of the calling block),
+    // and the bodies already entered (recursion guard).
+    std::vector<std::set<std::string>> scopes;  // innermost last; callee frames start at calleeBase
+    size_t calleeBase = 0;
+    std::set<const void*> entered;
+    bool shadowed(const std::string& name) const {
+        for (size_t i = calleeBase; i < scopes.size(); ++i) {
+            if (scopes[i].count(name)) return true;
+        }
+        return false;
+    }
+
+    // Root name and the select / member steps applied to it, in source order; false when the
+    // expression is not a name path.
+    bool unwind(const ExpressionSyntax* expr, std::string& root, std::vector<Step>& steps) {
+        if (!expr) return false;
+        switch (expr->kind) {
+            case SyntaxKind::IdentifierName:
+                root = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
+                return true;
+            case SyntaxKind::IdentifierSelectName: {
+                const auto& name = expr->as<IdentifierSelectNameSyntax>();
+                root = std::string(name.identifier.valueText());
+                for (const auto* sel : name.selectors) steps.push_back({sel->selector, {}});
+                return true;
+            }
+            case SyntaxKind::ElementSelectExpression: {
+                const auto& sel = expr->as<ElementSelectExpressionSyntax>();
+                if (!unwind(sel.left, root, steps)) return false;
+                steps.push_back({sel.select->selector, {}});
+                return true;
+            }
+            case SyntaxKind::MemberAccessExpression: {
+                const auto& member = expr->as<MemberAccessExpressionSyntax>();
+                if (!unwind(member.left, root, steps)) return false;
+                steps.push_back({nullptr, std::string(member.name.valueText())});
+                return true;
+            }
+            case SyntaxKind::ScopedName: {
+                const auto& scoped = expr->as<ScopedNameSyntax>();
+                if (!unwind(scoped.left, root, steps)) return false;
+                if (scoped.right->kind == SyntaxKind::IdentifierName) {
+                    steps.push_back({nullptr, std::string(
+                        scoped.right->as<IdentifierNameSyntax>().identifier.valueText())});
+                    return true;
+                }
+                if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
+                    const auto& name = scoped.right->as<IdentifierSelectNameSyntax>();
+                    steps.push_back({nullptr, std::string(name.identifier.valueText())});
+                    for (const auto* sel : name.selectors) steps.push_back({sel->selector, {}});
+                    return true;
+                }
+                return false;
+            }
+            case SyntaxKind::ParenthesizedExpression:
+                return unwind(expr->as<ParenthesizedExpressionSyntax>().expression, root, steps);
+            default:
+                return false;
+        }
+    }
+
+    void collect(const ExpressionSyntax* expr) {
+        if (!expr) return;
+        if (expr->kind == SyntaxKind::ConcatenationExpression) {
+            for (const auto* elem : expr->as<ConcatenationExpressionSyntax>().expressions) collect(elem);
+            return;
+        }
+        if (expr->kind == SyntaxKind::StreamingConcatenationExpression) {
+            for (const auto* elem : expr->as<StreamingConcatenationExpressionSyntax>().expressions) {
+                collect(elem->expression);
+            }
+            return;
+        }
+        std::string root;
+        std::vector<Step> steps;
+        if (!unwind(expr, root, steps)) return;
+        if (shadowed(root)) return;  // a block-local, or a callee's own variable
+        // `bus.sig` of an interface is the flattened member symbol "bus.sig".
+        // For an interface array (`bus[0].sig`) the member symbol is "bus.sig" and the selects
+        // before the member apply to it.
+        if (isIfaceBaseName(ctx, root)) {
+            for (size_t k = 0; k < steps.size(); ++k) {
+                if (steps[k].select) continue;
+                root += "." + steps[k].member;
+                steps.erase(steps.begin() + static_cast<std::ptrdiff_t>(k));
+                break;
+            }
+        }
+        addPrefix(root, steps);
+    }
+
+    void addPrefix(const std::string& root, const std::vector<Step>& steps) {
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, root);
+        if (!sym || !sym->typed) return;
+        if (sym->kind != SymKind::Net && sym->kind != SymKind::Var && sym->kind != SymKind::Port) return;
+        Type cur = sym->type;
+        BlockWritePrefix prefix;
+        int64_t bitBase = 0;
+        for (const auto& step : steps) {
+            if (!step.select) {  // member access
+                if (prefix.bits || !cur.isStruct() || !cur.unpacked_dims.empty() || !cur.packed_dims.empty()) break;
+                const Type* fieldType = nullptr;
+                for (const auto& field : cur.structInfo().fields) {
+                    if (field.name == step.member) fieldType = field.type.get();
+                }
+                if (!fieldType) break;
+                prefix.leaf += "." + step.member;
+                const Type next = *fieldType;
+                cur = next;
+                continue;
+            }
+            if (cur.hasElementLeaves()) {  // element of an unpacked array / packed array of structs
+                if (step.select->kind != SyntaxKind::BitSelect) break;
+                const auto& expr = *step.select->as<BitSelectSyntax>().expr;
+                int64_t idx = 0;
+                try {
+                    idx = evaluateConstantExpr(&expr, ctx.params, ctx.sm, expr, &ctx.pkgRegistry,
+                                               ctx.constScope());
+                } catch (const NotConstant&) {
+                    break;  // dynamic: the prefix is everything below this point
+                }
+                prefix.leaf += "[" + std::to_string(idx) + "]";
+                const Type next = cur.elementType();
+                cur = next;
+                continue;
+            }
+            try {  // packed bit / part select
+                const SelectPath path = resolveSelectPath(cur, {step.select}, ctx, std::nullopt);
+                const SelectStep& sel = path.steps.front();
+                if (sel.kind != SelectStep::Kind::Static) break;
+                bitBase += sel.lowOffset;
+                prefix.bits = {{bitBase + sel.width - 1, bitBase}};
+                cur = sel.after;
+            } catch (const CompilerError&) {
+                break;  // reported when the assignment itself is elaborated
+            }
+        }
+        prefixes[sym->id].push_back(std::move(prefix));
+    }
+
+    // The actuals of a user function/task call bound to output, inout or ref formals, and the
+    // module-level targets its body writes directly (bodies of module-scope subroutines only).
+    void collectOutputActuals(const InvocationExpressionSyntax& invoc) {
+        if (invoc.left->kind != SyntaxKind::IdentifierName && invoc.left->kind != SyntaxKind::ScopedName) return;
+        const FunctionDeclarationSyntax* decl = nullptr;
+        try {
+            std::string unused;
+            decl = lookupSubroutine(invoc.left, ctx, &unused).decl;
+        } catch (const CompilerError&) {
+            return;  // reported when the call itself is elaborated
+        }
+        if (!decl) return;
+        if (invoc.arguments && decl->prototype->portList) collectActuals(invoc, decl);
+        if (invoc.left->kind == SyntaxKind::IdentifierName && entered.insert(decl).second) {
+            std::set<std::string> own;
+            if (decl->prototype->portList) {
+                for (const auto* portBase : decl->prototype->portList->ports) {
+                    if (portBase->kind == SyntaxKind::FunctionPort) {
+                        own.insert(std::string(portBase->as<FunctionPortSyntax>().declarator->name.valueText()));
+                    }
+                }
+            }
+            for (const auto* item : decl->items) {
+                if (item->kind != SyntaxKind::DataDeclaration) continue;
+                for (const auto* d : item->as<DataDeclarationSyntax>().declarators) {
+                    own.insert(std::string(d->name.valueText()));
+                }
+            }
+            const size_t savedBase = calleeBase;
+            calleeBase = scopes.size();
+            scopes.push_back(std::move(own));
+            for (const auto* item : decl->items) {
+                if (item->kind != SyntaxKind::DataDeclaration) item->visit(*this);
+            }
+            scopes.pop_back();
+            calleeBase = savedBase;
+            entered.erase(decl);
+        }
+    }
+
+    void collectActuals(const InvocationExpressionSyntax& invoc, const FunctionDeclarationSyntax* decl) {
+        using slang::parsing::TokenKind;
+        std::vector<std::pair<std::string, bool>> formals;  // name, written by the callee
+        TokenKind dir = TokenKind::InputKeyword;
+        for (const auto* portBase : decl->prototype->portList->ports) {
+            if (portBase->kind != SyntaxKind::FunctionPort) continue;
+            const auto& port = portBase->as<FunctionPortSyntax>();
+            if (port.direction.kind != TokenKind::Unknown) dir = port.direction.kind;
+            formals.emplace_back(std::string(port.declarator->name.valueText()),
+                                 dir == TokenKind::OutputKeyword || dir == TokenKind::InOutKeyword ||
+                                     dir == TokenKind::RefKeyword);
+        }
+        size_t ordered = 0;
+        for (const auto* arg : invoc.arguments->parameters) {
+            const ExpressionSyntax* actual = nullptr;
+            size_t idx = formals.size();
+            if (arg->kind == SyntaxKind::OrderedArgument) {
+                idx = ordered++;
+                actual = extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr);
+            } else if (arg->kind == SyntaxKind::NamedArgument) {
+                const auto& named = arg->as<NamedArgumentSyntax>();
+                for (size_t i = 0; i < formals.size(); ++i) {
+                    if (formals[i].first == named.name.valueText()) idx = i;
+                }
+                if (named.expr) actual = extractPortExpr(*named.expr);
+            }
+            if (actual && idx < formals.size() && formals[idx].second) collect(actual);
+        }
+    }
+};
+
+// Holds the prefixes of the combinational block being elaborated; cleared when the block ends,
+// normally or by an exception.
+class CombBlockScope {
+public:
+    CombBlockScope(ResolutionContext& ctx, const StatementSyntax& body) : ctx_(ctx) {
+        BlockWriteScan scan(ctx);
+        body.visit(scan);
+        ctx.block_write_prefixes = std::make_shared<const BlockWritePrefixes>(std::move(scan.prefixes));
+    }
+    ~CombBlockScope() { ctx_.block_write_prefixes.reset(); }
+    CombBlockScope(const CombBlockScope&) = delete;
+    CombBlockScope& operator=(const CombBlockScope&) = delete;
+
+private:
+    ResolutionContext& ctx_;
+};
+}  // namespace
+
 // Resolve procedural combo block in-place on shared DFG
 void resolveProceduralComboInPlace(
         const UnresolvedTypes::ProceduralCombo& statement,
         ResolutionContext& ctx
 ){
-    if (statement->kind != SyntaxKind::SequentialBlockStatement){
-        throw CompilerError(
-        "Statement not synthesizable: " + std::string(toString(statement->kind)),
-        resolveSourceLoc(*statement, ctx.sm));
-    }
+    // The body is a `begin ... end` block or a single statement (a one-statement block).
     // always_comb is not sequential
     ctx.is_sequential = false;
     ctx.current_write_origin = proceduralBlockOrigin(ctx, statement);
     ctx.in_procedural_block = true;
-    resolveStatementInPlace(statement, ctx);
+    {
+        CombBlockScope scope(ctx, *statement);
+        resolveStatementInPlace(statement, ctx);
+    }
     commitBlockDrivers(ctx);
 }
 
@@ -4081,7 +4677,11 @@ void resolveProceduralTimingInPlace(
     ctx.triggers = std::move(triggerFacts);
     ctx.current_write_origin = proceduralBlockOrigin(ctx, timingStatement);
     ctx.in_procedural_block = true;
-    resolveStatementInPlace(statement, ctx);
+    {
+        std::optional<CombBlockScope> scope;
+        if (!ctx.is_sequential) scope.emplace(ctx, *statement);
+        resolveStatementInPlace(statement, ctx);
+    }
     if (ctx.is_sequential) combineSequentialFlopWrites(ctx);
     commitBlockDrivers(ctx);
 }

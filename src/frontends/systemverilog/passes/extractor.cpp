@@ -262,6 +262,16 @@ public:
 
     const std::set<std::string>* externalModules = nullptr;
 
+    // Extraction errors collected instead of aborting at the first one. Each
+    // carries a location (attached at the catch site when the throw had none).
+    std::vector<CompilerError> errors;
+
+    // Record `e`, attaching the location of `fallback` if it has none.
+    void recordError(const CompilerError& e, const slang::syntax::SyntaxNode& fallback) {
+        if (e.loc) errors.push_back(e);
+        else errors.emplace_back(e.what(), resolveSourceLoc(fallback, sm));
+    }
+
     explicit IRBuilderVisitor(const slang::SourceManager& sm,
                               const std::set<std::string>& externalModules)
         : sm(sm), externalModules(&externalModules) {}
@@ -305,10 +315,37 @@ public:
         return std::find(list.begin(), list.end(), kind) != list.end();
     }
 
+    // Walk each compilation-unit member independently so one failure does not
+    // hide errors in later declarations.
+    void handle(const CompilationUnitSyntax& node) {
+        for (auto* member : node.members) {
+            try {
+                member->visit(*this);
+            } catch (const CompilerError& e) {
+                recordError(e, *member);
+                currentModule = nullptr;
+                currentPackage = nullptr;
+            }
+        }
+    }
+
+    // A class body is walked as if at file scope; report it once (first error).
+    void handle(const ClassDeclarationSyntax& node) {
+        try {
+            visitDefault(node);
+        } catch (const CompilerError& e) {
+            recordError(e, node);
+        }
+    }
+
     void handle(const ModuleDeclarationSyntax& node) {
         if (node.kind == SyntaxKind::InterfaceDeclaration) {
-            interfaces.push_back(std::make_unique<UnresolvedInterface>(
-                extractInterface(node, sm)));
+            try {
+                interfaces.push_back(std::make_unique<UnresolvedInterface>(
+                    extractInterface(node, sm)));
+            } catch (const CompilerError& e) {
+                recordError(e, node);
+            }
             return;
         }
         if (node.kind == SyntaxKind::PackageDeclaration) {
@@ -323,9 +360,13 @@ public:
                     member->kind == SyntaxKind::TaskDeclaration ||
                     member->kind == SyntaxKind::EmptyMember) {
                     pkg->members.push_back(member);
-                    member->visit(*this);
+                    try {
+                        member->visit(*this);
+                    } catch (const CompilerError& e) {
+                        recordError(e, *member);
+                    }
                 } else
-                    throw CompilerError(
+                    errors.emplace_back(
                         "Unsupported package member: " + std::string(toString(member->kind)),
                         resolveSourceLoc(*member, sm));
             }
@@ -334,6 +375,15 @@ public:
             return;
         }
 
+        try {
+            handleModule(node);
+        } catch (const CompilerError& e) {
+            recordError(e, node);
+            currentModule = nullptr;
+        }
+    }
+
+    void handleModule(const ModuleDeclarationSyntax& node) {
         auto headerInfo = extractModuleHeader(*node.header, sm, /*allowTypeParameters=*/true);
 
         auto module = std::make_unique<UnresolvedModule>();
@@ -361,14 +411,24 @@ public:
         currentModule = module.get();
 
         // Visit module members explicitly
+        const size_t errorsAtStart = errors.size();
         for (auto* member : node.members) {
             if (isInList(member->kind, allowedMembers)) {
-                member->visit(*this);
+                try {
+                    member->visit(*this);
+                } catch (const CompilerError& e) {
+                    recordError(e, *member);
+                }
             } else {
-                throw CompilerError(
+                errors.emplace_back(
                     "Disallowed module member: " + std::string(toString(member->kind)),
                     resolveSourceLoc(*member, sm));
             }
+        }
+        // Member errors leave the module partially extracted; skip flop discovery.
+        if (errors.size() != errorsAtStart) {
+            currentModule = nullptr;
+            return;
         }
 
         // Find flops by scanning for non-blocking assignments
@@ -465,6 +525,9 @@ public:
     }
 
     void handle(const DataDeclarationSyntax& node) {
+        // A declaration inside a procedural block is a block-local, declared when the block
+        // is elaborated; it is not a module signal.
+        if (proceduralBlockDepth > 0) return;
         if (!currentModule) throw CompilerError(
                 "Variable declaration block must be inside module.", resolveSourceLoc(node, sm));
         const auto type = extractDataType(*node.type);
@@ -587,11 +650,6 @@ public:
     }
 
     void handle(const FunctionDeclarationSyntax& node) {
-        auto& proto = *node.prototype;
-        if (proto.lifetime.kind != slang::parsing::TokenKind::AutomaticKeyword)
-            throw CompilerError(
-                "Only 'automatic' functions/tasks are supported (got static or implicit)",
-                resolveSourceLoc(node, sm));
         if (currentModule)
             currentModule->functions.push_back(&node);
         else if (currentPackage)
@@ -636,8 +694,15 @@ public:
                 throw CompilerError("Unknown procedural block kind", resolveSourceLoc(node, sm));
         }
 
+        struct DepthGuard {
+            int& depth;
+            explicit DepthGuard(int& d) : depth(d) { ++depth; }
+            ~DepthGuard() { --depth; }
+        } guard(proceduralBlockDepth);
         visitDefault(node);
     }
+
+    int proceduralBlockDepth = 0;
 };
 
 // Does the package define an enum or struct typedef with this name?
@@ -753,7 +818,29 @@ std::optional<std::string> externalPortTypeName(
 
 ExtractedIR buildIR(const SyntaxTree& tree, const std::set<std::string>& externalModules) {
     IRBuilderVisitor visitor(tree.sourceManager(), externalModules);
-    tree.root().visit(visitor);
+    try {
+        tree.root().visit(visitor);
+    } catch (const CompilerError& e) {
+        visitor.recordError(e, tree.root());
+    }
+    if (!visitor.errors.empty()) {
+        auto& errs = visitor.errors;
+        std::stable_sort(errs.begin(), errs.end(), [](const CompilerError& a, const CompilerError& b) {
+            if (!a.loc || !b.loc) return false;
+            if (a.loc->file != b.loc->file) return a.loc->file < b.loc->file;
+            return a.loc->line != b.loc->line ? a.loc->line < b.loc->line
+                                              : a.loc->column < b.loc->column;
+        });
+        if (errs.size() == 1) throw errs.front();
+        // main prints "ERROR: " before the message; chain the rest the same way.
+        std::string msg;
+        for (size_t i = 0; i < errs.size(); ++i) {
+            if (i) msg += "\nERROR: ";
+            msg += errs[i].what();
+        }
+        msg += "\nERROR: " + std::to_string(errs.size()) + " extraction errors";
+        throw CompilerError(msg);
+    }
     return ExtractedIR{
         std::move(visitor.modules),
         std::move(visitor.packages),

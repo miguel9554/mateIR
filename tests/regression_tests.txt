@@ -101,7 +101,7 @@ wide_constants_case_fill PASS
 external_struct_ports PASS
 ref_arg_fail FAIL ref ports not supported
 same_origin_partial_overwrite PASS
-static_func_fail FAIL Only 'automatic' functions/tasks are supported
+static_func_ok PASS
 static_async_mix PASS
 static_flop_d PASS
 static_sync_mix PASS
@@ -443,3 +443,65 @@ type_param_value_override_fail FAIL 'N' is not a type
 value_param_type_override_fail FAIL Value parameter 'N' requires a value
 type_param_duplicate_override_fail FAIL Duplicate override for type parameter 'T'
 type_param_local_override_fail FAIL it is a localparam, which cannot be overridden
+multi_extraction_errors_fail FAIL Disallowed module member: InitialBlock
+func_progressive_fill_ok PASS
+comb_single_stmt PASS
+rba_func_local_partial_fail FAIL bits [7:4] of 't' read before assigned
+rba_func_retvar_partial_fail FAIL bits [7:4] of 'f' read before assigned
+rba_func_local_branch_fail FAIL not assigned in all branches
+rba_func_local_midbody_fail FAIL bits [7:4] of 't' read before assigned
+rba_struct_leaf_partial_fail FAIL bits [3:2] of 'f.hi' read before assigned
+rba_func_into_flop_fail FAIL bits [7:4] of 't' read before assigned
+rba_task_output_partial_fail FAIL bits [7:4] of 'o' read before assigned
+rba_comb_midblock_fail FAIL bits [7:4] of 't' read before assigned
+comb_partial_never_fail FAIL Undriven bits for packed target 't': [7:4]
+comb_cross_block_order_ok PASS
+rba_comb_whole_before_write_fail FAIL bits [7:0] of 't' read before assigned
+comb_prefix_struct_two_blocks_ok PASS
+comb_genfor_chains_ok PASS
+comb_subroutine_signal_reads_ok PASS
+rba_dyn_write_partial_comb_fail FAIL bits [7:4] of 't' read before assigned
+rba_dyn_write_partial_func_fail FAIL bits [7:4] of 'm' read before assigned
+rba_local_aggregate_never_written_fail FAIL bits [3:0] of 's.hi' read before assigned
+rba_local_array_never_written_fail FAIL bits [3:0] of 'arr[1]' read before assigned
+rba_comb_task_output_before_call_fail FAIL bits [7:0] of 'u' read before assigned
+rba_comb_static_select_fail FAIL bits [5:4] of 't' read before assigned
+rba_comb_dynamic_select_read_fail FAIL bits [7:4] of 't' read before assigned
+rba_func_reads_block_target_fail FAIL bits [7:0] of 'u' read before assigned
+rba_func_local_branches_partial_fail FAIL bits [7:4] of 't' read before assigned
+comb_packed2d_partial_select_ok PASS
+comb_packed_struct_array_genfor_ok PASS
+rba_packed2d_select_fail FAIL bits [1][3:0] of 't' read before assigned
+rba_task_body_write_fail FAIL bits [3:0] of 'w' read before assigned
+lifetime_func_init_ok PASS
+lifetime_comb_block_local_ok PASS
+lifetime_ff_automatic_local_ok PASS
+rba_pkg_task_call_order_ok PASS
+lifetime_static_init_func_fail FAIL Initializer on static variable declaration 'x'
+lifetime_comb_static_init_fail FAIL Initializer on static variable declaration 'k'
+lifetime_comb_local_partial_fail FAIL bits [7:4] of 'tmp' read before assigned
+lifetime_ff_static_local_fail FAIL Static variable declaration 'n' in always_ff would be storage
+rba_pkg_task_call_after_read_fail FAIL bits [7:0] of 'u' read before assigned
+rba_iface_array_member_fail FAIL bits [7:0] of 'bus.data[0]' read before assigned
+rba_asc_packed_select_fail FAIL bits [4:5] of 't' read before assigned
+rba_asc_packed2d_select_fail FAIL bits [1][1:2] of 't' read before assigned
+lifetime_shadow_ok PASS
+lifetime_init_coerce_ok PASS
+lifetime_loop_nested_init_ok PASS
+lifetime_ff_blocking_local_ok PASS
+lifetime_nba_to_local_fail FAIL Nonblocking assignment to local variable 'q'
+lifetime_array_init_fail FAIL is supported only for scalar and single-struct variables
+lifetime_ff_keywordless_local_fail FAIL Static variable declaration 'n' in always_ff would be storage
+lifetime_local_out_of_scope_fail FAIL Undeclared or untyped signal: 't'
+lifetime_ff_local_arms_ok PASS
+lifetime_ff_local_one_arm_fail FAIL Target 't' not assigned in all branches
+lifetime_static_ok PASS
+lifetime_module_automatic_ok PASS
+lifetime_package_automatic_ok PASS
+lifetime_static_read_first_fail FAIL Function local 't' is read before it is assigned
+lifetime_static_partial_read_fail FAIL bits [7:4] of 't' read before assigned
+lifetime_static_retvar_branch_fail FAIL Target 'f' not assigned in all branches
+lifetime_static_keywordless_init_fail FAIL Initializer on static variable declaration 'x'
+lifetime_static_explicit_init_fail FAIL Initializer on static variable declaration 'x'
+always_latch_fail FAIL Disallowed module member: AlwaysLatchBlock
+lifetime_static_override_module_auto_fail FAIL Initializer on static variable declaration 'x'

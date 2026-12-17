@@ -1,0 +1,15 @@
+module_name: comb_packed2d_partial_select_ok
+resets:
+  rst_n:
+    polarity: negative
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a
+    - b
+    - c
+    - q_1
+    - q_2
+    - q_3

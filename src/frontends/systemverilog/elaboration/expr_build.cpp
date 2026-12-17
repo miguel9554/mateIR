@@ -226,7 +226,9 @@ int64_t packedSuffixWidth(const Type& type, size_t fromDim) {
 static std::vector<DFGNode*> readAggregateLeaves(ResolutionContext& ctx, const Symbol& sym,
                                                  const std::string& baseName, const Type& type,
                                                  const std::vector<AggregateLeafBinding>& plan,
+                                                 std::vector<std::shared_ptr<const UnassignedRead>>& unassigned,
                                                  const std::optional<SourceLoc>& loc) {
+    unassigned.assign(plan.size(), nullptr);
     if (sym.kind == SymKind::Flop) {
         const auto* fi = std::get_if<FlopIndex>(&sym.target);
         if (!fi || fi->index >= ctx.thisModule->flops.size()) {
@@ -263,12 +265,14 @@ static std::vector<DFGNode*> readAggregateLeaves(ResolutionContext& ctx, const S
     std::vector<DFGNode*> leaves;
     leaves.reserve(plan.size());
     for (size_t i = 0; i < plan.size(); ++i) {
-        if (!ctx.is_sequential) {
+        // A subroutine local is always a run state, whatever the calling block is.
+        if (!ctx.is_sequential || sym.kind == SymKind::SubroutineLocal) {
             if (!plan[i].name.starts_with(baseName)) {
                 throw CompilerError("Aggregate leaf '" + plan[i].name + "' is not a leaf of '" +
                                     baseName + "'", loc);
             }
             const TargetKey leafKey{sym.id, plan[i].name.substr(baseName.size()), TargetRole::Value};
+            unassigned[i] = unassignedBits(ctx, leafKey, plan[i].name, &plan[i].leaf_type);
             if (DFGNode* current = readCurrent(ctx, leafKey)) {
                 leaves.push_back(current);
                 continue;
@@ -350,9 +354,30 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
 // wins, IEEE 1800-2023 23.9), then the value follows from Symbol.kind:
 //   Param / Localparam / Genvar / EnumMember / LoopVar  constant from the scope's ParameterContext
 //   Net / Var / Port / Flop / SubroutineLocal  current value (a Flop reads its .q leaf)
+// Throws when `value` still carries bits that were never written (no select dropped them).
+static void requireAssigned(const ExprValue& value, const std::optional<SourceLoc>& loc) {
+    if (value.unassigned) throwReadBeforeAssigned(*value.unassigned, value.unassigned->ranges, loc);
+    for (const auto& leaf : value.leaf_unassigned) {
+        if (leaf) throwReadBeforeAssigned(*leaf, leaf->ranges, loc);
+    }
+}
+
+// The target's value before any select: may carry unassigned bits (see ExprValue::unassigned).
+static ExprValue exprValueFromIdentifierRaw(const std::string& baseName,
+                                            const std::optional<SourceLoc>& loc,
+                                            ResolutionContext& ctx);
+
 ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,
                                          ResolutionContext& ctx) {
+    ExprValue value = exprValueFromIdentifierRaw(baseName, loc, ctx);
+    requireAssigned(value, loc);
+    return value;
+}
+
+static ExprValue exprValueFromIdentifierRaw(const std::string& baseName,
+                                            const std::optional<SourceLoc>& loc,
+                                            ResolutionContext& ctx) {
     if (!ctx.symbols) throw CompilerError("exprValueFromIdentifier: no symbol table in this context", loc);
     const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, baseName, loc);
     if (!sym) {
@@ -404,12 +429,17 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
         std::vector<AggregatePath> paths;
         paths.reserve(plan.size());
         for (const auto& leaf : plan) paths.push_back(leaf.path);
+        std::vector<std::shared_ptr<const UnassignedRead>> unassigned;
+        auto leaves = readAggregateLeaves(ctx, *sym, baseName, *declaredType, plan, unassigned, loc);
         return ExprValue{
             .type = *declaredType,
             .scalar = nullptr,
-            .leaves = readAggregateLeaves(ctx, *sym, baseName, *declaredType, plan, loc),
+            .leaves = std::move(leaves),
             .leaf_paths = std::move(paths),
             .leaf_types = aggregateLeafTypes(*declaredType),
+            .fill_literal = false,
+            .unassigned = nullptr,
+            .leaf_unassigned = std::move(unassigned),
         };
     }
 
@@ -422,23 +452,45 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
         if (!declaredType) {
             throw CompilerError("Function local '" + baseName + "' has no declared type", loc);
         }
-        return ExprValue{.type = *declaredType, .scalar = current, .leaves = {}, .leaf_paths = {}};
+        return ExprValue{.type = *declaredType, .scalar = current, .leaves = {}, .leaf_paths = {},
+                         .leaf_types = {}, .fill_literal = false,
+                         .unassigned = unassignedBits(ctx, TargetKey{sym->id, "", TargetRole::Value},
+                                                      baseName)};
     }
 
-    // An earlier write of the same combinational block wins over the storage node.
-    if (!ctx.is_sequential && sym->kind != SymKind::Flop) {
-        if (DFGNode* current = readCurrent(ctx, TargetKey{sym->id, "", TargetRole::Value})) {
-            if (!declaredType) {
-                throw CompilerError("Symbol '" + baseName + "' has no declared type", loc);
-            }
-            return ExprValue{.type = *declaredType, .scalar = current, .leaves = {}, .leaf_paths = {}};
-        }
-    }
-    DFGNode* node = scalarStorageNode(ctx, *sym, baseName, loc);
+    // An earlier write of the same combinational block wins over the storage node. Bits this
+    // block assigns but has not written yet carry a marker (another block's bits do not: they
+    // read the target's own node).
+    const TargetKey valueKey{sym->id, "", TargetRole::Value};
+    DFGNode* current = (!ctx.is_sequential && sym->kind != SymKind::Flop) ? readCurrent(ctx, valueKey)
+                                                                         : nullptr;
+    DFGNode* node = current ? current : scalarStorageNode(ctx, *sym, baseName, loc);
     if (!declaredType) {
         throw CompilerError("Symbol '" + baseName + "' has no declared type", loc);
     }
-    return ExprValue{.type = *declaredType, .scalar = node, .leaves = {}, .leaf_paths = {}};
+    ExprValue value{.type = *declaredType, .scalar = node, .leaves = {}, .leaf_paths = {}};
+    if (!ctx.is_sequential && sym->kind != SymKind::Flop) {
+        value.unassigned = unassignedBits(ctx, valueKey, baseName, declaredType);
+    }
+    return value;
+}
+
+// The unassigned marker of leaf `i` of `value` (null when the value carries none).
+static std::shared_ptr<const UnassignedRead> leafUnassigned(const ExprValue& value, size_t i) {
+    return i < value.leaf_unassigned.size() ? value.leaf_unassigned[i] : nullptr;
+}
+
+// The markers of leaves [start, start + count) of `value`; empty when none is set.
+static std::vector<std::shared_ptr<const UnassignedRead>> leafUnassignedRange(
+        const ExprValue& value, size_t start, size_t count) {
+    std::vector<std::shared_ptr<const UnassignedRead>> out;
+    bool any = false;
+    for (size_t i = 0; i < count; ++i) {
+        out.push_back(leafUnassigned(value, start + i));
+        any = any || out.back();
+    }
+    if (!any) out.clear();
+    return out;
 }
 
 static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
@@ -454,7 +506,9 @@ static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
         throw CompilerError("Static unpacked index leaf range out of bounds");
     }
     if (childType.unpacked_dims.empty() && !childType.isStruct()) {
-        return ExprValue{.type = childType, .scalar = value.leaves[start], .leaves = {}, .leaf_paths = {}};
+        return ExprValue{.type = childType, .scalar = value.leaves[start], .leaves = {}, .leaf_paths = {},
+                         .leaf_types = {}, .fill_literal = false,
+                         .unassigned = leafUnassigned(value, start)};
     }
     std::vector<AggregatePath> childPaths;
     childPaths.reserve(groupSize);
@@ -471,6 +525,9 @@ static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
         .leaf_paths = std::move(childPaths),
         .leaf_types = std::vector<Type>(value.leaf_types.begin() + start,
                                         value.leaf_types.begin() + start + groupSize),
+        .fill_literal = false,
+        .unassigned = nullptr,
+        .leaf_unassigned = leafUnassignedRange(value, start, groupSize),
     };
 }
 
@@ -538,6 +595,7 @@ static ExprValue selectDynamicElement(const ExprValue& value,
     if (!value.type.hasElementLeaves()) {
         throw CompilerError("Dynamic element index on non-array expression", loc);
     }
+    requireAssigned(value, loc);  // any element can be read
 
     const Dimension dim = value.type.outerDim();
     int64_t lo = std::min<int64_t>(dim.left, dim.right);
@@ -589,6 +647,7 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
     if (!value.scalar) {
         throw CompilerError("Dynamic packed index on non-packed scalar expression", loc);
     }
+    requireAssigned(value, loc);  // any element can be read
 
     // The selector is self-determined (IEEE 1800-2023 §11.6.1): its width and sign are the
     // IEEE type of the index expression.
@@ -646,10 +705,14 @@ static ExprValue selectStructField(const ExprValue& value,
     std::vector<DFGNode*> leaves;
     std::vector<AggregatePath> paths;
     std::vector<Type> leafTypes;
+    std::vector<std::shared_ptr<const UnassignedRead>> leafMarkers;
+    bool anyMarker = false;
     for (size_t i = 0; i < value.leaves.size(); ++i) {
         if (i >= value.leaf_paths.size() || value.leaf_paths[i].empty()) continue;
         const auto& head = value.leaf_paths[i].front();
         if (head.kind == elem.kind && head.field_name == elem.field_name) {
+            leafMarkers.push_back(leafUnassigned(value, i));
+            anyMarker = anyMarker || leafMarkers.back();
             leaves.push_back(value.leaves[i]);
             leafTypes.push_back(value.leaf_types.at(i));
             AggregatePath tail = value.leaf_paths[i];
@@ -664,10 +727,14 @@ static ExprValue selectStructField(const ExprValue& value,
     }
     Type outType = *fieldType;
     if (!outType.unpacked_dims.empty() || outType.isStruct()) {
+        if (!anyMarker) leafMarkers.clear();
         return ExprValue{.type = outType, .scalar = nullptr, .leaves = std::move(leaves),
-                         .leaf_paths = std::move(paths), .leaf_types = std::move(leafTypes)};
+                         .leaf_paths = std::move(paths), .leaf_types = std::move(leafTypes),
+                         .fill_literal = false, .unassigned = nullptr,
+                         .leaf_unassigned = std::move(leafMarkers)};
     }
-    return ExprValue{.type = outType, .scalar = leaves.front(), .leaves = {}, .leaf_paths = {}};
+    return ExprValue{.type = outType, .scalar = leaves.front(), .leaves = {}, .leaf_paths = {},
+                     .leaf_types = {}, .fill_literal = false, .unassigned = leafMarkers.front()};
 }
 
 // Lowers one dynamic indexed part-select ([i +: w] / [i -: w]) over `value`: one exact key per
@@ -676,6 +743,7 @@ static ExprValue selectStructField(const ExprValue& value,
 static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep& step,
                                         ResolutionContext& ctx,
                                         const std::optional<SourceLoc>& loc) {
+    requireAssigned(value, loc);  // the window moves over the whole value
     const int64_t count = step.count;
     const int64_t elems = step.elems;
     const DynamicReadSelector sel = dynamicReadSelector(buildScalarExprValue(step.index, ctx), loc);
@@ -759,12 +827,29 @@ static ExprValue applySelector(const ExprValue& input,
     const SelectPath path = resolveSelectPath(value.type, {&selector}, ctx, loc);
     const SelectStep& step = path.steps.front();
     if (step.kind == SelectStep::Kind::Static) {
+        std::shared_ptr<const UnassignedRead> selected;
+        if (value.unassigned) {
+            // Only the selected bits need a value: keep the unassigned ones among them as the
+            // result's marker (relative to the result), so a further select can still drop them.
+            const int64_t selLow = step.lowOffset;
+            const int64_t selHigh = step.lowOffset + step.width - 1;
+            auto narrowed = std::make_shared<UnassignedRead>(*value.unassigned);
+            narrowed->ranges.clear();
+            narrowed->offset += selLow;
+            for (const auto& [high, low] : value.unassigned->ranges) {
+                if (high < selLow || low > selHigh) continue;
+                narrowed->ranges.emplace_back(std::min(high, selHigh) - selLow,
+                                              std::max(low, selLow) - selLow);
+            }
+            if (!narrowed->ranges.empty()) selected = std::move(narrowed);
+        }
         auto* sliceNode = ctx.graph.slice(value.scalar,
                                           ctx.graph.constant(step.lowOffset + step.width - 1),
                                           ctx.graph.constant(step.lowOffset));
         sliceNode->loc = loc;
         sliceNode->type = dfgWidthType(step.after);
-        return ExprValue{.type = step.after, .scalar = sliceNode, .leaves = {}, .leaf_paths = {}};
+        return ExprValue{.type = step.after, .scalar = sliceNode, .leaves = {}, .leaf_paths = {},
+                         .leaf_types = {}, .fill_literal = false, .unassigned = std::move(selected)};
     }
     if (step.op == SelectOp::Element) {
         const ExprValue selector = buildScalarExprValue(step.index, ctx);
@@ -1919,17 +2004,27 @@ static ExprValue constantValueToExprValue(const ConstantValue& value,
     return ExprValue{.type = value.type(), .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
 
+// The value of `expr` before its selects are all applied: a read straight from a target may still
+// carry unassigned bits (ExprValue::unassigned), which a select chain checks bit-precisely.
+static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionContext& ctx);
+
 ExprValue buildExprValue(
         const ExpressionSyntax* expr,
         ResolutionContext& ctx
 ) {
+    ExprValue value = buildExprValueRaw(expr, ctx);
+    if (expr) requireAssigned(value, resolveSourceLoc(*expr, ctx.sm));
+    return value;
+}
+
+static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionContext& ctx) {
     if (!expr) {
         throw CompilerError("Cannot build DFG from null expression");
     }
 
     if (expr->kind == SyntaxKind::ParenthesizedExpression) {
         auto& paren = expr->as<ParenthesizedExpressionSyntax>();
-        return buildExprValue(paren.expression, ctx);
+        return buildExprValueRaw(paren.expression, ctx);
     }
 
     if (expr->kind == SyntaxKind::CastExpression) {
@@ -2065,7 +2160,7 @@ ExprValue buildExprValue(
 
     if (expr->kind == SyntaxKind::IdentifierName) {
         auto& name = expr->as<IdentifierNameSyntax>();
-        return exprValueFromIdentifier(
+        return exprValueFromIdentifierRaw(
             std::string(name.identifier.valueText()),
             resolveSourceLoc(*expr, ctx.sm), ctx);
     }
@@ -2073,7 +2168,7 @@ ExprValue buildExprValue(
     if (expr->kind == SyntaxKind::IdentifierSelectName) {
         auto& name = expr->as<IdentifierSelectNameSyntax>();
         std::string baseName(name.identifier.valueText());
-        ExprValue value = exprValueFromIdentifier(baseName, resolveSourceLoc(*expr, ctx.sm), ctx);
+        ExprValue value = exprValueFromIdentifierRaw(baseName, resolveSourceLoc(*expr, ctx.sm), ctx);
         for (const auto& elemSelect : name.selectors) {
             if (!elemSelect->selector) {
                 throw CompilerError("Empty selector not allowed.", resolveSourceLoc(*expr, ctx.sm));
@@ -2088,7 +2183,7 @@ ExprValue buildExprValue(
 
     if (expr->kind == SyntaxKind::ElementSelectExpression) {
         const auto& selectExpr = expr->as<ElementSelectExpressionSyntax>();
-        ExprValue value = buildExprValue(selectExpr.left, ctx);
+        ExprValue value = buildExprValueRaw(selectExpr.left, ctx);
         if (!selectExpr.select->selector) {
             throw CompilerError("Empty selector not allowed.", resolveSourceLoc(*expr, ctx.sm));
         }
@@ -2104,7 +2199,7 @@ ExprValue buildExprValue(
                 member.left->as<IdentifierNameSyntax>().identifier.valueText());
             if (isIfaceBaseName(ctx, baseName)) {
                 auto loc = resolveSourceLoc(*expr, ctx.sm);
-                return exprValueFromIdentifier(
+                return exprValueFromIdentifierRaw(
                     resolveIfaceMemberName(
                         ctx, baseName, std::string(member.name.valueText()), loc),
                     loc, ctx);
@@ -2115,7 +2210,7 @@ ExprValue buildExprValue(
             std::string baseName(name.identifier.valueText());
             if (isIfaceBaseName(ctx, baseName)) {
                 auto loc = resolveSourceLoc(*expr, ctx.sm);
-                ExprValue value = exprValueFromIdentifier(
+                ExprValue value = exprValueFromIdentifierRaw(
                     resolveIfaceMemberName(
                         ctx, baseName, std::string(member.name.valueText()), loc),
                     loc, ctx);
@@ -2140,7 +2235,7 @@ ExprValue buildExprValue(
                 std::string baseName(baseExpr->as<IdentifierNameSyntax>().identifier.valueText());
                 if (isIfaceBaseName(ctx, baseName)) {
                     auto loc = resolveSourceLoc(*expr, ctx.sm);
-                    ExprValue value = exprValueFromIdentifier(
+                    ExprValue value = exprValueFromIdentifierRaw(
                         resolveIfaceMemberName(
                             ctx, baseName, std::string(member.name.valueText()), loc),
                         loc, ctx);
@@ -2154,7 +2249,7 @@ ExprValue buildExprValue(
                 }
             }
         }
-        ExprValue base = buildExprValue(member.left, ctx);
+        ExprValue base = buildExprValueRaw(member.left, ctx);
         return selectStructField(base, std::string(member.name.valueText()), resolveSourceLoc(*expr, ctx.sm));
     }
 
@@ -2183,7 +2278,7 @@ ExprValue buildExprValue(
                     } else {
                         throw CompilerError("Unsupported interface member selector", loc);
                     }
-                    ExprValue value = exprValueFromIdentifier(
+                    ExprValue value = exprValueFromIdentifierRaw(
                         resolveIfaceMemberName(ctx, baseName, memberName, loc), loc, ctx);
                     if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
                         const auto& name = scoped.right->as<IdentifierSelectNameSyntax>();
@@ -2212,7 +2307,7 @@ ExprValue buildExprValue(
                     } else {
                         throw CompilerError("Unsupported interface member selector", loc);
                     }
-                    ExprValue value = exprValueFromIdentifier(
+                    ExprValue value = exprValueFromIdentifierRaw(
                         resolveIfaceMemberName(ctx, baseName, memberName, loc), loc, ctx);
                     for (const auto& elemSelect : leftName.selectors) {
                         if (!elemSelect->selector) {
@@ -2254,7 +2349,7 @@ ExprValue buildExprValue(
                         baseName + "." + fieldName);
                 }
             }
-            ExprValue base = buildExprValue(&scoped.left->as<ExpressionSyntax>(), ctx);
+            ExprValue base = buildExprValueRaw(&scoped.left->as<ExpressionSyntax>(), ctx);
             if (scoped.right->kind == SyntaxKind::IdentifierName) {
                 return selectStructField(
                     base,

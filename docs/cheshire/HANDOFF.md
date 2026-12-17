@@ -72,15 +72,14 @@ Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire
 | 4. Interfaces: type/body parameters, typedefs, `.name`, `.*` | 616/616 | not run | **10** (8 unions, 2 elaboration tasks) |
 | 5. Struct dimension error; packed unions | 650/650 | not run | **2** (elaboration tasks) |
 | 5b. Reversed part selects; combinational loop crash | 667/667 | not run | 2 |
-| 6. `case inside`; elaboration tasks: UNCOMMITTED in the worktree, review not done | 678/678 | not run | **0**, elaboration starts |
+| 6. `case inside`; elaboration tasks | 678/678, then 42 targeted tests after the review fix | not run | **0**, elaboration starts |
 
-**State 2026-12-17, evening.** Item 6 is in the working tree, uncommitted: `build/part1.patch` is `case inside` (applies on HEAD with
-`git apply --cached`), the rest is the elaboration tasks. Its Opus review was stopped by the user before it reported. Elaboration stops at:
+**State 2026-12-17, night.** Items 1 to 6 are reviewed and committed. Elaboration stops at:
 
 1. `Module 'tc_clk_delay' is declared external, but is not declared in any source file`: `SYNTHESIS` compiles the module out, while
    `probe/sidecars/` still lists it. A setup problem, to fix in `probe/`, not in mate.
 2. With a stub for it: `flat/0179_obi_pkg.sv:106:43: Unsupported aggregate package constant expression: InvocationExpression`, a user
-   function in a package constant. Needs the user's decision on constant functions (below).
+   function in a package constant. The user will work on constant functions with another agent: `constant-functions-context.md`.
 
 Left after that: `tools/fuzz/check.py` and `scripts/perf_ibex.sh` once, `--vcd` before merging to main, and the domain analysis.
 
@@ -132,6 +131,10 @@ has the user's decisions. Order: interfaces; error on a trailing dimension after
 - Bit-disjoint feedback through one vector (`assign o[15:8] = f(o[7:0])`, or members of one union) is legal, but mate reports a
   combinational loop, because the DFG has one node per vector. Supporting it needs bit ranges in the DFG (signals, flops, loop check,
   domain propagation). Ask the user if Cheshire needs it. The old crash on it is fixed.
+- A selected generate branch that is a bare `always_ff` (`if (P) always_ff ... q <= d;`, or a `case` item) without `begin`/`end` is
+  rejected: "q NOT a flop and assigned on seq. block". Legal code, older than this branch, not fixed. With `begin`/`end` it works.
+- `%m` in elaboration tasks uses mate's instance path: unnamed loops print `genblk[1]`, not the standard's `genblk1[1]`, and unnamed
+  `if`/`case` blocks are left out.
 - Enum base ranges must be `[N-1:0]` (explicit error): the enum type keeps only the width.
 - `localparam A = B` with `B` declared `[0:7]`: mate keeps the range, Verilator uses `[7:0]`.
 - Verilator resolves some names declared or imported after their use differently from the standard (it takes the later one), so

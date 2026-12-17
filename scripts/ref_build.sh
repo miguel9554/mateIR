@@ -5,10 +5,9 @@
 #
 #   scripts/ref_build.sh <rev>        # prints <cache root>/ref/<short-hash>/mate on stdout
 #
-# Output dir (ref/<hash>/ under the cache root above) holds: mate, libmate-abi-native.a, libmate-tracer.a,
-# libmate-vcd-tracer.a (the DPI link libs) and src/ (that rev's headers, which the
-# generated DPI code includes). If <cache root>/ref/<hash>/mate already exists nothing is
-# rebuilt: delete the dir to force a rebuild.
+# Output dir (ref/<hash>/ under the cache root above) holds mate, that revision's DPI link
+# libraries and src/ headers. An existing mate binary is reused. Delete the directory to rebuild.
+
 #
 # Method: `git archive <rev>` into build/ref-src/src-<hash>/ (workspace-local; no worktree registered, main
 # tree untouched), submodule dirs replaced by a symlink to the main tree's external/,
@@ -67,7 +66,11 @@ if ! { (cd "$src" && cmake --preset dev && cmake --build --preset dev --parallel
   exit 1
 fi
 b="$src/build/dev"
-for f in mate libmate-abi-native.a libmate-tracer.a libmate-vcd-tracer.a; do
+artifacts=(mate libmate-abi-native.a)
+if [ -f "$src/src/tracer/tracer.h" ]; then
+  artifacts+=(libmate-tracer.a libmate-vcd-tracer.a)
+fi
+for f in "${artifacts[@]}"; do
   [ -f "$b/$f" ] || { echo "ref_build: $b/$f missing after build" >&2; exit 1; }
   cp "$b/$f" "$tmpout/$f"
 done

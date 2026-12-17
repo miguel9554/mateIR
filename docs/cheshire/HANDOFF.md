@@ -72,14 +72,13 @@ add the test list entries by hand.
 
 ## Known issues
 
-- **Existing bug, not fixed:** a plain `typedef struct { ... }` is recorded as packed
-  (`is_packed: true`). `!syntax.packed.isMissing()` is true for an absent keyword, because slang gives
-  an empty token, not a missing one. Test the token itself (`if (syntax.packed)`). Places:
-  `elaboration/type_resolve.cpp:700`, `elaboration/generate_elaboration.cpp:544`. Fixing it may make
-  mate reject designs it accepts now; ask the user first.
+- Fixed on main (merged): a plain `typedef struct { ... }` used to be recorded as packed
+  (`is_packed: true`), because `!syntax.packed.isMissing()` is true for an absent keyword (slang gives
+  an empty token). `buildStructType` now tests for the keyword (`packed.kind == TokenKind::PackedKeyword`) and every
+  struct type goes through it, including file-scope typedef aliases. Type localparams still reject
+  unpacked structs ("Unpacked structs in type localparams are not supported").
 - `tools/gen_tb.py` makes top-level ports with a `$unit` typedef 1 bit wide. Keep test top ports
   explicit.
-- `tests/nonansi_port_ok/work/*/Makefile` are copies of the shared Makefiles, not symlinks.
 
 ## Rerunning the Cheshire compile
 

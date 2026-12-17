@@ -138,6 +138,20 @@ struct_port_decl_phase2_fail FAIL anonymous struct declarations are not supporte
 struct_anonymous_decl_fail FAIL anonymous struct declarations are not supported
 struct_unpacked_field_fail FAIL struct fields cannot be unpacked arrays
 struct_member_default_fail FAIL struct member initializers/defaults are not supported
+unpacked_struct_ops PASS
+unpacked_struct_ops2 PASS
+unpacked_struct_default_item_fail FAIL an integral value cannot initialize unpacked struct 'pair_t'
+unpacked_struct_from_vector_fail FAIL an integral value cannot be assigned to unpacked struct 'pair_t'
+unpacked_struct_cast_size_fail FAIL bit-stream cast to unpacked struct 'pair_t' needs exactly 12 bits, the operand has 8
+unpacked_struct_to_vector_size_fail FAIL bit-stream cast of unpacked struct 'pair_t' needs a target of exactly 12 bits, the target has 8
+unpacked_struct_eq_type_fail FAIL cannot compare unpacked structs of different types 'pair_t' and 'other_t'
+unpacked_struct_bitsel_fail FAIL Packed bit-select on aggregate-valued expression
+unpacked_struct_partsel_fail FAIL Range-select of an unpacked struct is not allowed
+unpacked_struct_arith_fail FAIL unpacked struct 'pair_t' cannot be used as an integral operand
+unpacked_struct_as_vector_fail FAIL an unpacked struct cannot be assigned to a packed vector
+unpacked_struct_concat_fail FAIL unpacked struct 'pair_t' cannot be used as an integral operand
+unpacked_struct_packed_dim_fail FAIL packed dimensions cannot be applied to an unpacked struct
+unpacked_struct_in_packed_fail FAIL has an unpacked type
 struct_function_local PASS
 struct_formal_member_read PASS
 struct_return_call_member PASS
@@ -186,6 +200,8 @@ iface_bare_port_fail FAIL declaration-site modport is required
 iface_conn_site_modport_fail FAIL connection-site modport selection is not supported
 iface_output_port_fail FAIL output ports on interfaces are not supported
 iface_array PASS
+iface_array_dims PASS
+flop_decl_shapes PASS
 iface_nba_member_fail FAIL Non-blocking assignment to a member of interface port
 iface_drive_input_member_fail FAIL Cannot drive interface member
 iface_clk_member PASS
@@ -516,3 +532,9 @@ localparam_type_ok PASS
 localparam_type_override_fail FAIL it is a localparam, which cannot be overridden
 localparam_type_struct_sign_fail FAIL Explicit struct signing in type localparams is not supported
 localparam_type_struct_unpacked_fail FAIL Unpacked structs in type localparams are not supported
+unpacked_struct_rba_ok PASS
+unpacked_struct_alias_ok PASS
+unpacked_struct_rba_cast_fail FAIL read before assigned
+unpacked_struct_rba_eq_fail FAIL read before assigned
+unpacked_struct_rba_tern_fail FAIL read before assigned
+unpacked_struct_rba_func_fail FAIL read before assigned

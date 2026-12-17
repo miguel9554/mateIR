@@ -11,8 +11,9 @@ module uut_tb(
     end
 
     initial begin
-        _if.rst_ni = 1'b0;
-        #37ns _if.rst_ni = 1'b1;
+        _if.rst_ni = 1'b1;
+        #1ns  _if.rst_ni = 1'b0;
+        #36ns _if.rst_ni = 1'b1;
     end
 
     always @(posedge _if.clk_i) begin : drive_sync

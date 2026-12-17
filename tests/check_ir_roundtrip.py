@@ -11,6 +11,7 @@ Usage: check_ir_roundtrip.py <mate-binary> <test-name> <work-dir>
 """
 
 import filecmp
+import json
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,24 @@ from pathlib import Path
 
 def _plain_run(cmd, cwd):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+
+def _check_flop_declarations(module, path):
+    """Every flop of every module names a flop_declarations entry whose name + leaf path is its name."""
+    decls = module["flop_declarations"]
+    for f in module["flops"]:
+        if not isinstance(f.get("declaration"), int) or not 0 <= f["declaration"] < len(decls):
+            return f"module '{path}': flop '{f['name']}' has no valid declaration"
+        suffix = "".join(
+            f".{e['name']}" if e["kind"] == "field" else f"[{e['value']}]"
+            for e in f["aggregate_leaves"][0]["path"])
+        if decls[f["declaration"]]["name"] + suffix != f["name"]:
+            return f"module '{path}': flop '{f['name']}' != declaration '{decls[f['declaration']]['name']}' + path '{suffix}'"
+    for sub in module["submodules"]:
+        problem = _check_flop_declarations(sub, f"{path}.{sub['instance_name']}" if path else sub["instance_name"])
+        if problem:
+            return problem
+    return None
 
 
 def check_roundtrip(mate_binary, test_name, work_dir, run=_plain_run):
@@ -42,6 +61,9 @@ def check_roundtrip(mate_binary, test_name, work_dir, run=_plain_run):
             )
         if not rewritten.exists():
             return False, f"{test_name}: IR round-trip: --emit-ir wrote no file"
+        problem = _check_flop_declarations(json.loads(original.read_text())["top"], "")
+        if problem:
+            return False, f"{test_name}: IR flop declarations: {problem}"
         if not filecmp.cmp(original, rewritten, shallow=False):
             return False, (
                 f"{test_name}: IR round-trip MISMATCH: {original} differs from the re-emitted IR "

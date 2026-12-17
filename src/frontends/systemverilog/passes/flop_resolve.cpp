@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <format>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -598,11 +599,15 @@ static void resolveFlopsForModule(Module& resolved,
     // Extract clock/reset info and validate functional logic
     std::vector<FlopInfo> resolved_flops;
     for (const auto& flop : resolved.flops) {
+        // One declaration record, shared by every leaf this flop splits into.
+        const auto declaration = std::make_shared<const FlopDeclaration>(
+            FlopDeclaration{.name = flop.name, .type = flop.type});
         for (const auto& name : allElements(flop.name, flop.type)) {
             DFGNode* functional_logic;
             resolved_flops.push_back(
                 extractFlopClockAndReset(
                     graph, resolved, name, dfgInstancePath, instance_path, flop, privateFacts, functional_logic));
+            resolved_flops.back().declaration = declaration;
             // After flop_resolve, every FlopInfo represents one physical flop leaf.
             {
                 auto* dNode = graph.getGraphOutput(dfgInstancePath, name + ".d");

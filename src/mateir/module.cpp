@@ -778,6 +778,101 @@ void validateBoundLeafInvariants(const Module& top) {
     collectBoundLeaves(top, "", true, bound);
 }
 
+namespace {
+
+bool sameFlopLeafType(const Type& a, const Type& b) {
+    if (a.kind != b.kind || a.width != b.width || a.packed_dims != b.packed_dims ||
+        a.unpacked_dims != b.unpacked_dims || a.integralSigned() != b.integralSigned()) {
+        return false;
+    }
+    const auto* sa = std::get_if<StructInfo>(&a.metadata);
+    const auto* sb = std::get_if<StructInfo>(&b.metadata);
+    if ((sa != nullptr) != (sb != nullptr)) return false;
+    if (sa && (sa->is_packed != sb->is_packed || sa->type_identity != sb->type_identity)) return false;
+    const auto* ea = std::get_if<EnumInfo>(&a.metadata);
+    const auto* eb = std::get_if<EnumInfo>(&b.metadata);
+    if ((ea != nullptr) != (eb != nullptr)) return false;
+    return !ea || ea->type_name == eb->type_name;
+}
+
+bool sameAggregatePath(const AggregatePath& a, const AggregatePath& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].kind != b[i].kind) return false;
+        if (a[i].kind == AggregatePathElemKind::Field ? a[i].field_name != b[i].field_name
+                                                      : a[i].index != b[i].index) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void validateFlopDeclarationsIn(const Module& m, const std::string& path) {
+    const std::string where = path.empty() ? m.name : path;
+    struct Seen {
+        const FlopDeclaration* decl = nullptr;
+        std::set<std::string> leaves;
+    };
+    std::map<std::string, Seen> byDeclName;
+    for (const auto& flop : m.flops) {
+        auto fail = [&](const std::string& msg) {
+            throw CompilerError(std::format("flop declaration: flop '{}' in module '{}': {}",
+                                            flop.name, where, msg));
+        };
+        if (!flop.declaration) fail("missing declaration");
+        const FlopDeclaration& decl = *flop.declaration;
+        if (flop.binding.aggregate_leaves.size() != 1) {
+            fail(std::format("expected exactly one aggregate leaf, got {}",
+                             flop.binding.aggregate_leaves.size()));
+        }
+        const auto& leaf = flop.binding.aggregate_leaves.front();
+        std::vector<AggregateLeafBinding> plan;
+        collectAggregateLeafPlan(decl.type, decl.name, {}, plan);
+        const AggregateLeafBinding* match = nullptr;
+        for (const auto& p : plan) {
+            if (p.name == flop.name) { match = &p; break; }
+        }
+        if (!match) {
+            fail(std::format("is not a leaf of declaration '{}'", decl.name));
+        }
+        if (!sameAggregatePath(match->path, leaf.path)) {
+            fail(std::format("leaf path does not resolve to this leaf inside declaration '{}'", decl.name));
+        }
+        if (!sameFlopLeafType(match->leaf_type, flop.type) ||
+            !sameFlopLeafType(match->leaf_type, leaf.leaf_type)) {
+            fail(std::format("type does not match the leaf type declared by '{}'", decl.name));
+        }
+        auto& seen = byDeclName[decl.name];
+        if (seen.decl && seen.decl != flop.declaration.get()) {
+            fail(std::format("declaration name '{}' used by two distinct declarations", decl.name));
+        }
+        seen.decl = flop.declaration.get();
+        if (!seen.leaves.insert(flop.name).second) {
+            fail(std::format("leaf present more than once in declaration '{}'", decl.name));
+        }
+    }
+    for (const auto& [name, seen] : byDeclName) {
+        std::vector<AggregateLeafBinding> plan;
+        collectAggregateLeafPlan(seen.decl->type, name, {}, plan);
+        for (const auto& p : plan) {
+            if (!seen.leaves.contains(p.name)) {
+                throw CompilerError(std::format(
+                    "flop declaration: declaration '{}' in module '{}' is missing leaf '{}'",
+                    name, where, p.name));
+            }
+        }
+    }
+    for (const auto& child : m.hierarchyInstantiation) {
+        validateFlopDeclarationsIn(child, path.empty() ? child.instance_name : path + "." + child.instance_name);
+    }
+}
+
+} // namespace
+
+void validateFlopDeclarations(const Module& top) {
+    validateFlopDeclarationsIn(top, "");
+}
+
 void validateNoCombLoops(const Module& module) {
     if (!module.dfg) return;
 

@@ -4,7 +4,7 @@
 Run inside the dev container (scripts/docker-run.sh), after 'make dev', from the repo root:
 
   python tests/check_dpi_query.py accept --test CASE [--samples N] [--out DIR]
-      Records CASE (+MATE_DPI_RECORD), builds mate-replay, reconstructs the full flat and hierarchical VCD
+      Records CASE (+MATE_DPI_RECORD), builds mate-replay, reconstructs the full canonical VCD
       (single-threaded, the step-2 oracle) and checks N random (signal, window) samples of 'query' against
       it (value at T0 = last VCD change <= T0, then every change in (T0, T1]; windows start mid-segment and
       cross keyframes) plus --at-edges tables (values at t^- of every EDGE of a clock). Keeps the artifacts.
@@ -41,8 +41,22 @@ def art_dir(args):
     return Path(args.out).resolve() / args.test.replace(":", "_")
 
 
+def irof(replay):
+    """The MateIR next to a replay binary (a copy 'model.mateir.json', or the generated '<top>.mateir.json')."""
+    d = Path(replay).parent
+    if (d / "model.mateir.json").exists():
+        return d / "model.mateir.json"
+    files = sorted(d.glob("*.mateir.json"))
+    if len(files) != 1:
+        raise RuntimeError(f"expected one IR file next to {replay}, found {files}")
+    return files[0]
+
+
 def sh(cmd, **kw):
-    return C.run([str(c) for c in cmd], **kw)
+    cmd = [str(c) for c in cmd]
+    if len(cmd) > 1 and cmd[1] in ("query", "list") and "--ir" not in cmd:
+        cmd += ["--ir", str(irof(cmd[0]))]
+    return C.run(cmd, **kw)
 
 
 def hex_of(bits, width):
@@ -131,8 +145,8 @@ def parse_query(text):
     return chg, cols, rows
 
 
-def list_names(replay, rec, hier):
-    rc, out = sh([replay, "list", rec] + (["--hier"] if hier else []))
+def list_names(replay, rec):
+    rc, out = sh([replay, "list", rec])
     if rc != 0:
         raise RuntimeError(out)
     res = []
@@ -145,7 +159,7 @@ def list_names(replay, rec, hier):
 def prepare(args):
     case = case_of(args.test)
     art = art_dir(args)
-    if (art / "mate-replay").exists() and (art / "flat.vcd").exists() and not args.redo:
+    if (art / "mate-replay").exists() and (art / "plain.vcd").exists() and not args.redo:
         return case, art
     shutil.rmtree(art, ignore_errors=True)
     art.mkdir(parents=True)
@@ -153,19 +167,50 @@ def prepare(args):
     with C.LOCKS[case["dir"]]:
         rec, replay = C.record_case(case, art, plus, args)
         shutil.copy(str(replay), str(art / "mate-replay"))
+        shutil.copy(str(C.ir_file(case)), str(art / "model.mateir.json"))
     replay = art / "mate-replay"
     rc, out = sh([replay, "index", rec, "--interval", str(args.interval), "--keyframes"])
     print(out.splitlines()[0] if out else out)
-    for tag, flags in (("flat", ["--flat"]), ("hier", [])):
-        rc, out = sh([replay, "vcd", rec, "-o", art / f"{tag}.vcd", "--threads", "1"] + flags)
-        if rc != 0:
-            raise RuntimeError(out)
+    rc, out = sh([replay, "vcd", rec, "-o", art / "plain.vcd", "--threads", "1",
+                  "--ir", art / "model.mateir.json"])
+    if rc != 0:
+        raise RuntimeError(out)
     return case, art
 
 
 def run_query(replay, rec, qargs):
     rc, out = sh([replay, "query", rec] + qargs)
     return rc, out
+
+
+def check_packed_members(replay, rec, art, end):
+    # outer_t has a two-bit header, two three-bit responses, and a one-bit trailer.
+    # The ascending array puts element zero at the more significant end.
+    fields = {"o3.arr": (1, 6), "o3.arr[0]": (4, 3), "o3.arr[0].code": (4, 2)}
+    _, series, _ = parse_vcd(art / "plain.vcd", {"o3", "a$q", "a_q"})
+    if set(series) != {"o3", "a$q", "a_q"}:
+        print("FAIL packed member test: missing packed vector or dollar identifier")
+        return False
+
+    t0 = end // 2 + 1
+    expected = {n: series[n] for n in ("a$q", "a_q")}
+    for name, (lsb, width) in fields.items():
+        expected[name] = [
+            (t, "x" if v == "x" else hex_of(format((int(v, 16) >> lsb) & ((1 << width) - 1), f"0{width}b"), width))
+            for t, v in series["o3"]
+        ]
+    rc, out = run_query(replay, rec, ["--signals", ",".join(expected), "--from", str(t0), "--to", str(end)])
+    if rc != 0:
+        print("FAIL packed member query", out[-500:])
+        return False
+    got, _, _ = parse_query(out)
+    ok = True
+    for name, values in expected.items():
+        want = [(t0, value_at(values, t0, False))] + changes(values, t0, end)
+        if [(t, v) for t, n, v in got if n == name] != want:
+            print(f"FAIL packed member test at {t0}: {name} differs from the VCD")
+            ok = False
+    return ok
 
 
 def cmd_accept(args):
@@ -178,124 +223,105 @@ def cmd_accept(args):
     period = max(1, tot_ticks // max(a for a, b in edges))
     ok = True
     summary = []
-    for tag in ("flat", "hier"):
-        hier = tag == "hier"
-        vcd = art / f"{tag}.vcd"
-        names = list_names(replay, rec, hier)
-        end = vcd_end(vcd)
-        nsamples = args.samples if not hier else max(40, args.samples // 4)
-        # plan: groups of 1-3 signals sharing a window
-        plan = []
-        while sum(len(g[0]) for g in plan) < nsamples:
-            k = rng.choice((1, 1, 2, 3))
-            sigs = [rng.choice(names) for _ in range(k)]
-            width = rng.choice((period, 10 * period, 300 * period, 1000 * period, 3000 * period))
-            t0 = rng.randint(0, max(0, end - 1))
-            plan.append((sigs, t0, min(end, t0 + width)))
-        # edge tables: clocks are the non-async / non-static domains
-        clocks = sorted({d for n, w, d in names if d not in ("async", "static")})
-        eplan = []
-        for _ in range(args.edge_samples if clocks else 0):
-            clk = rng.choice(clocks)
-            pool = [x for x in names if x[2] in (clk, "async")] or names
-            sigs = [rng.choice(pool) for _ in range(rng.choice((1, 2, 3)))]
-            t0 = rng.randint(0, max(0, end - 1))
-            eplan.append((clk, sigs, t0, min(end, t0 + rng.choice((20, 200, 2000)) * period)))
-        clk_sig = {}
-        for clk in clocks:
-            cands = [n for n, w, d in names if w == 1 and (n == clk or n.endswith("." + clk))]
-            if cands:
-                clk_sig[clk] = cands[0]
-        want = {n for g in plan for n, w, d in g[0]} | {n for g in eplan for n, w, d in g[1]} | set(clk_sig.values())
-        vnames, series, dups = parse_vcd(vcd, want)
-        bad = n_ok = n_skip = 0
-        for sigs, t0, t1 in plan:
-            sigs = [s for s in sigs if s[0] in series and s[0] not in dups]
-            if not sigs:
-                n_skip += 1
-                continue
-            rc, out = run_query(replay, rec, ["--signals", ",".join(s[0] for s in sigs), "--from", str(t0), "--to", str(t1)]
-                               )
-            if rc != 0:
-                print("FAIL query rc", rc, sigs, t0, t1, out[-400:])
+    tag = "plain"
+    vcd = art / "plain.vcd"
+    names = list_names(replay, rec)
+    end = vcd_end(vcd)
+    nsamples = args.samples
+    # plan: groups of 1-3 signals sharing a window
+    plan = []
+    while sum(len(g[0]) for g in plan) < nsamples:
+        k = rng.choice((1, 1, 2, 3))
+        sigs = [rng.choice(names) for _ in range(k)]
+        width = rng.choice((period, 10 * period, 300 * period, 1000 * period, 3000 * period))
+        t0 = rng.randint(0, max(0, end - 1))
+        plan.append((sigs, t0, min(end, t0 + width)))
+    # edge tables: clocks are the non-async / non-static domains
+    clocks = sorted({c for n, w, d in names for c in d.split(",") if c not in ("async", "static")})
+    eplan = []
+    for _ in range(args.edge_samples if clocks else 0):
+        clk = rng.choice(clocks)
+        pool = [x for x in names if x[2] in (clk, "async")] or names
+        sigs = [rng.choice(pool) for _ in range(rng.choice((1, 2, 3)))]
+        t0 = rng.randint(0, max(0, end - 1))
+        eplan.append((clk, sigs, t0, min(end, t0 + rng.choice((20, 200, 2000)) * period)))
+    clk_sig = {}
+    for clk in clocks:
+        cands = [n for n, w, d in names if w == 1 and (n == clk or n.endswith("." + clk))]
+        if cands:
+            clk_sig[clk] = cands[0]
+    want = {n for g in plan for n, w, d in g[0]} | {n for g in eplan for n, w, d in g[1]} | set(clk_sig.values())
+    vnames, series, dups = parse_vcd(vcd, want)
+    bad = n_ok = n_skip = 0
+    for sigs, t0, t1 in plan:
+        sigs = [s for s in sigs if s[0] in series and s[0] not in dups]
+        if not sigs:
+            n_skip += 1
+            continue
+        rc, out = run_query(replay, rec, ["--signals", ",".join(s[0] for s in sigs), "--from", str(t0), "--to", str(t1)]
+                           )
+        if rc != 0:
+            print("FAIL query rc", rc, sigs, t0, t1, out[-400:])
+            bad += 1
+            continue
+        chg, _, _ = parse_query(out)
+        for n, w, d in sigs:
+            got_i = [(t, v) for t, nn, v in chg if nn == n and t == t0]
+            got_c = [(t, v) for t, nn, v in chg if nn == n and t > t0]
+            exp_i = value_at(series[n], t0, False)
+            exp_c = changes(series[n], t0, t1)
+            if [v for t, v in got_i] != [exp_i] or got_c != exp_c:
                 bad += 1
-                continue
-            chg, _, _ = parse_query(out)
-            for n, w, d in sigs:
-                got_i = [(t, v) for t, nn, v in chg if nn == n and t == t0]
-                got_c = [(t, v) for t, nn, v in chg if nn == n and t > t0]
-                exp_i = value_at(series[n], t0, False)
-                exp_c = changes(series[n], t0, t1)
-                if [v for t, v in got_i] != [exp_i] or got_c != exp_c:
-                    bad += 1
-                    print(f"MISMATCH {tag} {n} [{t0},{t1}]: init got {got_i} exp {exp_i}; changes got {got_c[:4]}.. exp {exp_c[:4]}.. ({len(got_c)} vs {len(exp_c)})")
-                else:
-                    n_ok += 1
-        e_ok = e_bad = e_clk = 0
-        skip = {"no surviving signals": 0, "no clock signal": 0, "empty rows": 0}
-        for clk, sigs, t0, t1 in eplan:
-            sigs = [s for s in sigs if s[0] in series and s[0] not in dups]
-            if not sigs:
-                skip["no surviving signals"] += 1
-                continue
-            rc, out = run_query(replay, rec, ["--signals", ",".join(s[0] for s in sigs), "--from", str(t0), "--to", str(t1), "--at-edges", clk])
-            if rc != 0:
-                print("FAIL edges rc", rc, clk, sigs, out[-400:])
+                print(f"MISMATCH {tag} {n} [{t0},{t1}]: init got {got_i} exp {exp_i}; changes got {got_c[:4]}.. exp {exp_c[:4]}.. ({len(got_c)} vs {len(exp_c)})")
+            else:
+                n_ok += 1
+    e_ok = e_bad = e_clk = 0
+    skip = {"no surviving signals": 0, "no clock signal": 0, "empty rows": 0}
+    for clk, sigs, t0, t1 in eplan:
+        sigs = [s for s in sigs if s[0] in series and s[0] not in dups]
+        if not sigs:
+            skip["no surviving signals"] += 1
+            continue
+        rc, out = run_query(replay, rec, ["--signals", ",".join(s[0] for s in sigs), "--from", str(t0), "--to", str(t1), "--at-edges", clk])
+        if rc != 0:
+            print("FAIL edges rc", rc, clk, sigs, out[-400:])
+            e_bad += 1
+            continue
+        _, cols, rows = parse_query(out)
+        names_cols = cols[1:]
+        cs = clk_sig.get(clk)
+        if not rows:
+            skip["empty rows"] += 1
+        elif not (cs and cs in series):
+            skip["no clock signal"] += 1
+        if cs and cs in series and rows:
+            tr = [t for t, v in series[cs] if t0 <= t <= t1]
+            rise = {t for (t, v), (_, pv) in zip(series[cs][1:], series[cs]) if v == "0x1" and pv != "0x1" and t0 <= t <= t1}
+            fall = {t for (t, v), (_, pv) in zip(series[cs][1:], series[cs]) if v == "0x0" and pv != "0x0" and t0 <= t <= t1}
+            got_t = {int(r[0]) for r in rows}
+            if got_t != rise and got_t != fall:
                 e_bad += 1
-                continue
-            _, cols, rows = parse_query(out)
-            names_cols = cols[1:]
-            cs = clk_sig.get(clk)
-            if not rows:
-                skip["empty rows"] += 1
-            elif not (cs and cs in series):
-                skip["no clock signal"] += 1
-            if cs and cs in series and rows:
-                tr = [t for t, v in series[cs] if t0 <= t <= t1]
-                rise = {t for (t, v), (_, pv) in zip(series[cs][1:], series[cs]) if v == "0x1" and pv != "0x1" and t0 <= t <= t1}
-                fall = {t for (t, v), (_, pv) in zip(series[cs][1:], series[cs]) if v == "0x0" and pv != "0x0" and t0 <= t <= t1}
-                got_t = {int(r[0]) for r in rows}
-                if got_t != rise and got_t != fall:
+                print(f"EDGE TIMES {tag} clk={clk} [{t0},{t1}]: rows {sorted(got_t)[:5]}.. rise {sorted(rise)[:5]}.. fall {sorted(fall)[:5]}..")
+            else:
+                e_clk += 1
+        for r in rows:
+            t = int(r[0])
+            for n, v in zip(names_cols, r[1:]):
+                ex = value_at(series[n], t, True)
+                if ex != v:
                     e_bad += 1
-                    print(f"EDGE TIMES {tag} clk={clk} [{t0},{t1}]: rows {sorted(got_t)[:5]}.. rise {sorted(rise)[:5]}.. fall {sorted(fall)[:5]}..")
+                    print(f"EDGE MISMATCH {tag} clk={clk} {n} t={t}: got {v} exp {ex}")
                 else:
-                    e_clk += 1
-            for r in rows:
-                t = int(r[0])
-                for n, v in zip(names_cols, r[1:]):
-                    ex = value_at(series[n], t, True)
-                    if ex != v:
-                        e_bad += 1
-                        print(f"EDGE MISMATCH {tag} clk={clk} {n} t={t}: got {v} exp {ex}")
-                    else:
-                        e_ok += 1
-        if dups:
-            d = sorted(dups)[0]
-            rc, out = run_query(replay, rec, ["--signals", d, "--from", "0", "--to", str(end)])
-            chg, _, _ = parse_query(out) if rc == 0 else ([], [], [])
-            shown = {n for t, n, v in chg}
-            good = rc == 0 and len(shown) >= 2
-            print(f"{'OK  ' if good else 'FAIL'} {tag}: name shared by several signals ({len(dups)} such names) -> shown as {sorted(shown)[:3]}")
-            ok &= good
-            # their values against the hierarchical VCD (unique names)
-            _, hser, _ = parse_vcd(art / "hier.vcd", shown)
-            for n in sorted(shown):
-                if n not in hser:
-                    print(f"FAIL dup {tag} {d}: shown name {n} not in the hierarchical VCD")
-                    ok = False
-                    continue
-                got_i = [v for t, nn, v in chg if nn == n and t == 0]
-                got_c = [(t, v) for t, nn, v in chg if nn == n and t > 0]
-                exp_i, exp_c = value_at(hser[n], 0, False), changes(hser[n], 0, end)
-                if got_i != [exp_i] or got_c != exp_c:
-                    print(f"FAIL dup values {tag} {n}: init got {got_i} exp {exp_i}; changes {len(got_c)} vs {len(exp_c)}")
-                    ok = False
-                else:
-                    print(f"OK   dup values {tag} {n}: {len(exp_c)} changes match the hierarchical VCD")
-        summary.append(f"{tag}: {n_ok} value samples ok, {bad} bad, {n_skip} skipped (not in VCD); edge cells {e_ok} ok {e_bad} bad, {e_clk} tables with row times == clock-signal edges "
-                       f"({len(eplan)} tables: {len(eplan) - sum(skip.values())} checked, {sum(skip.values())} skipped ("
-                       + ", ".join(f"{k}: {v}" for k, v in skip.items() if v) + "))")
-        ok &= bad == 0 and e_bad == 0 and n_ok > 0
+                    e_ok += 1
+    if dups:
+        print(f"FAIL duplicate VCD names: {sorted(dups)[:5]}")
+        ok = False
+    summary.append(f"{tag}: {n_ok} value samples ok, {bad} bad, {n_skip} skipped (not in VCD); edge cells {e_ok} ok {e_bad} bad, {e_clk} tables with row times == clock-signal edges "
+                   f"({len(eplan)} tables: {len(eplan) - sum(skip.values())} checked, {sum(skip.values())} skipped ("
+                   + ", ".join(f"{k}: {v}" for k, v in skip.items() if v) + "))")
+    ok &= bad == 0 and e_bad == 0 and n_ok > 0
+    if args.test == "packed_array_of_structs":
+        ok &= check_packed_members(replay, rec, art, vcd_end(art / "plain.vcd"))
     print(f"{args.test}: " + " | ".join(summary))
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
@@ -309,18 +335,18 @@ def cmd_perf(args):
     rc, info = sh([replay, "info", rec])
     edges = [(int(a), int(b)) for a, b in re.findall(r"clock \d+: (\d+) edges, last at (-?\d+)", info)]
     end = max(b for a, b in edges)
-    names = list_names(replay, rec, True)
+    names = list_names(replay, rec)
     rng = random.Random(7)
-    clk = sorted({d for n, w, d in names if d not in ("async", "static")})[0]
-    probe = names[0][0]
+    sync = [n for n in names if n[2] not in ("async", "static") and "," not in n[2]]
+    if not sync:
+        raise SystemExit("no single-domain synchronous signal available for the query benchmark")
+    probe, _, clk = sync[0]
     rc, out = sh([replay, "query", rec, "--signals", probe, "--from", str(end // 3), "--to", str(end // 3 + 2000), "--at-edges", clk])
     ts = [int(l.split()[0]) for l in out.splitlines() if l and l[0] != "#"]
     period = ts[1] - ts[0]
     print(f"clock {clk}: period {period} ticks")
-    sync = [n for n in names if n[2] not in ("async", "static") and n[0].startswith("flops.") is False]
-    qs = [n for n in names if n[0].startswith("flops.")]
     asy = [n for n in names if n[2] == "async"]
-    for label, pool in (("sync", sync), ("flopQ", qs), ("async", asy)):
+    for label, pool in (("sync", sync), ("async", asy)):
         if not pool:
             continue
         sig = rng.choice(pool)
@@ -353,7 +379,7 @@ def cmd_errors(args):
         ok &= good
         print(("OK   " if good else "FAIL ") + label + (": " + text.strip().replace("\n", " | ")[:300] if text else ""))
 
-    names = list_names(replay, rec, False)
+    names = list_names(replay, rec)
     real = names[len(names) // 2][0]
     rc, out = sh([replay, "query", rec, "--signals", real[:-1] + "Q" if len(real) > 3 else "nosuch", "--from", "0", "--to", "100"])
     expect("unknown signal lists close matches", rc != 0 and "unknown signal" in out and "close matches" in out, out)
@@ -397,13 +423,17 @@ def cmd_errors(args):
         sys.exit(0 if ok else 1)
     args.full_cycles = True  # the killed run must be the long one
     with C.LOCKS[case["dir"]]:
-        trec, treplay = C.record_case(case, art / "t", C.case_overrides(case, args), args, kill_at=args.kill_bytes)
+        try:
+            trec, treplay = C.record_case(case, art / "t", C.case_overrides(case, args), args, kill_at=args.kill_bytes)
+        except RuntimeError as e:
+            print("FAIL " + str(e))
+            sys.exit(1)
     full = art / "t" / "full.rec"
     sh([treplay, "index", trec])
     rc, out = sh([treplay, "info", trec])
     last = [int(x) for x in re.findall(r"last at (-?\d+)", out) if int(x) >= 0]
     safe = min(last)
-    cand = [n for n in list_names(treplay, trec, False) if n[2] not in ("async", "static") and n[1] >= 16]
+    cand = [n for n in list_names(treplay, trec) if n[2] not in ("async", "static") and n[1] >= 16]
     sig = ([n for n in cand if "pc" in n[0]] or cand)[0][0]
     print("truncated check signal:", sig)
     a = sh([treplay, "query", trec, "--signals", sig, "--from", "0", "--to", str(safe - 1)])

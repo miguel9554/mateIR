@@ -188,6 +188,26 @@ def blank_mate_version(text):
     return re.sub(r'"mate_version":"[^"]*"', '"mate_version":"-"', text)
 
 
+def has_flop_declarations(text):
+    return "flop_declarations" in json.loads(text)["top"]
+
+
+def strip_additive_ir_keys(text):
+    """Drop the keys added without touching any DFG (flop declarations, interface array_dims).
+    Only for comparing against an older binary, whose mateir.json lacks them."""
+    def walk(m):
+        m.pop("flop_declarations", None)
+        for f in m["flops"]:
+            f.pop("declaration", None)
+        for s in m["submodules"]:
+            walk(s)
+    doc = json.loads(text)
+    walk(doc["top"])
+    for r in doc["lang_metadata"]["records"]:
+        r["attrs"].pop("array_dims", None)
+    return json.dumps(doc, separators=(",", ":"))
+
+
 def compare(da, db):
     fa = {p.name: p for p in da.iterdir() if p.suffix in (".json", ".txt")}
     fb = {p.name: p for p in db.iterdir() if p.suffix in (".json", ".txt")}
@@ -200,7 +220,10 @@ def compare(da, db):
         norm = normalize_json if name.endswith(".json") else normalize
         ta, tb = fa[name].read_text(), fb[name].read_text()
         if name == "mateir.json":
-            ta, tb = normalize(blank_mate_version(ta)), normalize(blank_mate_version(tb))
+            ta, tb = blank_mate_version(ta), blank_mate_version(tb)
+            if has_flop_declarations(ta) != has_flop_declarations(tb):
+                ta, tb = strip_additive_ir_keys(ta), strip_additive_ir_keys(tb)
+            ta, tb = normalize(ta), normalize(tb)
             if ta != tb:
                 return "mateir.json differs"
             continue

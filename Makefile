@@ -38,6 +38,6 @@ gdb: debug
 	gdb --args ./build/debug/mate $(source)
 
 clean:
-	rm -rf build/dev build/debug build/sanitized build/release build/vcd-compare
+	rm -rf build/dev build/debug build/sanitized build/release
 
 noop:

@@ -310,8 +310,8 @@ Type resolveType(
 // else the default: a name of another constant has that constant's type; any other expression
 // its IEEE self-determined type (`3+4` is int, `4'hF+4'h1` is 4-bit unsigned). A bit-vector value
 // of an enum or struct type is taken as a flat integer of its width and sign. A string literal
-// default keeps 32-bit unsigned (strings have no self type in the evaluator yet). An aggregate
-// override value gives its own type.
+// uses its self-determined byte width, including the NUL byte for "". An aggregate override
+// value gives its own type.
 static Type resolveImplicitParamType(const UnresolvedParam& param,
                                      const ConstantValue* overrideValue,
                                      const ParameterContext& ctx, const ConstScope& scope,
@@ -339,10 +339,14 @@ static Type resolveImplicitParamType(const UnresolvedParam& param,
             }
             const ConstantValue named = evaluateConstantValue(
                 expr, Type::makeInteger(32, false), ctx, *pkgRegistry, scope, *sm);
+            if (named.type().isUnpackedStruct() && !hasSigning) return named.type();
             if (named.isBits()) valueType = named.type();
-        } else if (expr->kind != SyntaxKind::StringLiteralExpression &&
-                   expr->kind != SyntaxKind::AssignmentPatternExpression) {
+        } else if (expr->kind != SyntaxKind::AssignmentPatternExpression) {
             try {
+                if (auto unpacked = evaluateUnpackedConstant(expr, ctx, pkgRegistry, scope, sm);
+                    unpacked && !hasSigning) {
+                    return unpacked->type();
+                }
                 valueType = constantSelfType(expr, ctx, pkgRegistry, scope, sm);
             } catch (const CompilerError& error) {
                 if (error.loc || !sm) throw;
@@ -686,18 +690,39 @@ std::vector<StructField> resolveStructFields(
     return fields;
 }
 
+Type buildStructType(const std::string& typeName,
+                     const std::string& typeIdentity,
+                     const StructUnionTypeSyntax& structSyntax,
+                     std::vector<StructField> fields,
+                     const std::optional<SourceLoc>& loc) {
+    // An omitted optional keyword is a default token whose isMissing() is false; test the kind.
+    const bool isPacked = structSyntax.packed.kind == slang::parsing::TokenKind::PackedKeyword;
+    if (isPacked) {
+        for (const auto& field : fields) {
+            if (field.type->isUnpackedStruct() || !field.type->unpacked_dims.empty()) {
+                throw CompilerError("packed struct '" + typeName + "' member '" + field.name +
+                                        "' has an unpacked type (IEEE 1800-2023 7.2.1)",
+                                    loc);
+            }
+        }
+    }
+    return Type::makeStruct(typeName, typeIdentity, isPacked, std::move(fields));
+}
+
 Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
                                  const ParameterContext& ctx,
                                  const ConstScope& scope,
                                  const std::string& typeIdentity,
-                                 const PackageRegistry* pkgRegistry) {
+                                 const PackageRegistry* pkgRegistry,
+                                 const slang::SourceManager* sm) {
     if (typedefDecl.syntax->kind != SyntaxKind::StructType) {
         throw CompilerError("Expected struct typedef syntax");
     }
     const auto& structSyntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
     auto fields = resolveStructFields(structSyntax, typedefDecl.name, ctx, scope, pkgRegistry);
-    return Type::makeStruct(
-        typedefDecl.name, typeIdentity, !structSyntax.packed.isMissing(), std::move(fields));
+    return buildStructType(typedefDecl.name, typeIdentity, structSyntax, std::move(fields),
+                           sm ? std::optional<SourceLoc>(resolveSourceLoc(*typedefDecl.syntax, *sm))
+                              : std::nullopt);
 }
 
 Type resolveLocalparamType(const UnresolvedParam& param,
@@ -726,7 +751,7 @@ Type resolveLocalparamType(const UnresolvedParam& param,
                                 param.typeParamLoc);
         }
         return resolveStructTypedef({.name = param.name, .syntax = param.defaultType},
-                                    ctx, scope, typeIdentity, &pkgRegistry);
+                                    ctx, scope, typeIdentity, &pkgRegistry, &sourceManager);
     }
     if (param.defaultType->kind == SyntaxKind::EnumType) {
         throw CompilerError("Inline enums in type localparams are not supported",
@@ -838,7 +863,8 @@ PackageRegistry resolvePackages(
                 if (td.syntax->kind == SyntaxKind::StructType) {
                     entry.namedTypes[td.name] = composeType(
                         resolveStructTypedef(
-                            td, packageCtx, scope, pkg->name + "::" + td.name, &registry),
+                            td, packageCtx, scope, pkg->name + "::" + td.name, &registry,
+                            &sourceManager),
                         {}, typedefUnpackedDims(), typedefLoc);
                     table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc);
                     continue;

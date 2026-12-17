@@ -58,8 +58,9 @@ size_t editDistance(const std::string& a, const std::string& b) {
 }
 
 struct Resolved {
-    std::string name, hier;
-    uint32_t cell = 0, width = 0;
+    std::string name;
+    std::vector<uint32_t> cells;  // MSB first
+    uint32_t width = 0;
     std::string domain;
 };
 
@@ -76,27 +77,14 @@ struct Names {
         return s;
     }
 
-    // The form of 'qn' that 'matches' accepts (flat first), or "".
-    template <class Fn>
-    std::string form(const QueryName& qn, Fn matches) const {
-        if (!qn.flat.empty() && matches(qn.flat)) return qn.flat;
-        if (matches(qn.hier)) return qn.hier;
-        if (matches(qn.raw)) return qn.hier;
-        return "";
-    }
-
     [[noreturn]] void unknown(const std::string& spec) const {
         const std::string s = strip(spec);
         std::vector<std::pair<size_t, std::string>> cand;
-        std::set<std::string> seen;
         for (const auto& qn : rp.queryNames()) {
-            for (const std::string* n : {&qn.flat, &qn.hier}) {
-                if (n->empty() || !seen.insert(*n).second) continue;
-                // cheap prefilter: names far in length cannot be close
-                const size_t diff = n->size() > s.size() ? n->size() - s.size() : s.size() - n->size();
-                if (diff > 12) continue;
-                cand.push_back({editDistance(s, *n), *n});
-            }
+            const std::string& n = qn.path;
+            const size_t diff = n.size() > s.size() ? n.size() - s.size() : s.size() - n.size();
+            if (diff > 12) continue;
+            cand.push_back({editDistance(s, n), n});
         }
         std::sort(cand.begin(), cand.end());
         std::string msg = std::format("unknown signal '{}'", spec);
@@ -111,40 +99,18 @@ struct Names {
     std::vector<Resolved> resolve(const std::vector<std::string>& specs) const {
         std::vector<Resolved> out;
         std::set<std::string> have;
-        auto add = [&](const QueryName& qn, const std::string& name) {
-            if (!have.insert(std::to_string(qn.cell) + "|" + name).second) return;
-            out.push_back({name, qn.hier, qn.cell, qn.width, qn.domain});
-        };
         for (const std::string& spec : specs) {
             const std::string s = strip(spec);
-            if (isGlob(s)) {
-                size_t n = 0;
-                for (const auto& qn : rp.queryNames()) {
-                    const std::string f = form(qn, [&](const std::string& x) { return globMatch(s, x); });
-                    if (!f.empty()) {
-                        add(qn, f);
-                        ++n;
-                    }
-                }
-                if (n == 0) bad(std::format("pattern '{}' matches no observable ('mate-replay list <rec> '*{}*'' to browse)", spec, s));
-            } else {
-                std::vector<std::pair<const QueryName*, std::string>> hits;
-                for (const auto& qn : rp.queryNames()) {
-                    const std::string f = form(qn, [&](const std::string& x) { return x == s; });
-                    if (!f.empty()) hits.push_back({&qn, f});
-                }
-                if (hits.empty()) unknown(spec);
-                for (const auto& h : hits) add(*h.first, h.second);
+            const bool glob = isGlob(s);
+            bool found = false;
+            for (const auto& qn : rp.queryNames()) {
+                if (glob ? !globMatch(s, qn.path) : s != qn.path) continue;
+                found = true;
+                if (have.insert(qn.path).second) out.push_back({qn.path, qn.cells, qn.width, qn.domain});
             }
-        }
-        // Different signals can share one flat name (a flop's Q and the signal it drives): show those by
-        // their hierarchical names, which are unique.
-        std::map<std::string, std::set<uint32_t>> cells_of;
-        for (const auto& r : out) cells_of[r.name].insert(r.cell);
-        for (auto& r : out) {
-            if (cells_of[r.name].size() > 1) {
-                std::fprintf(stderr, "mate-replay: note: '%s' names several signals; shown as '%s'\n", r.name.c_str(), r.hier.c_str());
-                r.name = r.hier;
+            if (!found) {
+                if (!glob) unknown(spec);
+                bad(std::format("pattern '{}' matches no observable", spec));
             }
         }
         return out;
@@ -248,18 +214,16 @@ std::pair<int64_t, int64_t> edgeWindow(const RecFile& rec, const Index& idx, int
 
 } // namespace
 
-void runList(const Replayer& rp, const std::string& pattern, bool hier) {
+void runList(const Replayer& rp, const std::string& pattern) {
     const Names names(rp);
     const std::string pat = names.strip(pattern.empty() ? "*" : pattern);
-    std::set<std::string> done;
+    bool found = false;
     for (const auto& qn : rp.queryNames()) {
-        const std::string f = names.form(qn, [&](const std::string& x) { return globMatch(pat, x); });
-        if (f.empty()) continue;
-        const std::string shown = hier || qn.flat.empty() ? qn.hier : qn.flat;
-        if (!done.insert(shown).second) continue;
-        std::printf("%s %u %s\n", shown.c_str(), qn.width, qn.domain.c_str());
+        if (!globMatch(pat, qn.path)) continue;
+        std::printf("%s %u %s\n", qn.path.c_str(), qn.width, qn.domain.c_str());
+        found = true;
     }
-    if (done.empty()) bad(std::format("pattern '{}' matches no observable", pattern));
+    if (!found) bad(std::format("pattern '{}' matches no observable", pattern));
 }
 
 void runQuery(Replayer& rp, const Index& idx, const QueryCli& cli, double setup_s, double index_s) {
@@ -323,12 +287,14 @@ void runQuery(Replayer& rp, const Index& idx, const QueryCli& cli, double setup_
     }
 
     QueryRequest rq;
-    std::vector<size_t> slot(sigs.size());  // signal -> index in rq.cells
+    std::vector<std::vector<size_t>> slot(sigs.size());  // signal -> index in rq.cells of each of its cells (MSB first)
     std::map<uint32_t, size_t> cell_slot;
     for (size_t i = 0; i < sigs.size(); ++i) {
-        const auto [it, fresh] = cell_slot.emplace(sigs[i].cell, rq.cells.size());
-        if (fresh) rq.cells.push_back(sigs[i].cell);
-        slot[i] = it->second;
+        for (uint32_t c : sigs[i].cells) {
+            const auto [it, fresh] = cell_slot.emplace(c, rq.cells.size());
+            if (fresh) rq.cells.push_back(c);
+            slot[i].push_back(it->second);
+        }
     }
     rq.from = from;
     rq.to = to;
@@ -351,7 +317,26 @@ void runQuery(Replayer& rp, const Index& idx, const QueryCli& cli, double setup_
         }
         return v;
     };
-    auto fmt = [&](const uint64_t* v, uint32_t width) { return v ? hexOf(v, width) : std::string("x"); };
+    // The value of signal i at time t (a vector is the concatenation of its cells, MSB first); "x" while any cell was never written.
+    auto sigAt = [&](size_t i, int64_t t, bool strict) -> std::string {
+        std::vector<uint64_t> acc(wordsFor(sigs[i].width), 0);
+        uint32_t pos = sigs[i].width;
+        for (size_t k = 0; k < slot[i].size(); ++k) {
+            const uint32_t cw = rp.cellWidth(sigs[i].cells[k]);
+            const uint64_t* v = valueAt(res.tl[slot[i][k]], t, strict);
+            if (!v) return "x";
+            pos -= cw;
+            for (uint32_t b = 0; b < cw; b += 64) {
+                const uint32_t n = std::min<uint32_t>(64, cw - b);
+                uint64_t chunk = v[b / 64];
+                if (n < 64) chunk &= (uint64_t{1} << n) - 1;
+                const uint32_t at = pos + b;
+                acc[at / 64] |= chunk << (at % 64);
+                if (at % 64 && at % 64 + n > 64) acc[at / 64 + 1] |= chunk >> (64 - at % 64);
+            }
+        }
+        return hexOf(acc.data(), sigs[i].width);
+    };
 
     if (clock >= 0) {
         std::vector<int64_t> edges;
@@ -365,7 +350,7 @@ void runQuery(Replayer& rp, const Index& idx, const QueryCli& cli, double setup_
         out += "\n";
         for (int64_t t : edges) {
             out += std::to_string(t);
-            for (size_t i = 0; i < sigs.size(); ++i) out += " " + fmt(valueAt(res.tl[slot[i]], t, true), sigs[i].width);
+            for (size_t i = 0; i < sigs.size(); ++i) out += " " + sigAt(i, t, true);
             out += "\n";
         }
     } else {
@@ -376,17 +361,32 @@ void runQuery(Replayer& rp, const Index& idx, const QueryCli& cli, double setup_
         };
         std::vector<Line> lines;
         for (size_t i = 0; i < sigs.size(); ++i) {
-            const QueryTimeline& tl = res.tl[slot[i]];
-            const uint64_t* cur = valueAt(tl, from, false);
-            std::string curs = fmt(cur, sigs[i].width);
+            std::string curs = sigAt(i, from, false);
             out += std::format("{} {} {}\n", from, sigs[i].name, curs);
-            for (const auto& ev : tl.events) {
-                if (ev.time <= from) continue;
-                if (ev.time > to) break;
-                const std::string v = fmt(res.pool.data() + ev.off, sigs[i].width);
+            if (slot[i].size() == 1) {
+                // one cell: every write in time order, as the VCD has it (equal consecutive values collapsed)
+                for (const auto& ev : res.tl[slot[i][0]].events) {
+                    if (ev.time <= from) continue;
+                    if (ev.time > to) break;
+                    const std::string v = hexOf(res.pool.data() + ev.off, sigs[i].width);
+                    if (v == curs) continue;
+                    curs = v;
+                    lines.push_back({ev.time, i, std::format("{} {} {}\n", ev.time, sigs[i].name, v)});
+                }
+                continue;
+            }
+            // several cells: one change per time step (the vector is written once per step, after every group)
+            std::set<int64_t> times;
+            for (size_t k : slot[i]) {
+                for (const auto& ev : res.tl[k].events) {
+                    if (ev.time > from && ev.time <= to) times.insert(ev.time);
+                }
+            }
+            for (int64_t t : times) {
+                const std::string v = sigAt(i, t, false);
                 if (v == curs) continue;
                 curs = v;
-                lines.push_back({ev.time, i, std::format("{} {} {}\n", ev.time, sigs[i].name, v)});
+                lines.push_back({t, i, std::format("{} {} {}\n", t, sigs[i].name, v)});
             }
         }
         std::stable_sort(lines.begin(), lines.end(), [](const Line& a, const Line& b) { return a.time < b.time; });

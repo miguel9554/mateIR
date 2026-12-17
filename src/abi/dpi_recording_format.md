@@ -66,13 +66,11 @@ record. It is cycle-based: final settled values only, never the time evolution o
 
 ### Signal naming
 
-`full_path` / `leaf_name` are exactly the strings the MATE_DPI_TRACE tracer sees
-(`mate_observable_full_path` / `mate_observable_leaf_name`): `full_path` is
-`<kind>:<module_path>.<leaf_name>` (`<kind>:<leaf_name>` for the top). The hierarchical and
-`MATE_DPI_TRACE_FLAT` VCD names are derived from the pair by `parseFullPath` /
-`parseFullPathFlat` in `src/tracer/vcd_backend.cpp`; a replay tool uses the same functions, so
-names match the tracer by construction. Inputs are named by `leaf_name` (their only observable
-is `input:<leaf_name>`). Q slots list all their aliases; the first is the owner.
+`full_path` and `leaf_name` match `mate_observable_full_path` and `mate_observable_leaf_name`.
+The full path is `<kind>:<module_path>.<leaf_name>` (`<kind>:<leaf_name>` for the top).
+Replay uses these strings to locate recorded values and derives waveform names from MateIR.
+Inputs are named by `leaf_name` (their only observable is `input:<leaf_name>`).
+Q slots list all their aliases. The first is the owner.
 
 ## Records
 
@@ -129,5 +127,5 @@ A keyframe index, if any, is a separate rebuildable file.
 
 While recording is active any other path that changes Q throws: `mate_instance_init` (re-init)
 is the only such ABI entry (there is no write-state / preload / backdoor entry in the ABI). A
-model started with both `+MATE_DPI_RECORD` and `+MATE_DPI_TRACE` / `+MATE_DPI_EVAL_LOG`, or under
+model started with both `+MATE_DPI_RECORD` and `+MATE_DPI_EVAL_LOG`, or under
 a non-Verilator simulator, fails at start.

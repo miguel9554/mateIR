@@ -6,8 +6,9 @@ module uut_tb(
     end
 
     initial begin
-        _if.rst_n = 1'b0;
-        #12 _if.rst_n = 1'b1;
+        _if.rst_n = 1'b1;
+        #1  _if.rst_n = 1'b0;
+        #11 _if.rst_n = 1'b1;
     end
 
     always #5 _if.clk = ~_if.clk;

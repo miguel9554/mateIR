@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# ibex_top coremark sim speed: {rtl-only, dpi-only} x {probing off, on}; 3 interleaved runs each.
+# ibex_top coremark sim speed: RTL with and without VCD, DPI with and without recording.
+# Three interleaved runs per configuration.
 # Run on the build server: scripts/remote.sh --job ibexperf scripts/perf_ibex_sim.sh
 # then once: scripts/remote.sh --wait ibexperf --timeout 3400
 # Results: build/ibexperf/summary.csv + per-run logs (server workspace).
@@ -17,7 +18,10 @@ SUM="$W/summary.csv"
 norm() { perl -0pe 's/\[PROGRESS \d+\][^\n]*\n//g' "$1" | grep -avE 'SIM SPEED|^WALL|speed=|walltime|cpu '; }
 die() { echo "IBEXPERF FATAL: $*"; exit 1; }
 export DR="scripts/docker-run.sh"
-echo "HEAD $(git rev-parse HEAD)"; git status --short | head -5
+if head_rev=$(git rev-parse HEAD 2>/dev/null); then
+  echo "HEAD $head_rev"
+  git status --short | head -5
+fi
 el() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.2f", b-a}'; }
 
 find tests/ibex_top -name '*.vcd' -print -delete
@@ -68,7 +72,7 @@ build_cfg 1 rtl-off DPI=0 TB_VARIANT=rtl-only WAVES_ENABLE=0 || exit 1
 check_tb 1 1 0
 build_cfg 2 rtl-on DPI=0 TB_VARIANT=rtl-only WAVES_ENABLE=1 || exit 1
 check_tb 2 1 0
-build_cfg 4 dpi-on DPI=1 TB_VARIANT=dpi-only WAVES_ENABLE=0 DPI_OBSERVABLES=1 DPI_GEN_DIR=$GEN4 || exit 1
+build_cfg 4 dpi-record DPI=1 TB_VARIANT=dpi-only WAVES_ENABLE=0 DPI_OBSERVABLES=1 DPI_GEN_DIR=$GEN4 || exit 1
 check_tb 4 0 1
 cat "$W/build_times.txt"
 
@@ -82,21 +86,26 @@ quiet_machine() {
   done
 }
 
-echo "run,cfg,wall_s,sim_us,speed_us_s,cycles_s,vcd_bytes,qwait_s,load,rc" > "$SUM"
-declare -A WA=([1]="" [2]="+WAVES=waves.vcd" [3]="" [4]="+MATE_DPI_TRACE=dpi_trace.vcd")
+echo "run,cfg,wall_s,sim_us,speed_us_s,cycles_s,vcd_bytes,qwait_s,load,rc,record_bytes" > "$SUM"
+declare -A WA=([1]="" [2]="+WAVES=waves.vcd" [3]="" [4]="+MATE_DPI_RECORD=perf.rec")
 timed_run() {
   local r=$1 c=$2 log="$W/run${r}_cfg$c.log"
-  rm -f $V/waves.vcd $V/dpi_trace.vcd
+  rm -f "$V/waves.vcd" "$V/perf.rec"
   quiet_machine
   $DR bash -c 'ulimit -f 104857600; cd "$1"; shift; s=$(date +%s.%N); timeout -s KILL 1800 taskset -c '$CPU' "$@"; rc=$?; e=$(date +%s.%N); echo "WALL $(awk -v a=$s -v b=$e "BEGIN{printf \"%.3f\", b-a}") RC $rc"' _ "$ROOT/$V" "$W/cfg$c/Vtb" ${WA[$c]} +verilator+seed+$SEED $PA > "$log" 2>&1
-  local wall rc sp sim vcd=0
+  local wall rc sp sim vcd=0 record=0
   wall=$(grep -o "^WALL [0-9.]*" "$log" | awk '{print $2}'); rc=$(grep -o "RC [0-9]*$" "$log" | awk '{print $2}')
   sp=$(grep -o 'speed=[0-9.]* us/s' "$log" | tail -1 | sed 's/speed=//; s/ us\/s//')
   sim=$(grep -o 'sim_time=[0-9.]*' "$log" | tail -1 | sed 's/sim_time=//')
-  for f in $V/waves.vcd $V/dpi_trace.vcd; do [ -f $f ] && vcd=$((vcd + $(stat -c %s $f))); done
+  if [ -f "$V/waves.vcd" ]; then vcd=$(stat -c %s "$V/waves.vcd"); fi
+  if [ -f "$V/perf.rec" ]; then record=$(stat -c %s "$V/perf.rec"); fi
   norm "$log" | grep -q IBEX_HALT || echo "WARN run $r cfg $c: no IBEX_HALT"
-  echo "$r,$c,$wall,$sim,$sp,$(awk -v s="$sim" -v w="$wall" 'BEGIN{printf "%.0f", s*100/w}'),$vcd,$QW,$QL,$rc" | tee -a "$SUM"
-  rm -f $V/waves.vcd $V/dpi_trace.vcd
+  echo "$r,$c,$wall,$sim,$sp,$(awk -v s="$sim" -v w="$wall" 'BEGIN{printf "%.0f", s*100/w}'),$vcd,$QW,$QL,$rc,$record" | tee -a "$SUM"
+  rm -f "$V/waves.vcd" "$V/perf.rec"
+  [ "$rc" = 0 ] || die "run $r cfg $c failed (rc=$rc, log=$log)"
+  if [ "$c" = 4 ] && [ "$record" -eq 0 ]; then
+    die "run $r cfg $c produced no recording (log=$log)"
+  fi
 }
 for r in 1 2 3; do for c in 1 2 3 4; do timed_run $r $c; done; done
 echo "=== results ==="; cat "$SUM"

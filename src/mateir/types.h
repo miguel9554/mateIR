@@ -114,6 +114,10 @@ struct Type {
     bool isEnum() const { return kind == TypeKind::Enum && packed_dims.empty(); }
     bool isStruct() const { return kind == TypeKind::Struct; }
     bool isPackedStruct() const { return isStruct() && structInfo().is_packed; }
+    // One unpacked struct (not an array of them): no bit pattern and no width of its own.
+    bool isUnpackedStruct() const {
+        return isStruct() && !structInfo().is_packed && unpacked_dims.empty();
+    }
     // Struct with no packed and no unpacked dimensions.
     bool isSingleStruct() const {
         return isStruct() && packed_dims.empty() && unpacked_dims.empty();

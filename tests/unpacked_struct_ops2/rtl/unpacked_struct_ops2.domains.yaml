@@ -1,0 +1,36 @@
+module_name: unpacked_struct_ops2
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - sel
+    - en
+    - a
+    - b
+    - o_cmp
+    - o_lp
+    - o_lpw
+    - o_rst1
+    - o_rst0
+    - o_init
+    - o_pkg
+    - o_pkgb
+    - o_param
+    - o_cast_v
+    - o_cast_s
+    - o_tern
+    - o_tern_q
+    - o_tern_lp
+    - o_cast_pk
+    - o_cast_rev
+    - o_cast_tern
+    - o_to_vec
+    - o_to_signed
+    - o_to_pk
+    - o_default

@@ -21,7 +21,8 @@ module param_override_types (
     output reg  [15:0] ubits_o,   // localparam U = 4'hF+4'h1 -> $bits 4
     output reg  [15:0] uc_o,      // {U + 4'h1}               -> 1
     output reg  [15:0] vbits_o,   // localparam V = 8'sd1     -> $bits 8
-    output reg  [15:0] vy_o       // -V                       -> 16'hFFFF
+    output reg  [15:0] vy_o,      // -V                       -> 16'hFFFF
+    output reg  [31:0] string_o   // string parameter widths  -> 32'h28081018
 );
     wire [15:0] s8_w, u8_w, u8sum_w, qbits_w, qy_w, qc_w, rbits_w, ry_w, rneg_w;
     wire [15:0] zbits_w, zgt_w, ubits_w, uc_w, vbits_w, vy_w;
@@ -33,6 +34,9 @@ module param_override_types (
     pot_untyped_lit #(.R(-1))          i_r     (.bits(rbits_w), .y(ry_w), .neg(rneg_w));
     pot_localparam                     i_lp    (.bits(zbits_w), .gt(zgt_w), .ub(ubits_w),
                                                 .uc(uc_w), .vb(vbits_w), .vy(vy_w));
+
+    wire [31:0] string_w;
+    pot_string_params #(.P("HELLO")) i_string (.summary(string_w));
 
     // async reset flops
     always @(posedge clk or negedge rst_n) begin
@@ -66,5 +70,6 @@ module param_override_types (
         uc_o    <= uc_w ^ u;
         vbits_o <= vbits_w ^ u;
         vy_o    <= vy_w ^ u;
+        string_o <= string_w ^ {u, u};
     end
 endmodule

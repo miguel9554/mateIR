@@ -25,7 +25,8 @@ module uut_tb(
     // -----------------------------------------------------------------------
     // AXI reset: hold for 10 AXI cycles
     initial begin
-        _if.axi_aresetn = 0;
+        _if.axi_aresetn = 1;
+        #1ns _if.axi_aresetn = 0;
         repeat (10) @(posedge _if.axi_aclk);
         #1ns _if.axi_aresetn = 1;
     end

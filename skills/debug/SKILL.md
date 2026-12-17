@@ -26,14 +26,16 @@ Key files:
 - `mateir.json` (final MateIR; also `rtl/generated/<top>.mateir.json` in verilator tests)
 - `06_flop_resolve_flops.txt`
 - `11_domains_propagate_flops.txt` or `12_domains_propagate_flops.txt`
-- VCDs under `verilator/` (`waves.vcd`, `dpi_trace.vcd`)
+- `verilator/waves.vcd` (Verilator RTL trace). The DPI model has no trace of its own: record a run with
+  `make simulate DPI=1 PLUSARGS=+MATE_DPI_RECORD=run.rec`, then `make replay DPI=1` and
+  `mate-replay vcd run.rec --ir rtl/generated/<top>.mateir.json -o run.vcd` (see `src/replay/replay.md`)
 
 ## Step 3 - narrow the first bad point
 
 When the symptom is a wrong value or wrong structure:
 1. Find the first bad signal, scope, or pass.
 2. Prefer the smallest artifact that exposes the problem: a single node before a full cone, a single scope before the entire VCD.
-3. If static DFG shape looks right but the runtime value is wrong, compare the DPI trace VCD against the Verilator VCD with `read-vcd`.
+3. If static DFG shape looks right but the runtime value is wrong, record the DPI run, reconstruct its VCD with `mate-replay vcd` and compare it against the Verilator VCD (`mate-replay compare`, or `read-vcd`).
 
 ## Sub-skills
 

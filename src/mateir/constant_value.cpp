@@ -24,8 +24,12 @@ void maskHighBits(std::vector<uint64_t>& words, int width) {
 }
 
 int integralWidth(const Type& type) {
-    if (!type.unpacked_dims.empty() || (type.isStruct() && !type.isPackedStruct())) {
-        throw CompilerError("Integral constant cannot be assigned to an unpacked aggregate");
+    if (type.isUnpackedStruct()) {
+        throw CompilerError("Integral constant cannot be assigned to unpacked struct '" +
+                            type.structInfo().type_name + "'");
+    }
+    if (!type.unpacked_dims.empty()) {
+        throw CompilerError("Integral constant cannot be assigned to an unpacked array");
     }
     if (type.width <= 0) {
         throw CompilerError("Integral constant type must have a positive width");

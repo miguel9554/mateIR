@@ -2,6 +2,7 @@
 
 #include "mateir/module.h"
 
+#include <algorithm>
 #include <format>
 #include <functional>
 #include <sstream>
@@ -46,6 +47,34 @@ bool moduleHasParam(const Module& module, const std::string& name) {
     return false;
 }
 
+// Parses "[l:r][l:r]..." (see lang_metadata.h); throws on any other text.
+std::vector<Dimension> parseArrayDims(const std::string& text) {
+    std::vector<Dimension> dims;
+    size_t pos = 0;
+    auto bad = [&]() {
+        throw CompilerError(std::format("lang_metadata: malformed array_dims '{}'", text));
+    };
+    auto number = [&](int& out) {
+        size_t end = pos;
+        if (end < text.size() && text[end] == '-') ++end;
+        const size_t digits = end;
+        while (end < text.size() && text[end] >= '0' && text[end] <= '9') ++end;
+        if (end == digits || end - digits > 9) bad();
+        out = std::stoi(text.substr(pos, end - pos));
+        pos = end;
+    };
+    while (pos < text.size()) {
+        Dimension d;
+        if (text[pos++] != '[') bad();
+        number(d.left);
+        if (pos >= text.size() || text[pos++] != ':') bad();
+        number(d.right);
+        if (pos >= text.size() || text[pos++] != ']') bad();
+        dims.push_back(d);
+    }
+    return dims;
+}
+
 } // anonymous namespace
 
 void validateLangMetadata(const LangMetadata& meta, const Module& top) {
@@ -56,12 +85,16 @@ void validateLangMetadata(const LangMetadata& meta, const Module& top) {
                 record.name, record.kind, msg));
         };
 
+        const bool ifacePort = record.kind == "sv.interface_port";
+        const bool iface = ifacePort || record.kind == "sv.interface_instance";
+        std::vector<Dimension> arrayDims;
+
         // Per-kind schema.
-        if (record.kind == "sv.interface_port") {
+        if (iface) {
             if (!record.attrs.contains("interface")) fail("missing attr 'interface'");
-            if (!record.attrs.contains("modport")) fail("missing attr 'modport'");
-        } else if (record.kind == "sv.interface_instance") {
-            if (!record.attrs.contains("interface")) fail("missing attr 'interface'");
+            if (ifacePort && !record.attrs.contains("modport")) fail("missing attr 'modport'");
+            if (!record.attrs.contains("array_dims")) fail("missing attr 'array_dims'");
+            for (const auto& d : parseArrayDims(record.attrs.at("array_dims"))) arrayDims.push_back(d);
         } else if (record.kind == "sv.port_type") {
             if (!record.attrs.contains("type")) fail("missing attr 'type'");
             if (record.bindings.size() != 1 ||
@@ -92,10 +125,21 @@ void validateLangMetadata(const LangMetadata& meta, const Module& top) {
             if (anchor.entity == "module_node") {
                 if (!isMember && !isPort) fail(std::format(
                     "role '{}' must anchor to a param", binding.role));
-                if (!findNode(*module, anchor.name)) {
+                const ModuleNode* anchored = findNode(*module, anchor.name);
+                if (!anchored) {
                     fail(std::format(
                         "anchor module_node '{}' not found in module '{}' (path '{}')",
                         anchor.name, module->name, anchor.module_path));
+                }
+                // The interface array dims are the leading unpacked dims of every member.
+                if (iface && isMember) {
+                    const auto& ud = anchored->type.unpacked_dims;
+                    if (ud.size() < arrayDims.size() ||
+                        !std::equal(arrayDims.begin(), arrayDims.end(), ud.begin())) {
+                        fail(std::format(
+                            "array_dims '{}' are not the leading unpacked dims of member '{}'",
+                            record.attrs.at("array_dims"), anchor.name));
+                    }
                 }
             } else if (anchor.entity == "param") {
                 if (!isParam) fail(std::format(

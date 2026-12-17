@@ -100,6 +100,16 @@ int constantExprWidth(const slang::syntax::ExpressionSyntax* expr,
 
 int64_t bitstreamWidth(const Type& type);
 
+// Throws unless `lhs` and `rhs`, the types of the operands of == / != (null: an integral
+// operand), are the same unpacked struct type.
+void requireComparableStructs(const Type* lhs, const Type* rhs,
+                              const std::optional<SourceLoc>& loc);
+
+// A bit-stream cast with an unpacked struct on either side needs equal bit counts (IEEE
+// 1800-2023 6.24.3); throws otherwise. `from` / `to`: the operand's and the target's type.
+void requireBitstreamCastSize(const Type& from, int64_t fromBits, const Type& to, int64_t toBits,
+                              const std::optional<SourceLoc>& loc);
+
 const slang::syntax::ExpressionSyntax* singleOrderedSystemFunctionArg(
     const slang::syntax::InvocationExpressionSyntax& invocation,
     std::string_view functionName);
@@ -132,6 +142,15 @@ ConstantValue evaluateConstant(const slang::syntax::ExpressionSyntax* expr,
                                const PackageRegistry* pkgRegistry,
                                const ConstScope& scope,
                                const slang::SourceManager* sm);
+
+// The value of a constant expression of unpacked struct (or unpacked array) type, which has no
+// bit-vector value: a name, a cast to an unpacked struct, or a `?:` of those. nullopt for any
+// other expression.
+std::optional<ConstantValue> evaluateUnpackedConstant(const slang::syntax::ExpressionSyntax* expr,
+                                                      const ParameterContext& ctx,
+                                                      const PackageRegistry* pkgRegistry,
+                                                      const ConstScope& scope,
+                                                      const slang::SourceManager* sm);
 
 // A constant expression evaluated in a propagated context (width, sign), as one operand of a
 // DFG context chain is: the context-determined operands take the sign `isSigned` and are

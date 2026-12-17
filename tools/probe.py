@@ -9,9 +9,8 @@ build/probe/run-<pid>/ and the normal DPI flow (tests/common/verilator.mk) is ru
   <label>: PASS | MISMATCH <line> | MATE_ERROR <line> | BUILD_FAIL <line>
 
 Binaries: build/dev/mate (label "work") unless --mate is given (replaces it); --ref REV adds the
-cached build of that git rev (scripts/ref_build.sh). A --mate BIN needs the three DPI libs
-(libmate-abi-native.a, libmate-tracer.a, libmate-vcd-tracer.a) next to it; if BIN's dir has a src/
-(as build/ref/<rev>/ does) its headers are used for the generated code, else the working tree's.
+cached build of that git rev (scripts/ref_build.sh). A --mate BIN needs its DPI libraries next to it.
+The Makefile uses archived headers in the binary's src/ directory when available.
 
 Generated automatically (all of it deleted unless --keep, which prints the dir):
   - rtl/<top>.sv: the file as given; --top is the top, other modules in it are children.
@@ -139,15 +138,13 @@ def first(out, pats):
 
 def flow(d, top, mate, timeout):
     dist = Path(mate).resolve().parent
-    for lib in env.DPI_LIBS:
-        if not (dist / lib).is_file():
-            return f"BUILD_FAIL {dist / lib} missing (DPI link lib must sit next to the binary)"
-    src = dist / "src" if (dist / "src").is_dir() else ROOT / "src"
-    inc = f"{src},{ROOT}/external/slang/external/ieee1800,{ROOT}/external/cpp-vcd-tracer/src"
+    lib = dist / "libmate-abi-native.a"
+    if not lib.is_file():
+        return f"BUILD_FAIL {lib} missing (DPI link lib must sit next to the binary)"
     if not Path(mate).is_file() or Path(mate).name != "mate":
         return f"BUILD_FAIL binary must be a file named 'mate' (the Makefile appends /mate): {mate}"
     mk = ["make", "-C", str(d / "work" / "verilator"), "GENERATE_TB=0", "DPI=1", "DPI_BUILD_TARGET=noop",
-          f"PROJECT_ROOT={ROOT}", f"BUILD_DIR={dist}", f"DPI_INCLUDE_DIRS={inc}"]
+          f"PROJECT_ROOT={ROOT}", f"BUILD_DIR={dist}"]
     rc, out = env.run(mk + ["../../rtl/generated/.stamp"], d, timeout)
     if rc != 0:
         if CXX_ERR.search(out):

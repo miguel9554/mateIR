@@ -57,7 +57,7 @@ void printUsage(const char* progName) {
               << "  --function-prefix <name>  C function name prefix for --dpi-lib generated glue\n"
               << "  --dpi-no-observables      Build a compute-only --dpi-lib model: drop the per-node\n"
               << "                            internal-signal storage writes. Faster, but the model\n"
-              << "                            cannot be traced (+MATE_DPI_TRACE) or introspected\n"
+              << "                            cannot be introspected or replayed with internal signals\n"
               << "  --dpi-out-lib <path>      Output path for the --dpi-lib compiled static library\n"
               << "  --dpi-include-dirs <d1,d2,...>\n"
               << "                            Extra -I directories for compiling --dpi-lib output\n"

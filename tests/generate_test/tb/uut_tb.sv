@@ -18,8 +18,9 @@ module uut_tb(
     // Async active-low reset: assert for ~30 ns then release
     // ----------------------------------------------------------------
     initial begin
-        _if.rst_n = 0;
-        #31 _if.rst_n = 1;
+        _if.rst_n = 1;
+        #1  _if.rst_n = 0;
+        #30 _if.rst_n = 1;
     end
 
     // ----------------------------------------------------------------

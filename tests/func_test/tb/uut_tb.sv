@@ -7,8 +7,9 @@ module uut_tb (
 
     // Async active-low reset: assert for ~26 ns, then release
     initial begin
-        _if.rst_n = 0;
-        #26 _if.rst_n = 1;
+        _if.rst_n = 1;
+        #1  _if.rst_n = 0;
+        #25 _if.rst_n = 1;
     end
 
     // Drive test vectors synchronously

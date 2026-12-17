@@ -504,6 +504,8 @@ void runMateIRPipeline(MateIR& ir,
         });
         module.dfg->validateNoOrphans();
         module.dfg->validateStrictLiveDFG();
+        // Domain propagation recursively walks flop fan-in and requires an acyclic graph.
+        validateNoCombLoops(module);
         validateFrontendDomainFacts(module, domainFacts);
         runPass(topDomainMode == TopDomainMode::Infer ? 14 : 13,
                 "domains_propagate_and_check",
@@ -515,8 +517,6 @@ void runMateIRPipeline(MateIR& ir,
                                         topDomainMode == TopDomainMode::Infer ? "14" : "13"));
             dumpFlopsRecursive(module, f);
         }
-        validateNoCombLoops(module);
-
         if (!debugSpecs.empty()) {
             std::string dir = DEBUG_OUTPUT_DIR + "/" + module.name;
             std::filesystem::create_directories(dir);

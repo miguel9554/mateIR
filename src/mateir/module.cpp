@@ -916,33 +916,77 @@ void validateNoCombLoops(const Module& module) {
 
     if (sorted.size() == nodes.size()) return;  // no cycles
 
-    // Collect cycle nodes
-    std::set<const DFGNode*> cycleNodes;
+    // Kahn's residual includes both cycles and nodes downstream of them.
+    std::set<const DFGNode*> blockedNodes;
+    const DFGNode* cursor = nullptr;
     for (const auto& node : nodes) {
         if (!sorted.count(node.get())) {
-            cycleNodes.insert(node.get());
+            blockedNodes.insert(node.get());
+            if (!cursor) cursor = node.get();
         }
     }
 
-    // Write .dot file with cycle nodes highlighted
+    // Each blocked node has a blocked predecessor. The repeated suffix of this
+    // walk gives a cycle whose signal and source location can anchor the error.
+    std::set<const DFGNode*> visited;
+    std::vector<const DFGNode*> path;
+    while (visited.insert(cursor).second) {
+        path.push_back(cursor);
+        const DFGNode* predecessor = nullptr;
+        DFGTraversal::forEachInput(cursor, [&](size_t, const DFGOutput& input) {
+            if (!predecessor && blockedNodes.contains(input.node)) predecessor = input.node;
+        });
+        if (!predecessor) throw CompilerError("Combinational loop check: missing blocked predecessor");
+        cursor = predecessor;
+    }
+
+    const DFGNode* signal = nullptr;
+    std::optional<SourceLoc> loc;
+    for (auto it = std::find(path.begin(), path.end(), cursor); it != path.end(); ++it) {
+        const DFGNode* node = *it;
+        if (!loc) loc = node->loc;
+        if (!node->name.empty() && (!signal || node->loc)) {
+            signal = node;
+            if (node->loc) {
+                loc = node->loc;
+                break;
+            }
+        }
+    }
+
+    // A cycle made only of SIGNAL nodes (aliases) carries no expression location: use the
+    // declaration site of the named signal.
+    if (!loc) {
+        for (auto it = std::find(path.begin(), path.end(), cursor); it != path.end() && !loc; ++it) {
+            for (const std::string& key : {(*it)->name, (*it)->debugName()}) {
+                if (key.empty()) continue;
+                const ModuleNode* declared = findNode(module, key);
+                if (declared && declared->loc) {
+                    loc = declared->loc;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Write .dot file with the blocked nodes highlighted.
     std::string dir = DEBUG_OUTPUT_DIR + "/" + module.name;
     std::filesystem::create_directories(dir);
     std::string dotPath = dir + "/combo_loop.dot";
-    std::ofstream(dotPath) << module.dfg->toDot("combo_loop", cycleNodes);
+    std::ofstream(dotPath) << module.dfg->toDot("combo_loop", blockedNodes);
 
     // Build informative error message
-    std::string msg = std::format(
-        "Combinational loop(s) detected in module '{}':\n"
-        "  {} node(s) are part of a cycle.\n"
-        "  DOT file written to: {}\n\n"
-        "  Nodes in cycle:\n",
-        module.name, cycleNodes.size(), dotPath);
+    std::string msg = std::format("Combinational loop(s) detected in module '{}'", module.name);
+    if (signal) msg += std::format(" involving signal '{}'", signal->debugName());
+    msg += std::format(":\n"
+                       "  {} node(s) blocked by a cycle.\n"
+                       "  DOT file written to: {}\n\n"
+                       "  Blocked nodes:\n", blockedNodes.size(), dotPath);
 
-    for (const DFGNode* node : cycleNodes) {
-        // Show which of this node's inputs are also in the cycle
+    for (const DFGNode* node : blockedNodes) {
         std::string loopInputs;
         DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {
-            if (cycleNodes.count(input.node)) {
+            if (blockedNodes.count(input.node)) {
                 if (!loopInputs.empty()) loopInputs += ", ";
                 loopInputs += input.node->str();
             }
@@ -950,7 +994,7 @@ void validateNoCombLoops(const Module& module) {
         msg += std::format("    {} <- [{}]\n", node->str(), loopInputs);
     }
 
-    throw CompilerError(msg);
+    throw CompilerError(msg, loc);
 }
 
 } // namespace mate

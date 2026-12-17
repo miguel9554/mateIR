@@ -672,5 +672,10 @@ reversed_select_union_fail FAIL reversed_select_union_fail.sv:11:9: Select [3:0]
 reversed_select_port_fail FAIL reversed_select_port_fail.sv:9:48: Select [3:0] has the opposite direction to declared range [0:7]
 reversed_select_constant_fail FAIL reversed_select_constant_fail.sv:8:32: Select [3:0] has the opposite direction to declared range [0:7]
 select_direction_legal PASS
+comb_loop_real_fail FAIL comb_loop_real_fail.sv:7:16: Combinational loop(s) detected in module 'comb_loop_real_fail' involving signal 'o'
+comb_loop_vector_fail FAIL comb_loop_vector_fail.sv:11:12: Combinational loop(s) detected in module 'comb_loop_vector_fail' involving signal 'o'
+comb_loop_union_fail FAIL comb_loop_union_fail.sv:9:17: Combinational loop(s) detected in module 'comb_loop_union_fail' involving signal 'u'
 enum_base_ascending_range_fail FAIL enum_base_ascending_range_fail.sv:6:18: enum base range must be [N-1:0], got [0:2]
 enum_base_offset_range_typedef_fail FAIL enum_base_offset_range_typedef_fail.sv:7:18: enum base range must be [N-1:0], got [4:1]
+comb_loop_alias_fail FAIL comb_loop_alias_fail.sv:6:17: Combinational loop(s) detected in module 'comb_loop_alias_fail' involving signal
+comb_loop_alias_instance_fail FAIL comb_loop_alias_instance_fail.sv:10:17: Combinational loop(s) detected in module 'comb_loop_alias_instance_fail' involving signal

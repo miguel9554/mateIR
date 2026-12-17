@@ -178,6 +178,12 @@ private:
     std::unique_ptr<SharedContextState> state_;
 };
 
+// One match bit per item list, with one comparison context for the selector and all items.
+std::vector<DFGNode*> buildInsideMatches(
+    const slang::syntax::ExpressionSyntax* selector,
+    const std::vector<std::vector<const slang::syntax::ExpressionSyntax*>>& itemLists,
+    ResolutionContext& ctx, const std::optional<SourceLoc>& loc);
+
 ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
                                                 const Type& targetType,
                                                 ResolutionContext& ctx,

@@ -4023,15 +4023,25 @@ void resolveCaseStatementInPlace(
     const bool overlapIsX = uniqueCase || unique0Case;
 
     auto caseKeyword = caseStatement->caseKeyword.kind;
+    const auto caseLoc = resolveSourceLoc(*caseStatement, ctx.sm);
+    using slang::parsing::TokenKind;
+    const auto modifier = caseStatement->matchesOrInside.kind;
+    if (modifier == TokenKind::MatchesKeyword) {
+        throw CompilerError("case ... matches is not supported", caseLoc);
+    }
+    const bool isInside = modifier == TokenKind::InsideKeyword;
+    if (isInside && caseKeyword != TokenKind::CaseKeyword) {
+        throw CompilerError("inside requires case, not casez or casex", caseLoc);
+    }
     bool isCasez = (caseKeyword == slang::parsing::TokenKind::CaseZKeyword);
     if (caseKeyword == slang::parsing::TokenKind::CaseXKeyword) {
         throw CompilerError("casex not supported",
                             resolveSourceLoc(*caseStatement, ctx.sm));
     }
 
-    const auto caseLoc = resolveSourceLoc(*caseStatement, ctx.sm);
     const auto baselineDrivers = snapshotDrivers(ctx);
-    const CaseExpressionKind selectorKind = classifyCaseExpr(caseStatement->expr, ctx);
+    const CaseExpressionKind selectorKind = isInside ? CaseExpressionKind::Variable
+        : classifyCaseExpr(caseStatement->expr, ctx);
     const auto selectorConstValue = selectorKind == CaseExpressionKind::Constant
         ? tryEvaluateCaseConstantExpr(caseStatement->expr, ctx)
         : std::optional<BitVectorValue>{};
@@ -4045,7 +4055,7 @@ void resolveCaseStatementInPlace(
     // The selector is built here, before any branch changes the driver state.
     std::optional<SharedContext> sharedCtx;
     size_t selectorRoot = 0;
-    if (selectorKind != CaseExpressionKind::Constant) {
+    if (!isInside && selectorKind != CaseExpressionKind::Constant) {
         sharedCtx.emplace(ctx);
         selectorRoot = sharedCtx->add(caseStatement->expr);
     }
@@ -4060,6 +4070,18 @@ void resolveCaseStatementInPlace(
         WrittenRanges written;
     };
     std::vector<PendingConstantSelectorBranch> pendingConstantBranches;
+    std::vector<DFGNode*> insideMatches;
+    if (isInside) {
+        std::vector<std::vector<const ExpressionSyntax*>> itemLists;
+        for (const auto* item : caseStatement->items) {
+            if (item->kind != SyntaxKind::StandardCaseItem) continue;
+            auto& list = itemLists.emplace_back();
+            for (const auto* expr : item->as<StandardCaseItemSyntax>().expressions) {
+                list.push_back(expr);
+            }
+        }
+        insideMatches = buildInsideMatches(caseStatement->expr, itemLists, ctx, caseLoc);
+    }
 
     for (const auto* item : caseStatement->items) {
         if (item->kind == SyntaxKind::DefaultCaseItem) {
@@ -4076,17 +4098,21 @@ void resolveCaseStatementInPlace(
                                     resolveSourceLoc(caseItem, ctx.sm));
             }
 
-            if (selectorKind == CaseExpressionKind::Constant) {
+            if (isInside || selectorKind == CaseExpressionKind::Constant) {
                 std::vector<DFGNode*> itemMatches;
-                itemMatches.reserve(caseItem.expressions.size());
-                for (const auto* caseExpr : caseItem.expressions) {
-                    if (classifyCaseExpr(caseExpr, ctx) != CaseExpressionKind::Variable) {
-                        throw CompilerError(
-                            "Constant-expression case requires variable case items",
-                            resolveSourceLoc(*caseExpr, ctx.sm));
+                if (isInside) {
+                    itemMatches.push_back(insideMatches.at(pendingConstantBranches.size()));
+                } else {
+                    itemMatches.reserve(caseItem.expressions.size());
+                    for (const auto* caseExpr : caseItem.expressions) {
+                        if (classifyCaseExpr(caseExpr, ctx) != CaseExpressionKind::Variable) {
+                            throw CompilerError(
+                                "Constant-expression case requires variable case items",
+                                resolveSourceLoc(*caseExpr, ctx.sm));
+                        }
+                        itemMatches.push_back(normalizeCaseMatchExpr(
+                            ctx, caseExpr, *selectorConstValue, resolveSourceLoc(*caseExpr, ctx.sm)));
                     }
-                    itemMatches.push_back(normalizeCaseMatchExpr(
-                        ctx, caseExpr, *selectorConstValue, resolveSourceLoc(*caseExpr, ctx.sm)));
                 }
 
                 restoreDrivers(ctx, baselineDrivers);
@@ -4139,11 +4165,14 @@ void resolveCaseStatementInPlace(
     CaseMuxPlan plan;
     // Every key of one case MUX, disjoint (first claim wins) and budgeted while it is built.
     std::optional<MuxKeyClaims> claims;
-    if (selectorKind == CaseExpressionKind::Constant) {
-        const int constantSelectorWidth = constantExprWidth(
-            caseStatement->expr, &ctx.sm, &ctx.params, ctx.constScope(), &ctx.pkgRegistry);
-        if (constantSelectorWidth != 1) {
-            throw CompilerError("Constant-expression case selector must be exactly 1 bit wide", caseLoc);
+    if (isInside || selectorKind == CaseExpressionKind::Constant) {
+        if (!isInside) {
+            const int constantSelectorWidth = constantExprWidth(
+                caseStatement->expr, &ctx.sm, &ctx.params, ctx.constScope(), &ctx.pkgRegistry);
+            if (constantSelectorWidth != 1) {
+                throw CompilerError("Constant-expression case selector must be exactly 1 bit wide",
+                                    caseLoc);
+            }
         }
         // A 1-bit selector is 0 or 1 by bit pattern; its int64 may be -1 when signed (1'sb1),
         // so there is no further value check (case (1'sb1) is legal).

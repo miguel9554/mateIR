@@ -13,6 +13,7 @@
 
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
+#include "slang/syntax/SyntaxVisitor.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -1966,6 +1967,72 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
     return build(a, b);
 }
 
+std::vector<DFGNode*> buildInsideMatches(
+    const ExpressionSyntax* selector,
+    const std::vector<std::vector<const ExpressionSyntax*>>& itemLists,
+    ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
+    if (itemLists.empty()) return {};
+    AllSyntaxVisitor rejectWildcards([&](const SyntaxNode& node) {
+        std::string_view digits;
+        if (node.kind == SyntaxKind::IntegerVectorExpression) {
+            digits = node.as<IntegerVectorExpressionSyntax>().value.rawText();
+        } else if (node.kind == SyntaxKind::UnbasedUnsizedLiteralExpression) {
+            digits = node.as<LiteralExpressionSyntax>().literal.rawText();
+        }
+        if (digits.find_first_of("xXzZ?") != std::string_view::npos) {
+            throw CompilerError("inside: wildcard literals are not supported",
+                                resolveSourceLoc(node, ctx.sm));
+        }
+    });
+    SharedContext sc(ctx);
+    const size_t li = sc.add(selector);
+    struct InsideItem {
+        size_t valueOrLow;
+        std::optional<size_t> high;
+    };
+    std::vector<std::vector<InsideItem>> itemsByList;
+    for (const auto& list : itemLists) {
+        auto& items = itemsByList.emplace_back();
+        for (const auto* expr : list) {
+            rejectWildcards.visit(*expr);
+            if (expr->kind == SyntaxKind::ValueRangeExpression) {
+                const auto& range = expr->as<ValueRangeExpressionSyntax>();
+                if (range.op.kind != slang::parsing::TokenKind::Colon) {
+                    throw CompilerError("inside: only [lo:hi] ranges are supported, not +/- forms",
+                                        resolveSourceLoc(range, ctx.sm));
+                }
+                items.push_back({sc.add(range.left), sc.add(range.right)});
+            } else {
+                items.push_back({sc.add(expr), std::nullopt});
+            }
+        }
+    }
+    sc.type();
+    std::vector<DFGNode*> matches;
+    for (const auto& items : itemsByList) {
+        DFGNode* result = nullptr;
+        for (const auto& item : items) {
+            DFGNode* match;
+            if (item.high) {
+                auto* geq = emitComparison(sc, CompareKind::Ge, li, item.valueOrLow, ctx, loc);
+                auto* leq = emitComparison(sc, CompareKind::Le, li, *item.high, ctx, loc);
+                match = ctx.graph.bitwiseAnd(geq, leq);
+                match->type = Type::makeInteger(1, false);
+                match->loc = loc;
+            } else {
+                match = emitComparison(sc, CompareKind::Eq, li, item.valueOrLow, ctx, loc);
+            }
+            result = result ? ctx.graph.bitwiseOr(result, match) : match;
+            result->type = Type::makeInteger(1, false);
+        }
+        if (!result) result = ctx.graph.constant(0);
+        result->type = Type::makeInteger(1, false);
+        result->loc = loc;
+        matches.push_back(result);
+    }
+    return matches;
+}
+
 // `a == b` / `a != b` between two unpacked struct values of the same type: every leaf compared,
 // the results AND-ed (IEEE 1800-2023 7.2.1: structs are equal when every member is). A non-struct
 // operand, or a different struct type, is an error.
@@ -3474,52 +3541,12 @@ ExprValue buildExprScalarImpl(
         }
 
         case SyntaxKind::InsideExpression: {
-            // The expression and every value / range bound are one shared context (§11.8.1).
-            auto& inside = expr->as<InsideExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            SharedContext sc(ctx);
-            const size_t li = sc.add(inside.expr);
-            struct InsideItem { bool range; size_t a; size_t b; };
-            std::vector<InsideItem> items;
-            for (const auto* rangeExpr : inside.ranges->valueRanges) {
-                if (rangeExpr->kind == SyntaxKind::ValueRangeExpression) {
-                    auto& vr = rangeExpr->as<ValueRangeExpressionSyntax>();
-                    if (vr.op.kind != slang::parsing::TokenKind::Colon) {
-                        throw CompilerError(
-                            "inside: only [lo:hi] ranges are supported, not +/- forms",
-                            loc);
-                    }
-                    const size_t lo = sc.add(vr.left);
-                    const size_t hi = sc.add(vr.right);
-                    items.push_back({true, lo, hi});
-                } else {
-                    items.push_back({false, sc.add(rangeExpr), 0});
-                }
-            }
-            sc.type();
-            DFGNode* result = nullptr;
-            for (const auto& item : items) {
-                DFGNode* match;
-                if (item.range) {
-                    auto* geq = emitComparison(sc, CompareKind::Ge, li, item.a, ctx, loc);
-                    auto* leq = emitComparison(sc, CompareKind::Le, li, item.b, ctx, loc);
-                    match = ctx.graph.bitwiseAnd(geq, leq);
-                } else {
-                    match = emitComparison(sc, CompareKind::Eq, li, item.a, ctx, loc);
-                }
-                match->type = Type::makeInteger(1, false);
-                match->loc = loc;
-                result = result ? ctx.graph.bitwiseOr(result, match) : match;
-                result->type = Type::makeInteger(1, false);
-            }
-
-            if (!result) {
-                // empty range list — never matches
-                result = ctx.graph.constant(0);
-            }
-            result->type = Type::makeInteger(1, false);
-            result->loc = loc;
-            return scalarValue(ieee::selfOneBit(), result);
+            const auto& inside = expr->as<InsideExpressionSyntax>();
+            std::vector<const ExpressionSyntax*> items;
+            for (const auto* item : inside.ranges->valueRanges) items.push_back(item);
+            return scalarValue(ieee::selfOneBit(),
+                buildInsideMatches(inside.expr, {std::move(items)}, ctx,
+                                   resolveSourceLoc(*expr, ctx.sm)).front());
         }
 
         case SyntaxKind::ConditionalExpression: {

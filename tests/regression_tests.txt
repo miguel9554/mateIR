@@ -679,3 +679,8 @@ enum_base_ascending_range_fail FAIL enum_base_ascending_range_fail.sv:6:18: enum
 enum_base_offset_range_typedef_fail FAIL enum_base_offset_range_typedef_fail.sv:7:18: enum base range must be [N-1:0], got [4:1]
 comb_loop_alias_fail FAIL comb_loop_alias_fail.sv:6:17: Combinational loop(s) detected in module 'comb_loop_alias_fail' involving signal
 comb_loop_alias_instance_fail FAIL comb_loop_alias_instance_fail.sv:10:17: Combinational loop(s) detected in module 'comb_loop_alias_instance_fail' involving signal
+case_inside PASS
+case_inside_wildcard_fail FAIL case_inside_wildcard_fail.sv:9:13: inside: wildcard literals are not supported
+inside_wildcard_fail FAIL inside_wildcard_fail.sv:8:24: inside: wildcard literals are not supported
+case_matches_fail FAIL case_matches_fail.sv:8:9: case ... matches is not supported
+casez_inside_fail FAIL casez_inside_fail.sv:8:9: inside requires case, not casez or casex

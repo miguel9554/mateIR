@@ -2671,6 +2671,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         if (packedRun.empty() && currentSelectedType && currentSelectedType->hasElementLeaves() &&
             !inUnionView) {
             if (!isBitSelect) {
+                validateArraySliceDirection(currentSelectedType->outerDim(), selector, ctx, assignLoc);
                 throw CompilerError(
                     (currentSelectedType->isStruct() && currentSelectedType->unpacked_dims.empty())
                         ? "Range-select on a packed array of structs is not supported"

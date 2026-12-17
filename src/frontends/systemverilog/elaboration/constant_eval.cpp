@@ -494,10 +494,17 @@ static SelectStep constantSelectStep(const Type& type, const SelectorSyntax* sel
             throwUnsupported("Unsupported selector kind in constant expression: " +
                              std::string(toString(selector->kind)), loc);
     }
-    if (type.isStruct() && !type.packed_dims.empty() && type.unpacked_dims.empty()) {
-        throwUnsupported("Range-select on a packed array of structs is not supported", loc);
-    }
     const auto& range = selector->as<RangeSelectSyntax>();
+    if (type.hasElementLeaves()) {
+        if (kind == ConstSelectKind::Range) {
+            const int64_t left = evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
+            const int64_t right = evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
+            validateRangeDirection(type.outerDim(), left, right, loc);
+        }
+        throwUnsupported(type.unpacked_dims.empty()
+                             ? "Range-select on a packed array of structs is not supported"
+                             : "Range-select on unpacked array is not supported", loc);
+    }
     const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
     const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
     return packedStepFromConstant(type, kind, a, b, loc);
@@ -1312,6 +1319,12 @@ Type ConstEvaluator::selectOf(const IdentifierSelectNameSyntax& sel, BitVectorVa
         throwUnsupported("Parameter '" + name + "' not found in context", loc(&sel));
     }
     const ConstantValue& base = *resolved.value();
+    if (!base.type().unpacked_dims.empty() && !sel.selectors.empty()) {
+        const auto* selector = sel.selectors[0]->selector;
+        if (selector && selector->kind == SyntaxKind::SimpleRangeSelect) {
+            constantSelectStep(base.type(), selector, ctx_, pkgRegistry_, scope_, sm_, &sel);
+        }
+    }
     const Type flat = scalarConstantType(base, "Parameter '" + name + "'", loc(&sel));
     BitVectorValue bits;
     if (value) bits = scalarConstantBits(base, flat);

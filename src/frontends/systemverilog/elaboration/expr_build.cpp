@@ -875,6 +875,9 @@ static ExprValue applySelector(const ExprValue& input,
     } else if (selector.kind == SyntaxKind::SimpleRangeSelect ||
                selector.kind == SyntaxKind::AscendingRangeSelect ||
                selector.kind == SyntaxKind::DescendingRangeSelect) {
+        if (value.type.hasElementLeaves()) {
+            validateArraySliceDirection(value.type.outerDim(), selector, ctx, loc);
+        }
         if (value.type.isStruct() && !value.type.packed_dims.empty() &&
             value.type.unpacked_dims.empty()) {
             throw CompilerError(

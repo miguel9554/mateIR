@@ -481,6 +481,18 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
     bool baseSigned = true;  // the default base type is int
     if (syntax.baseType) {
         const Type base = resolveType(*syntax.baseType, ctx, scope, pkgRegistry, sm);
+        for (const Dimension& dim : base.packed_dims) {
+            // The enum keeps only the base width, so a range that is not [N-1:0] would
+            // renumber the bits of selects on the enum.
+            if (dim.right != 0 || dim.left < 0) {
+                const std::optional<SourceLoc> baseLoc =
+                    sm ? std::optional<SourceLoc>(resolveSourceLoc(*syntax.baseType, *sm))
+                       : std::nullopt;
+                throw CompilerError(std::format(
+                    "enum base range must be [N-1:0], got [{}:{}] in '{}'",
+                    dim.left, dim.right, enumBaseTypeText(syntax)), baseLoc);
+            }
+        }
         width = base.width;
         baseSigned = base.isSigned();
     }

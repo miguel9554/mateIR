@@ -2,6 +2,7 @@
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
+#include "util/source_loc_resolve.h"
 
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
@@ -88,6 +89,24 @@ static Type elementAfter(const Type& cur, const IndexedDim& base) {
     return asUnsigned(after);
 }
 
+void validateRangeDirection(const Dimension& dim, int64_t left, int64_t right,
+                            const std::optional<SourceLoc>& loc) {
+    if ((left < right && dim.left > dim.right) || (left > right && dim.left < dim.right)) {
+        throw CompilerError(std::format(
+            "Select [{}:{}] has the opposite direction to declared range [{}:{}]",
+            left, right, dim.left, dim.right), loc);
+    }
+}
+
+void validateArraySliceDirection(const Dimension& dim, const SelectorSyntax& selector,
+                                 ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
+    if (selector.kind != SyntaxKind::SimpleRangeSelect) return;
+    const auto& range = selector.as<RangeSelectSyntax>();
+    const auto left = tryConstant(range.left, ctx);
+    const auto right = tryConstant(range.right, ctx);
+    if (left && right) validateRangeDirection(dim, *left, *right, loc);
+}
+
 SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t a, int64_t b,
                                   const std::optional<SourceLoc>& loc) {
     const IndexedDim base = indexedDim(cur, loc);
@@ -105,6 +124,7 @@ SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t
         case ConstSelectKind::Element:
             break;
         case ConstSelectKind::Range:
+            validateRangeDirection(base.dim, a, b, loc);
             idxB = b;
             break;
         case ConstSelectKind::IndexedUp:
@@ -163,7 +183,8 @@ static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
     if (selector.kind == SyntaxKind::SimpleRangeSelect) {
         const int64_t left = requireConstant(rangeSelect.left, ctx);
         const int64_t right = requireConstant(rangeSelect.right, ctx);
-        return packedStepFromConstant(cur, ConstSelectKind::Range, left, right, loc);
+        return packedStepFromConstant(cur, ConstSelectKind::Range, left, right,
+                                      loc ? *loc : resolveSourceLoc(selector, ctx.sm));
     }
 
     const bool up = selector.kind == SyntaxKind::AscendingRangeSelect;

@@ -50,6 +50,13 @@ struct SelectStep {
 //   IndexedDown:  a = base, b = width   ([a -: b])
 enum class ConstSelectKind { Element, Range, IndexedUp, IndexedDown };
 
+void validateRangeDirection(const Dimension& dim, int64_t left, int64_t right,
+                            const std::optional<SourceLoc>& loc);
+
+// Check a simple range even on aggregates whose slices cannot be lowered.
+void validateArraySliceDirection(const Dimension& dim, const slang::syntax::SelectorSyntax& selector,
+                                 ResolutionContext& ctx, const std::optional<SourceLoc>& loc);
+
 // Context-free core of resolveSelectPath for one constant selector over a packed value of type
 // `base`: lowOffset, width and `after` (static step). The only place packed offsets are
 // computed; resolveSelectPath and the constant evaluator both call it. Throws a located

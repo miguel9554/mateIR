@@ -662,3 +662,15 @@ union_top_ports PASS
 union_signed_member PASS
 union_modport_members PASS
 union_generate PASS
+reversed_select_read_fail FAIL reversed_select_read_fail.sv:7:28: Select [0:3] has the opposite direction to declared range [7:0]
+reversed_select_write_fail FAIL reversed_select_write_fail.sv:10:9: Select [3:0] has the opposite direction to declared range [0:7]
+reversed_select_packed_fail FAIL reversed_select_packed_fail.sv:9:21: Select [0:1] has the opposite direction to declared range [1:0]
+reversed_select_unpacked_read_fail FAIL reversed_select_unpacked_read_fail.sv:12:24: Select [1:0] has the opposite direction to declared range [0:3]
+reversed_select_unpacked_write_fail FAIL reversed_select_unpacked_write_fail.sv:10:12: Select [0:1] has the opposite direction to declared range [3:0]
+reversed_select_struct_fail FAIL reversed_select_struct_fail.sv:10:28: Select [3:0] has the opposite direction to declared range [0:7]
+reversed_select_union_fail FAIL reversed_select_union_fail.sv:11:9: Select [3:0] has the opposite direction to declared range [0:7]
+reversed_select_port_fail FAIL reversed_select_port_fail.sv:9:48: Select [3:0] has the opposite direction to declared range [0:7]
+reversed_select_constant_fail FAIL reversed_select_constant_fail.sv:8:32: Select [3:0] has the opposite direction to declared range [0:7]
+select_direction_legal PASS
+enum_base_ascending_range_fail FAIL enum_base_ascending_range_fail.sv:6:18: enum base range must be [N-1:0], got [0:2]
+enum_base_offset_range_typedef_fail FAIL enum_base_offset_range_typedef_fail.sv:7:18: enum base range must be [N-1:0], got [4:1]

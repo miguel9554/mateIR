@@ -538,3 +538,6 @@ unpacked_struct_rba_cast_fail FAIL read before assigned
 unpacked_struct_rba_eq_fail FAIL read before assigned
 unpacked_struct_rba_tern_fail FAIL read before assigned
 unpacked_struct_rba_func_fail FAIL read before assigned
+bits_unevaluated_operand PASS
+bits_unevaluated_operand_fail FAIL bits_unevaluated_operand_fail.sv:14:18
+bits_unevaluated_call PASS

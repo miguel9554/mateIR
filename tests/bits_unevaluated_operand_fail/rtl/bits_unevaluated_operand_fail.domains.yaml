@@ -1,0 +1,14 @@
+module_name: bits_unevaluated_operand_fail
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+      - d
+      - bits_v
+      - q

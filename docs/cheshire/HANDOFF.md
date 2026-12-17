@@ -59,6 +59,22 @@ The last seven have no guard around them in the source. User decisions (2026-12-
 - **Package imports:** `pkg::name` and `pkg::*`, inside packages and modules.
 - No class support: the CVA6 tracer classes are guarded out.
 
+## Progress on `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`)
+
+Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire-probe/`. Baseline there: the same 29 errors.
+
+| Item | Regression | `--vcd` | Cheshire errors |
+|---|---|---|---|
+| 1. `$bits` operand unevaluated | 531/531 | 273/273 | not rerun (no error of this kind in the 29) |
+
+User decisions added 2026-12-17:
+
+- **Constant evaluation of user functions** (`localparam X = f(Cfg)`, `cheshire_soc.sv:240,241,343,629`) is deferred. It
+  will probably block elaboration after the 29 errors. Report what it blocks; do not implement it.
+- `package_import_fail` changes to `export imported_pkg::*;`; its current `import` snippet moves to a PASS test.
+
+Package imports follow `package-imports-design.md`.
+
 ## Package imports: why the patch was rejected
 
 `package-imports.rejected.patch` is a starting point, not something to apply as is.
@@ -86,9 +102,11 @@ add the test list entries by hand.
   an empty token). `buildStructType` now tests for the keyword (`packed.kind == TokenKind::PackedKeyword`) and every
   struct type goes through it, including file-scope typedef aliases. Type localparams still reject
   unpacked structs ("Unpacked structs in type localparams are not supported").
-- **`$bits(x)` counts as a read of `x`** (`expr_build.cpp`, `buildExprValue(argument)` in the `$bits` case): legal code
-  that asks for the width of a not yet assigned variable fails with "read before assigned". `main` before the merge
-  accepted it. `buildExprValueRaw` would avoid the check for simple operands.
+- `$bits` (fixed on `cheshire-finish`): the operand is unevaluated, so it is no read, and a call in it is not inlined and
+  writes nothing. Consequence: errors in the body of a function called only inside `$bits` are not reported, as for a
+  function that is never called.
+- Legal code mate rejects, found while reviewing `$bits` (not fixed): `v ? u : v` with a multi-bit condition (DFG validate
+  error, 1-bit MUX keys), default subroutine arguments, output actuals that are not a simple identifier.
 - **A struct member that is never driven silently reads 0** (`hierarchy_elaboration.cpp:138-143` connects every leaf to
   `constant(0)`), packed or unpacked; a plain signal is an error. Verilator also reads 0, so no test sees it. Making it an
   error may reject designs accepted today: measure on the tests and Cheshire, then ask the user.

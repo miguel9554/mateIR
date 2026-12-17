@@ -3469,6 +3469,45 @@ SubroutineResult inlineSubroutineCall(
         }
     }
     sub.current_return_var = retName;       // allows case/if arms to convert 'return' to assignment
+    if (ctx.in_unevaluated_operand) {
+        // The call is never evaluated ($bits operand): only its type is used. The callee is
+        // resolved and the actuals above are built (an invalid one is an error), but the body is
+        // not inlined and no output is copied out, so nothing is written. The value is an X
+        // placeholder of the declared return type.
+        const auto callLoc = resolveSourceLoc(invoc, ctx.sm);
+        for (const auto& binding : outputBindings) {
+            if (binding.second->kind != SyntaxKind::IdentifierName)
+                throw CompilerError("Output argument must be a simple identifier", callLoc);
+            buildExprValue(binding.second, ctx);  // the actual must exist; it is not written
+        }
+        DFGNode* placeholder = nullptr;
+        std::optional<ExprValue> aggregatePlaceholder;
+        if (returnVarType && returnVarType->isSingleStruct()) {
+            std::vector<AggregateLeafBinding> plan;
+            collectAggregateLeafPlan(*returnVarType, "", {}, plan);
+            ExprValue value{.type = *returnVarType, .scalar = nullptr, .leaves = {},
+                            .leaf_paths = {}};
+            for (const auto& leaf : plan) {
+                DFGNode* leafX = ctx.graph.x(dfgWidthType(leaf.leaf_type.width));
+                leafX->loc = callLoc;
+                value.leaves.push_back(leafX);
+                value.leaf_paths.push_back(leaf.path);
+            }
+            value.leaf_types = aggregateLeafTypes(*returnVarType);
+            aggregatePlaceholder = std::move(value);
+        } else if (returnVarType) {
+            placeholder = ctx.graph.x(dfgWidthType(returnVarType->width));
+            placeholder->loc = callLoc;
+        }
+        auto& env = *ctx.write_env;
+        for (auto it = env.targets.begin(); it != env.targets.end();) {
+            it = it->first.sym >= callSymbolMark ? env.targets.erase(it) : std::next(it);
+        }
+        for (auto it = env.arm_written.begin(); it != env.arm_written.end();) {
+            it = it->first.sym >= callSymbolMark ? env.arm_written.erase(it) : std::next(it);
+        }
+        return SubroutineResult{placeholder, std::move(aggregatePlaceholder)};
+    }
     DFGNode* result = nullptr;
     try {
         for (const auto* item : decl->items) {
@@ -4311,6 +4350,11 @@ public:
     }
 
     void handle(const InvocationExpressionSyntax& node) {
+        // A $bits operand is never evaluated: calls in it write nothing.
+        if (node.left->kind == SyntaxKind::SystemName &&
+            node.left->as<SystemNameSyntax>().systemIdentifier.valueText() == "$bits") {
+            return;
+        }
         collectOutputActuals(node);
         visitDefault(node);
     }

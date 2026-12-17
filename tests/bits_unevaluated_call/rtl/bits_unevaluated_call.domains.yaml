@@ -1,0 +1,21 @@
+module_name: bits_unevaluated_call
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+      - d
+      - bits_side
+      - bits_out
+      - bits_unassigned
+      - bits_partial
+      - bits_local
+      - bits_ff
+      - bits_scan
+      - ff_out
+      - data_out

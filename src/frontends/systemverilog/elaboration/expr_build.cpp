@@ -361,7 +361,10 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
 //   Param / Localparam / Genvar / EnumMember / LoopVar  constant from the scope's ParameterContext
 //   Net / Var / Port / Flop / SubroutineLocal  current value (a Flop reads its .q leaf)
 // Throws when `value` still carries bits that were never written (no select dropped them).
-static void requireAssigned(const ExprValue& value, const std::optional<SourceLoc>& loc) {
+// An unevaluated operand ($bits argument, IEEE 1800-2023 20.6.2) reads nothing: skipped there.
+static void requireAssigned(const ResolutionContext& ctx, const ExprValue& value,
+                            const std::optional<SourceLoc>& loc) {
+    if (ctx.in_unevaluated_operand) return;
     if (value.unassigned) throwReadBeforeAssigned(*value.unassigned, value.unassigned->ranges, loc);
     for (const auto& leaf : value.leaf_unassigned) {
         if (leaf) throwReadBeforeAssigned(*leaf, leaf->ranges, loc);
@@ -377,7 +380,7 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,
                                          ResolutionContext& ctx) {
     ExprValue value = exprValueFromIdentifierRaw(baseName, loc, ctx);
-    requireAssigned(value, loc);
+    requireAssigned(ctx, value, loc);
     return value;
 }
 
@@ -452,11 +455,16 @@ static ExprValue exprValueFromIdentifierRaw(const std::string& baseName,
     // A function/task local, formal or return variable only has a value once assigned.
     if (sym->kind == SymKind::SubroutineLocal) {
         DFGNode* current = readCurrent(ctx, TargetKey{sym->id, "", TargetRole::Value});
-        if (!current) {
-            throw CompilerError("Function local '" + baseName + "' is read before it is assigned", loc);
-        }
         if (!declaredType) {
             throw CompilerError("Function local '" + baseName + "' has no declared type", loc);
+        }
+        if (!current && ctx.in_unevaluated_operand) {
+            // Only the type is used: an X placeholder stands in for the never-evaluated value.
+            current = ctx.graph.x(dfgWidthType(declaredType->width));
+            current->loc = loc;
+        }
+        if (!current) {
+            throw CompilerError("Function local '" + baseName + "' is read before it is assigned", loc);
         }
         return ExprValue{.type = *declaredType, .scalar = current, .leaves = {}, .leaf_paths = {},
                          .leaf_types = {}, .fill_literal = false,
@@ -601,7 +609,7 @@ static ExprValue selectDynamicElement(const ExprValue& value,
     if (!value.type.hasElementLeaves()) {
         throw CompilerError("Dynamic element index on non-array expression", loc);
     }
-    requireAssigned(value, loc);  // any element can be read
+    requireAssigned(ctx, value, loc);  // any element can be read
 
     const Dimension dim = value.type.outerDim();
     int64_t lo = std::min<int64_t>(dim.left, dim.right);
@@ -653,7 +661,7 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
     if (!value.scalar) {
         throw CompilerError("Dynamic packed index on non-packed scalar expression", loc);
     }
-    requireAssigned(value, loc);  // any element can be read
+    requireAssigned(ctx, value, loc);  // any element can be read
 
     // The selector is self-determined (IEEE 1800-2023 §11.6.1): its width and sign are the
     // IEEE type of the index expression.
@@ -749,7 +757,7 @@ static ExprValue selectStructField(const ExprValue& value,
 static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep& step,
                                         ResolutionContext& ctx,
                                         const std::optional<SourceLoc>& loc) {
-    requireAssigned(value, loc);  // the window moves over the whole value
+    requireAssigned(ctx, value, loc);  // the window moves over the whole value
     const int64_t count = step.count;
     const int64_t elems = step.elems;
     const DynamicReadSelector sel = dynamicReadSelector(buildScalarExprValue(step.index, ctx), loc);
@@ -2155,7 +2163,7 @@ ExprValue buildExprValue(
         ResolutionContext& ctx
 ) {
     ExprValue value = buildExprValueRaw(expr, ctx);
-    if (expr) requireAssigned(value, resolveSourceLoc(*expr, ctx.sm));
+    if (expr) requireAssigned(ctx, value, resolveSourceLoc(*expr, ctx.sm));
     return value;
 }
 
@@ -3468,7 +3476,17 @@ ExprValue buildExprScalarImpl(
                             argument, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm)) {
                         width = *staticWidth;
                     } else {
-                        width = bitstreamWidth(buildExprValue(argument, ctx).type);
+                        // Only the argument's type is used; it is never evaluated, so reading
+                        // not-yet-assigned bits of it is legal.
+                        const bool saved = ctx.in_unevaluated_operand;
+                        ctx.in_unevaluated_operand = true;
+                        try {
+                            width = bitstreamWidth(buildExprValue(argument, ctx).type);
+                        } catch (...) {
+                            ctx.in_unevaluated_operand = saved;
+                            throw;
+                        }
+                        ctx.in_unevaluated_operand = saved;
                     }
                     auto* node = ctx.graph.constant(width);
                     node->type = dfgWidthType(32);

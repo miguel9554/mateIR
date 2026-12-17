@@ -167,6 +167,9 @@ using BlockWritePrefixes = std::map<SymbolId, std::vector<BlockWritePrefix>>;
 struct ResolutionState {
     Module* thisModule = nullptr;
     bool is_sequential = false;
+    // True while building an unevaluated operand ($bits argument): only its type is used, so
+    // reading bits not yet assigned is not an error. Inherited by child scopes.
+    bool in_unevaluated_operand = false;
     std::vector<EventTriggerFact> triggers;
     FrontendDomainFacts* domain_facts = nullptr;
     ModuleOccurrenceKey occurrence;

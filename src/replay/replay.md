@@ -1,7 +1,7 @@
 # mate-replay: offline reconstruction of MATE_DPI_RECORD recordings
 
 Input: a recording (`src/abi/dpi_recording_format.md`) and the MateIR the model was generated from. Output: a VCD
-that is a serialization of the MateIR (see "Names").
+or an FST (`mate-replay fst`, see "FST output") that is a serialization of the MateIR (see "Names").
 Plan and rationale: `docs/plan_dpi_recording.md`, `docs/plan_vcd_canonical.md` (local).
 
 ## Getting the model: one binary per design
@@ -14,6 +14,7 @@ design's generated archive `<top>_dpi.a` by the per-test make flow:
     make -C tests/<name>/work/verilator replay    DPI=1      # -> tests/<name>/rtl/generated/mate-replay
     IR=tests/<name>/rtl/generated/<top>.mateir.json                    # the IR the model was generated from
     mate-replay vcd run.rec --ir $IR -o run.vcd [--threads N] [--from T --to T]
+    mate-replay fst run.rec --ir $IR -o run.fst [--threads N] [--from T --to T]   # the same waveform as an FST, see below
     mate-replay query run.rec --ir $IR --signals a,b --from 100ns --to 200ns     # window query, see below
     mate-replay list  run.rec --ir $IR '*regfile*'                              # variable names
 
@@ -25,7 +26,7 @@ the header check proves.
 
 ## The IR file and the names
 
-`--ir <file>` is required by `vcd`, `query`, `list` and `compare` (`index` and `info` only read the recording). Its FNV-1a hash (the one `mate --ir`
+`--ir <file>` is required by `vcd`, `fst`, `query`, `list` and `compare` (`index` and `info` only read the recording). Its FNV-1a hash (the one `mate --ir`
 records) must equal the recording header's `ir_hash`: a different file or a missing one is an error naming both hashes. The
 replay builds one **name table** from the IR
 (`src/replay/name_table.cpp`) and maps it onto the model's observables by their full paths.
@@ -214,11 +215,74 @@ single-signal query = 1.6 ms (sync wire), 0.4 ms (flop Q), 6.9 ms (async wire); 
 process start are on top (process wall about 9 to 16 ms). Acceptance: tests/check_dpi_query.py (accept / perf / errors).
 
 
+## FST output
+
+`mate-replay fst` takes every option of `vcd` (`--threads`, `--from`/`--to`, `--index`, `--interval`, `--no-rebuild-index`) and
+writes the same variables, scopes, ranges, parameter constants, timescale, shared alias ids and value changes. There is one
+name table, one scope tree (`Replayer::Impl::root`: the VCD header text and the FST declarations are both written from it) and one
+time-ordered merge (`Replayer::writeWaveform`): the merge hands its value lines (`b<bits> <id>` / `<bit><id>`) and timestamps to a sink, a
+file for the VCD or `FstOutput` (`fst_output.cpp`) for the FST, which decodes the id, looks up the fstapi handle declared for it
+(variables sharing an id are one handle plus alias declarations) and calls `fstWriterEmitValueChange`. A VCD run is unchanged.
+
+* **fstapi** is the one shipped with Verilator (`$(verilator --getenv VERILATOR_ROOT)/include/gtkwave/{fstapi,fastlz,lz4}.c`), compiled into
+  `libmate-replay.a` with Verilator's own configuration (LZ4 packing, writer thread) and linked with zlib (`-lz`; `tests/common/verilator.mk`
+  adds it to the `make replay` link through `build/<preset>/mate-replay.libs`). Nothing is vendored. When `verilator`, one of these files or zlib is
+  missing, CMake prints a warning with the reason, `libmate-replay.a` is built with `fst_output_unsupported.cpp` instead, and every command but
+  `fst` works as before; `mate-replay fst` then exits nonzero with "built without FST support (<reason>)". fstapi is compiled without
+  `FST_REMOVE_DUPLICATE_VC`, so it stores every write verbatim (nothing is dropped or overlaid), which the read-back relies on.
+* **Target**: fstapi needs a seekable file, creates side files and unlinks its output, so `OUT` must be absent or a regular file
+  (`/dev/null`, FIFOs, directories and symlinks are rejected before the replay starts). The stream is written to
+  `<dir of OUT>/.mate-fst-XXXXXX/trace.fst` and renamed over `OUT` only after it was closed and read back; the directory is removed on every
+  failure, on SIGINT/SIGTERM/SIGHUP/SIGXFSZ, on SIGBUS/SIGSEGV/SIGABRT (not under ASan, which keeps its own handlers) and on `exit()` inside
+  fstapi (it calls `exit(255)` on some internal failures). The handler only uses async-signal-safe calls (it unlinks the two files fstapi
+  leaves there, `trace.fst` and `trace.fst.hier`, and `rmdir`s the directory), a signal that was ignored at start (`nohup`) stays ignored, and a
+  crash signal prints "crashed while writing the FST output (possibly because the disk is full)", not a diagnosis. Remaining hole: the
+  reader's own transient `.hier_<pid>_<ptr>` file (unlinked by fstapi right after it is opened) can keep the directory if a signal hits that
+  window. Make sure the filesystem of `OUT` has room for the result and the `.hier` file (together about the size of the result before
+  compression). fstapi's other side files are made with `tmpfile()`, so they live in `$TMPDIR` or `/tmp`, NOT next to `OUT`: a full
+  `/tmp` fails the run too (the error says to check both).
+* **Write errors**: fstapi does not report failed writes, and it writes the hierarchy block last, which a value-change iteration never
+  reads: a file cut short can decode as a valid file with zero variables. A full disk typically faults its memory-mapped side files
+  (reported as a crash, exit by signal, nothing left behind); otherwise `finish()` decodes the completed file with fstapi's reader
+  and requires (1) the hierarchy: scope, variable and alias counts, the declaration sequence (scope and variable names with the range as stored, kind, width, handle, alias) hashed in order,
+  the maximum handle and the timescale; (2) every value change handed to the writer to come back: the count and the sum of a hash of
+  (time, handle, value) over all of them (order-independent, because the reader orders changes of one timestamp by handle). The check costs
+  one decode pass (ibex_top coremark, 50k cycles: FST 1.43 s at 1 thread, 0.94 s at 16, against 1.38 / 0.94 s with a count-only check).
+  fstapi's reader is not safe on a damaged file (`fstReaderIterateHier` loops forever when the hierarchy ends inside a name, found by the
+  free-space sweep; some paths call `exit(255)`), so the read-back runs in a forked child that reports over a pipe: the hierarchy must be
+  answered within 30 s + 20 us per declared variable, the value changes within 10 s + 1 s per 2 MB of file + 1 s per 5 million changes
+  (the decoding cost follows the number of changes, not the size of the file: 400M changes in a 981 kB file took 5.6 s); a child that dies,
+  exits or is silent for longer fails the run (and is killed); it also dies with the parent (PR_SET_PDEATHSIG), and has no timer of its own.
+  tests/fst_readback_test.cpp (run by the selftest) proves that a changed name, range or timescale is refused. The sweep proves the checks: with only the old count check,
+  it finds a free-space setting that publishes a file without hierarchy (rc 0).
+* **Empty window**: a window without any value change gives a FST with the same declarations as the VCD and no value change of its own.
+  fstapi cannot write a file without a value section (a timestamp without changes crashes it in this version): when no timestamp was
+  ever written, its close writes, at time 0, the initial value (all `x`) of every variable, and `finish()` expects exactly those
+  (one per distinct handle). They are not changes (a variable is `x` before its first write), the comparison with the VCD ignores them.
+* **Memory**: the FST path holds what the VCD path holds (the per-segment, per-stream value text of the merge input) plus fstapi's
+  buffers (one section of value changes, up to 128 MB, and a second copy in the writer thread). It never holds the formatted VCD of the
+  whole run. Peak RSS on ibex_top coremark: 50k cycles 198 MB (VCD) / 326 MB (FST); full run (569k cycles, 1.6 GB of VCD, 43 MB of FST)
+  2.19 GB (VCD) / 2.45 GB (FST), at 1 and at 16 threads (`tests/check_fst_replay.py bench`; the 2 GB is the merge input both paths share).
+* **Reading**: GTKWave, Surfer and `fst2vcd` (none is in the dev container) open the file; `vcd2fst`-style tools are not needed.
+  A variable is `name [hi:lo]` as in the VCD.
+
 ## Checks and written exceptions
 
 `python tests/regression.py --vcd` (the VCD flavour; the port regression is the same command without the flag): comparator selftest,
 then for every PASS test record -> `make replay` -> `vcd --ir` -> strict `compare` with the Verilator VCD. Long cases are capped (`--vcd-cycles`, default 50000 cycles).
 `python tests/check_dpi_replay.py suite|selftest|window|truncate|perf|errors|noobs` and `tests/check_dpi_query.py` run the same pieces.
+The suite (and so `regression.py --vcd`) also checks the FST output on `FST_CASES` (structs, interface arrays, packed arrays of structs,
+multi-clock, async, wide vectors, parameters, unpacked structs, ibex_top:coremark): `tests/check_fst_replay.py` decodes the FST with a reader
+built on the same fstapi (`tests/fst_reader.cpp`) and compares timescale, scopes, declarations (name, kind, width, range), the alias partition and
+EVERY value transition with the VCD of the same recording, for 1 and 16 threads (the VCDs must also be byte-identical), a mid-run window and a
+recording cut at 60% of its record bytes. Its own self-test (a tampered value, timestamp, alias split, alias merge and range must fail), the
+rejected / replaced / failed target checks, the signal checks (SIGHUP and SIGSEGV while writing, SIGHUP ignored at start, `ulimit -f` with
+SIGXFSZ default and ignored) run on the first case, an empty window and a free-space sweep run on every / on a small case: the sweep sets the free
+space of a dedicated 16 MB tmpfs (`/mate-small`, mounted by `scripts/docker-run.sh`; `MATE_SMALL_TMPFS` overrides) to every page from 0 to
+a few pages past the first success, and each run must either fail (nonzero, previous target byte-identical, no temporary directory) or decode to
+exactly the VCD. Without that tmpfs the sweep prints `SKIPPED` in the summary. A filtered run (`--test`) checks the selected cases; the tamper
+self-test runs on the first selected case that has aliases and ranges and says so when none has. There is no independent FST
+reader in the container, so the decoder is fstapi itself (reader and writer share the library, not the code paths).
 The selftest tampers a copy of the Verilator VCD. Its candidates are chosen deterministically among the variables the untampered
 comparison really compared (`compare --list-compared`), and a tampering that compares clean FAILS the selftest (it never moves on
 to another candidate). Each must fail with its own message naming the variable: a wrong value of a toggling sync signal, of a flop Q,

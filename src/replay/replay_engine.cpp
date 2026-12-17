@@ -2,6 +2,7 @@
 
 #include "abi/abi_native_internal.h"
 #include "mateir/mateir.h"
+#include "replay/fst_output.h"
 #include "replay/name_table.h"
 #include "util/source_loc.h"
 
@@ -176,6 +177,17 @@ struct Replayer::Impl {
     std::vector<Stream> streams;
     std::vector<uint32_t> cell_of_word;
 
+    // The declarations of the waveform: the one scope tree both outputs are written from (header_text for the VCD,
+    // FstOutput declarations for the FST), so names, ranges, scopes and shared ids exist once.
+    struct Var {
+        std::string id, name, range;
+        uint32_t width = 0;
+    };
+    struct Scope {
+        std::map<std::string, Scope> kids;
+        std::vector<Var> vars;
+    };
+    Scope root;
     std::string header_text;
     std::string const_text;  // value lines of the parameter constants (written at time 0)
     std::vector<std::string> notes;  // leaves shown with their alias root's stream (see NameTable::overrides)
@@ -444,19 +456,15 @@ void Replayer::Impl::build(const MateIR& ir, std::vector<SigInfo>& sigs, std::st
         }
     }
 
-    // ---- header text: scope tree, $var per variable, parameter constants ----
-    struct Node {
-        std::map<std::string, Node> kids;
-        std::vector<std::string> vars;
-    };
-    Node root;
+    // ---- scope tree, one variable per declaration, parameter constants ----
+    root = Scope{};
     sigs.clear();
     std::set<int32_t> param_done;
     for (size_t k = 0; k < decls.size(); ++k) {
         const Decl& d = decls[k];
-        Node* n = &root;
+        Scope* n = &root;
         for (const auto& s : d.scope) n = &n->kids[s];
-        n->vars.push_back(std::format("$var wire {} {} {}{}{} $end\n", d.width, var_id[k], d.name, d.range.empty() ? "" : " ", d.range));
+        n->vars.push_back({var_id[k], d.name, d.range, d.width});
         SigInfo si;
         si.path = pathOf(d);
         si.range = d.range;
@@ -541,9 +549,11 @@ void Replayer::Impl::build(const MateIR& ir, std::vector<SigInfo>& sigs, std::st
     }
     header_text = "$date\n   replay\n$end\n$timescale\n   " + timescaleString(hdr.time_unit_exp) +
                   "\n$end\n$version\n   mate-replay\n$end\n";
-    std::function<void(const std::string&, const Node&)> emit = [&](const std::string& name, const Node& n) {
+    std::function<void(const std::string&, const Scope&)> emit = [&](const std::string& name, const Scope& n) {
         header_text += "$scope module " + name + " $end\n";
-        for (const auto& v : n.vars) header_text += v;
+        for (const auto& v : n.vars) {
+            header_text += std::format("$var wire {} {} {}{}{} $end\n", v.width, v.id, v.name, v.range.empty() ? "" : " ", v.range);
+        }
         for (const auto& [k, child] : n.kids) emit(k, child);
         header_text += "$upscope $end\n";
     };
@@ -897,11 +907,12 @@ QueryResult Replayer::query(const Index& idx, const QueryRequest& req) {
     return res;
 }
 
-ReplayStats Replayer::writeVcd(const Index& idx, const ReplayOptions& opts) {
+ReplayStats Replayer::writeWaveform(const Index& idx, const ReplayOptions& opts) {
     const auto t_wall = Clock::now();
     ReplayStats stats;
     const Impl& R = *impl_;
     stats.segments = idx.segments();
+    if (opts.fst) FstOutput::checkDestination(opts.out);  // fail before the replay, not after it
 
     size_t lo = 0, hi = idx.segments();  // [lo, hi)
     if (opts.window) {
@@ -955,23 +966,49 @@ ReplayStats Replayer::writeVcd(const Index& idx, const ReplayOptions& opts) {
 
     // ---- merge ----
     const auto t_merge = Clock::now();
-    FILE* f = std::fopen(opts.out.c_str(), "wb");
-    if (!f) bad(std::format("cannot open '{}' for writing", opts.out));
-    std::vector<char> iobuf(1 << 22);
-    std::setvbuf(f, iobuf.data(), _IOFBF, iobuf.size());
+    // One merge, two sinks: the VCD text, or the same value lines and timestamps fed to the FST writer
+    // (declarations come from the shared scope tree instead of header_text).
+    FILE* f = nullptr;
+    std::vector<char> iobuf;
+    std::unique_ptr<FstOutput> fst;
+    if (opts.fst) {
+        fst = std::make_unique<FstOutput>(opts.out, static_cast<int>(R.hdr.time_unit_exp));
+        auto declare = [&](auto&& self, const std::string& name, const Impl::Scope& scope) -> void {
+            fst->scope(name);
+            for (const auto& v : scope.vars) fst->declare(v.id, v.name, v.range, v.width);
+            for (const auto& [child_name, child] : scope.kids) self(self, child_name, child);
+            fst->upscope();
+        };
+        declare(declare, sanitizePlain(top_scope_), R.root);
+    } else {
+        f = std::fopen(opts.out.c_str(), "wb");
+        if (!f) bad(std::format("cannot open '{}' for writing", opts.out));
+        iobuf.resize(1 << 22);
+        std::setvbuf(f, iobuf.data(), _IOFBF, iobuf.size());
+    }
     auto put = [&](const char* p, size_t n) {
         const auto tw = Clock::now();
-        if (n && std::fwrite(p, 1, n, f) != n) bad(std::format("write to '{}' failed", opts.out));
+        if (fst) {
+            fst->values(p, n);
+        } else {
+            if (n && std::fwrite(p, 1, n, f) != n) bad(std::format("write to '{}' failed", opts.out));
+            stats.bytes += n;
+        }
         stats.write_s += since(tw);
-        stats.bytes += n;
     };
-    put(R.header_text.data(), R.header_text.size());
+    if (!fst) put(R.header_text.data(), R.header_text.size());
     int64_t printed = -1;
     auto stamp = [&](int64_t t) {
         if (t == printed) return;
-        char tmp[32];
-        const int n = std::snprintf(tmp, sizeof tmp, "#%lld\n", static_cast<long long>(t));
-        put(tmp, static_cast<size_t>(n));
+        if (fst) {
+            const auto tw = Clock::now();
+            fst->stamp(t);
+            stats.write_s += since(tw);
+        } else {
+            char tmp[32];
+            const int n = std::snprintf(tmp, sizeof tmp, "#%lld\n", static_cast<long long>(t));
+            put(tmp, static_cast<size_t>(n));
+        }
         printed = t;
     };
     if (!R.const_text.empty() && (!opts.window || (opts.from <= 0 && opts.to >= 0))) {
@@ -1055,7 +1092,8 @@ ReplayStats Replayer::writeVcd(const Index& idx, const ReplayOptions& opts) {
     }
     flushComps();
     const auto t_close = Clock::now();
-    if (std::fclose(f) != 0) bad(std::format("close of '{}' failed", opts.out));
+    if (fst) stats.bytes = fst->finish();
+    else if (std::fclose(f) != 0) bad(std::format("close of '{}' failed", opts.out));
     stats.write_s += since(t_close);
     stats.merge_s = since(t_merge);
     for (const auto& r : results) {

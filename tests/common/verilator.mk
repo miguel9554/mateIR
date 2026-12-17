@@ -246,6 +246,8 @@ REPLAY_LIB_FILE = $(abspath $(BUILD_DIR)/libmate-replay.a)
 # the name table reads the MateIR (mate-replay --ir): the IR reader and the runtime metadata come from these archives
 REPLAY_IR_LIBS = $(abspath $(BUILD_DIR)/libmate-rtl-runtime.a) $(abspath $(BUILD_DIR)/libmate-mateir.a) $(abspath $(BUILD_DIR)/libmate-bit-vector-value.a)
 REPLAY_BIN = $(DPI_GEN_DIR)/mate-replay
+# '-lz' when libmate-replay.a has FST support (written by CMake; empty without Verilator's fstapi or zlib)
+REPLAY_EXTRA_LIBS = $(shell cat $(abspath $(BUILD_DIR)/mate-replay.libs) 2>/dev/null)
 ifeq ($(DPI_OBSERVABLES),0)
 REPLAY_MODEL_DIR = $(DPI_GEN_DIR)/replay
 REPLAY_MODEL_LIB = $(REPLAY_MODEL_DIR)/$(MODULE_NAME)_dpi.a
@@ -268,7 +270,7 @@ endif
 
 $(REPLAY_BIN): $(REPLAY_MODEL_LIB) $(REPLAY_LIB_FILE) $(REPLAY_IR_LIBS) $(REPLAY_ENTRY)
 	c++ -std=c++20 -O2 $(DPI_SANITIZE_FLAGS) -I$(abspath $(PROJECT_ROOT)/src) $(REPLAY_ENTRY) \
-		$(REPLAY_LIB_FILE) $(REPLAY_IR_LIBS) $(abspath $(REPLAY_MODEL_LIB)) -pthread -o $@
+		$(REPLAY_LIB_FILE) $(REPLAY_IR_LIBS) $(abspath $(REPLAY_MODEL_LIB)) -pthread $(REPLAY_EXTRA_LIBS) -o $@
 
 replay: $(REPLAY_BIN)
 

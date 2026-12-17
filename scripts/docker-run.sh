@@ -32,6 +32,7 @@ docker run "${docker_args[@]}" \
   "${shared_args[@]}" \
   -e CCACHE_BASEDIR="$repo_root" \
   --cap-add=SYS_PTRACE \
+  --tmpfs /mate-small:rw,size=16m,mode=1777 \
   --user "$(id -u):$(id -g)" \
   -e HOME=/tmp \
   -e CCACHE_DIR=/ccache \

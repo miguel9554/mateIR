@@ -237,7 +237,60 @@ mate_configure_project_target(mate-abi-native)
 # Offline reconstruction of +MATE_DPI_RECORD recordings (src/replay). The model comes from the
 # per-test generated archive: tests/common/verilator.mk links replay_entry.cpp with this library
 # and <top>_dpi.a (which carries the native ABI).
+#
+# 'mate-replay fst' writes FST with the fstapi shipped with Verilator (include/gtkwave: fstapi.c, fastlz.c, lz4.c) and
+# zlib; nothing is vendored. The per-test replay build already needs Verilator, so the files come from the same install.
+# Without them (no Verilator, no zlib) this configure prints why, the rest of mate-replay (vcd, query, list, compare,
+# index) is built as before, and 'mate-replay fst' fails saying it was built without FST support.
+set(MATE_REPLAY_FST_WHY "")
+find_package(ZLIB QUIET)
+find_program(MATE_VERILATOR_EXECUTABLE verilator)
+if(NOT ZLIB_FOUND)
+    set(MATE_REPLAY_FST_WHY "zlib was not found")
+elseif(NOT MATE_VERILATOR_EXECUTABLE)
+    set(MATE_REPLAY_FST_WHY "verilator was not found in PATH")
+else()
+    execute_process(
+        COMMAND "${MATE_VERILATOR_EXECUTABLE}" --getenv VERILATOR_ROOT
+        OUTPUT_VARIABLE MATE_VERILATOR_ROOT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    set(MATE_FST_DIR "${MATE_VERILATOR_ROOT}/include/gtkwave")
+    set(MATE_FST_SOURCES "${MATE_FST_DIR}/fstapi.c" "${MATE_FST_DIR}/fastlz.c" "${MATE_FST_DIR}/lz4.c")
+    foreach(fst_file IN LISTS MATE_FST_SOURCES ITEMS "${MATE_FST_DIR}/fstapi.h")
+        if(NOT EXISTS "${fst_file}")
+            set(MATE_REPLAY_FST_WHY "'${fst_file}' is missing (VERILATOR_ROOT = '${MATE_VERILATOR_ROOT}')")
+            break()
+        endif()
+    endforeach()
+endif()
+if(MATE_REPLAY_FST_WHY)
+    message(WARNING "mate-replay is built WITHOUT FST support (${MATE_REPLAY_FST_WHY}); 'mate-replay fst' will fail, "
+            "everything else is unaffected")
+    file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/mate_replay_fst_why.h"
+         CONTENT "#define MATE_REPLAY_FST_WHY \"@MATE_REPLAY_FST_WHY@\"\n" ESCAPE_QUOTES @ONLY)
+    set(MATE_REPLAY_FST_IMPL src/replay/fst_output_unsupported.cpp)
+    set(MATE_FST_SOURCES "")
+    set(MATE_REPLAY_ZLIB_FLAG "")
+    set(MATE_REPLAY_FST_INCLUDE "${CMAKE_BINARY_DIR}/generated")
+    set(MATE_REPLAY_FST_LIBS "")
+else()
+    enable_language(C)
+    # Same configuration Verilator builds its own FST writer with (parallel writer thread, no config.h); every write is
+    # stored verbatim (the read-back in fst_output.cpp relies on FST_REMOVE_DUPLICATE_VC being off).
+    set_source_files_properties(${MATE_FST_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-w;-UFST_REMOVE_DUPLICATE_VC"
+        COMPILE_DEFINITIONS "HAVE_LIBPTHREAD;FST_WRITER_PARALLEL;LZ4_DISABLE_DEPRECATE_WARNINGS;HAVE_FSEEKO=1;HAVE_ALLOCA_H=1")
+    set(MATE_REPLAY_FST_IMPL src/replay/fst_output.cpp)
+    set(MATE_REPLAY_ZLIB_FLAG "-lz")
+    set(MATE_REPLAY_FST_INCLUDE "${MATE_FST_DIR}")
+    set(MATE_REPLAY_FST_LIBS ZLIB::ZLIB)
+endif()
+# tests/common/verilator.mk links mate-replay by hand: it reads the extra link flags from here
+file(WRITE "${CMAKE_BINARY_DIR}/mate-replay.libs" "${MATE_REPLAY_ZLIB_FLAG}\n")
 add_library(mate-replay STATIC
+    ${MATE_FST_SOURCES}
+    ${MATE_REPLAY_FST_IMPL}
     src/replay/name_table.cpp
     src/replay/rec_reader.cpp
     src/replay/rec_index.cpp
@@ -249,7 +302,8 @@ add_library(mate-replay STATIC
 target_include_directories(mate-replay PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(mate-replay PUBLIC mate-rtl-runtime mate-mateir mate-bit-vector-value Threads::Threads)
+target_include_directories(mate-replay PRIVATE "${MATE_REPLAY_FST_INCLUDE}")
+target_link_libraries(mate-replay PUBLIC mate-rtl-runtime mate-mateir mate-bit-vector-value Threads::Threads ${MATE_REPLAY_FST_LIBS})
 mate_configure_project_target(mate-replay)
 
 add_library(mate-dpi-codegen STATIC src/dpi_codegen/dpi_codegen.cpp src/dpi_codegen/dpi_lib_link.cpp)

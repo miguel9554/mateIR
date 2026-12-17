@@ -7,7 +7,7 @@ Run inside the dev container (scripts/docker-run.sh), after 'make dev', from the
       For every PASS regression case: record (+MATE_DPI_RECORD), build mate-replay ('make replay'),
       index and reconstruct a canonical VCD from MateIR, then compare against the Verilator VCD.
       Written exceptions: tests/dpi_replay_exceptions.cfg. Also runs the eval-log coverage of the _full DPI entry
-      points (EVALLOG_CASES) and the window-query checks.
+      points (EVALLOG_CASES), the window-query checks and the FST checks (FST_CASES: tests/check_fst_replay.py).
   python tests/check_dpi_replay.py selftest --test NAME [--require KIND ...] [--out DIR]
       comparator self-tests on a tampered Verilator VCD (candidates chosen deterministically among the really
       compared variables; a tampering that compares clean fails the selftest): a wrong value of a toggling sync signal,
@@ -425,6 +425,104 @@ def suite_evallog_checks(args, out_dir):
     return bad
 
 
+# FST output (tests/check_fst_replay.py): structs, interface arrays, packed arrays of structs, multi-clock, async, wide
+# vectors, parameters, unpacked structs, and ibex_top:coremark (capped at --cycles). The first one is also the one the
+# target / signal / size-limit checks run on; the tamper self-test runs on the first case that has the material for it
+# (aliases, ranges), and the free-space sweep on the first of FST_SWEEP_CASES (the FST must fit the 16 MB tmpfs; the sweep runs
+# a narrow window once per free page; ibex has thousands of variables, so its hierarchy block is a large part of the file).
+FST_CASES = ("apb_gpio", "struct_top_ports", "packed_array_of_structs", "iface_array_dims", "external_clock_divider_dpi",
+             "global_domains_opposite_edges", "dpi_async_reset_same_pass", "wide_constants", "param_override_types",
+             "generate_localparam_vcd_compare", "unpacked_struct_ops", "ibex_top:coremark")
+FST_SWEEP_CASES = ("ibex_top:coremark", "param_override_types", "apb_gpio")
+FST_THREADS = (1, 16)
+
+
+def suite_fst_checks(args, results, cases):
+    """'mate-replay fst' equals 'mate-replay vcd' (declarations, alias groups, every value transition; also a window, a window
+    without changes, a truncated recording, signals, a size limit and a free-space sweep) on the retained artifacts of the suite cases.
+    Unfiltered runs check FST_CASES, every one of which must exist, and zero cases is a failure; filtered runs (--test) check
+    the selected cases themselves. Returns the number of failed checks."""
+    import check_fst_replay as F
+    selected = [c["name"] for c in cases]
+    filtered = bool(getattr(args, "test", None)) or getattr(args, "filtered", False)
+    print("== FST output ==", flush=True)
+    if filtered:
+        names = selected
+        if not names:
+            print("SKIPPED FST checks: the filtered run selected no case", flush=True)
+            return 0
+    else:
+        known = {c["name"] for c in R.load_test_cases() if c["kind"] == "simulate"}
+        gone = [n for n in FST_CASES if n not in known]
+        if gone:
+            print(f"FAIL FST: FST_CASES names that are not simulate cases of the regression list: {gone}", flush=True)
+            return len(gone)
+        names = [n for n in FST_CASES if n in selected]
+        if not names:
+            print("FAIL FST: the run selected zero FST cases (a comparison of nothing proves nothing)", flush=True)
+            return 1
+    passed = {r["name"] for r in results if r["ok"]}
+    out_dir = Path(args.out).resolve()
+    sanitized = getattr(args, "build", "dev") == "sanitized"
+    bad = 0
+    first = names[0]
+    sweep_case = next((n for n in FST_SWEEP_CASES if n in names), None)  # only FSTs that fit the small tmpfs
+    skipped = []
+    if sweep_case is None:
+        print("SKIPPED FST free-space sweep: no selected case is one of FST_SWEEP_CASES (small FSTs)", flush=True)
+        skipped.append("free-space sweep")
+
+    # the tamper self-test needs aliases, ranges and a value transition: the first selected case that has them
+    tamper_done = None
+    for name in names:
+        if name not in passed:
+            continue
+        try:
+            lines = []
+            msg = F.selftest(out_dir / name.replace(":", "_"), log=lines.append)
+            print(f"PASS FST tamper self-test on {name}: {msg}", flush=True)
+            print("\n".join(lines), flush=True)
+            tamper_done = name
+            break
+        except F.NotApplicable as e:
+            print(f"  tamper self-test: {name} has no material ({e}); trying the next case", flush=True)
+        except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as e:
+            bad += 1
+            tamper_done = name
+            print(f"FAIL FST tamper self-test on {name}: {e}", flush=True)
+            break
+    if tamper_done is None:
+        if filtered:
+            print("SKIPPED FST tamper self-test: no selected case has aliases, ranges and value transitions", flush=True)
+            skipped.append("tamper self-test")
+        else:
+            bad += 1
+            print("FAIL FST tamper self-test: no case of FST_CASES has aliases, ranges and value transitions", flush=True)
+
+    def one(name):
+        if name not in passed:
+            return name, "the replay case itself failed", ""
+        art = out_dir / name.replace(":", "_")
+        lines = []
+        try:
+            summary = F.check_case(art, FST_THREADS, log=lambda m: lines.append(m), destinations=(name == first),
+                                   sweep=(name == sweep_case), sanitized=sanitized, skipped=skipped)
+            return name, None, summary + "\n" + "\n".join(lines)
+        except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as e:
+            return name, str(e), "\n".join(lines)
+    with ThreadPoolExecutor(max_workers=max(1, min(args.jobs, 4))) as pool:
+        for name, err, info in pool.map(one, names):
+            if err:
+                bad += 1
+                print(f"FAIL FST {name}: {err}\n{info}", flush=True)
+            else:
+                print(f"PASS FST {name}: {info.splitlines()[0]}", flush=True)
+                print("\n".join(info.splitlines()[1:]), flush=True)
+    note = "".join(f"\nSKIPPED: {s}" for s in skipped)
+    print(f"FST checks: {len(names) - bad}/{len(names)} pass{note}", flush=True)
+    return bad
+
+
 QUERY_ACCEPT = ("apb_gpio", "external_clock_divider_dpi", "dpi_async_reset_same_pass")
 QUERY_ERRORS = "apb_gpio"
 
@@ -512,7 +610,8 @@ def vcd_flavour(args, cases):
     exceptions = load_exceptions()
     results = run_suite_cases(args, exceptions, cases)
     bad = print_totals(results, exceptions, cases)
-    return 1 if bad else 0
+    fbad = suite_fst_checks(args, results, cases)
+    return 1 if bad or fbad else 0
 
 
 def cmd_suite(args):
@@ -527,7 +626,8 @@ def cmd_suite(args):
     bad = print_totals(results, exceptions, cases)
     ebad = suite_evallog_checks(args, out_dir)
     qbad = suite_query_checks(args, out_dir)
-    sys.exit(1 if bad or qbad or ebad else 0)
+    fbad = suite_fst_checks(args, results, cases)
+    sys.exit(1 if bad or qbad or ebad or fbad else 0)
 
 
 def vcd_ps_per_tick(lines):
@@ -852,6 +952,18 @@ def cmd_selftest(args):
         expect(f"never-checked variable {x['path']}", rc, out, f"NEVER-CHECKED {x['path']} [")
     else:
         fail("no compared variable with value lines to drop")
+    # C6: top-level interface port members are looked up in the testbench interface scope; a lookup that fails must fail the
+    # comparison (C6-UNVERIFIED), not pass with a note.
+    rc, out = compare(rtl, ("--oracle-iface-scope", "tb._if"))
+    info = parse_compare(out)
+    if info and info.get("c6_checked", 0) > 0:
+        expect("C6 with the right oracle interface scope", rc, out, want_fail=False)
+        rc, out = compare(rtl, ("--oracle-iface-scope", "tb._no_such_if"))
+        expect("C6 with a wrong oracle interface scope", rc, out, "C6-UNVERIFIED")
+    elif "c6" in require:
+        fail("no top-level interface port member checked through --oracle-iface-scope (c6 required)")
+    else:
+        print("SKIP C6: no top-level interface port members in this design")
     print("SELFTEST " + ("PASS" if good else "FAIL"))
     sys.exit(0 if good else 1)
 
@@ -952,18 +1064,6 @@ def cmd_window(args):
     # multi-threaded full run must also equal the single-threaded one
     multi = art / "multi.vcd"
     rc3, o3 = run([str(replay), "vcd", str(rec), *irf, "-o", str(multi), "--threads", str(os.cpu_count()), "--interval", str(args.interval)])
-    # C6: top-level interface port members are looked up in the testbench interface scope; a lookup that fails must fail the
-    # comparison (C6-UNVERIFIED), not pass with a note.
-    rc, out = compare(rtl, ("--oracle-iface-scope", "tb._if"))
-    info = parse_compare(out)
-    if info and info.get("c6_checked", 0) > 0:
-        expect("C6 with the right oracle interface scope", rc, out, want_fail=False)
-        rc, out = compare(rtl, ("--oracle-iface-scope", "tb._no_such_if"))
-        expect("C6 with a wrong oracle interface scope", rc, out, "C6-UNVERIFIED")
-    elif "c6" in require:
-        fail("no top-level interface port member checked through --oracle-iface-scope (c6 required)")
-    else:
-        print("SKIP C6: no top-level interface port members in this design")
     same_multi = multi.read_bytes() == full.read_bytes()
     print(f"window == cut of full single-threaded: {same}; multi-threaded full == single-threaded full: {same_multi}")
     sys.exit(0 if (same and same_multi and rc1 == rc2 == rc3 == 0) else 1)

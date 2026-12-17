@@ -23,7 +23,8 @@ struct MateIR;
 namespace mate::replay {
 
 struct ReplayOptions {
-    std::string out;          // output VCD path
+    std::string out;          // output path
+    bool fst = false;         // write an FST (fstapi) instead of a VCD: same variables, ids and value changes
     unsigned threads = 0;     // 0: all hardware threads
     bool window = false;      // only changes with from <= time <= to (ticks of the recording's time unit)
     int64_t from = 0, to = 0;
@@ -109,7 +110,7 @@ public:
     Replayer(const Replayer&) = delete;
     Replayer& operator=(const Replayer&) = delete;
 
-    ReplayStats writeVcd(const Index& idx, const ReplayOptions& opts);
+    ReplayStats writeWaveform(const Index& idx, const ReplayOptions& opts);
 
     // The signals written (one per declared name), for the comparator.
     const std::vector<SigInfo>& signals() const { return sigs_; }

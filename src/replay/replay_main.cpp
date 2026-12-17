@@ -31,6 +31,8 @@ void usage() {
         "  info    <rec> [--index PATH] [--keyframes]        print the header and the index summary\n"
         "  vcd     <rec> --ir IR.json -o OUT.vcd [--threads N]  reconstruct every variable of the IR into a VCD (plain layout)\n"
         "          [--from T --to T] [--index PATH] [--interval N] [--no-rebuild-index]\n"
+        "  fst     <rec> --ir IR.json -o OUT.fst [same options]   the same waveform as an FST file (regular file; written via a private\n"
+        "          temporary directory next to OUT, renamed on success)\n"
         "  compare <rec> --ir IR.json --recon R.vcd --oracle O.vcd --oracle-scope SCOPE [--label NAME]\n"
         "          [--ignore PATH::REASON ...] [--allow-unchecked PATH::REASON ...] [--settle-ps N --settle-reason TEXT]\n"
         "          [--excuse-decl PATH::REASON ...] [--oracle-iface-scope SCOPE] [--list-compared] [--verbose] [--index PATH]   strict comparison of R (from 'vcd') with a Verilator VCD\n"
@@ -229,7 +231,7 @@ int replayMain(int argc, char** argv) {
             runQuery(rp, ens.index, q, D(t_idx - t_setup).count(), D(std::chrono::steady_clock::now() - t_idx).count());
             return 0;
         }
-        if (a.cmd != "vcd" && a.cmd != "compare") {
+        if (a.cmd != "vcd" && a.cmd != "fst" && a.cmd != "compare") {
             usage();
             throw CompilerError(std::format("mate-replay: unknown command '{}'", a.cmd));
         }
@@ -239,20 +241,21 @@ int replayMain(int argc, char** argv) {
             std::fprintf(stderr, "mate-replay: recording is truncated (no END record or a torn tail): using %llu complete records\n",
                          static_cast<unsigned long long>(ens.index.n_records));
         }
-        if (a.cmd == "vcd") {
-            if (a.out.empty()) throw CompilerError("mate-replay: vcd needs -o OUT.vcd");
-            const auto ir = loadIr(a.ir, h, "vcd");
+        if (a.cmd == "vcd" || a.cmd == "fst") {
+            if (a.out.empty()) throw CompilerError(std::format("mate-replay: {} needs -o OUT.{}", a.cmd, a.cmd));
+            const auto ir = loadIr(a.ir, h, a.cmd.c_str());
             Replayer rp(*rec, *ir);
             ReplayOptions o;
             o.out = a.out;
+            o.fst = a.cmd == "fst";
             o.threads = a.threads;
             o.window = a.window;
             o.from = a.from_s.empty() ? 0 : std::stoll(a.from_s);
             o.to = a.to_s.empty() ? (a.from_s.empty() ? 0 : INT64_MAX) : std::stoll(a.to_s);
-            const ReplayStats s = rp.writeVcd(ens.index, o);
+            const ReplayStats s = rp.writeWaveform(ens.index, o);
             std::fprintf(stderr,
                          "replay: segments=%llu run=%llu threads=%u index=%.3fs(%s) eval=%.3fs scan+write=%.3fs (cpu, summed) "
-                         "merge=%.3fs (of which fwrite %.3fs) wall=%.3fs evals=%llu bytes=%llu vars=%llu ids=%llu composites=%llu multistream=%llu\n",
+                         "merge=%.3fs (of which writing %.3fs) wall=%.3fs evals=%llu bytes=%llu vars=%llu ids=%llu composites=%llu multistream=%llu\n",
                          static_cast<unsigned long long>(s.segments), static_cast<unsigned long long>(s.segments_run),
                          s.threads, ens.seconds, ens.rebuilt ? "built" : "cached", s.eval_s, s.scan_s, s.merge_s, s.write_s, s.wall_s,
                          static_cast<unsigned long long>(s.evals), static_cast<unsigned long long>(s.bytes),

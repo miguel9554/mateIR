@@ -6,6 +6,11 @@ description: Inspect VCD files from Verilator or mate-replay. Use this when debu
 Common files:
 - `tests/<name>/work/verilator/waves.vcd` (Verilator RTL trace)
 - `run.vcd` (reconstructed from a DPI recording with `mate-replay vcd run.rec --ir <MateIR file> -o run.vcd`)
+- `run.fst` (same waveform, `mate-replay fst run.rec --ir <MateIR file> -o run.fst`; options as `vcd`, target must be a regular file; much smaller, for GTKWave/Surfer)
+
+FST files: `tools/vcd_inspect.py` and `vcd_diff.py` read VCD only. Decode an FST to VCD text with the reader of the FST check
+(`python3 tests/check_fst_replay.py reader` builds it and prints its path; `<path> run.fst > run.vcd`; inside the dev container),
+or `fst2vcd` if installed (not in the dev container). To prove an FST equals the VCD: `tests/check_fst_replay.py` (declarations, alias groups, every transition).
 
 Useful commands:
 - `python3 tools/vcd_inspect.py <file> header`

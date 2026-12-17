@@ -240,7 +240,7 @@ def parse_compare(out):
     c6 = re.search(r"c6-checked=(\d+) c6-unverified=(\d+)", out)
     strict = dict(ours=int(st[1]), oracle=int(st[2]), equal=int(st[3]), scalar=int(st[4]), c5=int(st[5]), c6=int(st[6]),
                   missing=int(st[7]), extra=int(st[8]), shape=int(st[9]), excused=int(st[10]), mixed=int(mx[1]) if mx else 0,
-                  c6_checked=int(c6[1]) if c6 else 0, c6_unverified=int(c6[2]) if c6 else 0) if st else {}
+                  c6_checked=int(c6[1]) if c6 else -1, c6_unverified=int(c6[2]) if c6 else -1) if st else {}
     return dict(**strict, signals=int(m[1]), mapped=int(m[2]), unmapped=int(m[3]), missing_recon=int(m[4]),
                 compared=int(n[1]), never=int(n[2]), ignored=int(n[3]), checks=int(n[4]),
                 params_mapped=int(pm[1]) if pm else 0, params_compared=int(pm[2]) if pm else 0,
@@ -331,7 +331,11 @@ def suite_case(case, args, exceptions):
             info["returncode"] = rc
             res["ok"] = (rc == 0 and info["bad_sigs"] == 0 and info["never"] == 0
                          and info["compared"] > 0 and info["missing"] == 0
-                         and info["extra"] == 0 and info["shape"] == 0)
+                         and info["extra"] == 0 and info["shape"] == 0 and info["c6_unverified"] == 0)
+            if info["c6_unverified"] != 0:
+                # -1: the c6-checked= line is missing although the option is always passed
+                res["notes"].append("C6 not verified: " + ("no c6-checked= line in the compare output" if info["c6_unverified"] < 0
+                                    else "\n".join(l for l in out.splitlines() if "C6-UNVERIFIED" in l)))
         if not res["ok"]:
             res["notes"].append(f"compare rtl failed (rc={rc}):\n" + out[-2500:])
     res["seconds"] = round(time.time() - t0, 1)
@@ -344,7 +348,7 @@ def suite_case(case, args, exceptions):
 # (test, tampering kinds that must have a compared candidate there)
 SELFTEST_CASES = (
     ("apb_gpio", ("sync", "q", "async", "const", "alias")),
-    ("struct_top_ports", ("struct",)),
+    ("struct_top_ports", ("struct", "c6")),
 )
 
 
@@ -585,7 +589,7 @@ def parse_compared(out):
     return res
 
 
-SELFTEST_KINDS = ("sync", "q", "async", "const", "alias", "struct")
+SELFTEST_KINDS = ("sync", "q", "async", "const", "alias", "struct", "c6")
 
 
 def cmd_selftest(args):
@@ -597,7 +601,7 @@ def cmd_selftest(args):
       one name of a shared-id alias group (given its own id in the tampered file) / a constant (whole run; and only up
       to the end of the settle window, which must pass excused and fail without the window);
       a missing, an extra, a wrong-range and a never-valued variable; extra and duplicate reconstruction variables.
-    --require KIND (repeatable; kinds: sync q async const alias struct) makes a missing candidate of that kind a
+    --require KIND (repeatable; kinds: sync q async const alias struct c6) makes a missing candidate of that kind a
     failure (a kind without --require and without a candidate in this design is skipped, and said so)."""
     case = one_case(args)
     require = set(getattr(args, "require", None) or [])
@@ -948,6 +952,18 @@ def cmd_window(args):
     # multi-threaded full run must also equal the single-threaded one
     multi = art / "multi.vcd"
     rc3, o3 = run([str(replay), "vcd", str(rec), *irf, "-o", str(multi), "--threads", str(os.cpu_count()), "--interval", str(args.interval)])
+    # C6: top-level interface port members are looked up in the testbench interface scope; a lookup that fails must fail the
+    # comparison (C6-UNVERIFIED), not pass with a note.
+    rc, out = compare(rtl, ("--oracle-iface-scope", "tb._if"))
+    info = parse_compare(out)
+    if info and info.get("c6_checked", 0) > 0:
+        expect("C6 with the right oracle interface scope", rc, out, want_fail=False)
+        rc, out = compare(rtl, ("--oracle-iface-scope", "tb._no_such_if"))
+        expect("C6 with a wrong oracle interface scope", rc, out, "C6-UNVERIFIED")
+    elif "c6" in require:
+        fail("no top-level interface port member checked through --oracle-iface-scope (c6 required)")
+    else:
+        print("SKIP C6: no top-level interface port members in this design")
     same_multi = multi.read_bytes() == full.read_bytes()
     print(f"window == cut of full single-threaded: {same}; multi-threaded full == single-threaded full: {same_multi}")
     sys.exit(0 if (same and same_multi and rc1 == rc2 == rc3 == 0) else 1)

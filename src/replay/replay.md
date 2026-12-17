@@ -142,7 +142,7 @@ the window and writes only the groups with from <= t <= to; this equals the same
      oracle does not declare under the uut scope. With `--oracle-iface-scope tb._if` (the suite always passes it) each one is
      looked up as `tb._if.<path>` (the testbench's interface instance the generated TB drives): found, it is compared
      like any variable (same declaration, same values, counted `c6-checked`); not found, it stays excluded and is listed as
-     `C6-UNVERIFIED` (counted `c6-unverified`; nothing else verifies its value).
+     `C6-UNVERIFIED` (counted `c6-unverified`; nothing else verifies its value), and with the option given any such path makes `compare` exit nonzero.
    Anything else missing in the oracle (`MISSING-IN-ORACLE`), extra in the oracle (`EXTRA-IN-ORACLE`) or of another width / range
    (`SHAPE`) fails the run, unless a written `--excuse-decl PATH::REASON` covers it (counted as `excused`).
 2. *Values.* Sync variables and flop Q just before every EDGE of their domain (both VCDs sampled at t^-), async variables and

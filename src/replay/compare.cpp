@@ -703,7 +703,9 @@ int compareVcd(const Replayer& rp, const CompareOptions& opts) {
             std::printf("  IGNORED-MISMATCH %s: %s\n", g.path.c_str(), g.ignore_reason.c_str());
         }
     }
-    const bool strict_ok = sr.missing == 0 && sr.extra == 0 && sr.shape == 0;
+    // With an interface scope given, a top-level interface port member whose testbench counterpart was not found is
+    // verified by nothing: that is a failure, not a note.
+    const bool strict_ok = sr.missing == 0 && sr.extra == 0 && sr.shape == 0 && c6_unverified.empty();
     return (bad_sigs == 0 && never == 0 && compared > 0 && strict_ok) ? 0 : 1;
 }
 

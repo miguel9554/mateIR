@@ -59,6 +59,7 @@ json typeToJson(const Type& t) {
         case TypeKind::Integer: j["kind"] = "integer"; break;
         case TypeKind::Enum: j["kind"] = "enum"; break;
         case TypeKind::Struct: j["kind"] = "struct"; break;
+        case TypeKind::Union: j["kind"] = "union"; break;
         default: fail("unknown TypeKind");
     }
     j["width"] = t.width;
@@ -89,6 +90,13 @@ json typeToJson(const Type& t) {
                          {"type_identity", s->type_identity},
                          {"is_packed", s->is_packed},
                          {"fields", std::move(fields)}};
+    } else if (const auto* u = std::get_if<UnionInfo>(&t.metadata)) {
+        json members = json::array();
+        for (const auto& member : u->members) {
+            members.push_back({{"name", member.name}, {"type", typeToJson(*member.type)}});
+        }
+        j["metadata"] = {{"info", "union"}, {"type_name", u->type_name},
+                         {"type_identity", u->type_identity}, {"members", std::move(members)}};
     }
     return j;
 }
@@ -747,6 +755,7 @@ Type readType(const json& j) {
     if (kind == "integer") t.kind = TypeKind::Integer;
     else if (kind == "enum") t.kind = TypeKind::Enum;
     else if (kind == "struct") t.kind = TypeKind::Struct;
+    else if (kind == "union") t.kind = TypeKind::Union;
     else readFail(std::format("type: unknown kind '{}'", kind));
     t.width = static_cast<int>(getInt(j, "width", 0, INT_MAX));
     if (const json* d = findKey(j, "packed_dims")) t.packed_dims = readDims(*d, "packed_dims");
@@ -780,6 +789,15 @@ Type readType(const json& j) {
                                     ft.is_null() ? nullptr : std::make_shared<Type>(readType(ft))});
             }
             t.metadata = std::move(s);
+        } else if (info == "union") {
+            checkKeys(*m, "union metadata", {"info", "type_name", "type_identity", "members"});
+            UnionInfo u{.type_name = getStr(*m, "type_name"), .type_identity = getStr(*m, "type_identity")};
+            for (const auto& member : getArr(*m, "members")) {
+                checkKeys(member, "union member", {"name", "type"});
+                u.members.push_back({getStr(member, "name"),
+                                     std::make_shared<Type>(readType(needKey(member, "type")))});
+            }
+            t.metadata = std::move(u);
         } else {
             readFail(std::format("type metadata: unknown info '{}'", info));
         }

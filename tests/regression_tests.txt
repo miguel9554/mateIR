@@ -207,7 +207,7 @@ struct_port_scalar_assign_fail FAIL struct/vector assignment is not supported
 struct_top_ports PASS
 struct_port_hierarchy PASS
 struct_flop_reset PASS
-union_typedef_fail FAIL union types are not supported
+union_typedef_fail FAIL union_typedef_fail.sv:7:21: union member 'b' is 4 bits, expected 8
 submodule_output_bitselect_partial PASS
 submodule_multi_output_partial PASS
 undriven_packed_bits_fail FAIL Undriven bits for packed target 'bus'
@@ -637,3 +637,28 @@ struct_dims_port_fail FAIL struct_dims_port_fail.sv:2:11: packed dimensions on a
 struct_dims_member_fail FAIL struct_dims_member_fail.sv:3:9: packed dimensions on a struct declaration are not supported
 struct_dims_localparam_fail FAIL struct_dims_localparam_fail.sv:2:25: packed dimensions on a struct declaration are not supported
 struct_signed_typedef_fail FAIL struct_signed_typedef_fail.sv:2:13: signed struct declarations are not supported
+
+union_packed_basic PASS
+union_in_struct PASS
+union_flop PASS
+union_array PASS
+union_enum_member PASS
+union_ports_func PASS
+union_cast_bits PASS
+union_partial_read_ok PASS
+union_tagged_fail FAIL union_tagged_fail.sv:8:13: tagged unions are not supported
+union_unpacked_fail FAIL union_unpacked_fail.sv:8:13: unpacked unions are not supported
+union_signed_fail FAIL union_signed_fail.sv:8:13: signed unions are not supported
+union_dims_fail FAIL union_dims_fail.sv:8:13: packed dimensions on a union declaration are not supported
+union_anonymous_member_fail FAIL union_anonymous_member_fail.sv:8:29: anonymous union declarations are not supported
+union_unpacked_member_fail FAIL union_unpacked_member_fail.sv:9:32: union member 'bad' has an unpacked type
+union_pattern_fail FAIL union_pattern_fail.sv:11:12: assignment patterns for unions are not supported; assign a member
+union_unknown_member_fail FAIL union_unknown_member_fail.sv:12:28: Unknown member 'nope'
+union_dynamic_member_write_fail FAIL union_dynamic_member_write_fail.sv:13:9: A dynamic select on LHS must be the last selector
+union_constant_member_fail FAIL union_constant_member_fail.sv:11:28: member select of a union constant is not supported
+union_offsets PASS
+union_unpacked_array_ports PASS
+union_top_ports PASS
+union_signed_member PASS
+union_modport_members PASS
+union_generate PASS

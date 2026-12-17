@@ -157,6 +157,13 @@ public:
                                         : "signed struct declarations are not supported",
                                     resolveSourceLoc(node, sm));
             }
+        } else if (node.kind == SyntaxKind::UnionType) {
+            const char* message = nullptr;
+            if (node.taggedOrSoft.kind == TokenKind::TaggedKeyword) message = "tagged unions are not supported";
+            else if (node.packed.kind != TokenKind::PackedKeyword) message = "unpacked unions are not supported";
+            else if (node.signing.kind == TokenKind::SignedKeyword) message = "signed unions are not supported";
+            else if (!node.dimensions.empty()) message = "packed dimensions on a union declaration are not supported";
+            if (message) errors.emplace_back(message, resolveSourceLoc(node, sm));
         }
         visitDefault(node);
     }
@@ -887,9 +894,6 @@ public:
         const std::string typeName(node.name.valueText());
         const UnresolvedTypedef td{.name = typeName, .syntax = node.type,
                                    .dimensions = &node.dimensions};
-        if (node.type->kind == SyntaxKind::UnionType) {
-            throw CompilerError("union types are not supported", resolveSourceLoc(node, sm));
-        }
         if (fileScope) {
             fileScopeTypedefs.push_back({td, globalImports.size()});
             return;
@@ -902,7 +906,7 @@ public:
             }
             return;
         }
-        if (node.type->kind == SyntaxKind::StructType) {
+        if (node.type->kind == SyntaxKind::StructType || node.type->kind == SyntaxKind::UnionType) {
             if (currentPackage) {
                 currentPackage->structTypedefs.push_back(td);
             } else {

@@ -27,6 +27,7 @@ enum class TypeKind {
     Integer,
     Enum,
     Struct,
+    Union,
 };
 
 enum class SyncKind {
@@ -67,11 +68,18 @@ struct StructInfo {
     std::vector<StructField> fields;
 };
 
+struct UnionInfo {
+    std::string type_name;
+    std::string type_identity;
+    std::vector<StructField> members;
+};
+
 using TypeMetadata = std::variant<
     std::monostate,
     IntegerInfo,
     EnumInfo,
-    StructInfo
+    StructInfo,
+    UnionInfo
 >;
 
 struct Type {
@@ -113,6 +121,9 @@ struct Type {
     // enum value; it keeps kind Enum so selecting an element yields the enum.
     bool isEnum() const { return kind == TypeKind::Enum && packed_dims.empty(); }
     bool isStruct() const { return kind == TypeKind::Struct; }
+    bool isUnion() const {
+        return kind == TypeKind::Union && packed_dims.empty() && unpacked_dims.empty();
+    }
     bool isPackedStruct() const { return isStruct() && structInfo().is_packed; }
     // One unpacked struct (not an array of them): no bit pattern and no width of its own.
     bool isUnpackedStruct() const {
@@ -163,6 +174,10 @@ struct Type {
 
     const StructInfo& structInfo() const {
         return std::get<StructInfo>(metadata);
+    }
+
+    const UnionInfo& unionInfo() const {
+        return std::get<UnionInfo>(metadata);
     }
 };
 

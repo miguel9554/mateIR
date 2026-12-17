@@ -70,6 +70,7 @@ Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire
 | 2b. Undriven struct members; `always` segfault | 550/550 | 275/275 | 22 |
 | 3. Package imports, position-aware names | 594/594 | not run (merge gate only) | **21** |
 | 4. Interfaces: type/body parameters, typedefs, `.name`, `.*` | 616/616 | not run | **10** (8 unions, 2 elaboration tasks) |
+| 5. Struct dimension error; packed unions | 650/650 | not run | **2** (elaboration tasks) |
 
 User decisions added 2026-12-17:
 
@@ -112,6 +113,13 @@ has the user's decisions. Order: interfaces; error on a trailing dimension after
 - Interface limits, all explicit errors, not needed by Cheshire as far as known: `.clk` or `.*` on an interface INSTANCE, array
   element connections (`.b(a[i])`), interface instances in generate blocks, nonblocking writes to interface port members, and
   `a.K` in dimensions, localparams, generate conditions or instance parameters of the module that instantiates interface `a`.
+- Older bugs found while reviewing unions, NOT fixed (none came from Cheshire so far):
+  - **Silent wrong value:** a reversed range on an ascending vector (`logic [0:7] u; u[3:0] = 3`) is accepted and mismatches.
+  - Segfault on a false combinational loop through one vector (`assign o[15:8] = f(o[7:0])`); union members share one vector, so
+    `always_comb u.hi = d; always_comb u.lo = u.hi + 1;` hits it too. Segfault on `s.e.name()` / `s.e.next()` of an enum struct
+    member.
+  - Errors on legal code: `'0` assigned to a packed struct wider than 32 bits; a struct output port connected to a struct or union
+    member; bit/part select reads on a packed struct; patterns assigned to a nested struct member; `union soft`.
 - Verilator resolves some names declared or imported after their use differently from the standard (it takes the later one), so
   a DPI comparison does not catch mate doing the same. Those cases are FAIL tests.
 - Legal code mate rejects, found while reviewing `$bits` (not fixed): `v ? u : v` with a multi-bit condition (DFG validate

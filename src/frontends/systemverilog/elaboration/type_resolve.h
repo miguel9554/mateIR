@@ -115,6 +115,11 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
                           const PackageRegistry* pkgRegistry,
                           const slang::SourceManager* sm = nullptr);
 
+Type resolveUnionTypedef(const UnresolvedTypedef& typedefDecl,
+                         const ParameterContext& ctx, const ConstScope& scope,
+                         const std::string& typeIdentity, const PackageRegistry* pkgRegistry,
+                         const slang::SourceManager& sm);
+
 Type resolveLocalparamType(const UnresolvedParam& param,
                            const ParameterContext& ctx,
                            const ConstScope& scope,

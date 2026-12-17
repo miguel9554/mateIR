@@ -4,6 +4,6 @@ module union_typedef_fail (
 );
     typedef union packed {
         logic [7:0] a;
-        logic [7:0] b;
+        logic [3:0] b;
     } bad_u_t;
 endmodule

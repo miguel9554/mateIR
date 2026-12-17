@@ -253,7 +253,8 @@ def parse_module(filepath: Path) -> ModuleInfo:
                 lookup_name = type_name if type_name in typedef_map else unqualified_name
                 if lookup_name in typedef_map:
                     td_kind, is_signed, param_dims = typedef_map[lookup_name]
-                    if 'StructType' in td_kind:
+                    if 'StructType' in td_kind or 'UnionType' in td_kind:
+                        # A packed union keeps its type name like a struct (no leaves).
                         named_struct_type = type_name
                         struct_packed_dims = named_packed_dims
                         struct_leaves = struct_leaves_map.get(lookup_name, [])
@@ -365,6 +366,8 @@ def parse_interfaces(rtl_dir: Path) -> dict:
                 if 'DataDeclaration' in kind or 'NetDeclaration' in kind:
                     type_str = str(m.type).strip()
                     for decl in m.declarators:
+                        if not hasattr(decl, 'name'):
+                            continue  # skip comma tokens
                         signals.append((decl.name.valueText, type_str, bool(len(decl.dimensions))))
                 elif 'ModportDeclaration' in kind:
                     for item in m.items:

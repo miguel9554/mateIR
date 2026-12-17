@@ -61,6 +61,9 @@ bool sameType(const Type& lhs, const Type& rhs) {
     if (lhs.isStruct()) {
         return lhs.structInfo().type_identity == rhs.structInfo().type_identity;
     }
+    if (lhs.kind == TypeKind::Union) {
+        return lhs.unionInfo().type_identity == rhs.unionInfo().type_identity;
+    }
     if (lhs.isEnum()) {
         return lhs.enumInfo().type_name == rhs.enumInfo().type_name;
     }

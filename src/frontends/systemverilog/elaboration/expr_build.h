@@ -50,6 +50,10 @@ void rejectFrontendEnum(const ExprValue& value, const char* opName,
 
 bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs);
 
+// Member views share their parent's packed storage.
+std::pair<Type, int64_t> packedMemberView(const Type& type, const std::string& name,
+                                         const std::optional<SourceLoc>& loc);
+
 bool aggregatePathEqual(const AggregatePath& lhs, const AggregatePath& rhs);
 
 DFGNode* buildBooleanConditionNode(const slang::syntax::ExpressionSyntax* expr,

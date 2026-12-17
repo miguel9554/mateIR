@@ -86,6 +86,29 @@ def check_struct_packed_flags(mate_binary):
         print(f"struct is_packed check passed: {test_name}")
 
 
+def union_metadata(node, out):
+    if isinstance(node, dict):
+        meta = node.get("metadata")
+        if isinstance(meta, dict) and meta.get("info") == "union":
+            out[meta["type_name"]] = meta
+        for value in node.values():
+            union_metadata(value, out)
+    elif isinstance(node, list):
+        for value in node:
+            union_metadata(value, out)
+    return out
+
+
+def check_union_metadata(mate_binary):
+    """A union keeps kind, member names and identity in the IR."""
+    unions = union_metadata(compile_ir(mate_binary, "union_packed_basic"), {})
+    assert len(unions) == 1, unions
+    meta = next(iter(unions.values()))
+    assert [m["name"] for m in meta["members"]] == ["raw", "hl"], meta
+    assert meta["type_identity"], meta
+    print("union metadata check passed: union_packed_basic")
+
+
 def index(records):
     """(kind, module_path, name) -> record"""
     out = {}
@@ -337,6 +360,7 @@ def main() -> int:
         print(f"lang_metadata check passed: {test_name}")
 
     check_struct_packed_flags(mate_binary)
+    check_union_metadata(mate_binary)
     check_flop_declarations(mate_binary)
     check_interface_array_dims(mate_binary)
     check_inconsistent_rejected(mate_binary)

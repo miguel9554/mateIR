@@ -449,6 +449,7 @@ bool sameDeclaredType(const Type& a, const Type& b) {
         return false;
     }
     if (a.kind == TypeKind::Enum) return a.enumInfo().type_name == b.enumInfo().type_name;
+    if (a.kind == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
     if (a.kind == TypeKind::Struct) {
         return a.structInfo().type_identity == b.structInfo().type_identity;
     }

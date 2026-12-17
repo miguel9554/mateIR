@@ -579,13 +579,13 @@ void validateDpiSupportedPort(const ModuleNode& node) {
     }
     if (node.type.kind != TypeKind::Integer &&
         node.type.kind != TypeKind::Enum &&
-        node.type.kind != TypeKind::Struct) {
+        node.type.kind != TypeKind::Struct && node.type.kind != TypeKind::Union) {
         throw CompilerError(std::format(
             "mate-dpi-codegen: top port '{}' has unsupported type", node.name));
     }
     for (const auto& leaf : node.binding.aggregate_leaves) {
         if ((leaf.leaf_type.kind != TypeKind::Integer &&
-             leaf.leaf_type.kind != TypeKind::Enum) ||
+             leaf.leaf_type.kind != TypeKind::Enum && leaf.leaf_type.kind != TypeKind::Union) ||
             leaf.leaf_type.width <= 0 ||
             leaf.leaf_type.isAggregate()) {
             throw CompilerError(std::format(
@@ -596,7 +596,8 @@ void validateDpiSupportedPort(const ModuleNode& node) {
 }
 
 std::optional<std::string> svTypeNameForPort(const PortTypeNames& port_type_names, const ModuleNode& node) {
-    if (node.type.kind != TypeKind::Enum && node.type.kind != TypeKind::Struct) {
+    if (node.type.kind != TypeKind::Enum && node.type.kind != TypeKind::Struct &&
+        node.type.kind != TypeKind::Union) {
         return std::nullopt;
     }
     auto it = port_type_names.find(node.name);

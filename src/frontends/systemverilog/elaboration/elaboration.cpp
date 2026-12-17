@@ -180,6 +180,8 @@ static ElaboratedInterfaceScope elaborateInterfaceScope(
             } else if (td.syntax->kind == SyntaxKind::StructType) {
                 base = resolveStructTypedef(td, values, scope, typeIdentity(td.name),
                                             &packages, &sm);
+            } else if (td.syntax->kind == SyntaxKind::UnionType) {
+                base = resolveUnionTypedef(td, values, scope, typeIdentity(td.name), &packages, sm);
             } else {
                 base = resolveType(*td.syntax, values, scope, &packages, &sm);
             }
@@ -2503,6 +2505,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     // Type of the indexed target (baseName + indexSuffix); rangeLow/rangeHigh
     // are offsets within it. Not narrowed by packed bit/range selects.
     std::optional<Type> indexedTargetType;
+    bool inUnionView = false;
+    int64_t viewLow = 0;
     const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx, assignLoc);
     if (targetDeclaredType) {
         currentSelectedType = *targetDeclaredType;
@@ -2528,14 +2532,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         const Type runBaseType = *currentSelectedType;
         // Struct targets are stored per field leaf, so a select over the whole struct has no
         // single value to update.
-        if (runBaseType.isStruct()) {
+        if (runBaseType.isStruct() && !inUnionView) {
             throw CompilerError(
                 "Bit/part-select write to packed struct '" + baseName + indexSuffix +
                     "' is not supported yet; assign its fields or the whole struct",
                 assignLoc);
         }
         const SelectPath path = resolveSelectPath(runBaseType, packedRun, ctx, assignLoc);
-        int64_t staticLow = 0;
+        int64_t staticLow = inUnionView ? viewLow : 0;
         for (size_t i = 0; i < path.steps.size(); ++i) {
             const SelectStep& step = path.steps[i];
             if (step.kind == SelectStep::Kind::Static) {
@@ -2557,6 +2561,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             hasRangeSelect = true;
             rangeLow = staticLow;
             rangeHigh = staticLow + last.width - 1;
+            viewLow = staticLow;
         } else if (dynamicStep.op == SelectOp::Element) {
             hasDynamicBitSelect = true;
             {
@@ -2610,6 +2615,16 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
     auto applyMember = [&](const std::string& field) {
         flushPackedRun();
+        if (hasDynamicBitSelect || hasDynamicRangeSelect) {
+            throw CompilerError("A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
+        }
+        if (currentSelectedType && (inUnionView || currentSelectedType->isUnion())) {
+            const auto [type, offset] = packedMemberView(*currentSelectedType, field, assignLoc);
+            inUnionView = true;
+            viewLow += offset;
+            currentSelectedType = type;
+            return;
+        }
         if (!currentSelectedType || !currentSelectedType->isStruct()) {
             throw CompilerError("Member access on non-struct LHS", assignLoc);
         }
@@ -2653,7 +2668,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 "Unsupported selector kind on LHS: " + std::string(toString(selector.kind)),
                 assignLoc);
         }
-        if (packedRun.empty() && currentSelectedType && currentSelectedType->hasElementLeaves()) {
+        if (packedRun.empty() && currentSelectedType && currentSelectedType->hasElementLeaves() &&
+            !inUnionView) {
             if (!isBitSelect) {
                 throw CompilerError(
                     (currentSelectedType->isStruct() && currentSelectedType->unpacked_dims.empty())
@@ -2707,6 +2723,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         applyMember(memberSuffix[membersApplied++]);
     }
     flushPackedRun();
+    if (inUnionView && !hasDynamicBitSelect && !hasDynamicRangeSelect) {
+        rangeLow = viewLow;
+        rangeHigh = viewLow + currentSelectedType->width - 1;
+        hasRangeSelect = viewLow != 0 || currentSelectedType->width != indexedTargetType->width;
+    }
 
     std::optional<Type> assignmentTargetType;
     if (currentSelectedType) {
@@ -2719,8 +2740,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                    assignmentTargetType->unpacked_dims.empty() &&
                    !assignmentTargetType->packed_dims.empty();
         };
-        if (!hasRangeSelect && assignmentTargetType &&
-            (typeContainsStructValue(*assignmentTargetType) || isPackedArrayTarget())) {
+        if ((!hasRangeSelect || inUnionView) && assignmentTargetType &&
+            (typeContainsStructValue(*assignmentTargetType) || isPackedArrayTarget() ||
+             assignmentTargetType->isUnion())) {
             RHSvalue = buildValueForTargetType(
                 right,
                 *assignmentTargetType,
@@ -2742,7 +2764,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             !assignmentTargetType->isStruct() && assignmentTargetType->unpacked_dims.empty() &&
             !assignmentTargetType->isEnum()) {
             RHSvalue = buildScalarInContext(right, *assignmentTargetType, ctx);
-        } else if (assignmentTargetType && !hasRangeSelect && assignmentTargetType->isPackedStruct() &&
+        } else if (assignmentTargetType && (!hasRangeSelect || inUnionView) && assignmentTargetType->isPackedStruct() &&
                    assignmentTargetType->unpacked_dims.empty() &&
                    (right->kind != SyntaxKind::ConditionalExpression ||
                     conditionalHasChainArm(right->as<ConditionalExpressionSyntax>()))) {
@@ -2757,7 +2779,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
         RHSexprNode = RHSvalue.scalar;
     }
-    if (!hasRangeSelect && assignmentTargetType &&
+    if (!hasRangeSelect && !inUnionView && assignmentTargetType &&
             typeContainsStructValue(*assignmentTargetType)) {
         if (ctx.is_sequential && !isFlopName(baseName)) {
             throw CompilerError(
@@ -2834,7 +2856,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
     if (!RHSexprNode &&
             typeContainsStructValue(RHSvalue.type) &&
-            (!assignmentTargetType ||
+            (inUnionView || !assignmentTargetType ||
              !typeContainsStructValue(*assignmentTargetType))) {
         // Struct RHS assigned to a scalar LHS: concatenate field leaves MSB-first.
         if (RHSvalue.type.isStruct() && !RHSvalue.type.isPackedStruct()) {
@@ -2860,7 +2882,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         if (typeContainsStructValue(RHSvalue.type)) {
             RHSvalue.type = Type::makeInteger(RHSvalue.type.width, false);
         }
-        RHSvalue = coerceAssignmentExprToWidth(ctx, RHSvalue, assignmentTargetType, assignLoc);
+        const Type conversionType = inUnionView && assignmentTargetType->isPackedStruct()
+            ? Type::makeInteger(assignmentTargetType->width, false) : *assignmentTargetType;
+        RHSvalue = coerceAssignmentExprToWidth(ctx, RHSvalue, conversionType, assignLoc);
         RHSexprNode = RHSvalue.scalar;
     }
 
@@ -3041,7 +3065,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             auto* newBit = ctx.graph.slice(shifted, idxConst, idxConst);
             newBit->type = dfgWidthType(bitType);
             newBit->loc = assignLoc;
-            auto* prevBit = ctx.graph.slice(currentDriver, idxConst, idxConst);
+            auto* storageIndex = ctx.graph.constant(dynamicBase + i);
+            auto* prevBit = ctx.graph.slice(currentDriver, storageIndex, storageIndex);
             prevBit->type = dfgWidthType(bitType);
             prevBit->loc = assignLoc;
 
@@ -3058,7 +3083,12 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         // write: writeTarget keeps multi-driver conflict detection and any
         // live partial-slice state centralized, and branch merging sees an
         // ordinary whole driver.
-        writeTarget(outputName, result);
+        if (dynamicBase != 0 || totalWidth != dynamicTargetType.width) {
+            writePartialTargetSlice(ctx, outputName, dynamicTargetType,
+                                    dynamicBase + totalWidth - 1, dynamicBase, result, assignLoc);
+        } else {
+            writeTarget(outputName, result);
+        }
 
         if (ctx.is_sequential) {
             recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
@@ -3536,15 +3566,17 @@ SubroutineResult inlineSubroutineCall(
             // A chain actual is evaluated at the formal's width (§11.6.1), so `f(ua8 + 8'd1)`
             // into an 8-bit formal truncates the carry.
             ExprValue actualValue =
-                (formal.type.kind == TypeKind::Integer && !formal.type.isStruct() &&
+                ((formal.type.kind == TypeKind::Integer || formal.type.kind == TypeKind::Union) &&
                  formal.type.unpacked_dims.empty() && formal.type.width > 0 &&
                  isContextChainRoot(actual))
                     ? buildScalarInContext(actual, formal.type, ctx)
                     : buildScalarExprValue(actual, ctx);
             Type boundType = formal.type;
             const bool integralScalar =
-                formal.type.kind == TypeKind::Integer && formal.type.unpacked_dims.empty() &&
-                actualValue.type.kind == TypeKind::Integer && actualValue.type.unpacked_dims.empty();
+                (formal.type.kind == TypeKind::Integer || formal.type.kind == TypeKind::Union) &&
+                formal.type.unpacked_dims.empty() &&
+                (actualValue.type.kind == TypeKind::Integer || actualValue.type.kind == TypeKind::Union) &&
+                actualValue.type.unpacked_dims.empty();
             if (formal.type.isStruct()) {
                 // Struct arrays are bound flattened: the formal takes the flattened actual's type.
                 boundType = actualValue.type;
@@ -4655,8 +4687,21 @@ private:
         Type cur = sym->type;
         BlockWritePrefix prefix;
         int64_t bitBase = 0;
+        bool unionView = false;
         for (const auto& step : steps) {
             if (!step.select) {  // member access
+                if (unionView || cur.isUnion()) {
+                    try {
+                        auto [type, low] = packedMemberView(cur, step.member, loc);
+                        unionView = true;
+                        bitBase += low;
+                        cur = std::move(type);
+                        prefix.bits = {{bitBase + cur.width - 1, bitBase}};
+                        continue;
+                    } catch (const CompilerError&) {
+                        break;
+                    }
+                }
                 if (prefix.bits || !cur.isStruct() || !cur.unpacked_dims.empty() || !cur.packed_dims.empty()) break;
                 const Type* fieldType = nullptr;
                 for (const auto& field : cur.structInfo().fields) {
@@ -4668,7 +4713,7 @@ private:
                 cur = next;
                 continue;
             }
-            if (cur.hasElementLeaves()) {  // element of an unpacked array / packed array of structs
+            if (cur.hasElementLeaves() && !unionView) {  // element stored as its own leaf
                 if (step.select->kind != SyntaxKind::BitSelect) break;
                 const auto& expr = *step.select->as<BitSelectSyntax>().expr;
                 int64_t idx = 0;
@@ -5136,7 +5181,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
             requireFreshTypeName(td.name);
             namedTypeRegistry[td.name] = composeType(
-                resolveStructTypedef(
+                td.syntax->kind == SyntaxKind::UnionType
+                    ? resolveUnionTypedef(td, *localCtx, modScope, unresolved.name + "::" + td.name,
+                                          &pkgRegistry, sourceManager)
+                    : resolveStructTypedef(
                     td, *localCtx, modScope, unresolved.name + "::" + td.name, &pkgRegistry,
                     &sourceManager),
                 {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope));

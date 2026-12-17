@@ -236,7 +236,7 @@ Type resolveType(
     }
 
     if (syntax.kind == SyntaxKind::UnionType) {
-        throw CompilerError("union types are not supported",
+        throw CompilerError("anonymous union declarations are not supported",
                             sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
 
@@ -668,7 +668,7 @@ std::vector<StructField> resolveStructFields(
     std::vector<StructField> fields;
     std::set<std::string> seenNames;
     for (const auto* member : structSyntax.members) {
-        if (member->type->kind == SyntaxKind::StructType || member->type->kind == SyntaxKind::UnionType) {
+        if (member->type->kind == SyntaxKind::StructType) {
             throw CompilerError("anonymous struct declarations are not supported");
         }
         Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry, sm);
@@ -724,6 +724,44 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
                               : std::nullopt);
 }
 
+Type resolveUnionTypedef(const UnresolvedTypedef& typedefDecl,
+                         const ParameterContext& ctx, const ConstScope& scope,
+                         const std::string& typeIdentity, const PackageRegistry* pkgRegistry,
+                         const slang::SourceManager& sm) {
+    const auto& syntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
+    UnionInfo info{.type_name = typedefDecl.name, .type_identity = typeIdentity};
+    std::set<std::string> names;
+    int width = 0;
+    for (const auto* member : syntax.members) {
+        Type type = resolveType(*member->type, ctx, scope, pkgRegistry, &sm);
+        for (const auto* declarator : member->declarators) {
+            const auto loc = resolveSourceLoc(*declarator, sm);
+            const std::string name(declarator->name.valueText());
+            if (!names.insert(name).second) {
+                throw CompilerError("duplicate union member '" + name + "'", loc);
+            }
+            if (declarator->initializer) {
+                throw CompilerError("union member initializers are not supported", loc);
+            }
+            if ((type.isStruct() && !type.isPackedStruct()) || !type.unpacked_dims.empty() ||
+                !declarator->dimensions.empty()) {
+                throw CompilerError("union member '" + name + "' has an unpacked type", loc);
+            }
+            if (info.members.empty()) width = type.width;
+            if (width != type.width) {
+                throw CompilerError(
+                    std::format("union member '{}' is {} bits, expected {} (IEEE 1800-2023 7.3.1)",
+                                name, type.width, width), loc);
+            }
+            info.members.push_back({name, std::make_shared<Type>(type)});
+        }
+    }
+    if (width <= 0) {
+        throw CompilerError("packed union must have a positive width", resolveSourceLoc(syntax, sm));
+    }
+    return Type{.kind = TypeKind::Union, .width = width, .metadata = std::move(info)};
+}
+
 Type resolveLocalparamType(const UnresolvedParam& param,
                            const ParameterContext& ctx,
                            const ConstScope& scope,
@@ -756,6 +794,10 @@ Type resolveLocalparamType(const UnresolvedParam& param,
         throw CompilerError("Inline enums in type localparams are not supported",
                             param.typeParamLoc);
     }
+    if (param.defaultType->kind == SyntaxKind::UnionType) {
+        return resolveUnionTypedef({.name = param.name, .syntax = param.defaultType},
+                                   ctx, scope, typeIdentity, &pkgRegistry, sourceManager);
+    }
     return resolveType(*param.defaultType, ctx, scope, &pkgRegistry, &sourceManager);
 }
 
@@ -779,6 +821,8 @@ NamedTypeRegistry declareFileScopeTypedefs(
                                    &registry, &sm);
         } else if (td.syntax->kind == SyntaxKind::StructType) {
             base = resolveStructTypedef(td, ctx, scope, "$unit::" + td.name, &registry, &sm);
+        } else if (td.syntax->kind == SyntaxKind::UnionType) {
+            base = resolveUnionTypedef(td, ctx, scope, "$unit::" + td.name, &registry, sm);
         } else {
             base = resolveType(*td.syntax, ctx, scope, &registry, &sm);
         }
@@ -940,7 +984,10 @@ PackageRegistry resolvePackages(
                     continue;
                 }
                 entry.namedTypes[td.name] = composeType(
-                    resolveType(*td.syntax, packageCtx, scope, &registry, &sourceManager),
+                    td.syntax->kind == SyntaxKind::UnionType
+                        ? resolveUnionTypedef(td, packageCtx, scope, pkg->name + "::" + td.name,
+                                              &registry, sourceManager)
+                        : resolveType(*td.syntax, packageCtx, scope, &registry, &sourceManager),
                     {}, typedefUnpackedDims(), typedefLoc);
                 recordDeclaration(
                     table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc));

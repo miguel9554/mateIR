@@ -512,8 +512,7 @@ static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
             std::vector<StructField> fields;
             std::set<std::string> seenNames;
             for (const auto* fieldMember : structSyntax.members) {
-                if (fieldMember->type->kind == SyntaxKind::StructType ||
-                    fieldMember->type->kind == SyntaxKind::UnionType) {
+                if (fieldMember->type->kind == SyntaxKind::StructType) {
                     throw CompilerError("anonymous struct declarations are not supported",
                                         resolveSourceLoc(*fieldMember, sm));
                 }
@@ -552,6 +551,14 @@ static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
             return;
         }
 
+        if (syntax.type->kind == SyntaxKind::UnionType) {
+            const UnresolvedTypedef td{.name = typeName, .syntax = syntax.type};
+            const Type type = resolveUnionTypedef(td, scopeParams, constScope,
+                std::format("{}::{}", structScopeName, typeName), &pkgRegistry, sm);
+            symbols.declareTypedef(scope, typeName,
+                composeType(type, {}, typedefUnpackedDims(), typedefLoc), typedefLoc);
+            return;
+        }
         throw CompilerError(
             "Only enum and struct typedefs are supported in generate scope",
             resolveSourceLoc(syntax, sm));

@@ -785,6 +785,7 @@ bool sameFlopLeafType(const Type& a, const Type& b) {
         a.unpacked_dims != b.unpacked_dims || a.integralSigned() != b.integralSigned()) {
         return false;
     }
+    if (a.kind == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
     const auto* sa = std::get_if<StructInfo>(&a.metadata);
     const auto* sb = std::get_if<StructInfo>(&b.metadata);
     if ((sa != nullptr) != (sb != nullptr)) return false;

@@ -88,6 +88,7 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
                                               const std::optional<SourceLoc>& loc);
 static ExprValue selectStructField(const ExprValue& value,
                                    const std::string& fieldName,
+                                   ResolutionContext& ctx,
                                    const std::optional<SourceLoc>& loc);
 static ExprValue applySelector(const ExprValue& input,
                                const SelectorSyntax& selector,
@@ -695,9 +696,54 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
     return ExprValue{.type = narrowed, .scalar = result, .leaves = {}, .leaf_paths = {}};
 }
 
+std::pair<Type, int64_t> packedMemberView(const Type& type, const std::string& name,
+                                         const std::optional<SourceLoc>& loc) {
+    if (type.isUnion()) {
+        for (const auto& member : type.unionInfo().members) {
+            if (member.name == name) return {*member.type, 0};
+        }
+        throw CompilerError(std::format("Unknown member '{}' on union type '{}'",
+                                        name, type.unionInfo().type_name), loc);
+    }
+    if (type.isSingleStruct() && type.isPackedStruct()) {
+        int64_t low = type.width;
+        for (const auto& field : type.structInfo().fields) {
+            low -= field.type->width;
+            if (field.name == name) return {*field.type, low};
+        }
+        throw CompilerError(std::format("Unknown field '{}' on struct type '{}'",
+                                        name, type.structInfo().type_name), loc);
+    }
+    throw CompilerError("Member access requires a packed struct or union view", loc);
+}
+
+static std::shared_ptr<const UnassignedRead> sliceUnassigned(
+    const std::shared_ptr<const UnassignedRead>& marker, int64_t low, int64_t width) {
+    if (!marker) return nullptr;
+    const int64_t high = low + width - 1;
+    auto narrowed = std::make_shared<UnassignedRead>(*marker);
+    narrowed->ranges.clear();
+    narrowed->offset += low;
+    for (const auto& [rangeHigh, rangeLow] : marker->ranges) {
+        if (rangeHigh < low || rangeLow > high) continue;
+        narrowed->ranges.emplace_back(std::min(rangeHigh, high) - low,
+                                      std::max(rangeLow, low) - low);
+    }
+    if (narrowed->ranges.empty()) return nullptr;
+    return narrowed;
+}
+
 static ExprValue selectStructField(const ExprValue& value,
                                    const std::string& fieldName,
+                                   ResolutionContext& ctx,
                                    const std::optional<SourceLoc>& loc) {
+    if (value.type.isUnion()) {
+        const auto [type, low] = packedMemberView(value.type, fieldName, loc);
+        ExprValue view = value;
+        view.type = type;
+        if (type.isStruct()) return buildAggregateLeavesFromScalar(view, type, ctx, loc);
+        return view;
+    }
     if (!value.type.isStruct()) {
         throw CompilerError("Member access on non-struct expression", loc);
     }
@@ -848,22 +894,7 @@ static ExprValue applySelector(const ExprValue& input,
     const SelectPath path = resolveSelectPath(value.type, {&selector}, ctx, loc);
     const SelectStep& step = path.steps.front();
     if (step.kind == SelectStep::Kind::Static) {
-        std::shared_ptr<const UnassignedRead> selected;
-        if (value.unassigned) {
-            // Only the selected bits need a value: keep the unassigned ones among them as the
-            // result's marker (relative to the result), so a further select can still drop them.
-            const int64_t selLow = step.lowOffset;
-            const int64_t selHigh = step.lowOffset + step.width - 1;
-            auto narrowed = std::make_shared<UnassignedRead>(*value.unassigned);
-            narrowed->ranges.clear();
-            narrowed->offset += selLow;
-            for (const auto& [high, low] : value.unassigned->ranges) {
-                if (high < selLow || low > selHigh) continue;
-                narrowed->ranges.emplace_back(std::min(high, selHigh) - selLow,
-                                              std::max(low, selLow) - selLow);
-            }
-            if (!narrowed->ranges.empty()) selected = std::move(narrowed);
-        }
+        auto selected = sliceUnassigned(value.unassigned, step.lowOffset, step.width);
         auto* sliceNode = ctx.graph.slice(value.scalar,
                                           ctx.graph.constant(step.lowOffset + step.width - 1),
                                           ctx.graph.constant(step.lowOffset));
@@ -917,7 +948,8 @@ bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs) {
     if (lhs.width != rhs.width || lhs.unpacked_dims != rhs.unpacked_dims) {
         return false;
     }
-    // Integral elements connect by width even when their packed ranges or signs differ.
+    // Integral elements (a union is one) connect by width even when their packed ranges or
+    // signs differ.
     if (!lhs.isStruct() && !rhs.isStruct()) return true;
     if (!lhs.isStruct() || !rhs.isStruct() || lhs.packed_dims != rhs.packed_dims) return false;
 
@@ -926,8 +958,16 @@ bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs) {
     if (left.type_identity != right.type_identity || left.is_packed != right.is_packed ||
         left.fields.size() != right.fields.size()) return false;
     for (size_t i = 0; i < left.fields.size(); ++i) {
+        const Type& leftField = *left.fields[i].type;
+        const Type& rightField = *right.fields[i].type;
         if (left.fields[i].name != right.fields[i].name ||
-            !sameAggregateStructTypedefShape(*left.fields[i].type, *right.fields[i].type)) {
+            !sameAggregateStructTypedefShape(leftField, rightField)) {
+            return false;
+        }
+        if ((leftField.kind == TypeKind::Union || rightField.kind == TypeKind::Union) &&
+            (leftField.kind != rightField.kind ||
+             leftField.packed_dims != rightField.packed_dims ||
+             leftField.unionInfo().type_identity != rightField.unionInfo().type_identity)) {
             return false;
         }
     }
@@ -2420,7 +2460,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
             }
         }
         ExprValue base = buildExprValueRaw(member.left, ctx);
-        return selectStructField(base, std::string(member.name.valueText()), resolveSourceLoc(*expr, ctx.sm));
+        return selectStructField(base, std::string(member.name.valueText()), ctx, resolveSourceLoc(*expr, ctx.sm));
     }
 
     if (expr->kind == SyntaxKind::ScopedName) {
@@ -2512,6 +2552,10 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                      baseSym->kind == SymKind::LoopVar);
                 auto valueIt = ctx.params.values.find(baseName);
                 if (scopeConstant && valueIt != ctx.params.values.end()) {
+                    if (valueIt->second.type().kind == TypeKind::Union) {
+                        throw CompilerError("member select of a union constant is not supported",
+                                            resolveSourceLoc(*expr, ctx.sm));
+                    }
                     return constantValueToExprValue(
                         valueIt->second.field(fieldName),
                         ctx,
@@ -2524,6 +2568,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                 return selectStructField(
                     base,
                     std::string(scoped.right->as<IdentifierNameSyntax>().identifier.valueText()),
+                    ctx,
                     resolveSourceLoc(*expr, ctx.sm));
             }
             if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
@@ -2531,6 +2576,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                 ExprValue value = selectStructField(
                     base,
                     std::string(name.identifier.valueText()),
+                    ctx,
                     resolveSourceLoc(*expr, ctx.sm));
                 for (const auto& elemSelect : name.selectors) {
                     if (!elemSelect->selector) {
@@ -2804,6 +2850,8 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
 
     std::vector<DFGNode*> leaves;
     leaves.reserve(plan.size());
+    std::vector<std::shared_ptr<const UnassignedRead>> markers;
+    if (scalarValue.unassigned) markers.reserve(plan.size());
     for (size_t i = 0; i < plan.size(); ++i) {
         int64_t lo = lsbOffsets[i];
         int64_t hi = lo + plan[i].leaf_type.width - 1;
@@ -2813,6 +2861,9 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         sliceNode->type = dfgWidthType(plan[i].leaf_type);
         sliceNode->loc = loc;
         leaves.push_back(sliceNode);
+        if (scalarValue.unassigned) {
+            markers.push_back(sliceUnassigned(scalarValue.unassigned, lo, plan[i].leaf_type.width));
+        }
     }
 
     std::vector<AggregatePath> leafPaths;
@@ -2827,6 +2878,7 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         .leaves = std::move(leaves),
         .leaf_paths = std::move(leafPaths),
         .leaf_types = aggregateLeafTypes(targetType),
+        .leaf_unassigned = std::move(markers),
     };
 }
 
@@ -2835,6 +2887,9 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc,
                                          bool allowAggregateScalarBroadcast) {
+    if (targetType.isUnion() && expr->kind == SyntaxKind::AssignmentPatternExpression) {
+        throw CompilerError("assignment patterns for unions are not supported; assign a member", loc);
+    }
     if (targetType.isStruct() || !targetType.unpacked_dims.empty()) {
         if (expr->kind == SyntaxKind::AssignmentPatternExpression) {
             return buildAssignmentPatternExprValueForTarget(

@@ -66,6 +66,9 @@ void Type::print(std::ostream& os) const {
         case TypeKind::Struct:
             os << "Struct(" << structInfo().type_name << ")";
             break;
+        case TypeKind::Union:
+            os << "Union(" << unionInfo().type_name << ")";
+            break;
     }
     if (!packed_dims.empty()) {
         for (const auto& dim : packed_dims) {

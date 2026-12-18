@@ -12,7 +12,13 @@ Cheshire yet, so the current work is closing the SystemVerilog frontend gaps tha
 Step 3a adds the package constant-function interpreter. The full regression reached 726/727. After restoring the
 existing generate-block diagnostic, the build and all 49 targeted function tests passed, including the one prior
 failure. The Cheshire probe passed `flat/0179_obi_pkg.sv:106` and stopped at `anonymous struct declarations are not
-supported`. Step 3b covers writes through member and select paths.
+supported`.
+
+Step 3b implements writes through member and select paths. With `macro_only/stubs.sv` supplying
+`tc_clk_delay`, the probe again passes `flat/0179_obi_pkg.sv:106`. Its first error is
+`anonymous struct declarations are not supported` at `flat/0312_axi_vga_reg_pkg.sv:17`, the nested
+packed struct in `axi_vga_reg2hw_control_reg_t`. The diagnostic omits the location, which was
+confirmed at the compiler's throw site with GDB.
 
 On `cheshire-finish`, constant-functions plan step 2 implements early return in hardware inlining for functions and module
 tasks. Job `step2-early-final-20261217` passed the 12 targeted probes and the full regression (689/689). The `ibex_core`

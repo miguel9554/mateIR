@@ -299,7 +299,16 @@ const_function_string_fail FAIL const_function_string_fail.sv:3: && Unsupported 
 const_function_static_init_fail FAIL const_function_static_init_fail.sv:3: && Static local 's' cannot have an initializer && in call to f at rtl/const_function_static_init_fail.sv:6:
 const_function_out_of_range_fail FAIL const_function_out_of_range_fail.sv:4: && Unpacked index 2 out of bounds && in call to f at rtl/const_function_out_of_range_fail.sv:6:
 const_function_xz_fail FAIL const_function_xz_fail.sv:3: && x/z literals are not supported && in call to f at rtl/const_function_xz_fail.sv:5:
-const_function_select_write_fail FAIL const_function_select_write_fail.sv:4: && writes to members and selects are not supported yet && in call to f at rtl/const_function_select_write_fail.sv:7:
+const_function_select_write PASS
+const_function_config_writes PASS
+const_function_format_writes PASS
+const_function_array_writes PASS
+const_function_part_writes PASS
+const_function_element_write_oob_fail FAIL const_function_element_write_oob_fail.sv:4: && Unpacked index 1 out of bounds && in call to f at rtl/const_function_element_write_oob_fail.sv:7:
+const_function_bit_write_oob_fail FAIL const_function_bit_write_oob_fail.sv:4: && Packed index 8 out of bounds && in call to f at rtl/const_function_bit_write_oob_fail.sv:7:
+const_function_part_write_oob_fail FAIL const_function_part_write_oob_fail.sv:4: && Packed index -1 out of bounds && in call to f at rtl/const_function_part_write_oob_fail.sv:7:
+const_function_member_write_nonstruct_fail FAIL const_function_member_write_nonstruct_fail.sv:4: && Field selection requires a struct constant && in call to f at rtl/const_function_member_write_nonstruct_fail.sv:7:
+const_function_part_write_wide_fail FAIL const_function_part_write_wide_fail.sv:4: && Packed index 8 out of bounds && in call to f at rtl/const_function_part_write_wide_fail.sv:7:
 const_function_output_fail FAIL const_function_output_fail.sv:2: && Constant functions require input formals && in call to f at rtl/const_function_output_fail.sv:6:
 const_function_inout_fail FAIL const_function_inout_fail.sv:2: && Constant functions require input formals && in call to f at rtl/const_function_inout_fail.sv:6:
 const_function_ref_fail FAIL const_function_ref_fail.sv:2: && Constant functions require input formals && in call to f at rtl/const_function_ref_fail.sv:6:

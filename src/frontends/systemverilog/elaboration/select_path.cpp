@@ -128,13 +128,14 @@ SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t
             idxB = b;
             break;
         case ConstSelectKind::IndexedUp:
+        case ConstSelectKind::IndexedDown: {
             if (b <= 0) throw CompilerError("Indexed part-select width must be positive", loc);
-            idxB = a + b - 1;
+            const int64_t delta = kind == ConstSelectKind::IndexedUp ? b - 1 : -(b - 1);
+            if (__builtin_add_overflow(a, delta, &idxB)) {
+                throw CompilerError("Indexed part-select endpoint out of bounds", loc);
+            }
             break;
-        case ConstSelectKind::IndexedDown:
-            if (b <= 0) throw CompilerError("Indexed part-select width must be positive", loc);
-            idxB = a - b + 1;
-            break;
+        }
     }
     const bool indexed = kind != ConstSelectKind::Range;
     const int64_t lowIdx = std::min(idxA, idxB);

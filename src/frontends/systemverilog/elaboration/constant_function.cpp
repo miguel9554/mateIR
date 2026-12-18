@@ -9,6 +9,7 @@
 #include "slang/syntax/AllSyntax.h"
 
 #include <algorithm>
+#include <span>
 
 namespace mate {
 using namespace slang::syntax;
@@ -26,6 +27,23 @@ ConstantValue zeroConstant(const Type& type) {
         return ConstantValue::orderedStruct(type, std::move(fields));
     }
     return ConstantValue::fill(type, false);
+}
+
+void ConstantPathStep::write(ConstantValue& base, ConstantValue value) const {
+    if (element) {
+        auto elements = base.asAggregate().elements;
+        elements.at(*element) = std::move(value);
+        base = ConstantValue::aggregate(base.type(), std::move(elements));
+        return;
+    }
+    const auto bits = base.toBitVectorValue();
+    const int end = lowBit + type.width;
+    std::vector<BitVectorValue> parts;
+    if (end < bits.width()) parts.push_back(bits.slice(bits.width() - 1, end));
+    parts.push_back(value.toBitVectorValue());
+    if (lowBit > 0) parts.push_back(bits.slice(lowBit - 1, 0));
+    const auto joined = BitVectorValue::concat(parts);
+    base = ConstantValue::bitWords(base.type(), {joined.words().begin(), joined.words().end()});
 }
 
 SubroutineInfo::DeclScope declScopeOf(const Symbol& sym, SymbolTable& symbols,
@@ -404,18 +422,34 @@ private:
         return Flow::Next;
     }
 
-    const Symbol& target(const ExpressionSyntax& lhs) const {
-        if (lhs.kind != SyntaxKind::IdentifierName) {
-            throw CompilerError("Constant function writes to members and selects are not supported yet",
-                                loc(lhs));
+    ConstantLvalue target(const ExpressionSyntax& lhs) const {
+        return resolveConstantLvalue(lhs, params_, registry_, scope_, sm_);
+    }
+
+    const Type& targetType(const ConstantLvalue& path) const {
+        return path.steps.empty() ? frame_.locals.at(path.root).type() : path.steps.back().type;
+    }
+
+    ConstantValue readTarget(const ConstantLvalue& path) const {
+        auto current = frame_.locals.at(path.root);
+        for (const auto& step : path.steps) current = step.read(current);
+        return current;
+    }
+
+    static void writePath(ConstantValue& base, std::span<const ConstantPathStep> steps,
+                          ConstantValue value) {
+        if (steps.empty()) {
+            base = std::move(value);
+            return;
         }
-        const std::string name(lhs.as<IdentifierNameSyntax>().identifier.valueText());
-        const auto* sym = scope_.symbols->lookup(scope_.scope, name, loc(lhs));
-        if (!sym || !frame_.locals.contains(sym->id)) {
-            throw CompilerError("Constant function may only write a local variable or its result",
-                                loc(lhs));
+        const auto& step = steps.front();
+        if (steps.size() == 1) {
+            step.write(base, std::move(value));
+            return;
         }
-        return *sym;
+        auto child = step.read(base);
+        writePath(child, steps.subspan(1), std::move(value));
+        step.write(base, std::move(child));
     }
 
     void expressionStatement(const ExpressionSyntax& expr) {
@@ -440,28 +474,33 @@ private:
         if (pre || post) {
             const auto* operand = pre ? expr.as<PrefixUnaryExpressionSyntax>().operand.get()
                                       : expr.as<PostfixUnaryExpressionSyntax>().operand.get();
-            const auto& sym = target(*operand);
-            const auto current = frame_.locals.at(sym.id).flattenToBits().toBitVectorValue();
+            const auto path = target(*operand);
+            const auto& type = targetType(path);
+            if (!type.unpacked_dims.empty() || type.isUnpackedStruct()) {
+                throw CompilerError("Increment or decrement requires an integral target", at);
+            }
+            const auto current = readTarget(path).toBitVectorValue();
             const auto one = BitVectorValue::fromU64(1, current.width(), current.isSigned());
             const bool increment = expr.kind == SyntaxKind::UnaryPreincrementExpression ||
                                    expr.kind == SyntaxKind::PostincrementExpression;
             const auto next = increment ? current.add(one) : current.sub(one);
-            frame_.locals.at(sym.id) = convertConstantToType(
-                ConstantValue::bitWords(sym.type, {next.words().begin(), next.words().end()}),
-                sym.type, at);
+            writePath(frame_.locals.at(path.root), path.steps, convertConstantToType(
+                ConstantValue::bitWords(type, {next.words().begin(), next.words().end()}), type, at));
             return;
         }
         if (expr.kind == SyntaxKind::AssignmentExpression) {
             const auto& assign = expr.as<BinaryExpressionSyntax>();
-            const auto& sym = target(*assign.left);
-            frame_.locals.at(sym.id) = convertConstantToType(value(assign.right, sym.type), sym.type, at);
+            const auto path = target(*assign.left);
+            const auto& type = targetType(path);
+            writePath(frame_.locals.at(path.root), path.steps,
+                      convertConstantToType(value(assign.right, type), type, at));
             return;
         }
         if (const auto operation = constantCompoundOperation(expr.kind)) {
             const auto& assign = expr.as<BinaryExpressionSyntax>();
-            const auto& sym = target(*assign.left);
-            frame_.locals.at(sym.id) = evaluateConstantCompoundAssignment(
-                assign, *operation, sym.type, params_, registry_, scope_, sm_);
+            const auto path = target(*assign.left);
+            writePath(frame_.locals.at(path.root), path.steps, evaluateConstantCompoundAssignment(
+                assign, *operation, readTarget(path), params_, registry_, scope_, sm_));
             return;
         }
         throw CompilerError("Unsupported constant function statement expression: " +

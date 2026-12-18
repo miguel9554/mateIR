@@ -502,18 +502,31 @@ CasezItemPattern parseCasezItemPattern(
 
 // One constant selector over a constant of type `type`: offsets and the result type come from
 // packedStepFromConstant (select_path.cpp), the same rules the DFG paths use.
-static SelectStep constantSelectStep(const Type& type, const SelectorSyntax* selector,
+static ConstantPathStep constantSelectStep(const Type& type, const SelectorSyntax* selector,
                                      const ParameterContext& ctx,
                                      const PackageRegistry* pkgRegistry,
                                      const ConstScope& scope,
                                      const slang::SourceManager* sm,
-                                     const ExpressionSyntax* at) {
+                                     const ExpressionSyntax* at, bool typeOnly = false) {
     const std::optional<SourceLoc> loc = constantExprLoc(at, sm);
     if (!selector) throwConstantError("Empty selector in constant expression", loc);
     if (selector->kind == SyntaxKind::BitSelect) {
         const auto& bit = selector->as<BitSelectSyntax>();
-        const int64_t index = evaluateConstantExpr(bit.expr, ctx, pkgRegistry, scope, sm);
-        return packedStepFromConstant(type, ConstSelectKind::Element, index, 0, loc);
+        const int64_t index = typeOnly
+            ? (type.unpacked_dims.empty() && type.packed_dims.empty() ? 0 : type.outerDim().right)
+            : evaluateConstantExpr(bit.expr, ctx, pkgRegistry, scope, sm);
+        if (type.hasElementLeaves()) {
+            const auto dim = type.outerDim();
+            if (index < std::min(dim.left, dim.right) || index > std::max(dim.left, dim.right)) {
+                throwConstantError(std::format("{} index {} out of bounds [{}:{}]",
+                                              type.unpacked_dims.empty() ? "Packed" : "Unpacked",
+                                              index, dim.left, dim.right), loc);
+            }
+            // Aggregate elements are stored from the declared left bound to the right bound.
+            return {type.elementType(), static_cast<size_t>(std::abs(index - dim.left))};
+        }
+        const auto step = packedStepFromConstant(type, ConstSelectKind::Element, index, 0, loc);
+        return {step.after, std::nullopt, static_cast<int>(step.lowOffset)};
     }
     ConstSelectKind kind;
     switch (selector->kind) {
@@ -539,7 +552,90 @@ static SelectStep constantSelectStep(const Type& type, const SelectorSyntax* sel
     const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry,
                                          kind == ConstSelectKind::Range ? widthScope : scope, sm);
     const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, widthScope, sm);
-    return packedStepFromConstant(type, kind, a, b, loc);
+    const auto step = packedStepFromConstant(type, kind, a, b, loc);
+    return {step.after, std::nullopt, static_cast<int>(step.lowOffset)};
+}
+
+static ConstantPathStep constantMemberStep(const Type& type, std::string_view member,
+                                           const std::optional<SourceLoc>& loc) {
+    if (!type.isSingleStruct()) throwConstantError("Field selection requires a struct constant", loc);
+    const auto& fields = type.structInfo().fields;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        if (fields[i].name == member) return {*fields[i].type, i};
+    }
+    throwConstantError("Unknown constant struct field: " + std::string(member), loc);
+}
+
+ConstantValue ConstantPathStep::read(const ConstantValue& base) const {
+    if (element) return base.element(*element);
+    const auto bits = base.toBitVectorValue().slice(lowBit + type.width - 1, lowBit);
+    return ConstantValue::bitWords(type, {bits.words().begin(), bits.words().end()});
+}
+
+ConstantLvalue resolveConstantLvalue(const ExpressionSyntax& expr, const ParameterContext& params,
+    const PackageRegistry& registry, const ConstScope& scope, const slang::SourceManager& sm) {
+    const auto where = resolveSourceLoc(expr, sm);
+    const auto root = [&](std::string_view name) -> ConstantLvalue {
+        const auto* symbol = scope.symbols->lookup(scope.scope, std::string(name), where);
+        if (!symbol || !scope.frame->locals.contains(symbol->id)) {
+            throw CompilerError("Constant function may only write a local variable or its result", where);
+        }
+        return {symbol->id, {}};
+    };
+    const auto type = [&](const ConstantLvalue& path) -> const Type& {
+        return path.steps.empty() ? scope.frame->locals.at(path.root).type() : path.steps.back().type;
+    };
+    const auto select = [&](ConstantLvalue& path, const SelectorSyntax* selector) {
+        path.steps.push_back(constantSelectStep(type(path), selector, params, &registry, scope, &sm, &expr));
+    };
+    const auto nameSelects = [&](ConstantLvalue& path, const ExpressionSyntax& name) {
+        if (name.kind == SyntaxKind::IdentifierSelectName) {
+            for (const auto* step : name.as<IdentifierSelectNameSyntax>().selectors) {
+                select(path, step->selector);
+            }
+        }
+    };
+    switch (expr.kind) {
+        case SyntaxKind::IdentifierName:
+            return root(expr.as<IdentifierNameSyntax>().identifier.valueText());
+        case SyntaxKind::IdentifierSelectName: {
+            auto path = root(expr.as<IdentifierSelectNameSyntax>().identifier.valueText());
+            nameSelects(path, expr);
+            return path;
+        }
+        case SyntaxKind::MemberAccessExpression: {
+            const auto& member = expr.as<MemberAccessExpressionSyntax>();
+            auto path = resolveConstantLvalue(*member.left, params, registry, scope, sm);
+            path.steps.push_back(constantMemberStep(type(path), member.name.valueText(), where));
+            return path;
+        }
+        case SyntaxKind::ElementSelectExpression: {
+            const auto& selection = expr.as<ElementSelectExpressionSyntax>();
+            auto path = resolveConstantLvalue(*selection.left, params, registry, scope, sm);
+            select(path, selection.select->selector);
+            return path;
+        }
+        case SyntaxKind::ScopedName: {
+            const auto& member = expr.as<ScopedNameSyntax>();
+            if (isPackageScopedName(member)) break;
+            auto path = resolveConstantLvalue(*member.left, params, registry, scope, sm);
+            const auto& name = *member.right;
+            if (name.kind == SyntaxKind::IdentifierName) {
+                path.steps.push_back(constantMemberStep(type(path),
+                    name.as<IdentifierNameSyntax>().identifier.valueText(), where));
+            } else if (name.kind == SyntaxKind::IdentifierSelectName) {
+                path.steps.push_back(constantMemberStep(type(path),
+                    name.as<IdentifierSelectNameSyntax>().identifier.valueText(), where));
+                nameSelects(path, name);
+            } else {
+                break;
+            }
+            return path;
+        }
+        default:
+            break;
+    }
+    throw CompilerError("Unsupported constant function assignment target", where);
 }
 
 // A name's width is its bit-stream width (as $bits; aggregates included). Any other expression's
@@ -1373,31 +1469,10 @@ ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool type
 
 ConstantValue ConstEvaluator::applySelect(ConstantValue value, const SelectorSyntax* selector,
                                           const ExpressionSyntax* at, bool typeOnly) const {
-    const Type& type = value.type();
-    if (typeOnly && selector && selector->kind == SyntaxKind::BitSelect) {
-        if (type.hasElementLeaves()) return zeroConstant(type.elementType());
-        const int64_t index = type.packed_dims.empty() ? 0 : type.packed_dims.front().right;
-        return ConstantValue::fill(
-            packedStepFromConstant(type, ConstSelectKind::Element, index, 0, loc(at)).after, false);
-    }
-    if (type.hasElementLeaves() && selector && selector->kind == SyntaxKind::BitSelect) {
-        const int64_t index = evaluateConstantExpr(selector->as<BitSelectSyntax>().expr, ctx_,
-                                                   pkgRegistry_, scope_, sm_);
-        const auto dim = type.outerDim();
-        if (index < std::min(dim.left, dim.right) || index > std::max(dim.left, dim.right)) {
-            throwConstantError(std::format("{} index {} out of bounds [{}:{}]",
-                                          type.unpacked_dims.empty() ? "Packed" : "Unpacked",
-                                          index, dim.left, dim.right), loc(at));
-        }
-        // ConstantValue stores elements from the declared left bound to the right bound.
-        return value.element(static_cast<size_t>(std::abs(index - dim.left)));
-    }
-
-    const SelectStep step = constantSelectStep(type, selector, ctx_, pkgRegistry_, scope_, sm_, at);
-    const Type flat = scalarConstantType(value, "Selected constant", loc(at));
-    const auto bits = scalarConstantBits(value, flat).slice(
-        static_cast<int>(step.lowOffset + step.width - 1), static_cast<int>(step.lowOffset));
-    return ConstantValue::bitWords(step.after, {bits.words().begin(), bits.words().end()});
+    const auto step = constantSelectStep(value.type(), selector, ctx_, pkgRegistry_, scope_, sm_,
+                                         at, typeOnly);
+    if (!step.element) (void)scalarConstantType(value, "Selected constant", loc(at));
+    return typeOnly ? zeroConstant(step.type) : step.read(value);
 }
 
 ConstantValue ConstEvaluator::applyNameSelects(ConstantValue value, const ExpressionSyntax* name,
@@ -1434,12 +1509,7 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
             }
         }
         const ConstantValue value = memberBase(base, typeOnly);
-        try {
-            return ConstantValue(value.field(member));
-        } catch (const CompilerError& error) {
-            if (error.loc) throw;
-            throwConstantError(error.what(), loc(expr));
-        }
+        return constantMemberStep(value.type(), member, loc(expr)).read(value);
     };
 
     switch (expr->kind) {
@@ -1734,19 +1804,20 @@ std::optional<SyntaxKind> constantCompoundOperation(SyntaxKind kind) {
 }
 
 ConstantValue evaluateConstantCompoundAssignment(const BinaryExpressionSyntax& assign,
-        SyntaxKind operation, const Type& target, const ParameterContext& params,
+        SyntaxKind operation, const ConstantValue& current, const ParameterContext& params,
         const PackageRegistry& registry, const ConstScope& scope, const slang::SourceManager& sm) {
     const ConstEvaluator eval(params, &registry, scope, &sm);
     const auto where = resolveSourceLoc(assign, sm);
     const auto form = ieee::operatorForm(operation);
-    const Type left = eval.selfType(assign.left);
+    const Type& target = current.type();
+    const Type left = scalarConstantType(current, "Assignment target", where);
     const bool shift = form == ieee::OperatorForm::Shift;
     const Type type = shift ? ieee::selfShift(toString(operation), left, where)
                             : ieee::selfArithmetic(toString(operation), left,
                                                    eval.selfType(assign.right), where);
     const int width = std::max(type.width, target.width);
     const bool sign = type.isSigned();
-    const auto a = eval.at(assign.left, width, sign);
+    const auto a = current.toBitVectorValue().resized(width, sign);
     if (shift) {
         const uint64_t amount = shiftAmount(eval.selfValue(assign.right));
         const bool leftShift = operation == SyntaxKind::LogicalShiftLeftExpression ||

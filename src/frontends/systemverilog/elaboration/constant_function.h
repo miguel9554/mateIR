@@ -18,6 +18,24 @@ struct ConstantBudget {
 
 ConstantValue zeroConstant(const Type& type);
 
+struct ConstantPathStep {
+    Type type;
+    std::optional<size_t> element;
+    int lowBit = 0;
+
+    ConstantValue read(const ConstantValue& base) const;
+    void write(ConstantValue& base, ConstantValue value) const;
+};
+
+struct ConstantLvalue {
+    SymbolId root;
+    std::vector<ConstantPathStep> steps;
+};
+
+ConstantLvalue resolveConstantLvalue(const slang::syntax::ExpressionSyntax& expr,
+    const ParameterContext& params, const PackageRegistry& registry, const ConstScope& scope,
+    const slang::SourceManager& sm);
+
 struct FormalArg {
     std::string name;
     slang::parsing::TokenKind direction;
@@ -41,7 +59,7 @@ std::vector<const slang::syntax::ExpressionSyntax*> matchFunctionArguments(
 
 std::optional<slang::syntax::SyntaxKind> constantCompoundOperation(slang::syntax::SyntaxKind kind);
 ConstantValue evaluateConstantCompoundAssignment(const slang::syntax::BinaryExpressionSyntax& assign,
-    slang::syntax::SyntaxKind operation, const Type& target, const ParameterContext& params,
+    slang::syntax::SyntaxKind operation, const ConstantValue& current, const ParameterContext& params,
     const PackageRegistry& registry, const ConstScope& scope, const slang::SourceManager& sm);
 const slang::syntax::SyntaxNode* selectConstantCaseClause(
     const slang::syntax::CaseStatementSyntax& node, const ParameterContext& params,

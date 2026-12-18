@@ -38,6 +38,33 @@ private:
     const char* context;
 };
 
+class RejectRuntimeInterfaceCalls : public SyntaxVisitor<RejectRuntimeInterfaceCalls> {
+public:
+    RejectRuntimeInterfaceCalls(const std::set<std::string>& functions,
+                                const slang::SourceManager& sm)
+        : functions(functions), sm(sm) {}
+
+    // The extractor rejects generate members before elaborating their constant contexts.
+    void handle(const GenerateRegionSyntax&) {}
+    void handle(const GenerateBlockSyntax&) {}
+    void handle(const IfGenerateSyntax&) {}
+    void handle(const CaseGenerateSyntax&) {}
+    void handle(const LoopGenerateSyntax&) {}
+
+    void handle(const InvocationExpressionSyntax& call) {
+        if (call.left->kind == SyntaxKind::IdentifierName &&
+            functions.contains(std::string(call.left->as<IdentifierNameSyntax>().identifier.valueText()))) {
+            throw CompilerError("Interface functions can only be called in constant expressions",
+                                resolveSourceLoc(call, sm));
+        }
+        visitDefault(call);
+    }
+
+private:
+    const std::set<std::string>& functions;
+    const slang::SourceManager& sm;
+};
+
 // Finds side effects in an expression that simulation executes but a skipped assertion would drop:
 // assignments (plain, compound, nonblocking), ++ / --, and system calls that write an argument or
 // have state ($cast, $sscanf, $random, $fopen, ...). `<=` is LessThanEqualExpression, not an
@@ -388,9 +415,12 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
     }
 
     std::set<std::string> pendingTypedefs;
+    std::set<std::string> functionNames;
     for (const auto* member : node.members) {
         if (member->kind == SyntaxKind::TypedefDeclaration)
             pendingTypedefs.emplace(member->as<TypedefDeclarationSyntax>().name.valueText());
+        if (member->kind == SyntaxKind::FunctionDeclaration)
+            functionNames.insert(getFuncName(member->as<FunctionDeclarationSyntax>()));
     }
     RejectForwardInterfaceTypes checkTypes(pendingTypedefs, sm);
     for (const auto& input : iface.input_ports) input.type.syntax->visit(checkTypes);
@@ -483,7 +513,17 @@ UnresolvedInterface extractInterface(const ModuleDeclarationSyntax& node,
             }
             case SyntaxKind::EmptyMember:
                 break;
+            case SyntaxKind::FunctionDeclaration: {
+                RejectNestedPackageImports check(sm, "a function body");
+                member->visit(check);
+                iface.functions.push_back(&member->as<FunctionDeclarationSyntax>());
+                break;
+            }
             default:
+                if (!functionNames.empty()) {
+                    RejectRuntimeInterfaceCalls check(functionNames, sm);
+                    member->visit(check);
+                }
                 throw CompilerError(
                     "Interface '" + iface.name + "': unsupported interface member: " +
                     std::string(toString(member->kind)),

@@ -49,6 +49,7 @@ struct ConstScope {
     struct ConstantFrame* frame = nullptr;
     struct ConstantBudget* budget = nullptr;
     bool allowFunctionCalls = true;
+    const SourceLoc* moduleConstantCall = nullptr;
 
     ConstScope withoutFunctionCalls() const {
         ConstScope result = *this;

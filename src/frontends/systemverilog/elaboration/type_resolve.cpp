@@ -690,7 +690,8 @@ std::vector<StructField> resolveStructFields(
     std::set<std::string> seenNames;
     for (const auto* member : structSyntax.members) {
         if (member->type->kind == SyntaxKind::StructType) {
-            throw CompilerError("anonymous struct declarations are not supported");
+            throw CompilerError("anonymous struct declarations are not supported",
+                                sm ? std::optional(resolveSourceLoc(*member, *sm)) : std::nullopt);
         }
         Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry, sm);
         for (const auto* declarator : member->declarators) {

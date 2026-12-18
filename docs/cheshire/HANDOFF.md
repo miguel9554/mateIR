@@ -17,8 +17,32 @@ supported`.
 Step 3b implements writes through member and select paths. With `macro_only/stubs.sv` supplying
 `tc_clk_delay`, the probe again passes `flat/0179_obi_pkg.sv:106`. Its first error is
 `anonymous struct declarations are not supported` at `flat/0312_axi_vga_reg_pkg.sv:17`, the nested
-packed struct in `axi_vga_reg2hw_control_reg_t`. The diagnostic omits the location, which was
-confirmed at the compiler's throw site with GDB.
+packed struct in `axi_vga_reg2hw_control_reg_t`.
+
+Step 4 adds module and interface constant calls. The full compile in `cheshire-finish-49c9f2ab`
+with `tc_clk_delay` stubbed stops with one reported error at
+`flat/0312_axi_vga_reg_pkg.sv:17:5: anonymous struct declarations are not supported`
+(`build/cheshire-probe/step4-full.log`). `resolveStructFields` previously threw this error
+without a location. It now attaches the nested member's location.
+
+The build and full regression passed 743/743 in job `step4-lexical-values-20261218`.
+Module and interface constant functions read values from the declaring instance.
+`const_function_module` checks shadowing by generate localparams and genvars, including
+nested actual arguments and package function calls.
+Module headers skip body imports, preserving the original diagnostic in
+`body_import_header_leak_fail`. The Step 3a placeholders are covered by the
+`const_function_module` and `const_function_interface` PASS tests.
+
+The independent config wrapper is `build/cheshire-probe/step4_config.sv`, with its package list
+in `step4-config-sources.txt`. The wrapper uses `DefaultCfg` and copies the two map functions
+from `cheshire_soc`. The mate run uses copies of the package inputs in
+`step4-config-sandbox/` to avoid picking up unrelated external-module sidecars in `flat/`.
+It stops while resolving `clint_reg_pkg::clint__out_t` at
+`flat/0331_clint_reg_pkg.sv:69` (`msip[2]`) with
+`struct fields cannot be unpacked arrays`. GDB identified the typedef at the unlocated throw.
+Verilator 5.046 ran the same wrapper declarations with hexadecimal field displays. Its output is
+`step4-config-sandbox/step4-config-fields-values.log` and includes all seven requested constants,
+including all 14 elements of `Cva6IdMap`. The mate run produced no IR for the comparison.
 
 On `cheshire-finish`, constant-functions plan step 2 implements early return in hardware inlining for functions and module
 tasks. Job `step2-early-final-20261217` passed the 12 targeted probes and the full regression (689/689). The `ibex_core`

@@ -141,6 +141,7 @@ struct UnresolvedInterface {
     // The interface's own ports. Only inputs are supported (e.g. a clock).
     std::vector<UnresolvedSignal> input_ports;
     std::vector<UnresolvedSignal> signal_decls;
+    std::vector<const slang::syntax::FunctionDeclarationSyntax*> functions;
     // Parameters, typedefs, and signal declarations in source order.
     std::vector<const slang::syntax::MemberSyntax*> body_decls;
     std::vector<UnresolvedModport> modports;

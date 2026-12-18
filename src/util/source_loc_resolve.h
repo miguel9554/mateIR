@@ -17,6 +17,7 @@ inline const slang::syntax::SyntaxList<slang::syntax::MemberSyntax>* declaration
     using slang::syntax::SyntaxKind;
     switch (node.kind) {
         case SyntaxKind::ModuleDeclaration:
+        case SyntaxKind::InterfaceDeclaration:
             return &node.as<slang::syntax::ModuleDeclarationSyntax>().members;
         case SyntaxKind::GenerateBlock:
             return &node.as<slang::syntax::GenerateBlockSyntax>().members;
@@ -40,7 +41,8 @@ inline std::vector<uint32_t> moduleMemberPath(const slang::syntax::SyntaxNode& n
             }
             if (index == 0) return {};
             path.push_back(index);
-            if (cur->parent->kind == slang::syntax::SyntaxKind::ModuleDeclaration) {
+            if (cur->parent->kind == slang::syntax::SyntaxKind::ModuleDeclaration ||
+                cur->parent->kind == slang::syntax::SyntaxKind::InterfaceDeclaration) {
                 std::reverse(path.begin(), path.end());
                 return path;
             }

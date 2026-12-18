@@ -28,6 +28,8 @@ struct FunctionDeclarationSyntax;
 
 namespace mate {
 
+struct ParameterContext;
+
 using SymbolId = uint32_t;
 using ScopeId = uint32_t;
 inline constexpr ScopeId InvalidScope = UINT32_MAX;
@@ -97,6 +99,11 @@ struct Scope {
     ScopeKind kind = ScopeKind::Module;
     std::string path;                // generate path ("g[0].h"); empty at module level
     std::string package;             // Package scopes: the package name
+    std::string definition;          // Module or interface name in diagnostics
+    const ParameterContext* instance_params = nullptr;
+    std::optional<SourceLoc> function_position;
+    // Names a constant-function body can bind before their types or values are elaborated.
+    std::unordered_map<std::string, SymbolId> pending_constants;
     std::unordered_map<std::string, SymbolId> names;
     std::unordered_map<std::string, SymbolId> forward_functions;
     // Imports (IEEE 1800-2023 26.3). Lookup order inside one scope: local names, explicit
@@ -162,7 +169,14 @@ public:
     void registerForwardFunction(ScopeId into, SymbolId fn);
     const Symbol* findPackageDeclaration(const std::string& package, const std::string& name) const;
     ScopeId packageFunctionScope(SymbolId fn);
-    void deferFunctionPosition(SymbolId fn);
+    ScopeId moduleFunctionScope(SymbolId fn);
+    void indexConstantFunctionName(ScopeId scope, const std::string& name, SymKind kind,
+                                   const SourceLoc& loc);
+    void setModuleDefinition(ScopeId scope, const std::string& name,
+                             const ParameterContext& params) {
+        scopes_.at(scope).definition = name;
+        scopes_.at(scope).instance_params = &params;
+    }
     const Symbol* findFunctionInScope(ScopeId scope, const std::string& name) const;
 
     // `import pkg::name;` into `into`. Throws (located) when the package has no such name, when

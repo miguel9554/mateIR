@@ -239,6 +239,14 @@ ConstName resolveConstName(const ConstScope& scope, const ParameterContext* ctx,
                 }
             } else if (ctx) {
                 if (auto it = ctx->values.find(name); it != ctx->values.end()) out.stored = &it->second;
+                if (scope.moduleConstantCall && declaring.kind == ScopeKind::Module &&
+                    (!out.sym->typed || !out.stored ||
+                     (out.sym->loc && ((!out.sym->loc->member_path.empty() &&
+                                        scope.moduleConstantCall->member_path.empty()) ||
+                                       SourceLoc::before(*scope.moduleConstantCall, *out.sym->loc))))) {
+                    throwConstantError("Parameter '" + declaring.definition + "::" + name +
+                                       "' must be defined before the constant function call (13.4.3)", loc);
+                }
             }
             return out;
         }
@@ -258,6 +266,9 @@ ConstName resolveConstName(const ConstScope& scope, const ParameterContext* ctx,
         case SymKind::Flop:
         case SymKind::Function:
         case SymKind::Task:
+            if (scope.moduleConstantCall) {
+                throwConstantError("'" + name + "' is not a parameter, function or local (13.4.3)", loc);
+            }
             if (requireConstant) throwUnsupported("'" + name + "' is not a constant", loc);
             out.sym = nullptr;
             return out;

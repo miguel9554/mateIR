@@ -142,11 +142,26 @@ const Symbol* SymbolTable::findPackageDeclaration(const std::string& package,
     return findInScope(lexical == packageLexicalScopes_.end() ? canonical : lexical->second, name);
 }
 
-void SymbolTable::deferFunctionPosition(SymbolId fn) {
-    auto& sym = syms_.at(fn);
-    sym.order = UINT32_MAX;
-    registerForwardFunction(sym.scope, fn);
-    scopes_.at(sym.scope).names.erase(sym.name);
+ScopeId SymbolTable::moduleFunctionScope(SymbolId fn) {
+    if (auto it = packageFunctionScopes_.find(fn); it != packageFunctionScopes_.end()) {
+        return it->second;
+    }
+    const auto& sym = syms_.at(fn);
+    const ScopeId id = addScope(scopes_.at(sym.scope).parent, ScopeKind::Module, "");
+    scopes_[id].view_of = sym.scope;
+    scopes_[id].function_position = sym.loc;
+    packageFunctionScopes_.emplace(fn, id);
+    return id;
+}
+
+void SymbolTable::indexConstantFunctionName(ScopeId id, const std::string& name,
+                                            SymKind kind, const SourceLoc& loc) {
+    auto& sc = scopes_.at(id);
+    const auto symbol = static_cast<SymbolId>(syms_.size());
+    if (!sc.pending_constants.try_emplace(name, symbol).second) return;
+    syms_.push_back(Symbol{.id = symbol, .name = name, .kind = kind, .type = {}, .typed = false,
+                          .qualified = sc.definition + "::" + name, .scope = id, .loc = loc,
+                          .target = {}});
 }
 
 const Symbol* SymbolTable::findFunctionInScope(ScopeId scopeId, const std::string& name) const {
@@ -284,32 +299,47 @@ const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
     for (ScopeId s = from; s != InvalidScope; s = scopes_[s].parent) {
         const Scope& lexical = scopes_[s];
         const bool isView = lexical.view_of != InvalidScope;
+        const bool moduleView = lexical.function_position.has_value();
         const Scope& sc = isView ? scopes_[lexical.view_of] : lexical;
         const ScopeId declarations = isView ? lexical.view_of : s;
         const Symbol* local = subroutineCall ? findFunctionInScope(declarations, name)
                                              : findInScope(declarations, name);
+        if (moduleView && !local) {
+            if (auto pending = sc.pending_constants.find(name); pending != sc.pending_constants.end())
+                local = &syms_[pending->second];
+        }
+        const auto visible = [&](const std::optional<SourceLoc>& declared, uint32_t order) {
+            if (!moduleView) return !isView || order < lexical.limit;
+            return !declared || declared->member_path.empty() ||
+                SourceLoc::before(*declared, *lexical.function_position);
+        };
         const bool callable = local && subroutineCall &&
             (local->kind == SymKind::Function || local->kind == SymKind::Task);
-        if (local && (!isView || local->order < lexical.limit || callable)) {
+        if (local && (visible(local->loc, local->order) || callable)) {
             if (isView || !loc || !local->loc || callable ||
                 local->loc->member_path.empty() || !SourceLoc::before(*loc, *local->loc)) {
                 return resolvedIn(s, local);
             }
             if (!laterLocal) laterLocal = local;
         }
+        const auto hiddenFromHeader = [&](const std::optional<SourceLoc>& importLoc) {
+            return !isView && sc.kind == ScopeKind::Module && loc && loc->member_path.empty() &&
+                importLoc && !importLoc->member_path.empty();
+        };
         const auto importIsLater = [&](const std::optional<SourceLoc>& importLoc) {
             if (!loc || !importLoc) {
                 throw CompilerError("Internal error: missing source location for imported name '" +
                                     name + "'", loc ? loc : importLoc);
             }
             return sc.kind == ScopeKind::Module && !importLoc->member_path.empty() &&
-                (loc->member_path.empty() || SourceLoc::before(*loc, *importLoc));
+                SourceLoc::before(*loc, *importLoc);
         };
         const auto it = sc.imported.find(name);
         const Symbol* lateExplicit = nullptr;
-        if (it != sc.imported.end()) {
+        if (it != sc.imported.end() && !hiddenFromHeader(it->second.loc)) {
             const Symbol* imported = &syms_[it->second.sym];
-            if (!importIsLater(it->second.loc) && (!isView || it->second.order < lexical.limit)) {
+            if (visible(it->second.loc, it->second.order) &&
+                (moduleView || !importIsLater(it->second.loc))) {
                 return resolvedIn(s, imported);
             }
             lateExplicit = imported;
@@ -318,11 +348,11 @@ const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
         const Symbol* lateWildcard = nullptr;
         bool lateAmbiguous = false;
         for (const auto& w : sc.wildcard) {
-            if (isView && w.order >= lexical.limit) continue;
+            if (hiddenFromHeader(w.loc) || !visible(w.loc, w.order)) continue;
             const Scope& pkg = scopes_[w.package];
             auto member = pkg.names.find(name);
             if (member == pkg.names.end()) continue;
-            if (importIsLater(w.loc)) {
+            if (!moduleView && importIsLater(w.loc)) {
                 lateAmbiguous |= lateWildcard && lateWildcard != &syms_[member->second];
                 lateWildcard = &syms_[member->second];
                 continue;
@@ -340,8 +370,9 @@ const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
             return resolvedIn(s, found, true);
         }
         if (isView && local) {
-            throw CompilerError("'" + name + "' is used before its declaration in package '" +
-                                sc.package + "'", loc);
+            throw CompilerError("'" + name + "' is used before its declaration in " +
+                                (moduleView ? "'" + sc.definition : "package '" + sc.package) +
+                                "'", loc);
         }
         if (!isView && !laterLocal && !laterProvider) {
             if (!lateExplicit && lateAmbiguous) beforeImport();

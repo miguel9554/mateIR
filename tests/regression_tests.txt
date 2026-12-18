@@ -289,8 +289,14 @@ const_function_zero PASS
 const_function_repeat_do PASS
 const_function_case_forms PASS
 const_function_system_tasks PASS
-const_function_module_fail FAIL const_function_module_fail.sv:5: && Module and interface functions in constant expressions are not supported yet
-const_function_interface_fail FAIL const_function_interface_fail.sv:2: && unsupported interface member: FunctionDeclaration
+const_function_interface PASS
+const_function_module PASS
+const_function_module_late_fail FAIL const_function_module_late_fail.sv:5: && 'const_function_module_late_fail::Later' must be defined before the constant function call && in call to f
+const_function_module_signal_fail FAIL const_function_module_signal_fail.sv:4: && 'signal_value' is not a parameter, function or local && in call to f
+const_function_interface_internal_call_fail FAIL const_function_interface_internal_call_fail.sv:6: && Interface functions can only be called in constant expressions
+const_function_interface_external_call_fail FAIL const_function_interface_external_call_fail.sv:9: && including interface method calls
+const_function_interface_generate_fail FAIL const_function_interface_generate_fail.sv:5: && unsupported interface member: IfGenerate
+anonymous_nested_struct_location_fail FAIL anonymous_nested_struct_location_fail.sv:3: && anonymous struct declarations are not supported
 const_function_foreach_fail FAIL const_function_foreach_fail.sv:4: && Unsupported constant function statement: ForeachLoopStatement && in call to f at rtl/const_function_foreach_fail.sv:7:
 const_function_named_fail FAIL const_function_named_fail.sv:5: && Named arguments in constant functions are not supported && in call to f at rtl/const_function_named_fail.sv:5:
 const_function_default_argument_fail FAIL const_function_default_argument_fail.sv:2: && Default arguments in constant functions are not supported && in call to f at rtl/const_function_default_argument_fail.sv:5:

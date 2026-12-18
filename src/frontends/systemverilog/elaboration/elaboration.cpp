@@ -116,6 +116,27 @@ static ElaboratedInterfaceScope elaborateInterfaceScope(
     declareFileScopeTypedefs(iface.fileScopeTypedefs, iface.unitImports, table, unit,
                              values, packages, sm);
     const ScopeId id = table.addScope(unit, ScopeKind::Module, "");
+    table.setModuleDefinition(id, iface.name, values);
+    for (const auto* fn : iface.functions) {
+        table.declareFunction(id, getFuncName(*fn), fn, resolveSourceLoc(*fn, sm));
+    }
+    for (const auto& signal : iface.signal_decls) {
+        table.indexConstantFunctionName(id, signal.name, SymKind::Var,
+                                        resolveSourceLoc(*signal.declarator, sm));
+    }
+    auto indexParam = [&](const UnresolvedParam& param) {
+        if (param.valueParamLoc) {
+            table.indexConstantFunctionName(id, param.name, SymKind::Localparam, *param.valueParamLoc);
+        }
+    };
+    for (const auto& param : iface.parameters) indexParam(param);
+    for (const auto* member : iface.body_decls) {
+        if (member->kind != SyntaxKind::ParameterDeclarationStatement) continue;
+        const auto& stmt = member->as<ParameterDeclarationStatementSyntax>();
+        const bool allowType =
+            stmt.parameter->keyword.kind == slang::parsing::TokenKind::LocalParamKeyword;
+        for (const auto& param : extractParameter(stmt.parameter, {}, sm, allowType)) indexParam(param);
+    }
     const ConstScope scope{&table, id};
     applyImports(iface.headerImports, packages, table, id);
     for (const auto& [name, value] : overrides) overrideCtx.values[name] = value;
@@ -156,6 +177,10 @@ static ElaboratedInterfaceScope elaborateInterfaceScope(
 
     auto resolveMember = [&](const UnresolvedSignal& signal) {
         ModuleNode node = resolveModuleNode(signal, values, scope, &packages, &sm);
+        if (signal.declarator) {
+            table.declare(id, node.name, SymKind::Var, node.type, ModuleNodeRef{node.name},
+                          resolveSourceLoc(*signal.declarator, sm));
+        }
         result.members.emplace(signal.name, std::move(node));
     };
     for (const auto& port : iface.input_ports) resolveMember(port);
@@ -5086,12 +5111,28 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // module scope: a module's own declarations and imports hide them.
     const ScopeId unitScope = symbolTable.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
     const ScopeId moduleScope = symbolTable.addScope(unitScope, ScopeKind::Module, "");
-    // Make local functions recognizable during parameter elaboration, before registering
-    // their declarations for hardware inlining.
+    auto localCtx = std::make_unique<ParameterContext>(topCtx);
+    symbolTable.setModuleDefinition(moduleScope, unresolved.name, *localCtx);
     for (const auto* fn : unresolved.functions) {
-        const auto id = symbolTable.declareFunction(moduleScope, getFuncName(*fn), fn,
-                                                     resolveSourceLoc(*fn, sourceManager));
-        symbolTable.deferFunctionPosition(id);
+        symbolTable.declareFunction(moduleScope, getFuncName(*fn), fn,
+                                    resolveSourceLoc(*fn, sourceManager));
+    }
+    for (const auto* params : {&unresolved.parameters, &unresolved.localparams}) {
+        for (const auto& param : *params) {
+            if (param.valueParamLoc) {
+                symbolTable.indexConstantFunctionName(moduleScope, param.name, SymKind::Localparam,
+                                                      *param.valueParamLoc);
+            }
+        }
+    }
+    for (const auto* signals : {&unresolved.inputs, &unresolved.outputs,
+                                &unresolved.signals, &unresolved.flops}) {
+        for (const auto& signal : *signals) {
+            if (signal.declarator) {
+                symbolTable.indexConstantFunctionName(moduleScope, signal.name, SymKind::Var,
+                    resolveSourceLoc(*signal.declarator, sourceManager));
+            }
+        }
     }
     // The extractor leaves an external module's body empty, so the rest of this
     // function naturally produces exactly the stub an external module needs:
@@ -5100,10 +5141,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     resolved.external = unresolved.is_external;
     ModuleOccurrenceKey occurrence{occurrencePath, resolved.name};
     if (domainFacts) domainFacts->getOrCreate(occurrence);
-    auto localCtx = std::make_unique<ParameterContext>(topCtx);
-
-    // Header imports are visible to parameters and ports. Body imports are
-    // applied only after the header has been resolved.
+    // Header parameters and ports see only header imports.
     NamedTypeRegistry  namedTypeRegistry;
 
     // Constant evaluation and type resolution resolve names through the symbol table from the
@@ -5138,6 +5176,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
     // Seed the header namespace from package imports.
     applyImports(unresolved.headerImports, pkgRegistry, symbolTable, moduleScope);
+    applyImports(unresolved.bodyImports, pkgRegistry, symbolTable, moduleScope);
 
     // Compilation-unit scope typedefs are visible to header parameters and
     // ports; register them before either resolves. They can only reference
@@ -5376,7 +5415,6 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     std::map<const UnresolvedSignal*, ModuleNode> nonAnsiPorts;
     // Resolve non-ANSI port types in body order, while keeping the header's port order.
     if (unresolved.hasNonAnsiPorts) {
-        applyImports(unresolved.bodyImports, pkgRegistry, symbolTable, moduleScope);
         std::vector<std::pair<SourceLoc, const UnresolvedSignal*>> ports;
         for (const auto& port : unresolved.inputs) ports.emplace_back(signalLoc(port).value(), &port);
         for (const auto& port : unresolved.outputs) ports.emplace_back(signalLoc(port).value(), &port);
@@ -5496,11 +5534,6 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
 
         ifacePortViews.emplace(ip.port_name, std::move(view));
-    }
-
-    // Body imports are applied together. Lookup checks their source positions.
-    if (!unresolved.hasNonAnsiPorts) {
-        applyImports(unresolved.bodyImports, pkgRegistry, symbolTable, moduleScope);
     }
 
     for (; nextBodyItem != bodyItems.end(); ++nextBodyItem) nextBodyItem->run();
@@ -5704,10 +5737,6 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     const SubroutineInfo::DeclScope moduleDeclScope{
         .scope = moduleScope,
         .params = &*mergedCtx};
-    for (const auto* fn : unresolved.functions) {
-        symbolTable.declareFunction(moduleScope, getFuncName(*fn), fn,
-                                    resolveSourceLoc(*fn, sourceManager));
-    }
 
     // === Create single DFG and pre-populate ===
     resolved.dfg = std::make_unique<DFG>();

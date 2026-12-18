@@ -85,7 +85,10 @@ const Symbol& lookupSubroutineSymbol(
         }
     } else if (nameExpr->kind == SyntaxKind::ScopedName) {
         auto& scoped = nameExpr->as<ScopedNameSyntax>();
-        if (!isPackageScopedName(scoped) || scoped.left->kind != SyntaxKind::IdentifierName ||
+        if (!isPackageScopedName(scoped)) {
+            throw CompilerError("Hierarchical function calls, including interface method calls, are not supported", loc);
+        }
+        if (scoped.left->kind != SyntaxKind::IdentifierName ||
             scoped.right->kind != SyntaxKind::IdentifierName) {
             throw CompilerError("Unsupported scoped function name", loc);
         }
@@ -96,6 +99,8 @@ const Symbol& lookupSubroutineSymbol(
         if (!sym || sym->kind != SymKind::Function) {
             throw CompilerError("Unknown package function: " + pkgName + "::" + funcName, loc);
         }
+    } else if (nameExpr->kind == SyntaxKind::MemberAccessExpression) {
+        throw CompilerError("Hierarchical function calls, including interface method calls, are not supported", loc);
     } else {
         throw CompilerError(
             "Unsupported function name kind: " + std::string(toString(nameExpr->kind)), loc);
@@ -259,9 +264,9 @@ namespace {
 
 using slang::parsing::TokenKind;
 
-SubroutineInfo packageCall(const InvocationExpressionSyntax& invocation,
-                           const PackageRegistry* registry, const ConstScope& scope,
-                           const slang::SourceManager* sm) {
+SubroutineInfo constantCall(const InvocationExpressionSyntax& invocation,
+                            const PackageRegistry* registry, const ConstScope& scope,
+                            const slang::SourceManager* sm) {
     const auto at = sm ? std::optional(resolveSourceLoc(invocation, *sm)) : std::nullopt;
     if (!scope.allowFunctionCalls) {
         if (scope.frame) {
@@ -273,26 +278,30 @@ SubroutineInfo packageCall(const InvocationExpressionSyntax& invocation,
     if (!sm || !registry) throw CompilerError("Constant function call requires package scope", at);
     const auto& sym = lookupSubroutineSymbol(invocation.left, *at, *scope.symbols,
                                              scope.scope, *registry, scope.frame);
-    const auto kind = scope.symbols->scope(sym.scope).kind;
+    const auto& declaring = scope.symbols->scope(sym.scope);
+    const auto kind = declaring.kind;
     if (kind == ScopeKind::GenBlock || kind == ScopeKind::GenIter) {
         throw CompilerError("Constant function cannot be declared inside a generate block", at);
     }
-    if (kind != ScopeKind::Package) {
-        throw CompilerError("Module and interface functions in constant expressions are not supported yet",
-                            at);
+    if (kind == ScopeKind::Module) {
+        const auto* instanceParams = declaring.instance_params;
+        if (!instanceParams) throw CompilerError("Missing declaring instance for constant function", at);
+        return {.decl = std::get<FunctionRef>(sym.target).decl,
+                .decl_scope = {scope.symbols->moduleFunctionScope(sym.id), instanceParams}};
     }
     return {.decl = std::get<FunctionRef>(sym.target).decl,
             .decl_scope = declScopeOf(sym, *scope.symbols, *registry, nullptr)};
 }
 
 Type functionResultType(const SubroutineInfo& info, SymbolTable& symbols,
-                        const PackageRegistry& registry, const slang::SourceManager& sm) {
+                        const PackageRegistry& registry, const slang::SourceManager& sm,
+                        const SourceLoc* moduleCall) {
     const auto& syntax = *info.decl->prototype->returnType;
     if (syntax.kind == SyntaxKind::VoidType) {
         throw CompilerError("Constant function must return a value", resolveSourceLoc(syntax, sm));
     }
     ConstantFrame signature;
-    ConstScope scope{&symbols, info.decl_scope.scope, &signature, nullptr, false};
+    ConstScope scope{&symbols, info.decl_scope.scope, &signature, nullptr, false, moduleCall};
     return resolveType(syntax, *info.decl_scope.params, scope, &registry, &sm);
 }
 
@@ -302,10 +311,10 @@ class ConstantInterpreter {
 public:
     ConstantInterpreter(const SubroutineInfo& info, const PackageRegistry& registry,
                         const slang::SourceManager& sm, SymbolTable& symbols, ConstantBudget& budget,
-                        std::string name)
+                        std::string name, const SourceLoc* moduleCall)
         : registry_(registry), sm_(sm), params_(*info.decl_scope.params),
           scope_{&symbols, symbols.addScope(info.decl_scope.scope, ScopeKind::Function, ""),
-                 &frame_, &budget},
+                 &frame_, &budget, true, moduleCall},
           name_(std::move(name)), staticFunction_(subroutineIsStatic(*info.decl)) {}
 
     void bind(const FormalArg& formal, ConstantValue value) {
@@ -629,17 +638,38 @@ private:
 
 } // namespace
 
+static CompilerError withCallNote(const CompilerError& error, const std::string& name,
+                                  const SourceLoc& at) {
+    auto notes = error.notes;
+    notes.push_back("in call to " + name + " at " + at.str());
+    if (!error.loc) return CompilerError(error.what(), at, std::move(notes));
+    CompilerError located = error;
+    located.notes = std::move(notes);
+    return located;
+}
+
+static const SourceLoc* moduleCallPosition(const SubroutineInfo& info, const ConstScope& scope,
+                                           const SourceLoc& at) {
+    if (scope.symbols->scope(info.decl_scope.scope).kind != ScopeKind::Module) return nullptr;
+    return scope.moduleConstantCall ? scope.moduleConstantCall : &at;
+}
+
 Type constantFunctionType(const InvocationExpressionSyntax& invocation,
                           const PackageRegistry* registry, const ConstScope& scope,
                           const slang::SourceManager* sm) {
-    const auto info = packageCall(invocation, registry, scope, sm);
-    return functionResultType(info, *scope.symbols, *registry, *sm);
+    const auto info = constantCall(invocation, registry, scope, sm);
+    const auto at = resolveSourceLoc(invocation, *sm);
+    try {
+        return functionResultType(info, *scope.symbols, *registry, *sm, moduleCallPosition(info, scope, at));
+    } catch (const CompilerError& error) {
+        throw withCallNote(error, getFuncName(*info.decl), at);
+    }
 }
 
 ConstantValue evaluateConstantFunction(const InvocationExpressionSyntax& invocation,
         const ParameterContext& params, const PackageRegistry* registry, const ConstScope& scope,
         const slang::SourceManager* sm) {
-    const auto info = packageCall(invocation, registry, scope, sm);
+    const auto info = constantCall(invocation, registry, scope, sm);
     const auto at = resolveSourceLoc(invocation, *sm);
     const std::string name = getFuncName(*info.decl);
     ConstantBudget localBudget;
@@ -653,15 +683,16 @@ ConstantValue evaluateConstantFunction(const InvocationExpressionSyntax& invocat
         if (budget.depth > 256) {
             throw CompilerError("Constant function '" + name + "' exceeded the call depth limit", at);
         }
-        const Type type = functionResultType(info, *scope.symbols, *registry, *sm);
+        const auto* moduleCall = moduleCallPosition(info, scope, at);
+        const Type type = functionResultType(info, *scope.symbols, *registry, *sm, moduleCall);
         ConstantFrame signatureFrame;
-        ConstScope signature{scope.symbols, info.decl_scope.scope, &signatureFrame, &budget, false};
+        ConstScope signature{scope.symbols, info.decl_scope.scope, &signatureFrame, &budget, false, moduleCall};
         const auto formals = resolveFunctionFormals(*info.decl, *info.decl_scope.params,
                                                      signature, *registry, *sm, at, true);
         const auto actuals = matchFunctionArguments(invocation, *info.decl, formals, name, *sm, true);
         ConstScope actualScope = scope;
         actualScope.budget = &budget;
-        ConstantInterpreter body(info, *registry, *sm, *scope.symbols, budget, name);
+        ConstantInterpreter body(info, *registry, *sm, *scope.symbols, budget, name, moduleCall);
         for (size_t i = 0; i < formals.size(); ++i) {
             if (!actuals[i]) {
                 throw CompilerError("Missing argument '" + formals[i].name + "' in call to " + name, at);
@@ -671,14 +702,7 @@ ConstantValue evaluateConstantFunction(const InvocationExpressionSyntax& invocat
         }
         return body.run(*info.decl, type);
     } catch (const CompilerError& error) {
-        auto notes = error.notes;
-        notes.push_back("in call to " + name + " at " + at.str());
-        if (error.loc) {
-            CompilerError located = error;
-            located.notes = std::move(notes);
-            throw located;
-        }
-        throw CompilerError(error.what(), at, std::move(notes));
+        throw withCallNote(error, name, at);
     }
 }
 

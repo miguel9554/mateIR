@@ -1,6 +1,7 @@
 # Handoff: compile Cheshire with mate
 
-Written 2026-12-17. Branch `cheshire-frontend`, local only, not pushed.
+Updated 2026-12-18. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), based on `cheshire-frontend`,
+local only, not pushed.
 
 ## Goal
 
@@ -8,6 +9,26 @@ Analyze the clock domains of the Cheshire SoC (`../cheshire`) with `mateq`. Mate
 Cheshire yet, so the current work is closing the SystemVerilog frontend gaps that block it.
 
 ## State
+
+Extraction reports 0 errors and elaboration starts. `chs_top` does not compile yet, so there is no MateIR.
+
+Casts to built-in integer types and parenthesized width casts work (`docs/plan.md`, step 1): regression 770/770, DFG of `ibex_core`
+and `func_test` identical, and the config wrapper compiles with its original casts, all 217 values equal to Verilator's
+(`build/cfgcheck/cfg3` on the server). Full `chs_top` has not been rerun since. Found in the review, not fixed:
+
+- `$clog2(X)'(x)` and `$bits(x)'(y)` without parentheses are still rejected. Cheshire uses them 7 times: `0546_debug_rom.sv:67`,
+  `0547_debug_rom_one_scratch.sv:61`, `0548_dm_csrs.sv:297,556`, `0549_dm_mem.sv:313,314,319`.
+- `P.b.a'(x)`, a nested struct constant as a bare width, crashes mate (older bug); `(P.b.a)'(x)` works.
+- `pk::W'(x)`, `A[1]'(x)` and `type(x)'(y)` are located errors.
+- A loop variable or a constant-function argument is accepted as a cast width; it is not a constant expression.
+
+User decisions (2026-12-18):
+
+- Support all five constructs under "Next Cheshire stops": casts first, then sensitivity lists, then struct replication.
+  An incomplete combinational sensitivity list is an error, never silently treated as `@*`.
+- "Known silent wrong values" get their own plan after Cheshire compiles and before merging to `main`.
+
+## History of the finished steps
 
 Step 3a adds the package constant-function interpreter. The full regression reached 726/727. After restoring the
 existing generate-block diagnostic, the build and all 49 targeted function tests passed, including the one prior
@@ -62,7 +83,9 @@ Step 3 results so far: in a scratch copy (`build/cfgcheck/` on the server) where
 rewritten as equivalent casts to typedefs, all 217 values of AxiIn, AxiOut, RegOut, Cva6Cfg, AxiMap, RegMap and Cva6IdMap equal
 Verilator's; a control with one wrong value fails as it should.
 
-Next Cheshire stops, found by rewriting each one in the scratch copy (all outside the approved scope; the user decides):
+Next Cheshire stops, found by rewriting each one in the scratch copy (plan: `docs/plan.md`). Checked against the sources on
+2026-12-18: the bit-selected edges and the combinational lists are in modules that `chs_top` does not instantiate
+(`clk_mux_glitch_free` only in its testbench; the T-Head dividers are off, `fpu_wrap.sv:539` selects `PULP`):
 - casts to built-in types: 117 of them, first at `flat/0335_...config_pkg.sv:100`;
 - sensitivity lists: `@(posedge (__clk))` (12 blocks in `flat/0019_credit_counter.sv`), `@(posedge clks_i[i], negedge
   s_reset_synced[i])` (3, `flat/0064_clk_mux_glitch_free.sv`), and bit selects in combinational lists (51, `pa_fdsu_*` and
@@ -94,20 +117,12 @@ Cheshire extraction errors: 1010 → 980 → 295 → 130 → **29** (measured 20
 `SYNTHESIS`, `HPDCACHE_ASSERT_OFF` and `COMMON_CELLS_ASSERTS_OFF`, not from compiler changes.
 Mate has never reached elaboration on Cheshire, so expect more errors once these are gone.
 
-## The 29 remaining errors
+## The 29 extraction errors (all resolved)
 
-| Count | Construct | Where (flattened name) | Status |
-|---:|---|---|---|
-| 9 | Parameters in an interface body | `apb_intf`, `axi_intf` | Approved, not started |
-| 2 | Type parameters in an interface header | `obi_intf.sv:9,103` | Approved, not started |
-| 8 | `union packed` | `riscv_pkg.sv:221,821`, `idma_generated.sv` (6) | Approved, not started |
-| 2 | Elaboration `$fatal` / `$error` | `axi_fifo_delay_dyn.sv:279`, `cva6_accel_first_pass_decoder_stub.sv:30` | Approved, not started |
-| 1 | Import inside a package | `cheshire_pkg.sv:13` | Draft patch rejected in review, see below |
-| 5 | Concurrent assertions | `axi_vga.sv:244,250`, `instr_decoder.sv:86`, `acc_dispatcher.sv:386,431` | Decided: skip with a warning, not started |
-| 1 | Immediate assertion (`assert final`) | `bus_err_unit_bare.sv:40` (more at 38, 76) | Decided: skip with a warning, not started |
-| 1 | `initial` block | `ariane_regfile_fpga.sv:140` | Decided: guard in the flattened copy, not started |
+Interface parameters (11), packed unions (8), elaboration tasks (2), a package import (1), assertions (6) and one `initial`
+block (1). The progress table below has the result of each item.
 
-The last seven have no guard around them in the source. User decisions (2026-12-17):
+The assertions and the `initial` block have no guard around them in the source. User decisions (2026-12-17):
 
 - **Assertions:** skip concurrent and immediate ones, with one warning per assertion (file and line). No assertion support.
   A branch that contains anything but message or stop tasks is an error.
@@ -198,7 +213,7 @@ are errors. `docs/plan.md` (git-ignored) has the full design.
 **Constant functions (2026-12-17):** scope, design and steps are agreed and written in `docs/plan.md`, which also holds
 the step status. This supersedes the earlier "deferred" decision above.
 
-## Elaboration tasks: design notes (from a read-only analysis, not implemented)
+## Elaboration tasks: design notes (implemented in `2208952e`)
 
 - Allow `ElabSystemTask` in `extractor.cpp` and push it into `UnresolvedModule::generateBlocks`.
 - Handle it only in `resolveGenerateMemberInPlace`, so it fires only for selected generate branches
@@ -292,8 +307,7 @@ analysis needs reviewed sidecars.
 
 ## Next steps
 
-1. `$bits` fix, assertions, the `initial` guard, undriven struct members (decisions above).
-2. Fix and land package imports.
-3. Interfaces, then packed unions, then elaboration tasks. They overlap in `extractor.cpp`.
-4. Rerun the Cheshire compile after each, and deal with the elaboration errors that appear.
-5. Run the clock-domain analysis.
+1. The five constructs, following `docs/plan.md`. Rerun the Cheshire compile after each step and record the next stop here.
+2. Deal with the elaboration errors that appear. Anything outside the approved scopes goes to the user.
+3. Once `chs_top` compiles: a separate plan for the known silent wrong values, then `regression.py --vcd` and the merge (ask first).
+4. The clock-domain analysis, with reviewed sidecars.

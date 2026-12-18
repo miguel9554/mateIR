@@ -1,0 +1,36 @@
+module_name: cast_builtin_types
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - u8
+    - v8
+    - s8
+    - u4
+    - s4
+    - o_b23
+    - o_ints
+    - o_intu
+    - o_carry
+    - o_sh
+    - o_log
+    - o_bit8
+    - o_negu
+    - o_negs
+    - o_fill
+    - o_bits
+    - o_byte
+    - o_long
+    - o_integer
+    - o_reg
+    - o_k
+    - o_idx
+    - o_gen
+    - o_cs
+    - o_cbits

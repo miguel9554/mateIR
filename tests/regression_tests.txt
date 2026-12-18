@@ -775,3 +775,10 @@ elab_format_fail FAIL elab_format_fail.sv:5:5: $info: unsupported format specifi
 elab_interface_fail FAIL elab_interface_fail.sv:2:5: Elaboration system tasks are not supported in interfaces
 elab_package_fail FAIL elab_package_fail.sv:2:5: Elaboration system tasks are not supported in packages
 case_generate_bare_items PASS
+cast_builtin_types PASS
+cast_paren_width PASS
+cast_real_fail FAIL cast_real_fail.v:9:26: A cast to 'real' is not supported
+cast_string_fail FAIL cast_string_fail.v:9:26: A cast to 'string' is not supported
+cast_time_fail FAIL cast_time_fail.v:9:26: A cast to 'time' is not supported
+cast_real_operand_fail FAIL cast_real_operand_fail.v:7:29: Unsupported expression kind in constant evaluation: RealLiteralExpression
+cast_zero_width_fail FAIL cast_zero_width_fail.v:9:26: Width cast '0' must have positive width, got 0

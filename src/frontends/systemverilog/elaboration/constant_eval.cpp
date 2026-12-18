@@ -3,6 +3,7 @@
 #include "frontends/systemverilog/elaboration/expr_build.h"
 #include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/elaboration/select_path.h"
+#include "frontends/systemverilog/elaboration/type_resolve.h"
 
 #include "frontends/systemverilog/syntax_helpers.h"
 #include "util/source_loc_resolve.h"
@@ -910,8 +911,52 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
             };
         }
 
+        case SyntaxKind::ParenthesizedExpression: {
+            // A parenthesized target is a constant width expression (IEEE 1800-2023 6.24.1:
+            // a type name is only allowed unparenthesized).
+            const ExpressionSyntax* inner = castTargetSyntax.as<ParenthesizedExpressionSyntax>().expression;
+            while (inner->kind == SyntaxKind::ParenthesizedExpression) {
+                inner = inner->as<ParenthesizedExpressionSyntax>().expression;
+            }
+            if (inner->kind == SyntaxKind::IdentifierName) {
+                const std::string name(inner->as<IdentifierNameSyntax>().identifier.valueText());
+                if (resolveConstName(scope, &ctx, pkgRegistry, name, loc, false).type) {
+                    throwConstantError("A cast target in parentheses must be a constant width, not the type '" +
+                                           name + "'",
+                                       loc);
+                }
+            }
+            return resolveWidth(*inner, inner->toString());
+        }
+
+        case SyntaxKind::BitType:
+        case SyntaxKind::LogicType:
+        case SyntaxKind::RegType:
+        case SyntaxKind::ByteType:
+        case SyntaxKind::ShortIntType:
+        case SyntaxKind::IntType:
+        case SyntaxKind::IntegerType:
+        case SyntaxKind::LongIntType: {
+            // The integer keyword types convert exactly as a named type does.
+            const Type type = resolveType(castTargetSyntax.as<DataTypeSyntax>(), ctx, scope, pkgRegistry, sm);
+            return CastTargetResolution{
+                .kind = CastTargetResolution::Kind::NamedType,
+                .type = type,
+                .width = type.width,
+            };
+        }
+
+        case SyntaxKind::TimeType:
+        case SyntaxKind::RealType:
+        case SyntaxKind::ShortRealType:
+        case SyntaxKind::RealTimeType:
+        case SyntaxKind::StringType:
+            throwConstantError(std::format("A cast to '{}' is not supported",
+                                           castTargetSyntax.getFirstToken().valueText()),
+                               loc);
+
         default:
-            throwUnsupported("Only named-type and width casts are supported", loc);
+            throwUnsupported("Only named-type, built-in integer type and width casts are supported", loc);
     }
 }
 

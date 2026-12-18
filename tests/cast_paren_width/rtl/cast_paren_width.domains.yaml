@@ -1,0 +1,25 @@
+module_name: cast_paren_width
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - u8
+    - v8
+    - s4
+    - u4
+    - o_n
+    - o_pw
+    - o_pws
+    - o_ab
+    - o_sum
+    - o_lvl
+    - o_i0
+    - o_cb
+    - o_c16
+    - o_cs

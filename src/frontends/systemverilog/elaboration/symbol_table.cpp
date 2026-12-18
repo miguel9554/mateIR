@@ -118,6 +118,46 @@ ScopeId SymbolTable::packageFunctionScope(SymbolId fn) {
     return id;
 }
 
+ScopeId SymbolTable::addPackageLexicalScope(ScopeId canonical) {
+    const ScopeId id = addScope(InvalidScope, ScopeKind::Package, "");
+    scopes_[id].package = scopes_.at(canonical).package;
+    packageLexicalScopes_.emplace(canonical, id);
+    return id;
+}
+
+void SymbolTable::registerForwardFunction(ScopeId into, SymbolId fn) {
+    const auto& sym = syms_.at(fn);
+    auto& sc = scopes_.at(into);
+    if (!sc.forward_functions.emplace(sym.name, fn).second) {
+        throw CompilerError("Duplicate symbol declaration '" + sym.name + "' in scope '" +
+                            sc.path + "'", sym.loc);
+    }
+}
+
+const Symbol* SymbolTable::findPackageDeclaration(const std::string& package,
+                                                   const std::string& name) const {
+    const ScopeId canonical = findPackageScope(package);
+    if (canonical == InvalidScope) return nullptr;
+    const auto lexical = packageLexicalScopes_.find(canonical);
+    return findInScope(lexical == packageLexicalScopes_.end() ? canonical : lexical->second, name);
+}
+
+void SymbolTable::deferFunctionPosition(SymbolId fn) {
+    auto& sym = syms_.at(fn);
+    sym.order = UINT32_MAX;
+    registerForwardFunction(sym.scope, fn);
+    scopes_.at(sym.scope).names.erase(sym.name);
+}
+
+const Symbol* SymbolTable::findFunctionInScope(ScopeId scopeId, const std::string& name) const {
+    if (const auto* local = findInScope(scopeId, name)) return local;
+    const auto& forward = scopes_.at(scopeId).forward_functions;
+    if (auto it = forward.find(name); it != forward.end()) {
+        return &syms_.at(it->second);
+    }
+    return nullptr;
+}
+
 void SymbolTable::importExplicit(ScopeId into, ScopeId package, const std::string& name,
                                  std::optional<SourceLoc> loc) {
     Scope& sc = scopes_.at(into);
@@ -245,7 +285,9 @@ const Symbol* SymbolTable::lookup(ScopeId from, const std::string& name,
         const Scope& lexical = scopes_[s];
         const bool isView = lexical.view_of != InvalidScope;
         const Scope& sc = isView ? scopes_[lexical.view_of] : lexical;
-        const Symbol* local = findInScope(isView ? lexical.view_of : s, name);
+        const ScopeId declarations = isView ? lexical.view_of : s;
+        const Symbol* local = subroutineCall ? findFunctionInScope(declarations, name)
+                                             : findInScope(declarations, name);
         const bool callable = local && subroutineCall &&
             (local->kind == SymKind::Function || local->kind == SymKind::Task);
         if (local && (!isView || local->order < lexical.limit || callable)) {

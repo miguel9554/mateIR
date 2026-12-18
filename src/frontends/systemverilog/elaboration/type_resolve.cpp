@@ -194,7 +194,18 @@ Type resolveNamedType(const NameSyntax& syntax,
         if (sym->kind != SymKind::Typedef) {
             throw CompilerError("'" + typeName + "' is not a type", typeLoc);
         }
-        base = sym->type;
+        const Scope& declaring = scope.symbols->scope(sym->scope);
+        if (declaring.kind == ScopeKind::Package && pkgRegistry) {
+            const auto& types = pkgRegistry->at(declaring.package).namedTypes;
+            auto type = types.find(typeName);
+            if (type == types.end()) {
+                throw CompilerError("Package type '" + declaring.package + "::" + typeName +
+                                    "' is not yet defined", typeLoc);
+            }
+            base = type->second;
+        } else {
+            base = sym->type;
+        }
     }
 
     std::vector<Dimension> packedDims;
@@ -871,37 +882,94 @@ PackageRegistry resolvePackages(
         PackageEntry& entry = position->second;
         const ScopeId pkgScope = table.addPackageScope(pkg->name);
         const ConstScope scope{&table, pkgScope};
-        ParameterContext packageCtx;
+        ParameterContext& packageCtx = entry.paramCtx;
         const auto recordDeclaration = [&](SymbolId id) {
             const Symbol& sym = table.symbol(id);
             entry.members.emplace_back(PackageEntry::Declaration{sym.name, sym.kind, sym.loc});
         };
+        const auto packageImports = [&](const MemberSyntax& member) {
+            std::vector<ImportSpec> imports;
+            appendPackageImports(member.as<PackageImportDeclarationSyntax>(), imports, sourceManager);
+            for (const auto& spec : imports) {
+                if (spec.package_name == pkg->name) {
+                    throw CompilerError("Package '" + pkg->name + "' cannot import itself", spec.loc);
+                }
+                if (!registry.contains(spec.package_name) &&
+                    packageNames.contains(spec.package_name)) {
+                    throw CompilerError("package '" + spec.package_name +
+                                        "' is used before it is defined; reorder the sources",
+                                        spec.loc);
+                }
+            }
+            return imports;
+        };
+        const auto packageParams = [&](const MemberSyntax& member) {
+            const auto& statement = member.as<ParameterDeclarationStatementSyntax>();
+            const bool allowType =
+                statement.parameter->keyword.kind == slang::parsing::TokenKind::LocalParamKeyword;
+            return extractParameter(statement.parameter, {}, sourceManager, allowType);
+        };
+        // Forward calls use a position-limited view of the lexical declarations. Values
+        // and types still become available only in the evaluation pass below.
+        if (!pkg->functions.empty()) {
+            const ScopeId lexical = table.addPackageLexicalScope(pkgScope);
+            for (const auto* member : pkg->members) {
+                const auto loc = resolveSourceLoc(*member, sourceManager);
+                switch (member->kind) {
+                    case SyntaxKind::PackageImportDeclaration:
+                        applyImports(packageImports(*member), registry, table, lexical);
+                        break;
+                    case SyntaxKind::ParameterDeclarationStatement:
+                        for (const auto& param : packageParams(*member)) {
+                            if (param.kind == UnresolvedParam::Kind::Type) {
+                                table.declareTypedef(lexical, param.name, Type{}, param.typeParamLoc);
+                            } else {
+                                const auto location = param.defaultValue
+                                    ? std::optional(resolveSourceLoc(*param.defaultValue, sourceManager))
+                                    : param.valueParamLoc;
+                                table.declare(lexical, param.name, SymKind::Localparam, Type{},
+                                              ParamRef{param.name}, location);
+                            }
+                        }
+                        break;
+                    case SyntaxKind::TypedefDeclaration: {
+                        const auto& td = member->as<TypedefDeclarationSyntax>();
+                        table.declareTypedef(lexical, std::string(td.name.valueText()), Type{}, loc);
+                        if (td.type->kind == SyntaxKind::EnumType) {
+                            for (const auto* enumerator : td.type->as<EnumTypeSyntax>().members) {
+                                const std::string name(enumerator->name.valueText());
+                                table.declare(lexical, name, SymKind::EnumMember, Type{},
+                                              ParamRef{name}, loc);
+                            }
+                        }
+                        break;
+                    }
+                    case SyntaxKind::FunctionDeclaration: {
+                        const auto* fn = &member->as<FunctionDeclarationSyntax>();
+                        const std::string name = getFuncName(*fn);
+                        const SymbolId id = table.declareFunction(lexical, name, fn, loc);
+                        table.registerForwardFunction(pkgScope, id);
+                        entry.functions.emplace(name, fn);
+                        break;
+                    }
+                    case SyntaxKind::TaskDeclaration:
+                        table.declare(lexical, getFuncName(member->as<FunctionDeclarationSyntax>()),
+                                      SymKind::Task, Type{}, SymbolTarget{}, loc);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
         for (const auto* member : pkg->members) {
             if (member->kind == SyntaxKind::PackageImportDeclaration) {
-                std::vector<ImportSpec> imports;
-                appendPackageImports(member->as<PackageImportDeclarationSyntax>(), imports,
-                                     sourceManager);
-                for (const auto& spec : imports) {
-                    if (spec.package_name == pkg->name) {
-                        throw CompilerError("Package '" + pkg->name + "' cannot import itself",
-                                            spec.loc);
-                    }
-                    if (!registry.contains(spec.package_name) &&
-                        packageNames.contains(spec.package_name)) {
-                        throw CompilerError("package '" + spec.package_name +
-                                            "' is used before it is defined; reorder the sources",
-                                            spec.loc);
-                    }
-                }
+                auto imports = packageImports(*member);
                 applyImports(imports, registry, table, pkgScope);
                 for (auto& spec : imports) entry.members.emplace_back(std::move(spec));
                 continue;
             }
             if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
-                const auto& statement = member->as<ParameterDeclarationStatementSyntax>();
-                const bool allowType =
-                    statement.parameter->keyword.kind == slang::parsing::TokenKind::LocalParamKeyword;
-                auto params = extractParameter(statement.parameter, {}, sourceManager, allowType);
+                auto params = packageParams(*member);
                 for (const auto& param : params) {
                     if (param.kind == UnresolvedParam::Kind::Type) {
                         if (entry.namedTypes.contains(param.name)) {
@@ -936,7 +1004,8 @@ PackageRegistry resolvePackages(
                         } catch (const CompilerError& error) {
                             if (error.loc) throw;
                             throw CompilerError(
-                                error.what(), resolveSourceLoc(*param.defaultValue, sourceManager));
+                                error.what(), resolveSourceLoc(*param.defaultValue, sourceManager),
+                                error.notes);
                         }
                     }();
                     if (entry.constants.contains(param.name) || entry.enumMembers.contains(param.name)) {
@@ -1008,14 +1077,12 @@ PackageRegistry resolvePackages(
                 const std::string name = getFuncName(*fn);
                 recordDeclaration(table.declareFunction(
                     pkgScope, name, fn, resolveSourceLoc(*fn, sourceManager)));
-                entry.functions.emplace(name, fn);
             } else if (member->kind == SyntaxKind::TaskDeclaration) {
                 recordDeclaration(table.declare(
                     pkgScope, getFuncName(member->as<FunctionDeclarationSyntax>()), SymKind::Task,
                     Type{}, SymbolTarget{}, resolveSourceLoc(*member, sourceManager)));
             }
         }
-        entry.paramCtx = std::move(packageCtx);
     }
     return registry;
 }

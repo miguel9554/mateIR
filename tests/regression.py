@@ -47,7 +47,7 @@ def load_test_cases():
         keys: dir=<test dir> (default: the name; lets several entries share
         one test dir), require=<stdout sentinel> (must appear in the sim
         output), plusargs=<a,b,...> (comma-separated, passed as PLUSARGS)
-      - FAIL entries: <test-name> FAIL <expected-substring>
+      - FAIL entries: <test-name> FAIL <expected-substring> [ && <expected-substring> ...]
     """
     if not MANIFEST.exists():
         raise RuntimeError(f"Manifest not found: {MANIFEST}")
@@ -439,7 +439,7 @@ def run_expected_failure(name, expected, mate_binary, build_target):
         env=env,
     )
     output = result.stdout + result.stderr
-    ok = result.returncode != 0 and expected in output
+    ok = result.returncode != 0 and all(part in output for part in expected.split(" && "))
     return ok, output
 
 

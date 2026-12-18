@@ -858,7 +858,7 @@ static ExprValue applySelector(const ExprValue& input,
         const auto& bitSelect = selector.as<BitSelectSyntax>();
         std::optional<int64_t> constIdx;
         try {
-            constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, ctx.constScope());
+            constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
         } catch (const NotConstant&) {
             // Not a constant index: dynamic select below.
         }
@@ -1466,7 +1466,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
             // Constant only: a leaf typed by its self type, valued at the chain's context.
             Type self;
             try {
-                self = constantSelfType(expr, ctx.params, &ctx.pkgRegistry, ctx.constScope(),
+                self = constantSelfType(expr, ctx.params, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls(),
                                         &ctx.sm);
             } catch (const NotConstant&) {
                 const char* op = expr->kind == SyntaxKind::DivideExpression ? "DIV"

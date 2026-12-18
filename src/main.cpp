@@ -431,6 +431,7 @@ int main(int argc, char** argv) {
         std::cout << "Found " << frontendModuleCount << " module(s).\n";
     } catch (const CompilerError& e) {
         std::cerr << "ERROR: " << e.what() << "\n";
+        for (const auto& note : e.notes) std::cerr << "  " << note << '\n';
         return 1;
     } catch (const std::exception& e) {
         std::cerr << "ERROR: " << e.what() << "\n";

@@ -6,7 +6,16 @@
 
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
 
+namespace slang::syntax {
+struct ArgumentListSyntax;
+}
+
 namespace mate {
+
+void evaluateElabSystemTask(const std::string& name,
+    const slang::syntax::ArgumentListSyntax* arguments, const SourceLoc& loc,
+    const ParameterContext& params, const PackageRegistry& registry, const ConstScope& scope,
+    const slang::SourceManager& sm, const std::string& hierarchy);
 
 void collectGenerateNBATargetsFromMember(const slang::syntax::MemberSyntax* member,
                                          const ParameterContext& ctx,

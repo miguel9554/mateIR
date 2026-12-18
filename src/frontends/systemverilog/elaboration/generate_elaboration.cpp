@@ -672,9 +672,9 @@ static std::string formatElabTaskValue(std::string_view spec, const BitVectorVal
     return std::format("{:0>{}}", hex, (bits.width() + 3LL) / 4);
 }
 
-static void resolveElabSystemTask(const ElabSystemTaskSyntax& task, ResolutionContext& ctx) {
-    const auto loc = resolveSourceLoc(task, ctx.sm);
-    const std::string name(task.name.valueText());
+void evaluateElabSystemTask(const std::string& name, const ArgumentListSyntax* arguments,
+        const SourceLoc& loc, const ParameterContext& params, const PackageRegistry& registry,
+        const ConstScope& scope, const slang::SourceManager& sm, const std::string& hierarchy) {
     const bool fatal = name == "$fatal";
     const bool error = name == "$error";
     const bool warning = name == "$warning";
@@ -683,8 +683,8 @@ static void resolveElabSystemTask(const ElabSystemTaskSyntax& task, ResolutionCo
     }
 
     std::vector<const ExpressionSyntax*> args;
-    if (task.arguments) {
-        for (const auto* arg : task.arguments->parameters) {
+    if (arguments) {
+        for (const auto* arg : arguments->parameters) {
             if (arg->kind != SyntaxKind::OrderedArgument) {
                 throw CompilerError(name + " requires ordered constant arguments", loc);
             }
@@ -696,17 +696,16 @@ static void resolveElabSystemTask(const ElabSystemTaskSyntax& task, ResolutionCo
                 args.push_back(expr);
             } catch (const CompilerError& e) {
                 if (e.loc) throw;
-                throw CompilerError(name + ": " + e.what(), loc);
+                throw CompilerError(name + ": " + e.what(), loc, e.notes);
             }
         }
     }
     auto constant = [&](size_t index) {
         try {
-            return evaluateConstant(args.at(index), std::nullopt, ctx.params, &ctx.pkgRegistry,
-                                    ctx.constScope(), &ctx.sm);
+            return evaluateConstant(args.at(index), std::nullopt, params, &registry, scope, &sm);
         } catch (const CompilerError& e) {
             if (e.loc) throw;
-            throw CompilerError(name + ": " + e.what(), loc);
+            throw CompilerError(name + ": " + e.what(), loc, e.notes);
         }
     };
 
@@ -735,9 +734,7 @@ static void resolveElabSystemTask(const ElabSystemTaskSyntax& task, ResolutionCo
             if (spec == "%") {
                 message += '%';
             } else if (spec == "m") {
-                message += ctx.top_module_name;
-                for (const auto& elem : ctx.occurrence.instance_path.elems) message += "." + elem;
-                if (!ctx.instance_path.empty()) message += "." + ctx.instance_path;
+                message += hierarchy;
             } else if (spec == "0d" || spec == "d" || spec == "h" || spec == "0h" ||
                        spec == "x" || spec == "b" || spec == "s") {
                 if (next == args.size()) {
@@ -756,6 +753,15 @@ static void resolveElabSystemTask(const ElabSystemTaskSyntax& task, ResolutionCo
     if (next != args.size()) throw CompilerError(name + ": extra format arguments", loc);
     if (fatal || error) throw CompilerError(name + (message.empty() ? "" : ": " + message), loc);
     std::cerr << (warning ? "WARNING: " : "INFO: ") << loc.str() << ": " << message << '\n';
+}
+
+static void resolveElabSystemTask(const ElabSystemTaskSyntax& task, ResolutionContext& ctx) {
+    std::string hierarchy(ctx.top_module_name);
+    for (const auto& elem : ctx.occurrence.instance_path.elems) hierarchy += "." + elem;
+    if (!ctx.instance_path.empty()) hierarchy += "." + ctx.instance_path;
+    evaluateElabSystemTask(std::string(task.name.valueText()), task.arguments,
+                           resolveSourceLoc(task, ctx.sm), ctx.params, ctx.pkgRegistry,
+                           ctx.constScope(), ctx.sm, hierarchy);
 }
 
 void resolveGenerateMemberInPlace(

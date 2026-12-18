@@ -16,7 +16,7 @@ namespace mate {
 
 static std::optional<int64_t> tryConstant(const ExpressionSyntax* expr, ResolutionContext& ctx) {
     try {
-        return evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, ctx.constScope());
+        return evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
     } catch (const NotConstant&) {
         return std::nullopt;
     }

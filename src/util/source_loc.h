@@ -43,12 +43,14 @@ struct DFGNode; // forward declare for errorNode
 class CompilerError : public std::runtime_error {
 public:
     std::optional<SourceLoc> loc;
+    std::vector<std::string> notes;
     const DFGNode* errorNode = nullptr;
 
     explicit CompilerError(const std::string& msg,
-                           std::optional<SourceLoc> loc = std::nullopt)
+                           std::optional<SourceLoc> loc = std::nullopt,
+                           std::vector<std::string> notes = {})
         : std::runtime_error(loc ? loc->str() + ": " + msg : msg),
-          loc(std::move(loc)) {}
+          loc(std::move(loc)), notes(std::move(notes)) {}
 
     CompilerError(const std::string& msg, const DFGNode* node);
 };

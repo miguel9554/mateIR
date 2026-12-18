@@ -98,6 +98,7 @@ struct Scope {
     std::string path;                // generate path ("g[0].h"); empty at module level
     std::string package;             // Package scopes: the package name
     std::unordered_map<std::string, SymbolId> names;
+    std::unordered_map<std::string, SymbolId> forward_functions;
     // Imports (IEEE 1800-2023 26.3). Lookup order inside one scope: local names, explicit
     // imports, then wildcard imports (lazily, only when the name is referenced).
     std::unordered_map<std::string, ExplicitImport> imported;
@@ -157,7 +158,12 @@ public:
     ScopeId findPackageScope(const std::string& name) const;
     // Creates the (parentless) Package scope for `name`; throws if it already exists.
     ScopeId addPackageScope(const std::string& name);
+    ScopeId addPackageLexicalScope(ScopeId canonical);
+    void registerForwardFunction(ScopeId into, SymbolId fn);
+    const Symbol* findPackageDeclaration(const std::string& package, const std::string& name) const;
     ScopeId packageFunctionScope(SymbolId fn);
+    void deferFunctionPosition(SymbolId fn);
+    const Symbol* findFunctionInScope(ScopeId scope, const std::string& name) const;
 
     // `import pkg::name;` into `into`. Throws (located) when the package has no such name, when
     // `into` already declares the name, or when the name is explicitly imported from another
@@ -230,6 +236,7 @@ private:
                                const std::optional<SourceLoc>& loc);
 
     std::deque<Scope> scopes_;
+    std::unordered_map<ScopeId, ScopeId> packageLexicalScopes_;
     std::unordered_map<std::string, ScopeId> packageScopes_;
     std::unordered_map<SymbolId, ScopeId> packageFunctionScopes_;
     std::deque<Symbol> syms_;

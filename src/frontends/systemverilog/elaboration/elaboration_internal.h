@@ -44,8 +44,17 @@ using EnumMemberMap = std::map<std::string, ConstantValue>;
 // 26.3). The values themselves stay in the ParameterContext / PackageEntry the evaluator is
 // given; the table decides which name they belong to.
 struct ConstScope {
-    const SymbolTable* symbols;
+    SymbolTable* symbols;
     ScopeId scope;
+    struct ConstantFrame* frame = nullptr;
+    struct ConstantBudget* budget = nullptr;
+    bool allowFunctionCalls = true;
+
+    ConstScope withoutFunctionCalls() const {
+        ConstScope result = *this;
+        result.allowFunctionCalls = false;
+        return result;
+    }
 };
 
 // Package registry: package name → its resolved enum types and members

@@ -9,6 +9,11 @@ Cheshire yet, so the current work is closing the SystemVerilog frontend gaps tha
 
 ## State
 
+Step 3a adds the package constant-function interpreter. The full regression reached 726/727. After restoring the
+existing generate-block diagnostic, the build and all 49 targeted function tests passed, including the one prior
+failure. The Cheshire probe passed `flat/0179_obi_pkg.sv:106` and stopped at `anonymous struct declarations are not
+supported`. Step 3b covers writes through member and select paths.
+
 On `cheshire-finish`, constant-functions plan step 2 implements early return in hardware inlining for functions and module
 tasks. Job `step2-early-final-20261217` passed the 12 targeted probes and the full regression (689/689). The `ibex_core`
 DFG remained at 4,179 nodes. The Opus follow-up preserves unassigned-bit diagnostics through return merges.

@@ -1,6 +1,7 @@
 #include "frontends/systemverilog/elaboration/elaboration.h"
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
+#include "frontends/systemverilog/elaboration/constant_function.h"
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
 #include "frontends/systemverilog/elaboration/expr_types.h"
@@ -1779,7 +1780,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
 static BitVectorValue evaluateConstantBits(const ExpressionSyntax* expr, ResolutionContext& ctx) {
     try {
         return evaluateConstant(expr, std::nullopt, ctx.params, &ctx.pkgRegistry,
-                                ctx.constScope(), &ctx.sm)
+                                ctx.constScope().withoutFunctionCalls(), &ctx.sm)
             .toBitVectorValue();
     } catch (const NotConstant& error) {
         if (error.loc) throw;
@@ -2846,7 +2847,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             const auto& selectorExpr = selector.as<BitSelectSyntax>().expr;
             std::optional<int64_t> staticIdx;
             try {
-                staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope());
+                staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
             } catch (const NotConstant&) {
             }
             if (!staticIdx) {
@@ -2865,7 +2866,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             if (isBitSelect) {
                 const auto& selectorExpr = selector.as<BitSelectSyntax>().expr;
                 try {
-                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope());
+                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
                 } catch (const NotConstant&) {
                 }
             }
@@ -3416,75 +3417,15 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
 
 // Get the function name from a FunctionDeclarationSyntax
 // The environment a function declared in `scope` evaluates its body in.
-static SubroutineInfo::DeclScope declScopeOf(const Symbol& sym, const ResolutionContext& ctx) {
-    const ScopeId scope = sym.scope;
-    const Scope& sc = ctx.symbols->scope(scope);
-    if (sc.kind == ScopeKind::Package) {
-        const PackageEntry& entry = ctx.pkgRegistry.at(sc.package);
-        return SubroutineInfo::DeclScope{
-            .scope = ctx.symbols->packageFunctionScope(sym.id), .params = &entry.paramCtx};
-    }
-    if (sc.kind == ScopeKind::Module && ctx.module_decl_scope &&
-        ctx.module_decl_scope->scope == scope) {
-        return *ctx.module_decl_scope;
-    }
-    throw CompilerError("Function declared in an unsupported scope");
-}
-
-// Look up a subroutine by name expression (IdentifierName or ScopedName) through the symbol
-// table: the scope chain, its explicit imports and its wildcard imports, or `pkg::name`.
-// Returns the subroutine and sets *outFuncName to a canonical key.
-static SubroutineInfo lookupSubroutine(
-        const ExpressionSyntax* nameExpr,
-        const SourceLoc& loc,
-        ResolutionContext& ctx,
-        std::string* outFuncName)
-{
-    const Symbol* sym = nullptr;
-    if (nameExpr->kind == SyntaxKind::IdentifierName) {
-        std::string name(nameExpr->as<IdentifierNameSyntax>().identifier.valueText());
-        sym = ctx.symbols->lookup(ctx.current_scope, name, loc, /*subroutineCall=*/true);
-        if (!sym) throw CompilerError("Unknown function: " + name, loc);
-        if (sym->kind != SymKind::Function) {
-            throw CompilerError("'" + name + "' is not a function", loc);
-        }
-    } else if (nameExpr->kind == SyntaxKind::ScopedName) {
-        auto& scoped = nameExpr->as<ScopedNameSyntax>();
-        std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-        std::string funcName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-        const ScopeId pkgScope = ensurePackageScope(*ctx.symbols, ctx.pkgRegistry, pkgName, loc);
-        sym = ctx.symbols->findInScope(pkgScope, funcName);
-        if (!sym || sym->kind != SymKind::Function) {
-            throw CompilerError("Unknown package function: " + pkgName + "::" + funcName, loc);
-        }
-    } else {
-        throw CompilerError(
-            "Unsupported function name kind: " + std::string(toString(nameExpr->kind)), loc);
-    }
-    // Package functions are keyed by their package so the recursion guard never confuses
-    // two functions of the same name in different scopes.
-    const Scope& declaring = ctx.symbols->scope(sym->scope);
-    *outFuncName = declaring.kind == ScopeKind::Package ? declaring.package + "::" + sym->name
-                                                         : sym->name;
-    return SubroutineInfo{.decl = std::get<FunctionRef>(sym->target).decl,
-                          .decl_scope = declScopeOf(*sym, ctx)};
-}
-
-// A task/function is static unless declared `automatic` or defined inside a module/interface/
-// program/package declared `automatic` (IEEE 1800-2023 13.4.2). Static subroutines are accepted
-// only because their keyword-less locals can have no storage (checked at declaration and at reads).
-static bool subroutineIsStatic(const FunctionDeclarationSyntax& decl) {
-    using slang::parsing::TokenKind;
-    const TokenKind own = decl.prototype->lifetime.kind;
-    if (own == TokenKind::AutomaticKeyword) return false;
-    if (own == TokenKind::StaticKeyword) return true;
-    for (const slang::syntax::SyntaxNode* n = decl.parent; n; n = n->parent) {
-        if (n->kind == SyntaxKind::ModuleDeclaration || n->kind == SyntaxKind::InterfaceDeclaration ||
-            n->kind == SyntaxKind::ProgramDeclaration || n->kind == SyntaxKind::PackageDeclaration) {
-            return n->as<ModuleDeclarationSyntax>().header->lifetime.kind != TokenKind::AutomaticKeyword;
-        }
-    }
-    return true;
+static SubroutineInfo lookupSubroutine(const ExpressionSyntax* nameExpr, const SourceLoc& loc,
+                                      ResolutionContext& ctx, std::string* outFuncName) {
+    const Symbol& sym = lookupSubroutineSymbol(nameExpr, loc, *ctx.symbols, ctx.current_scope,
+                                               ctx.pkgRegistry);
+    const Scope& declaring = ctx.symbols->scope(sym.scope);
+    *outFuncName = declaring.kind == ScopeKind::Package ? declaring.package + "::" + sym.name
+                                                        : sym.name;
+    return {.decl = std::get<FunctionRef>(sym.target).decl,
+            .decl_scope = declScopeOf(sym, *ctx.symbols, ctx.pkgRegistry, ctx.module_decl_scope)};
 }
 
 // Inline an automatic function call into the current DFG context.
@@ -3563,121 +3504,11 @@ SubroutineResult inlineSubroutineCall(
     if (declaredReturn) *declaredReturn = returnVarType;
 
     // 4. Bind formals to actual argument DFG nodes.
-    const auto* portList = decl->prototype->portList;
     std::vector<std::pair<std::string, const ExpressionSyntax*>> outputBindings;
 
-    struct FormalArg {
-        std::string name;
-        slang::parsing::TokenKind direction;
-        Type type;
-        SourceLoc loc;
-    };
-    std::vector<FormalArg> formals;
-
-    if (portList) {
-        slang::parsing::TokenKind curDir = slang::parsing::TokenKind::InputKeyword; // default
-        std::optional<Type> previousFormalType;
-        for (const auto* portBase : portList->ports) {
-            if (portBase->kind != SyntaxKind::FunctionPort) continue;
-            auto& port = portBase->as<FunctionPortSyntax>();
-
-            // Inherit direction if not specified (token is "missing"/invalid)
-            const bool explicitDirection = port.direction.kind != slang::parsing::TokenKind::Unknown;
-            if (explicitDirection)
-                curDir = port.direction.kind;
-
-            // Formal data type (IEEE 1800-2023 §13.3, §13.4): declared, else `logic` for the
-            // first formal or one with an explicit direction, else inherited from the previous
-            // formal. The formal's value is typed here; the actual is not converted to it
-            // (Step T3a).
-            const bool implicitType = !port.dataType ||
-                (port.dataType->kind == SyntaxKind::ImplicitType &&
-                 port.dataType->as<ImplicitTypeSyntax>().signing.valueText().empty() &&
-                 port.dataType->as<ImplicitTypeSyntax>().dimensions.empty());
-            Type formalType = Type::makeInteger(1, false);
-            if (!implicitType) {
-                formalType = resolveType(*port.dataType, sub.params, sub.constScope(),
-                                         &sub.pkgRegistry, &sub.sm);
-            } else if (!explicitDirection && previousFormalType) {
-                formalType = *previousFormalType;
-            }
-            auto unpacked = ResolveDimensions(port.declarator->dimensions, sub.params,
-                                              &sub.pkgRegistry, &sub.sm, sub.constScope());
-            if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
-                unpacked.clear();
-            previousFormalType = formalType;
-            formalType = composeType(std::move(formalType), {}, unpacked);
-
-            std::string formalName(port.declarator->name.valueText());
-            if (std::any_of(formals.begin(), formals.end(),
-                            [&](const FormalArg& formal) { return formal.name == formalName; })) {
-                throw CompilerError("Duplicate function formal: " + formalName,
-                                    resolveSourceLoc(invoc, ctx.sm));
-            }
-            formals.push_back({formalName, curDir, std::move(formalType),
-                               resolveSourceLoc(*port.declarator, sub.sm)});
-        }
-    }
-
-    std::vector<const ExpressionSyntax*> actuals(formals.size(), nullptr);
-    if (invoc.arguments) {
-        if (!portList && !invoc.arguments->parameters.empty()) {
-            throw CompilerError("Function '" + funcName + "' does not declare arguments",
-                                resolveSourceLoc(invoc, ctx.sm));
-        }
-
-        size_t orderedIdx = 0;
-        bool seenNamed = false;
-        std::set<std::string> namedActuals;
-        for (const auto* arg : invoc.arguments->parameters) {
-            if (arg->kind == SyntaxKind::OrderedArgument) {
-                if (seenNamed) {
-                    throw CompilerError(
-                        "Ordered function arguments cannot appear after named arguments",
-                        resolveSourceLoc(*arg, ctx.sm));
-                }
-                if (orderedIdx >= formals.size()) {
-                    throw CompilerError("Too many arguments in call to function '" + funcName + "'",
-                                        resolveSourceLoc(*arg, ctx.sm));
-                }
-                actuals[orderedIdx++] = extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr);
-            } else if (arg->kind == SyntaxKind::NamedArgument) {
-                seenNamed = true;
-                const auto& named = arg->as<NamedArgumentSyntax>();
-                std::string actualName(named.name.valueText());
-                if (!named.expr) {
-                    throw CompilerError(
-                        "Named function argument '." + actualName + "' requires an expression",
-                        resolveSourceLoc(*arg, ctx.sm));
-                }
-                if (!namedActuals.insert(actualName).second) {
-                    throw CompilerError(
-                        "Duplicate named function argument: " + actualName,
-                        resolveSourceLoc(*arg, ctx.sm));
-                }
-                auto formalIt = std::find_if(
-                    formals.begin(), formals.end(),
-                    [&](const FormalArg& formal) { return formal.name == actualName; });
-                if (formalIt == formals.end()) {
-                    throw CompilerError(
-                        "Unknown named function argument '." + actualName +
-                        "' in call to function '" + funcName + "'",
-                        resolveSourceLoc(*arg, ctx.sm));
-                }
-                const size_t idx = static_cast<size_t>(std::distance(formals.begin(), formalIt));
-                if (actuals[idx]) {
-                    throw CompilerError(
-                        "Function argument '" + actualName + "' was already bound",
-                        resolveSourceLoc(*arg, ctx.sm));
-                }
-                actuals[idx] = extractPortExpr(*named.expr);
-            } else {
-                throw CompilerError(
-                    "Unsupported function argument kind: " + std::string(toString(arg->kind)),
-                    resolveSourceLoc(*arg, ctx.sm));
-            }
-        }
-    }
+    const auto formals = resolveFunctionFormals(*decl, sub.params, sub.constScope(),
+                                                sub.pkgRegistry, sub.sm, callLoc, false);
+    const auto actuals = matchFunctionArguments(invoc, *decl, formals, funcName, ctx.sm, false);
 
     for (size_t i = 0; i < formals.size(); ++i) {
         const auto& formal = formals[i];
@@ -4954,7 +4785,7 @@ private:
                 int64_t idx = 0;
                 try {
                     idx = evaluateConstantExpr(&expr, ctx.params, ctx.sm, expr, &ctx.pkgRegistry,
-                                               ctx.constScope());
+                                               ctx.constScope().withoutFunctionCalls());
                 } catch (const NotConstant&) {
                     break;  // dynamic: the prefix is everything below this point
                 }
@@ -5255,6 +5086,13 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // module scope: a module's own declarations and imports hide them.
     const ScopeId unitScope = symbolTable.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
     const ScopeId moduleScope = symbolTable.addScope(unitScope, ScopeKind::Module, "");
+    // Make local functions recognizable during parameter elaboration, before registering
+    // their declarations for hardware inlining.
+    for (const auto* fn : unresolved.functions) {
+        const auto id = symbolTable.declareFunction(moduleScope, getFuncName(*fn), fn,
+                                                     resolveSourceLoc(*fn, sourceManager));
+        symbolTable.deferFunctionPosition(id);
+    }
     // The extractor leaves an external module's body empty, so the rest of this
     // function naturally produces exactly the stub an external module needs:
     // parameters and port nodes and nothing else. Only the port node kinds

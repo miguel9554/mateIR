@@ -272,7 +272,45 @@ iface_typedef_forward_fail FAIL iface_typedef_forward_fail.sv:2:5: Typedef 'strb
 iface_empty_conn_fail FAIL iface_empty_conn_fail.sv:10:13: Interface port 's' requires a connection expression
 iface_implicit_missing_fail FAIL iface_implicit_missing_fail.sv:9:13: Interface port 's': connection 's' does not name an interface instance or interface port in this module
 iface_wildcard_missing_fail FAIL iface_wildcard_missing_fail.sv:9:13: Interface port 's': connection 's' does not name an interface instance or interface port in this module
-iface_instantiated_function_param_fail FAIL iface_instantiated_function_param_fail.sv:8:24: Only $clog2 is supported in constant system-function calls
+iface_instantiated_function_param PASS
+const_function_obi PASS
+const_function_ceil_div PASS
+const_function_idx_width PASS
+const_function_first_enabled PASS
+const_function_id_map PASS
+const_function_while PASS
+const_function_recursion PASS
+const_function_forward PASS
+const_function_forward_import PASS
+const_function_forward_shadow_fail FAIL const_function_forward_shadow_fail.sv:10: && Package constant 'forward_shadow_p::K' must be defined before the constant function call && in call to f at rtl/const_function_forward_shadow_fail.sv:7:
+const_function_static_block PASS
+const_function_loop_control PASS
+const_function_zero PASS
+const_function_repeat_do PASS
+const_function_case_forms PASS
+const_function_system_tasks PASS
+const_function_module_fail FAIL const_function_module_fail.sv:5: && Module and interface functions in constant expressions are not supported yet
+const_function_interface_fail FAIL const_function_interface_fail.sv:2: && unsupported interface member: FunctionDeclaration
+const_function_foreach_fail FAIL const_function_foreach_fail.sv:4: && Unsupported constant function statement: ForeachLoopStatement && in call to f at rtl/const_function_foreach_fail.sv:7:
+const_function_named_fail FAIL const_function_named_fail.sv:5: && Named arguments in constant functions are not supported && in call to f at rtl/const_function_named_fail.sv:5:
+const_function_default_argument_fail FAIL const_function_default_argument_fail.sv:2: && Default arguments in constant functions are not supported && in call to f at rtl/const_function_default_argument_fail.sv:5:
+const_function_real_fail FAIL const_function_real_fail.sv:3: && Unsupported type: RealType && in call to f at rtl/const_function_real_fail.sv:6:
+const_function_string_fail FAIL const_function_string_fail.sv:3: && Unsupported type: StringType && in call to f at rtl/const_function_string_fail.sv:6:
+const_function_static_init_fail FAIL const_function_static_init_fail.sv:3: && Static local 's' cannot have an initializer && in call to f at rtl/const_function_static_init_fail.sv:6:
+const_function_out_of_range_fail FAIL const_function_out_of_range_fail.sv:4: && Unpacked index 2 out of bounds && in call to f at rtl/const_function_out_of_range_fail.sv:6:
+const_function_xz_fail FAIL const_function_xz_fail.sv:3: && x/z literals are not supported && in call to f at rtl/const_function_xz_fail.sv:5:
+const_function_select_write_fail FAIL const_function_select_write_fail.sv:4: && writes to members and selects are not supported yet && in call to f at rtl/const_function_select_write_fail.sv:7:
+const_function_output_fail FAIL const_function_output_fail.sv:2: && Constant functions require input formals && in call to f at rtl/const_function_output_fail.sv:6:
+const_function_inout_fail FAIL const_function_inout_fail.sv:2: && Constant functions require input formals && in call to f at rtl/const_function_inout_fail.sv:6:
+const_function_ref_fail FAIL const_function_ref_fail.sv:2: && Constant functions require input formals && in call to f at rtl/const_function_ref_fail.sv:6:
+const_function_hierarchical_fail FAIL const_function_hierarchical_fail.sv:3: && Parameter 'top_hierarchy' not found in context && in call to f at rtl/const_function_hierarchical_fail.sv:5:
+const_function_constant_context_fail FAIL const_function_constant_context_fail.sv:3: && Function call in a constant-only context && in call to f at rtl/const_function_constant_context_fail.sv:6:
+const_function_fatal_fail FAIL const_function_fatal_fail.sv:3: && $fatal: bad input 1 && in call to f at rtl/const_function_fatal_fail.sv:6:
+const_function_depth_fail FAIL const_function_depth_fail.sv:3: && exceeded the call depth limit && in call to f at rtl/const_function_depth_fail.sv:5:
+const_function_step_limit_fail FAIL const_function_step_limit_fail.sv:3: && exceeded the statement limit && in call to f at rtl/const_function_step_limit_fail.sv:6:
+const_function_late_param_fail FAIL const_function_late_param_fail.sv:3: && Parameter 'Late' not found in context && in call to f at rtl/const_function_late_param_fail.sv:5:
+const_function_nonconstant_call_fail FAIL const_function_nonconstant_call_fail.sv:3: && Only $clog2 and $bits && in call to f at rtl/const_function_nonconstant_call_fail.sv:5:
+const_function_nonconstant_name_fail FAIL const_function_nonconstant_name_fail.sv:5: && 't' is not a constant && in call to f at rtl/const_function_nonconstant_name_fail.sv:7:
 iface_top_port PASS
 iface_task_fail FAIL unsupported interface member
 iface_modport_missing_dir_fail FAIL is not assigned a direction in modport

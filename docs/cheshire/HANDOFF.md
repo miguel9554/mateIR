@@ -133,6 +133,12 @@ Package imports are done (`package-imports-design.md`). Interfaces and unions fo
 has the user's decisions. Order: interfaces; error on a trailing dimension after a packed struct typedef; unions;
 `case ... inside`; elaboration tasks; then the elaboration errors.
 
+**Constant functions: done 2026-12-18** (`2dd79a15`..`de2e91c1`, full regression 743/743). Decisions (user):
+a separate interpreter over `ConstantValue` (`constant_function.cpp`), expressions through the existing evaluator; it runs only
+where a constant is required, hardware calls stay inlined; uninitialized locals and results are 0 in the interpreter (the inliner
+still rejects unassigned reads); recursion allowed, each call starts fresh (static functions too); out-of-range reads and writes
+are errors. `docs/plan.md` (git-ignored) has the full design.
+
 **Constant functions (2026-12-17):** scope, design and steps are agreed and written in `docs/plan.md`, which also holds
 the step status. This supersedes the earlier "deferred" decision above.
 

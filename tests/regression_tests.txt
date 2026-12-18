@@ -44,6 +44,11 @@ named_cast_conversion PASS
 const_cast_stale_mux_arm_ext PASS
 function_formal_types PASS
 function_actual_conversion PASS
+function_early_return PASS
+function_early_unassigned_read_fail FAIL function_early_unassigned_read_fail.v:10:9: Target 't' not assigned in all branches and has no default/fallback
+function_early_unassigned_result_fail FAIL function_early_unassigned_result_fail.v:9:9: Target 'f' not assigned in all branches and has no default/fallback
+function_break_fail FAIL function_break_fail.v:8:13: We expect all statements to be expressions. Current: JumpStatement
+function_continue_fail FAIL function_continue_fail.v:8:13: We expect all statements to be expressions. Current: JumpStatement
 enum_return_integer_fail FAIL cannot assign integer to enum type 'e_t' without cast
 full_then_partial_write_conflict FAIL Multiple drivers for target 'bus'
 func_test PASS

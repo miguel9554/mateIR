@@ -9,6 +9,11 @@ Cheshire yet, so the current work is closing the SystemVerilog frontend gaps tha
 
 ## State
 
+On `cheshire-finish`, constant-functions plan step 2 implements early return in hardware inlining for functions and module
+tasks. Job `step2-early-final-20261217` passed the 12 targeted probes and the full regression (689/689). The `ibex_core`
+DFG remained at 4,179 nodes. The Opus follow-up preserves unassigned-bit diagnostics through return merges.
+Job `step2-return-coverage-20261217` passed all eight function and task tests and the full regression (691/691).
+
 | Commit | Contents |
 |---|---|
 | `1969841` | `mateq` skill: inputs mate needs |

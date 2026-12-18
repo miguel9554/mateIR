@@ -67,12 +67,21 @@ struct PackageEntry {
 using PackageRegistry = std::map<std::string, PackageEntry>;
 
 
+struct AssignmentGap {
+    int64_t low;
+    int64_t high;
+    std::shared_ptr<const CompilerError> error;
+};
+
 struct PartialSliceDriver {
     int64_t low;
     int64_t high;
     DFGNode* expr;
     std::optional<std::string> origin;
     std::optional<SourceLoc> loc;
+    // A run may carry a placeholder on one class of paths after a return merge.
+    std::shared_ptr<const CompilerError> active_gap = nullptr;
+    std::shared_ptr<const CompilerError> returned_gap = nullptr;
 };
 
 struct PartialTargetState {
@@ -235,9 +244,11 @@ struct ResolutionState {
     std::set<std::string> currently_inlining = {};  // recursion guard
     bool is_subroutine_scope = false;               // true when elaborating a function body
     bool subroutine_is_static = false;              // that function is static (13.4.2); its keyword-less locals are static
-    // Name of the implicit return variable for the current function (empty if not in a function).
-    // Used to convert 'return expr' inside control flow (case/if arms) into assignments to it.
+    // The implicit result variable, if any, and the call's internal control state.
     std::string current_return_var = {};
+    std::optional<TargetKey> returned_key;
+    DFGNode* not_returned = nullptr;
+    DFGNode* returned = nullptr;
 
     // Interface support (set after construction in resolveModule):
     const InterfaceLookup* interfaceLookup = nullptr;
@@ -368,11 +379,6 @@ inline std::string resolveIfaceMemberName(const ResolutionContext& ctx,
         "') has no member or parameter named '" + memberName + "'", loc);
 }
 
-// Exception thrown by return statements during function inlining
-struct ReturnValue {
-    DFGNode* value; // nullptr for void return
-};
-
 // ============================================================================
 // ExprValue — elaboration-time value that can be scalar or array
 // ============================================================================
@@ -387,6 +393,7 @@ struct UnassignedRead {
     // itself, or a static select of it (then `offset` is that select's low bit in the target).
     std::vector<std::pair<int64_t, int64_t>> ranges;
     int64_t offset = 0;
+    std::vector<AssignmentGap> branch_gaps;
 };
 
 struct ExprValue {
@@ -456,7 +463,8 @@ std::shared_ptr<const UnassignedRead> unassignedBits(const ResolutionContext& ct
                                                      const TargetKey& key,
                                                      const std::string& name,
                                                      const Type* declType = nullptr,
-                                                     bool wholeTarget = false);
+                                                     bool wholeTarget = false,
+                                                     bool includeReturned = false);
 // "bits [h:l] of 'x' read before assigned": `ranges` (high, low) of `read.type`, declared numbering.
 [[noreturn]] void throwReadBeforeAssigned(const UnassignedRead& read,
                                           const std::vector<std::pair<int64_t, int64_t>>& ranges,

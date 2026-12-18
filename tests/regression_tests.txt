@@ -184,9 +184,9 @@ struct_literal_missing_field_fail FAIL does not cover field
 struct_literal_type_keyed_fail FAIL Type-keyed struct literals are not supported
 struct_literal_replicated_fail FAIL Replicated struct literals are not supported
 struct_literal_context_required_fail FAIL Struct literal requires assignment context or explicit typedef prefix
-struct_port_decl_phase2_fail FAIL anonymous struct declarations are not supported
-struct_anonymous_decl_fail FAIL anonymous struct declarations are not supported
-struct_unpacked_field_fail FAIL struct fields cannot be unpacked arrays
+struct_port_decl_phase2_fail FAIL struct_port_decl_phase2_fail.v: && mate-dpi-codegen: top port 'in_s' has no externally referenceable SystemVerilog type
+struct_anonymous_decl PASS
+struct_unpacked_field_fail FAIL struct_unpacked_field_fail.v: && struct fields cannot be unpacked arrays
 struct_member_default_fail FAIL struct member initializers/defaults are not supported
 unpacked_struct_ops PASS
 unpacked_struct_ops2 PASS
@@ -296,7 +296,14 @@ const_function_module_signal_fail FAIL const_function_module_signal_fail.sv:4: &
 const_function_interface_internal_call_fail FAIL const_function_interface_internal_call_fail.sv:6: && Interface functions can only be called in constant expressions
 const_function_interface_external_call_fail FAIL const_function_interface_external_call_fail.sv:9: && including interface method calls
 const_function_interface_generate_fail FAIL const_function_interface_generate_fail.sv:5: && unsupported interface member: IfGenerate
-anonymous_nested_struct_location_fail FAIL anonymous_nested_struct_location_fail.sv:3: && anonymous struct declarations are not supported
+anonymous_nested_struct PASS
+anonymous_struct_identity_fail FAIL anonymous_struct_identity_fail.sv:8: && whole-struct assignment requires matching typedef names
+anonymous_enum_dimensions_fail FAIL anonymous_enum_dimensions_fail.sv:2: && packed dimensions on an unnamed enum are not supported
+enum_typedef_dimensions_fail FAIL enum_typedef_dimensions_fail.sv:2: && packed dimensions on a typedef enum are not supported
+struct_type_param_port_dpi_fail FAIL struct_type_param_port_dpi_fail.sv:5: && mate-dpi-codegen: top port 'i' has no externally referenceable SystemVerilog type
+unnamed_struct_formal_dims_fail FAIL unnamed_struct_formal_dims_fail.sv:3: && packed dimensions on an unnamed struct in a function or task argument are not supported
+unnamed_union_return_dims_fail FAIL unnamed_union_return_dims_fail.sv:5: && packed dimensions on an unnamed union in a return type are not supported
+unnamed_struct_type_param_dims_fail FAIL unnamed_struct_type_param_dims_fail.sv:2: && packed dimensions on an unnamed struct in a type parameter default are not supported
 const_function_foreach_fail FAIL const_function_foreach_fail.sv:4: && Unsupported constant function statement: ForeachLoopStatement && in call to f at rtl/const_function_foreach_fail.sv:7:
 const_function_named_fail FAIL const_function_named_fail.sv:5: && Named arguments in constant functions are not supported && in call to f at rtl/const_function_named_fail.sv:5:
 const_function_default_argument_fail FAIL const_function_default_argument_fail.sv:2: && Default arguments in constant functions are not supported && in call to f at rtl/const_function_default_argument_fail.sv:5:
@@ -697,9 +704,9 @@ struct_dims_unit_fail FAIL struct_dims_unit_fail.sv:1:9: packed dimensions on a 
 struct_dims_module_fail FAIL struct_dims_module_fail.sv:2:13: packed dimensions on a struct declaration are not supported
 struct_dims_generate_fail FAIL struct_dims_generate_fail.sv:3:17: packed dimensions on a struct declaration are not supported
 struct_dims_interface_fail FAIL struct_dims_interface_fail.sv:2:13: packed dimensions on a struct declaration are not supported
-struct_dims_signal_fail FAIL struct_dims_signal_fail.sv:3:9: packed dimensions on a struct declaration are not supported
-struct_dims_port_fail FAIL struct_dims_port_fail.sv:2:11: packed dimensions on a struct declaration are not supported
-struct_dims_member_fail FAIL struct_dims_member_fail.sv:3:9: packed dimensions on a struct declaration are not supported
+struct_dims_signal PASS
+struct_dims_port PASS
+struct_dims_member PASS
 struct_dims_localparam_fail FAIL struct_dims_localparam_fail.sv:2:25: packed dimensions on a struct declaration are not supported
 struct_signed_typedef_fail FAIL struct_signed_typedef_fail.sv:2:13: signed struct declarations are not supported
 
@@ -715,7 +722,7 @@ union_tagged_fail FAIL union_tagged_fail.sv:8:13: tagged unions are not supporte
 union_unpacked_fail FAIL union_unpacked_fail.sv:8:13: unpacked unions are not supported
 union_signed_fail FAIL union_signed_fail.sv:8:13: signed unions are not supported
 union_dims_fail FAIL union_dims_fail.sv:8:13: packed dimensions on a union declaration are not supported
-union_anonymous_member_fail FAIL union_anonymous_member_fail.sv:8:29: anonymous union declarations are not supported
+union_anonymous_member PASS
 union_unpacked_member_fail FAIL union_unpacked_member_fail.sv:9:32: union member 'bad' has an unpacked type
 union_pattern_fail FAIL union_pattern_fail.sv:11:12: assignment patterns for unions are not supported; assign a member
 union_unknown_member_fail FAIL union_unknown_member_fail.sv:12:28: Unknown member 'nope'

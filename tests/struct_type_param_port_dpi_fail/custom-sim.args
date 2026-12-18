@@ -1,0 +1,1 @@
+--dpi-lib --output-dir debug_output/dpi --module-name unnamed_type_param_dpi --function-prefix unnamed_type_param --dpi-out-lib debug_output/dpi/libunnamed_type_param.a

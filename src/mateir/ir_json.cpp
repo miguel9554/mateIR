@@ -466,6 +466,7 @@ private:
             default: fail("unknown ModuleNodeRole");
         }
         j["sync_type"] = syncTypeToJson(n.sync_type);
+        if (n.role != ModuleNodeRole::Internal && n.loc) j["loc"] = locToJson(*n.loc);
         const std::string owner = "module node '" + n.name + "'";
         j["aggregate_leaves"] = leafBindingsToJson(ctx, n.binding.aggregate_leaves, owner, false);
         j["leaves"] = nodeListToJson(ctx, n.binding.leaves, owner + " leaves");
@@ -1193,7 +1194,7 @@ struct MateIRJsonReader {
     }
 
     ModuleNode readModuleNode(const json& j) const {
-        checkKeys(j, "module node", {"name", "type", "role", "sync_type", "aggregate_leaves", "leaves"});
+        checkKeys(j, "module node", {"name", "type", "role", "sync_type", "aggregate_leaves", "leaves"}, {"loc"});
         ModuleNode n;
         n.name = getStr(j, "name");
         CtxScope scope("node '" + n.name + "'");
@@ -1204,6 +1205,7 @@ struct MateIRJsonReader {
         else if (role == "internal") n.role = ModuleNodeRole::Internal;
         else readFail(std::format("unknown role '{}'", role));
         n.sync_type = readSyncType(needKey(j, "sync_type"));
+        if (const json* loc = findKey(j, "loc")) n.loc = readLoc(*loc);
         n.binding.aggregate_leaves = readLeafBindings(needKey(j, "aggregate_leaves"), "aggregate_leaves", false);
         n.binding.leaves = readNodeList(needKey(j, "leaves"), "leaves");
         return n;

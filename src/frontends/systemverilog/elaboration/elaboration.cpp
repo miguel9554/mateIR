@@ -5406,7 +5406,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     };
 
     const auto resolvePort = [&](const UnresolvedSignal& port) {
-        return resolveModuleNode(port, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+        auto node = resolveModuleNode(port, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+        if (port.type.syntax->kind == SyntaxKind::StructType ||
+            port.type.syntax->kind == SyntaxKind::UnionType) {
+            node.loc = signalLoc(port);
+        }
+        return node;
     };
     const auto declarePort = [&](const UnresolvedSignal& port, const ModuleNode& node) {
         symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,

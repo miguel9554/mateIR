@@ -25,6 +25,7 @@
 #include "mateir/ir_json.h"
 #include "mateir/lang_metadata.h"
 #include "util/debug.h"
+#include "util/source_loc_resolve.h"
 
 #include "yaml-cpp/yaml.h"
 #include "slang/diagnostics/DiagnosticEngine.h"
@@ -698,7 +699,15 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
                 auto qualified = externalPortTypeName(
                     signal, *topUnresolved, topUnresolved->unitImports,
                     extracted.packages);
-                if (!qualified) continue;
+                if (!qualified) {
+                    auto* port = findNode(ir.top, signal.name);
+                    if (port && !port->loc && signal.type.syntax &&
+                        (port->type.isStruct() || port->type.kind == TypeKind::Union ||
+                         port->type.kind == TypeKind::Enum)) {
+                        port->loc = resolveSourceLoc(*signal.type.syntax, sourceManager);
+                    }
+                    continue;
+                }
                 LangMetaRecord record;
                 record.kind = "sv.port_type";
                 record.name = signal.name;

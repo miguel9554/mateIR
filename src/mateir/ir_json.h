@@ -24,6 +24,7 @@
 //  - SourceLoc {"file": <index into top-level loc_files>, "line", "column", "member_path"
 //    (omitted when empty)}.
 //  - DFG node "name", "instance_path", "loc" and "type" are omitted when empty / unset.
+//  - Module port nodes can carry an optional "loc" with the port's source location.
 //  - The DFG name maps (inputs, outputs, constants) are written explicitly as key -> node index:
 //    they are not rebuildable from the nodes (a key can point at a replacement node whose own
 //    instance_path/name differ, and unnamed or pruned entries have no marker on the node).

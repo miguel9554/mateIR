@@ -163,22 +163,46 @@ public:
 
     void handle(const StructUnionTypeSyntax& node) {
         using slang::parsing::TokenKind;
+        const auto* parent = node.parent;
+        while (parent && (parent->kind == SyntaxKind::EqualsTypeClause ||
+                          parent->kind == SyntaxKind::TypeAssignment)) {
+            parent = parent->parent;
+        }
+        const bool localparam = parent && parent->kind == SyntaxKind::TypeParameterDeclaration &&
+            parent->as<TypeParameterDeclarationSyntax>().keyword.kind == TokenKind::LocalParamKeyword;
+        const bool named = localparam || (parent && parent->kind == SyntaxKind::TypedefDeclaration);
+        if (!node.dimensions.empty() && parent && !named) {
+            const auto* owner = parent->parent;
+            const char* context = nullptr;
+            if (parent->kind == SyntaxKind::FunctionPrototype) {
+                context = "return type";
+            } else if (parent->kind == SyntaxKind::FunctionPort && owner && owner->parent &&
+                       owner->parent->kind == SyntaxKind::FunctionPrototype) {
+                context = "function or task argument";
+            } else if (owner && owner->kind == SyntaxKind::PortDeclaration && owner->parent &&
+                       (owner->parent->kind == SyntaxKind::FunctionDeclaration ||
+                        owner->parent->kind == SyntaxKind::TaskDeclaration)) {
+                context = "function or task argument";
+            } else if (parent->kind == SyntaxKind::TypeParameterDeclaration) {
+                context = "type parameter default";
+            } else if (parent->kind == SyntaxKind::NamedParamAssignment ||
+                       parent->kind == SyntaxKind::OrderedParamAssignment) {
+                context = "type parameter override";
+            }
+            if (context) {
+                const char* kind = node.kind == SyntaxKind::StructType ? "struct" : "union";
+                errors.emplace_back(std::string("packed dimensions on an unnamed ") + kind +
+                                        " in a " + context + " are not supported",
+                                    resolveSourceLoc(node, sm));
+                visitDefault(node);
+                return;
+            }
+        }
         if (node.kind == SyntaxKind::StructType) {
-            const auto* declaration = node.parent;
-            // Cheshire's TLB declares module-scope arrays of anonymous structs.
-            const bool moduleSignal = declaration && declaration->kind == SyntaxKind::DataDeclaration &&
-                declaration->parent && declaration->parent->kind == SyntaxKind::ModuleDeclaration;
-            if (!node.dimensions.empty() && !moduleSignal) {
+            if (!node.dimensions.empty() && named) {
                 errors.emplace_back("packed dimensions on a struct declaration are not supported",
                                     resolveSourceLoc(node, sm));
             } else if (node.signing.kind == TokenKind::SignedKeyword) {
-                const auto* parent = node.parent;
-                while (parent && (parent->kind == SyntaxKind::EqualsTypeClause ||
-                                  parent->kind == SyntaxKind::TypeAssignment)) {
-                    parent = parent->parent;
-                }
-                const bool localparam = parent && parent->kind == SyntaxKind::TypeParameterDeclaration &&
-                    parent->as<TypeParameterDeclarationSyntax>().keyword.kind == TokenKind::LocalParamKeyword;
                 errors.emplace_back(localparam
                                         ? "Explicit struct signing in type localparams is not supported"
                                         : "signed struct declarations are not supported",
@@ -187,9 +211,10 @@ public:
         } else if (node.kind == SyntaxKind::UnionType) {
             const char* message = nullptr;
             if (node.taggedOrSoft.kind == TokenKind::TaggedKeyword) message = "tagged unions are not supported";
+            else if (node.taggedOrSoft.kind == TokenKind::SoftKeyword) message = "soft unions are not supported";
             else if (node.packed.kind != TokenKind::PackedKeyword) message = "unpacked unions are not supported";
             else if (node.signing.kind == TokenKind::SignedKeyword) message = "signed unions are not supported";
-            else if (!node.dimensions.empty()) message = "packed dimensions on a union declaration are not supported";
+            else if (!node.dimensions.empty() && named) message = "packed dimensions on a union declaration are not supported";
             if (message) errors.emplace_back(message, resolveSourceLoc(node, sm));
         }
         visitDefault(node);

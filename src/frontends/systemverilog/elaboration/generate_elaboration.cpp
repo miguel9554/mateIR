@@ -510,40 +510,16 @@ static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
 
         if (syntax.type->kind == SyntaxKind::StructType) {
             const auto& structSyntax = syntax.type->as<StructUnionTypeSyntax>();
-            std::vector<StructField> fields;
-            std::set<std::string> seenNames;
-            for (const auto* fieldMember : structSyntax.members) {
-                if (fieldMember->type->kind == SyntaxKind::StructType) {
-                    throw CompilerError("anonymous struct declarations are not supported",
-                                        resolveSourceLoc(*fieldMember, sm));
-                }
-                Type memberType = resolveType(
-                    *fieldMember->type, scopeParams, constScope, &pkgRegistry, &sm);
-                for (const auto* declarator : fieldMember->declarators) {
-                    if (declarator->initializer) {
-                        throw CompilerError("struct member initializers/defaults are not supported",
-                                            resolveSourceLoc(*declarator, sm));
-                    }
-                    if (!declarator->dimensions.empty()) {
-                        throw CompilerError("struct fields cannot be unpacked arrays",
-                                            resolveSourceLoc(*declarator, sm));
-                    }
-                    std::string fieldName(declarator->name.valueText());
-                    if (!seenNames.insert(fieldName).second) {
-                        throw CompilerError(
-                            "duplicate field name in struct typedef '" + typeName + "': " + fieldName,
-                            resolveSourceLoc(*declarator, sm));
-                    }
-                    fields.push_back({.name = fieldName, .type = std::make_shared<Type>(memberType)});
-                }
-            }
+            const std::string typeIdentity = std::format("{}::{}", structScopeName, typeName);
+            auto fields = resolveStructFields(
+                structSyntax, typeName, typeIdentity, scopeParams, constScope, &pkgRegistry, &sm);
 
             symbols.declareTypedef(
                 scope, typeName,
                 composeType(
                     buildStructType(
                         typeName,
-                        std::format("{}::{}", structScopeName, typeName),
+                        typeIdentity,
                         structSyntax,
                         std::move(fields),
                         typedefLoc),

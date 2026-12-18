@@ -604,7 +604,7 @@ std::optional<std::string> svTypeNameForPort(const PortTypeNames& port_type_name
     if (it == port_type_names.end()) {
         throw CompilerError(std::format(
             "mate-dpi-codegen: top port '{}' has no externally referenceable SystemVerilog type",
-            node.name));
+            node.name), node.loc);
     }
     return it->second;
 }

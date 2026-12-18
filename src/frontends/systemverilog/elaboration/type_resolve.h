@@ -46,7 +46,8 @@ Type resolveType(
     const ParameterContext& ctx,
     const ConstScope& scope,
     const PackageRegistry* pkgRegistry,
-    const slang::SourceManager* sm);
+    const slang::SourceManager* sm,
+    const std::string& memberIdentity = {});
 
 NamedTypeRegistry declareFileScopeTypedefs(
     const std::vector<UnresolvedFileScopeTypedef>& typedefs, std::span<const ImportSpec> imports,
@@ -95,6 +96,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
 std::vector<StructField> resolveStructFields(
     const slang::syntax::StructUnionTypeSyntax& structSyntax,
     const std::string& typeName,
+    const std::string& typeIdentity,
     const ParameterContext& ctx,
     const ConstScope& scope,
     const PackageRegistry* pkgRegistry,

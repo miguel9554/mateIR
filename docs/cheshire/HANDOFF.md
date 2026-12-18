@@ -103,6 +103,36 @@ The last seven have no guard around them in the source. User decisions (2026-12-
 
 Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire-probe/`. Baseline there: the same 29 errors.
 
+Unnamed aggregates (Step 1) pass the VGA register package in the full `chs_top` probe with
+`flat/tc_clk_delay.sv` supplying the stub. The first error is now
+`flat/0331_clint_reg_pkg.sv:69:28: struct fields cannot be unpacked arrays` on `msip[2]`.
+See `build/cheshire-probe/unnamed-full.log`. The 11 targeted checks passed in `unnamed-target-2`.
+Job `unnamed-accept-final` passed the dev build and all 746 regression cases. The DFGs for
+`ibex_core` and `func_test` were identical to HEAD (`87c3a7d0`). The two-stage DPI check
+reported the unnamed top-level port at its source location after loading the IR.
+
+The Step 1 review located the DPI error for a port typed by an unnamed default type parameter
+and rejected dimensions after enum bodies. The flattened Cheshire scan found no typedef enum
+with that form. Unnamed struct and union types with packed dimensions are rejected as subroutine
+formals, return types, and type parameter defaults or overrides.
+The guard build passed 14/14 targeted checks after correcting the override probe syntax
+and 751/751 full regression cases. Both DFGs matched HEAD. The full Cheshire probe stopped
+at `flat/0331_clint_reg_pkg.sv:69:28` with no new dimension diagnostics.
+
+### Known silent wrong values
+
+- For a typedef'd packed struct array (`typedef b_t [3:0] ba_t;`), `v[2]` in a function
+  or task with `input ba_t v` reads one bit. `elaboration.cpp` substitutes the flattened
+  actual type at `boundType = actualValue.type` and flattens struct-array return variables too.
+  The same happens when the formal adds the dimensions (`input T [3:0] v`, `T` a struct type parameter or typedef).
+  A text scan of the Cheshire sources (2026-12-18) found no hardware function or task that does either.
+- A nested `?:` with mixed signedness can extend an inner arm too early when assigned to a struct.
+- With `typedef logic signed [7:0] s8; typedef s8 [3:0] sm_t;`, `s[1]` loses its sign.
+- A packed array of a signed enum is treated as signed as a whole.
+
+The saved subroutine patch in `docs/wip-subroutine-packed-types/` over-rejects `?:` with
+assignment-pattern arms.
+
 | Item | Regression | `--vcd` | Cheshire errors |
 |---|---|---|---|
 | 1. `$bits` operand unevaluated | 531/531 | 273/273 | not rerun (no error of this kind in the 29) |

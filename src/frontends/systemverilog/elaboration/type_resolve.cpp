@@ -221,12 +221,18 @@ Type resolveNamedType(const NameSyntax& syntax,
     return composeType(std::move(base), packedDims, {}, typeLoc);
 }
 
+static Type buildUnionType(const StructUnionTypeSyntax& syntax,
+                           const std::string& typeName, const std::string& typeIdentity,
+                           const ParameterContext& ctx, const ConstScope& scope,
+                           const PackageRegistry* pkgRegistry, const slang::SourceManager* sm);
+
 Type resolveType(
     const DataTypeSyntax& syntax,
     const ParameterContext& ctx,
     const ConstScope& scope,
     const PackageRegistry* pkgRegistry,
-    const slang::SourceManager* sm)
+    const slang::SourceManager* sm,
+    const std::string& memberIdentity)
 {
     if (syntax.kind == SyntaxKind::NamedType) {
         return resolveNamedType(*syntax.as<NamedTypeSyntax>().name, ctx, scope, pkgRegistry, sm);
@@ -241,14 +247,23 @@ Type resolveType(
         return resolveEnumType(enumSyntax, std::move(typeName), ctx, scope, pkgRegistry, sm);
     }
 
-    if (syntax.kind == SyntaxKind::StructType) {
-        throw CompilerError("anonymous struct declarations are not supported",
-                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
-    }
-
-    if (syntax.kind == SyntaxKind::UnionType) {
-        throw CompilerError("anonymous union declarations are not supported",
-                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
+    if (syntax.kind == SyntaxKind::StructType || syntax.kind == SyntaxKind::UnionType) {
+        const auto& aggregate = syntax.as<StructUnionTypeSyntax>();
+        const auto loc = sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt;
+        const auto keywordLoc = aggregate.keyword.location();
+        const bool isStruct = syntax.kind == SyntaxKind::StructType;
+        const std::string typeName = !memberIdentity.empty() ? memberIdentity : std::format(
+            "unnamed {} at {}", isStruct ? "struct" : "union",
+            loc ? loc->str() : std::to_string(keywordLoc.offset()));
+        // The raw token position distinguishes both macro expansions and tokens within one expansion.
+        const std::string identity = !memberIdentity.empty() ? memberIdentity : std::format(
+            "{} [buffer {}, offset {}]", typeName, keywordLoc.buffer().getId(), keywordLoc.offset());
+        Type type = isStruct
+            ? buildStructType(typeName, identity, aggregate,
+                              resolveStructFields(aggregate, typeName, identity, ctx, scope, pkgRegistry, sm), loc)
+            : buildUnionType(aggregate, typeName, identity, ctx, scope, pkgRegistry, sm);
+        return composeType(std::move(type),
+                           resolveOptionalDimensions(aggregate.dimensions, ctx, pkgRegistry, sm, scope), {}, loc);
     }
 
     SyntaxList<VariableDimensionSyntax> packedDimensionsSyntax = nullptr;
@@ -486,6 +501,12 @@ std::string enumBaseTypeText(const EnumTypeSyntax& syntax) {
 Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
                      const ParameterContext& ctx, const ConstScope& scope,
                      const PackageRegistry* pkgRegistry, const slang::SourceManager* sm) {
+    if (!syntax.dimensions.empty()) {
+        const bool isTypedef = syntax.parent && syntax.parent->kind == SyntaxKind::TypedefDeclaration;
+        throw CompilerError(isTypedef ? "packed dimensions on a typedef enum are not supported"
+                                      : "packed dimensions on an unnamed enum are not supported",
+                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
+    }
     int width = 32;
     bool baseSigned = true;  // the default base type is int
     if (syntax.baseType) {
@@ -682,6 +703,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
 std::vector<StructField> resolveStructFields(
     const StructUnionTypeSyntax& structSyntax,
     const std::string& typeName,
+    const std::string& typeIdentity,
     const ParameterContext& ctx,
     const ConstScope& scope,
     const PackageRegistry* pkgRegistry,
@@ -689,21 +711,20 @@ std::vector<StructField> resolveStructFields(
     std::vector<StructField> fields;
     std::set<std::string> seenNames;
     for (const auto* member : structSyntax.members) {
-        if (member->type->kind == SyntaxKind::StructType) {
-            throw CompilerError("anonymous struct declarations are not supported",
-                                sm ? std::optional(resolveSourceLoc(*member, *sm)) : std::nullopt);
-        }
-        Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry, sm);
+        const std::string memberIdentity =
+            typeIdentity + "." + std::string(member->declarators[0]->name.valueText());
+        Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry, sm, memberIdentity);
         for (const auto* declarator : member->declarators) {
+            const auto loc = sm ? std::optional(resolveSourceLoc(*declarator, *sm)) : std::nullopt;
             if (declarator->initializer) {
-                throw CompilerError("struct member initializers/defaults are not supported");
+                throw CompilerError("struct member initializers/defaults are not supported", loc);
             }
             if (!declarator->dimensions.empty()) {
-                throw CompilerError("struct fields cannot be unpacked arrays");
+                throw CompilerError("struct fields cannot be unpacked arrays", loc);
             }
             std::string fieldName(declarator->name.valueText());
             if (!seenNames.insert(fieldName).second) {
-                throw CompilerError("duplicate field name in struct typedef '" + typeName + "': " + fieldName);
+                throw CompilerError("duplicate field name in struct typedef '" + typeName + "': " + fieldName, loc);
             }
             fields.push_back({.name = fieldName, .type = std::make_shared<Type>(memberType)});
         }
@@ -740,7 +761,7 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
         throw CompilerError("Expected struct typedef syntax");
     }
     const auto& structSyntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
-    auto fields = resolveStructFields(structSyntax, typedefDecl.name, ctx, scope, pkgRegistry, sm);
+    auto fields = resolveStructFields(structSyntax, typedefDecl.name, typeIdentity, ctx, scope, pkgRegistry, sm);
     return buildStructType(typedefDecl.name, typeIdentity, structSyntax, std::move(fields),
                            sm ? std::optional<SourceLoc>(resolveSourceLoc(*typedefDecl.syntax, *sm))
                               : std::nullopt);
@@ -750,14 +771,23 @@ Type resolveUnionTypedef(const UnresolvedTypedef& typedefDecl,
                          const ParameterContext& ctx, const ConstScope& scope,
                          const std::string& typeIdentity, const PackageRegistry* pkgRegistry,
                          const slang::SourceManager& sm) {
-    const auto& syntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
-    UnionInfo info{.type_name = typedefDecl.name, .type_identity = typeIdentity};
+    return buildUnionType(typedefDecl.syntax->as<StructUnionTypeSyntax>(), typedefDecl.name,
+                          typeIdentity, ctx, scope, pkgRegistry, &sm);
+}
+
+static Type buildUnionType(const StructUnionTypeSyntax& syntax,
+                           const std::string& typeName, const std::string& typeIdentity,
+                           const ParameterContext& ctx, const ConstScope& scope,
+                           const PackageRegistry* pkgRegistry, const slang::SourceManager* sm) {
+    UnionInfo info{.type_name = typeName, .type_identity = typeIdentity};
     std::set<std::string> names;
     int width = 0;
     for (const auto* member : syntax.members) {
-        Type type = resolveType(*member->type, ctx, scope, pkgRegistry, &sm);
+        const std::string memberIdentity =
+            typeIdentity + "." + std::string(member->declarators[0]->name.valueText());
+        Type type = resolveType(*member->type, ctx, scope, pkgRegistry, sm, memberIdentity);
         for (const auto* declarator : member->declarators) {
-            const auto loc = resolveSourceLoc(*declarator, sm);
+            const auto loc = sm ? std::optional(resolveSourceLoc(*declarator, *sm)) : std::nullopt;
             const std::string name(declarator->name.valueText());
             if (!names.insert(name).second) {
                 throw CompilerError("duplicate union member '" + name + "'", loc);
@@ -779,7 +809,8 @@ Type resolveUnionTypedef(const UnresolvedTypedef& typedefDecl,
         }
     }
     if (width <= 0) {
-        throw CompilerError("packed union must have a positive width", resolveSourceLoc(syntax, sm));
+        throw CompilerError("packed union must have a positive width",
+                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
     return Type{.kind = TypeKind::Union, .width = width, .metadata = std::move(info)};
 }

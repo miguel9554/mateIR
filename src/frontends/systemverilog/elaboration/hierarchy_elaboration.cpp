@@ -1067,9 +1067,21 @@ void resolveNamedPortConnection(
                 throw CompilerError(
                     "Output port connection '" + portName +
                     "' elaborated inside a procedural block", eloc);
-            auto* placeholder = getOrCreateOutputPlaceholder(
-                graph, binding, portName, portName, {}, outputPort->type);
-            placeholder->loc = eloc;
+            ExprValue value{.type = outputPort->type, .scalar = nullptr,
+                            .leaves = {}, .leaf_paths = {}};
+            if (!outputPort->type.unpacked_dims.empty()) {
+                for (const auto& leaf : outputPort->binding.aggregate_leaves) {
+                    auto* placeholder = getOrCreateOutputPlaceholder(
+                        graph, binding, portName, leaf.name, leaf.path, leaf.leaf_type);
+                    placeholder->loc = eloc;
+                    value.leaves.push_back(placeholder);
+                    value.leaf_types.push_back(leaf.leaf_type);
+                }
+            } else {
+                value.scalar = getOrCreateOutputPlaceholder(
+                    graph, binding, portName, portName, {}, outputPort->type);
+                value.scalar->loc = eloc;
+            }
             const std::string oldOrigin = ctx.current_write_origin;
             ctx.current_write_origin = std::format(
                 "module-output:{}:{}", binding.instance_name, portName);
@@ -1077,10 +1089,7 @@ void resolveNamedPortConnection(
             const bool oldSequential = ctx.is_sequential;
             ctx.is_sequential = false;
             try {
-                resolveAssignToTarget(
-                    expr, ExprValue{.type = outputPort->type, .scalar = placeholder,
-                                    .leaves = {}, .leaf_paths = {}},
-                    eloc, ctx);
+                resolveAssignToTarget(expr, value, eloc, ctx);
             } catch (...) {
                 ctx.current_write_origin = oldOrigin;
                 ctx.is_sequential = oldSequential;

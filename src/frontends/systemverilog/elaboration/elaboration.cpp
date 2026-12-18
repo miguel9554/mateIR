@@ -2612,7 +2612,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     if (left) parseLhs(left);
     else baseName = *netTarget;
 
-    if (selectors.empty()) {
+    if (selectors.empty() && memberSuffix.empty()) {
         if (const auto* declaredType = lookupDeclaredType(baseName, ctx, assignLoc);
             declaredType && !declaredType->unpacked_dims.empty()) {
             // Deferred assignment patterns are normally built after full LHS
@@ -2880,6 +2880,15 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     "Dynamic index on an unpacked array element on LHS is not supported: " + baseName,
                     assignLoc);
             }
+            if (membersApplied != 0) {
+                const Dimension& dim = currentSelectedType->outerDim();
+                if (*staticIdx < std::min(dim.left, dim.right) ||
+                    *staticIdx > std::max(dim.left, dim.right)) {
+                    throw CompilerError(
+                        std::format("Unpacked index {} out of bounds [{}:{}]",
+                                    *staticIdx, dim.left, dim.right), assignLoc);
+                }
+            }
             indexSuffix += "[" + std::to_string(*staticIdx) + "]";
             currentSelectedType = currentSelectedType->elementType();
             indexedTargetType = currentSelectedType;
@@ -2971,8 +2980,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
         RHSexprNode = RHSvalue.scalar;
     }
-    if (!hasRangeSelect && !inUnionView && assignmentTargetType &&
-            typeContainsStructValue(*assignmentTargetType)) {
+    if (!hasRangeSelect && !hasDynamicBitSelect && !hasDynamicRangeSelect &&
+            !inUnionView && assignmentTargetType &&
+            (assignmentTargetType->hasElementLeaves() || typeContainsStructValue(*assignmentTargetType))) {
         if (ctx.is_sequential && !isFlopName(baseName)) {
             throw CompilerError(
                 std::format("{} NOT a flop and assigned on seq. block", baseName),
@@ -2982,8 +2992,17 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         std::string lhsBase = baseName + indexSuffix;
         collectAggregateLeafPlan(*assignmentTargetType, lhsBase, {}, lhsPlan);
 
-        if (!sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type) ||
-                RHSvalue.leaves.empty()) {
+        bool matches = sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type);
+        if (!assignmentTargetType->unpacked_dims.empty()) {
+            const auto& lhsDims = assignmentTargetType->unpacked_dims;
+            const auto& rhsDims = RHSvalue.type.unpacked_dims;
+            if (lhsDims != rhsDims || RHSvalue.leaves.size() != lhsPlan.size()) {
+                throw CompilerError("Whole-array assignment shape mismatch (dims/leaf count)", assignLoc);
+            }
+            if (!typeContainsStructValue(*assignmentTargetType) &&
+                !typeContainsStructValue(RHSvalue.type)) matches = true;
+        }
+        if (!matches || RHSvalue.leaves.empty()) {
             if (typeContainsStructValue(RHSvalue.type) &&
                     !sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type)) {
                 throw CompilerError(
@@ -3025,6 +3044,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         if (RHSvalue.leaves.size() != lhsPlan.size()) {
             throw CompilerError("Whole-array assignment shape mismatch (struct leaves)", assignLoc);
+        }
+        if (RHSvalue.leaf_types.size() != lhsPlan.size()) {
+            throw CompilerError("[BUG] aggregate assignment RHS has no per-leaf types", assignLoc);
         }
 
         for (size_t i = 0; i < lhsPlan.size(); ++i) {

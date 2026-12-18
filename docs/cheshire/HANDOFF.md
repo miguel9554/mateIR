@@ -44,6 +44,32 @@ Verilator 5.046 ran the same wrapper declarations with hexadecimal field display
 `step4-config-sandbox/step4-config-fields-values.log` and includes all seven requested constants,
 including all 14 elements of `Cva6IdMap`. The mate run produced no IR for the comparison.
 
+Unpacked-array members in unpacked structs (unnamed-types plan, step 2) work: `[N]`, `[hi:lo]`, `[lo:hi]`, `[1]` and
+multi-dimensional members, per-element reset, `'{default:}` (also with named items, hardware and constants), `s.m = arr` and
+`arr = s.m`, `.o(s.m)`, whole `P.m` of a constant, and the constant bits-to-struct cast. Full regression 759/759, DFG of
+`ibex_core` and `func_test` identical to HEAD, `--vcd` on the three new PASS tests passes. Both the config wrapper and the full
+Cheshire compile now stop at `0335_cv64a6_imafdchsclic_sv39_wb_config_pkg.sv:100:12` (`bit'(CVA6ConfigRVF)`):
+`Only named-type and width casts are supported`. Left as clear, located errors: copies between a `[1]` member and a `logic x[1]` signal (`s.m = x` reports a shape mismatch,
+`x = s.m` reports "Array-valued expression used for scalar assignment"), and a member copied to an array declared with the
+opposite bounds (`[1:0]` vs `[0:1]`), which reports a shape mismatch. Verilator 5.046 miscompiles a non-zero
+`'{b: 4'h7, default: 4'h3}` that reaches array members (gives `m = {3,0}`; IEEE 10.9.2 says `{3,3}`), so `struct_array_defaults`
+uses hand-derived literals on the Verilator side (`ifdef VERILATOR`).
+
+Known issue (pre-existing rule, now reaching members): a whole-array copy does not compare element widths; `logic [7:0] m[2]`
+= `logic [3:0] x[2]` compiles, while IEEE 7.6 requires equivalent element types.
+
+Step 3 results so far: in a scratch copy (`build/cfgcheck/` on the server) where the `bit'`/`logic'`/`int'`/`shortint'` casts are
+rewritten as equivalent casts to typedefs, all 217 values of AxiIn, AxiOut, RegOut, Cva6Cfg, AxiMap, RegMap and Cva6IdMap equal
+Verilator's; a control with one wrong value fails as it should.
+
+Next Cheshire stops, found by rewriting each one in the scratch copy (all outside the approved scope; the user decides):
+- casts to built-in types: 117 of them, first at `flat/0335_...config_pkg.sv:100`;
+- sensitivity lists: `@(posedge (__clk))` (12 blocks in `flat/0019_credit_counter.sv`), `@(posedge clks_i[i], negedge
+  s_reset_synced[i])` (3, `flat/0064_clk_mux_glitch_free.sv`), and bit selects in combinational lists (51, `pa_fdsu_*` and
+  `ct_vfdsu_*` files); the last error has no file or line (`elaboration.cpp` ~4999);
+- replication of a struct constant in a concatenation assigned to a struct array (`flat/0583_cheshire_soc.sv:644`):
+  "Array-valued expression used where scalar expression is required".
+
 On `cheshire-finish`, constant-functions plan step 2 implements early return in hardware inlining for functions and module
 tasks. Job `step2-early-final-20261217` passed the 12 targeted probes and the full regression (689/689). The `ibex_core`
 DFG remained at 4,179 nodes. The Opus follow-up preserves unassigned-bit diagnostics through return merges.

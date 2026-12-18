@@ -1389,19 +1389,26 @@ BitVectorValue ConstEvaluator::unpackedStructBits(const ConstantValue& value,
 }
 
 ConstantValue ConstEvaluator::unpackedStructFromBits(const Type& type, const BitVectorValue& bits) {
+    if (!type.unpacked_dims.empty()) {
+        const Type elementType = type.elementType();
+        const int width = static_cast<int>(bitstreamWidth(elementType));
+        std::vector<ConstantValue> elements;
+        for (int i = type.outerDim().size(); i-- > 0;) {
+            const int low = i * width;
+            elements.push_back(unpackedStructFromBits(elementType, bits.slice(low + width - 1, low)));
+        }
+        return ConstantValue::array(type, std::move(elements));
+    }
+    if (!type.isUnpackedStruct()) {
+        const auto words = bits.words();
+        return ConstantValue::bitWords(type, std::vector<uint64_t>(words.begin(), words.end()));
+    }
     std::vector<ConstantValue> fields;
     int low = bits.width();
     for (const auto& field : type.structInfo().fields) {
         const int width = static_cast<int>(bitstreamWidth(*field.type));
         low -= width;
-        const BitVectorValue part = bits.slice(low + width - 1, low);
-        if (field.type->isUnpackedStruct()) {
-            fields.push_back(unpackedStructFromBits(*field.type, part));
-        } else {
-            const auto words = part.words();
-            fields.push_back(ConstantValue::bitWords(
-                *field.type, std::vector<uint64_t>(words.begin(), words.end())));
-        }
+        fields.push_back(unpackedStructFromBits(*field.type, bits.slice(low + width - 1, low)));
     }
     return ConstantValue::orderedStruct(type, std::move(fields));
 }
@@ -2084,25 +2091,30 @@ ConstantValue lookupConstantValue(const std::string& name, const ParameterContex
 // `'{default: expr}` reaching a member or element that is itself an unpacked struct: `expr` is the
 // whole value when it has that struct type (or is a pattern); otherwise every leaf takes it (IEEE
 // 1800-2023 10.9.2), one value per leaf, at the leaf's own type.
-static ConstantValue evaluateStructDefault(const ExpressionSyntax* defaultExpr,
+static ConstantValue evaluateAggregateDefault(const ExpressionSyntax* defaultExpr,
                                            const Type& structType,
                                            const ParameterContext& ctx,
                                            const PackageRegistry& pkgRegistry,
                                            const ConstScope& scope,
                                            const slang::SourceManager& sm) {
-    if (defaultExpr->kind == SyntaxKind::AssignmentPatternExpression) {
+    if (defaultExpr->kind == SyntaxKind::AssignmentPatternExpression ||
+        (!structType.isUnpackedStruct() && structType.unpacked_dims.empty())) {
         return evaluateConstantValue(defaultExpr, structType, ctx, pkgRegistry, scope, sm);
     }
     if (auto value = evaluateUnpackedConstant(defaultExpr, ctx, &pkgRegistry, scope, &sm);
         value && sameAggregateStructTypedefShape(value->type(), structType)) {
         return *value;
     }
+    if (!structType.unpacked_dims.empty()) {
+        auto element = evaluateAggregateDefault(defaultExpr, structType.elementType(),
+                                                ctx, pkgRegistry, scope, sm);
+        return ConstantValue::array(
+            structType, std::vector<ConstantValue>(structType.outerDim().size(), element));
+    }
     std::map<std::string, ConstantValue> values;
     for (const auto& field : structType.structInfo().fields) {
         values.emplace(field.name,
-                       field.type->isUnpackedStruct()
-                           ? evaluateStructDefault(defaultExpr, *field.type, ctx, pkgRegistry, scope, sm)
-                           : evaluateConstantValue(defaultExpr, *field.type, ctx, pkgRegistry, scope, sm));
+                       evaluateAggregateDefault(defaultExpr, *field.type, ctx, pkgRegistry, scope, sm));
     }
     return ConstantValue::namedStruct(structType, std::move(values));
 }
@@ -2334,7 +2346,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     const bool itemIsPattern = pattern.items[0]->expr->kind ==
                                                SyntaxKind::AssignmentPatternExpression;
                     ConstantValue element = elementType.isUnpackedStruct()
-                        ? evaluateStructDefault(pattern.items[0]->expr, elementType, ctx,
+                        ? evaluateAggregateDefault(pattern.items[0]->expr, elementType, ctx,
                                                 pkgRegistry, scope, sm)
                         : (descend && !itemIsPattern)
                         ? evaluateConstantValue(expr, elementType, ctx,
@@ -2499,10 +2511,11 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     }
                     // Only `default:` descends into an unpacked struct member; an explicit item
                     // must be a value of that member's type.
-                    const bool descend = it == expressions.end() && field.type->isUnpackedStruct();
+                    const bool descend = it == expressions.end() &&
+                        (field.type->isUnpackedStruct() || !field.type->unpacked_dims.empty());
                     values.emplace(
                         field.name,
-                        descend ? evaluateStructDefault(fieldExpr, *field.type, ctx, pkgRegistry,
+                        descend ? evaluateAggregateDefault(fieldExpr, *field.type, ctx, pkgRegistry,
                                                         scope, sm)
                                 : evaluateConstantValue(fieldExpr, *field.type, ctx, pkgRegistry,
                                                         scope, sm));

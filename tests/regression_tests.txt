@@ -186,7 +186,19 @@ struct_literal_replicated_fail FAIL Replicated struct literals are not supported
 struct_literal_context_required_fail FAIL Struct literal requires assignment context or explicit typedef prefix
 struct_port_decl_phase2_fail FAIL struct_port_decl_phase2_fail.v: && mate-dpi-codegen: top port 'in_s' has no externally referenceable SystemVerilog type
 struct_anonymous_decl PASS
-struct_unpacked_field_fail FAIL struct_unpacked_field_fail.v: && struct fields cannot be unpacked arrays
+struct_unpacked_field_fail FAIL struct_unpacked_field_fail.v: && has an unpacked type (IEEE 1800-2023 7.2.1)
+struct_array_members PASS
+struct_array_constants PASS
+struct_array_ports PASS
+struct_array_defaults PASS
+struct_array_member_writes PASS
+struct_array_member_oob_fail FAIL struct_array_member_oob_fail.sv: && Unpacked index 2 out of bounds
+struct_array_member_oob_read_fail FAIL struct_array_member_oob_read_fail.sv: && unpacked index 2 out of bounds
+struct_array_const_oob_read_fail FAIL struct_array_const_oob_read_fail.sv: && Unpacked index 2 out of bounds
+struct_array_member_shape_fail FAIL struct_array_member_shape_fail.sv: && Whole-array assignment shape mismatch
+struct_array_member_dynamic_write_fail FAIL struct_array_member_dynamic_write_fail.sv: && Dynamic index on an unpacked array element on LHS is not supported
+struct_array_member_single_copy_fail FAIL struct_array_member_single_copy_fail.sv: && Whole-array assignment shape mismatch
+struct_array_member_partial_fail FAIL struct_array_member_partial_fail.sv: && Struct member 's.m[1]' is never driven
 struct_member_default_fail FAIL struct member initializers/defaults are not supported
 unpacked_struct_ops PASS
 unpacked_struct_ops2 PASS

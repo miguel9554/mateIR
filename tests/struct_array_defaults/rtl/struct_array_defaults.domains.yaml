@@ -1,0 +1,11 @@
+module_name: struct_array_defaults
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [d, o_c_all, o_c_b, o_c_mix, o_r_b, o_r_mix, o_c_member]

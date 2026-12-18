@@ -77,7 +77,8 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const ConstantValue& cv,
                                             const std::optional<SourceLoc>& loc,
                                             DFG& graph);
-static ExprValue selectStaticElement(const ExprValue& value, int64_t idx);
+static ExprValue selectStaticElement(const ExprValue& value, int64_t idx,
+                                    const std::optional<SourceLoc>& loc);
 static ExprValue selectDynamicElement(const ExprValue& value,
                                        const ExprValue& selector,
                                        ResolutionContext& ctx,
@@ -513,12 +514,18 @@ static std::vector<std::shared_ptr<const UnassignedRead>> leafUnassignedRange(
     return out;
 }
 
-static ExprValue selectStaticElement(const ExprValue& value, int64_t idx) {
+static ExprValue selectStaticElement(const ExprValue& value, int64_t idx,
+                                    const std::optional<SourceLoc>& loc) {
     if (!value.type.hasElementLeaves()) {
         throw CompilerError("Static element index on non-array expression");
     }
     const Dimension dim = value.type.outerDim();
-    size_t pos = linearUnpackedIndex({dim}, {idx});
+    size_t pos;
+    try {
+        pos = linearUnpackedIndex({dim}, {idx});
+    } catch (const CompilerError& error) {
+        throw CompilerError(error.what(), loc);
+    }
     Type childType = value.type.elementType();
     size_t groupSize = aggregateValueLeafCount(childType);
     size_t start = pos * groupSize;
@@ -863,8 +870,7 @@ static ExprValue applySelector(const ExprValue& input,
             // Not a constant index: dynamic select below.
         }
         if (constIdx) {
-            // A constant index that is out of range throws here.
-            return selectStaticElement(value, *constIdx);
+            return selectStaticElement(value, *constIdx, loc);
         }
         const ExprValue selectorValue = buildScalarExprValue(bitSelect.expr, ctx);
         return selectDynamicElement(value, selectorValue, ctx, loc);
@@ -2208,6 +2214,9 @@ static ExprValue constantValueToExprValue(const ConstantValue& value,
                                           ResolutionContext& ctx,
                                           const SourceLoc& loc,
                                           std::string_view name) {
+    if (!value.type().unpacked_dims.empty()) {
+        return exprValueFromConstantParam(std::string(name), value, loc, ctx.graph);
+    }
     if (!value.isBits() && !(value.isAggregate() && value.type().isPackedStruct())) {
         throw CompilerError(
             "Aggregate constant field is not scalar: " + std::string(name),
@@ -2728,6 +2737,33 @@ static std::optional<ExprValue> defaultOfStructType(const ExpressionSyntax* defa
     return value;
 }
 
+static ExprValue buildMemberDefault(const ExpressionSyntax* expr, const Type& type,
+                                    const AssignmentPatternExpressionSyntax& patternExpr,
+                                    ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
+    if (type.isUnpackedStruct()) {
+        if (auto whole = defaultOfStructType(expr, type, ctx, loc)) return *whole;
+        return buildStructLiteralExprValue(patternExpr, type, ctx, loc, expr);
+    }
+    if (type.unpacked_dims.empty() || expressionNeedsAssignmentPatternContext(expr)) {
+        return buildValueForTargetType(expr, type, ctx, loc, true);
+    }
+    ExprValue whole = buildExprValue(expr, ctx);
+    if (sameAggregateStructTypedefShape(whole.type, type)) return whole;
+
+    const ExprValue element = buildMemberDefault(expr, type.elementType(), patternExpr, ctx, loc);
+    std::vector<DFGNode*> leaves;
+    for (int64_t i = 0; i < type.outerDim().size(); ++i) {
+        if (element.leaves.empty()) {
+            if (!element.scalar) throw CompilerError("Array default element has no value", loc);
+            leaves.push_back(element.scalar);
+        } else {
+            leaves.insert(leaves.end(), element.leaves.begin(), element.leaves.end());
+        }
+    }
+    return ExprValue{.type = type, .scalar = nullptr, .leaves = std::move(leaves),
+                     .leaf_paths = {}, .leaf_types = aggregateLeafTypes(type)};
+}
+
 // `forcedDefault`: a `default:` expression descending into a nested unpacked struct member;
 // every field takes it and the pattern's own items are not read again.
 static ExprValue buildStructLiteralExprValue(const AssignmentPatternExpressionSyntax& patternExpr,
@@ -2756,15 +2792,10 @@ static ExprValue buildStructLiteralExprValue(const AssignmentPatternExpressionSy
         leaves.push_back(value.scalar);
     };
 
-    // IEEE 1800-2023 10.9.2: only `default:` descends into a member that is itself an unpacked
-    // struct, one fresh value per leaf; an explicit item must be a value of that member's type.
+    // IEEE 1800-2023 10.9.2: only `default:` descends into an unpacked aggregate member.
     auto buildDefaultField = [&](const ExpressionSyntax* defaultExpr,
                                  const StructField& field) -> ExprValue {
-        if (field.type->isUnpackedStruct()) {
-            if (auto whole = defaultOfStructType(defaultExpr, *field.type, ctx, loc)) return *whole;
-            return buildStructLiteralExprValue(patternExpr, *field.type, ctx, loc, defaultExpr);
-        }
-        return buildValueForTargetType(defaultExpr, *field.type, ctx, loc, true);
+        return buildMemberDefault(defaultExpr, *field.type, patternExpr, ctx, loc);
     };
 
     if (forcedDefault) {

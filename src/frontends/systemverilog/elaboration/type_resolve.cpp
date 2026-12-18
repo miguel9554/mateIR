@@ -719,14 +719,16 @@ std::vector<StructField> resolveStructFields(
             if (declarator->initializer) {
                 throw CompilerError("struct member initializers/defaults are not supported", loc);
             }
-            if (!declarator->dimensions.empty()) {
-                throw CompilerError("struct fields cannot be unpacked arrays", loc);
-            }
+            const auto dims =
+                resolveOptionalDimensions(declarator->dimensions, ctx, pkgRegistry, sm, scope);
             std::string fieldName(declarator->name.valueText());
             if (!seenNames.insert(fieldName).second) {
                 throw CompilerError("duplicate field name in struct typedef '" + typeName + "': " + fieldName, loc);
             }
-            fields.push_back({.name = fieldName, .type = std::make_shared<Type>(memberType)});
+            fields.push_back({
+                .name = fieldName,
+                .type = std::make_shared<Type>(composeType(memberType, {}, dims, loc)),
+            });
         }
     }
     return fields;

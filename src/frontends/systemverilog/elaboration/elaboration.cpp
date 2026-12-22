@@ -3020,6 +3020,19 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             if (!RHSvalue.scalar) {
                 throw CompilerError("struct/vector assignment is not supported", assignLoc);
             }
+            if (right && assignmentTargetType->isPackedStruct() && !assignmentTargetType->packed_dims.empty() &&
+                RHSvalue.type.width < assignmentTargetType->width) {
+                const auto* operand = right;
+                while (operand->kind == SyntaxKind::ParenthesizedExpression) {
+                    operand = operand->as<ParenthesizedExpressionSyntax>().expression;
+                }
+                if (operand->kind == SyntaxKind::ConcatenationExpression ||
+                    operand->kind == SyntaxKind::MultipleConcatenationExpression) {
+                    throw CompilerError(
+                        "Concatenation narrower than its packed struct-array target is not supported",
+                        assignLoc);
+                }
+            }
             // Compute each leaf's LSB offset inside the scalar.
             int64_t cursor = 0; // accumulates from LSB end
             std::vector<int64_t> lsbOffsets(lhsPlan.size());
@@ -4963,17 +4976,26 @@ void resolveProceduralComboInPlace(
     commitBlockDrivers(ctx);
 }
 
-std::vector<EventTriggerFact> extractSignalEventExpression(
+static EventTriggerFact extractSignalEventExpression(
         const SignalEventExpressionSyntax& sigEventExpr,
-        std::vector<EventTriggerFact> triggers,
         const slang::SourceManager& sm
 ){
     // Accepted: a plain identifier, or a single-level dotted reference
     // ("bus.clk") for interface-member clocks/resets. The dotted name is the
     // lowered node name; downstream clock/reset validation rejects anything
     // that does not resolve to a suitable signal.
+    const ExpressionSyntax* expr = sigEventExpr.expr.get();
+    while (expr->kind == SyntaxKind::ParenthesizedExpression) {
+        expr = expr->as<ParenthesizedExpressionSyntax>().expression;
+    }
     const std::string name = [&]() -> std::string {
-        const auto* expr = sigEventExpr.expr.get();
+        if (expr->kind == SyntaxKind::IdentifierSelectName ||
+            expr->kind == SyntaxKind::ElementSelectExpression ||
+            (expr->kind == SyntaxKind::ScopedName &&
+             expr->as<ScopedNameSyntax>().right->kind == SyntaxKind::IdentifierSelectName)) {
+            throw CompilerError("Bit-selected and part-selected edges are not supported",
+                                resolveSourceLoc(*expr, sm));
+        }
         if (expr->kind == SyntaxKind::IdentifierName) {
             return std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
         }
@@ -4997,7 +5019,7 @@ std::vector<EventTriggerFact> extractSignalEventExpression(
             }
         }
         throw CompilerError(
-                "Expression not supported on sensitibility list");
+                "Expression not supported in edge event", resolveSourceLoc(*expr, sm));
     }();
     edge_t edge;
     if (sigEventExpr.edge.valueText() == "posedge"){
@@ -5006,22 +5028,33 @@ std::vector<EventTriggerFact> extractSignalEventExpression(
         edge = edge_t::NEGEDGE;
     } else{
         throw CompilerError(
-                "Edge must be posedge or negedge.");
+                "Edge must be posedge or negedge.", resolveSourceLoc(sigEventExpr, sm));
     }
-    triggers.push_back({edge, name, std::nullopt, resolveSourceLoc(sigEventExpr, sm)});
-    return triggers;
+    return {edge, name, std::nullopt, resolveSourceLoc(sigEventExpr, sm)};
 }
 
-std::vector<EventTriggerFact> extractAsyncTriggerFacts(
+static void extractAsyncTriggerFacts(
         const EventExpressionSyntax* expr,
-        std::vector<EventTriggerFact> triggers,
+        std::vector<EventTriggerFact>& triggers,
+        const SignalEventExpressionSyntax*& firstLevel,
         const slang::SourceManager& sm){
     switch (expr->kind){
-        case SyntaxKind::SignalEventExpression:
-            return extractSignalEventExpression(expr->as<SignalEventExpressionSyntax>(), triggers, sm);
+        case SyntaxKind::SignalEventExpression: {
+            const auto& signal = expr->as<SignalEventExpressionSyntax>();
+            if (signal.iffClause) {
+                throw CompilerError("Event control 'iff' clauses are not supported",
+                                    resolveSourceLoc(*signal.iffClause, sm));
+            }
+            if (signal.edge.kind == slang::parsing::TokenKind::Unknown) {
+                if (!firstLevel) firstLevel = &signal;
+            } else {
+                triggers.push_back(extractSignalEventExpression(signal, sm));
+            }
+            return;
+        }
         case SyntaxKind::ParenthesizedEventExpression:{
             const auto& eventExpr = expr->as<ParenthesizedEventExpressionSyntax>().expr;
-            return extractAsyncTriggerFacts(eventExpr, triggers, sm);
+            return extractAsyncTriggerFacts(eventExpr, triggers, firstLevel, sm);
          }
         case SyntaxKind::BinaryEventExpression:{
             const auto& binaryEventExpr = expr->as<BinaryEventExpressionSyntax>();
@@ -5030,14 +5063,14 @@ std::vector<EventTriggerFact> extractAsyncTriggerFacts(
             const auto& token = binaryEventExpr.operatorToken;
             const auto op = token.valueText();
             if (op != "or" && op != ","){
-                throw CompilerError("Only OR or comma supported in event list.");
+                throw CompilerError("Only OR or comma supported in event list.",
+                                    resolveSourceLoc(*expr, sm));
             }
-            triggers = extractAsyncTriggerFacts(leftExpr, triggers, sm);
-            triggers = extractAsyncTriggerFacts(rightExpr, triggers, sm);
-            return triggers;
+            extractAsyncTriggerFacts(leftExpr, triggers, firstLevel, sm);
+            return extractAsyncTriggerFacts(rightExpr, triggers, firstLevel, sm);
         }
         default:
-            throw CompilerError("Reached invalid code region.");
+            throw CompilerError("Unsupported event expression", resolveSourceLoc(*expr, sm));
     }
 }
 // Resolve procedural timing block in-place on shared DFG
@@ -5053,9 +5086,19 @@ void resolveProceduralTimingInPlace(
         case SyntaxKind::ImplicitEventControl:
             ctx.is_sequential = false;
             break;
+        case SyntaxKind::EventControl:
+            throw CompilerError("Event controls without edges are not supported",
+                                resolveSourceLoc(*timingControl, ctx.sm));
         case SyntaxKind::EventControlWithExpression:{
             const auto& eventControl = timingControl->as<EventControlWithExpressionSyntax>();
-            triggerFacts = extractAsyncTriggerFacts((eventControl.expr), triggerFacts, ctx.sm);
+            const SignalEventExpressionSyntax* firstLevel = nullptr;
+            extractAsyncTriggerFacts(eventControl.expr, triggerFacts, firstLevel, ctx.sm);
+            if (firstLevel) {
+                throw CompilerError(triggerFacts.empty()
+                                        ? "Event controls without edges are not supported"
+                                        : "Mixed edge and level event lists are not supported",
+                                    resolveSourceLoc(*firstLevel, ctx.sm));
+            }
             ctx.is_sequential = true;
             break;
         }

@@ -808,6 +808,10 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
     const auto tryResolvePackageNamedType = [&](const ScopedNameSyntax& scoped)
         -> std::optional<CastTargetResolution> {
         if (!pkgRegistry || scoped.separator.rawText() != "::") return std::nullopt;
+        if (scoped.left->kind != SyntaxKind::IdentifierName ||
+            scoped.right->kind != SyntaxKind::IdentifierName) {
+            throwUnsupported("Unsupported selector on package-qualified cast target", loc);
+        }
         std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
         std::string typeName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
         auto pkgIt = pkgRegistry->find(pkgName);

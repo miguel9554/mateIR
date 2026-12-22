@@ -1,0 +1,11 @@
+module_name: packed_struct_const_concat
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [mask, paired_q, resized_q, selected_q, members_q, ops_q]

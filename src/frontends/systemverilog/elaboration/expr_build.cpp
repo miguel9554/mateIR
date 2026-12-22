@@ -119,7 +119,7 @@ static ExprValue buildStructLiteralExprValue(const AssignmentPatternExpressionSy
                                              ResolutionContext& ctx,
                                              const std::optional<SourceLoc>& loc,
                                              const ExpressionSyntax* forcedDefault = nullptr);
-static ExprValue scalarizeExprValue(ExprValue value, const ExpressionSyntax* expr,
+static ExprValue scalarizeExprValue(ExprValue value, const std::optional<SourceLoc>& loc,
                                     ResolutionContext& ctx);
 static ExprValue buildPackedArrayPatternExprValue(
     const AssignmentPatternExpressionSyntax& patternExpr,
@@ -334,7 +334,7 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
         const auto fieldLeafValues = cv.scalarLeaves();
         if (fieldLeafValues.size() != plan.size()) {
             throw CompilerError(
-                "Aggregate constant leaf count mismatch for parameter '" + baseName + "'");
+                "Aggregate constant leaf count mismatch for parameter '" + baseName + "'", loc);
         }
         std::vector<DFGNode*> leaves;
         leaves.reserve(plan.size());
@@ -755,6 +755,10 @@ static ExprValue selectStructField(const ExprValue& value,
     if (!value.type.isStruct()) {
         throw CompilerError("Member access on non-struct expression", loc);
     }
+    if (value.type.isPackedStruct() && value.type.isSingleStruct() && value.scalar) {
+        return selectStructField(buildAggregateLeavesFromScalar(value, value.type, ctx, loc),
+                                 fieldName, ctx, loc);
+    }
     const auto& fields = value.type.structInfo().fields;
     const Type* fieldType = nullptr;
     for (const auto& field : fields) {
@@ -920,6 +924,20 @@ static ExprValue applySelector(const ExprValue& input,
     DFGNode* node = lowerDynamicIndexedPart(value, step, ctx, loc);
     node->type = dfgWidthType(step.after);
     return ExprValue{.type = step.after, .scalar = node, .leaves = {}, .leaf_paths = {}};
+}
+
+static ExprValue applyNameSelectors(ExprValue value, const IdentifierSelectNameSyntax& name,
+                                    ResolutionContext& ctx, const SourceLoc& loc) {
+    for (const auto* elemSelect : name.selectors) {
+        if (!elemSelect->selector) {
+            throw CompilerError("Empty selector not allowed.", loc);
+        }
+        value = applySelector(value, *elemSelect->selector, ctx, loc);
+    }
+    if (value.type.hasElementLeaves() && value.leaves.empty()) {
+        throw CompilerError("Array expression has no leaf binding", loc);
+    }
+    return value;
 }
 
 static std::string frontendTypeName(const Type& type) {
@@ -1493,7 +1511,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
                 chain.aggregates.emplace(expr, std::move(leaf));
                 return;
             }
-            leaf = scalarizeExprValue(std::move(leaf), expr, ctx);
+            leaf = scalarizeExprValue(std::move(leaf), resolveSourceLoc(*expr, ctx.sm), ctx);
             if (parentOp) rejectFrontendEnum(leaf, parentOp, resolveSourceLoc(*expr, ctx.sm));
             const Type leafSelf = Type::makeInteger(leaf.type.width, leaf.type.integralSigned());
             chain.addLeaf(expr, ContextChain::Leaf{std::move(leaf), std::nullopt}, leafSelf);
@@ -2324,7 +2342,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                 inner = structBits(inner, ctx, loc);
                 requireBitstreamCastSize(from, inner.type.width, castType, castType.width, loc);
             } else {
-                inner = scalarizeExprValue(std::move(inner), operand, ctx);
+                inner = scalarizeExprValue(std::move(inner), resolveSourceLoc(*operand, ctx.sm), ctx);
             }
         } else if (inContext && isContextChainRoot(operand)) {
             inner = buildScalarInContext(operand, castType, ctx);
@@ -2457,17 +2475,8 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
     if (expr->kind == SyntaxKind::IdentifierSelectName) {
         auto& name = expr->as<IdentifierSelectNameSyntax>();
         std::string baseName(name.identifier.valueText());
-        ExprValue value = exprValueFromIdentifierRaw(baseName, resolveSourceLoc(*expr, ctx.sm), ctx);
-        for (const auto& elemSelect : name.selectors) {
-            if (!elemSelect->selector) {
-                throw CompilerError("Empty selector not allowed.", resolveSourceLoc(*expr, ctx.sm));
-            }
-            value = applySelector(value, *elemSelect->selector, ctx, resolveSourceLoc(*expr, ctx.sm));
-        }
-        if (value.type.hasElementLeaves() && value.leaves.empty()) {
-            throw CompilerError("Array expression has no leaf binding", resolveSourceLoc(*expr, ctx.sm));
-        }
-        return value;
+        const auto loc = resolveSourceLoc(*expr, ctx.sm);
+        return applyNameSelectors(exprValueFromIdentifierRaw(baseName, loc, ctx), name, ctx, loc);
     }
 
     if (expr->kind == SyntaxKind::ElementSelectExpression) {
@@ -2687,20 +2696,21 @@ ExprValue buildScalarExprValue(
         const ExpressionSyntax* expr,
         ResolutionContext& ctx
 ) {
-    return scalarizeExprValue(buildExprValue(expr, ctx), expr, ctx);
+    ExprValue value = buildExprValue(expr, ctx);
+    return scalarizeExprValue(std::move(value), resolveSourceLoc(*expr, ctx.sm), ctx);
 }
 
-// `value` (built from `expr`) as an integral operand: a packed struct is flattened.
-static ExprValue scalarizeExprValue(ExprValue value, const ExpressionSyntax* expr,
+// A packed struct used as an integral operand is flattened.
+static ExprValue scalarizeExprValue(ExprValue value, const std::optional<SourceLoc>& loc,
                                     ResolutionContext& ctx) {
     if (value.type.isUnpackedStruct()) {
         throw CompilerError("unpacked struct '" + value.type.structInfo().type_name +
                                 "' cannot be used as an integral operand (IEEE 1800-2023 7.2.1)",
-                            resolveSourceLoc(*expr, ctx.sm));
+                            loc);
     }
     if (!value.type.unpacked_dims.empty()) {
         throw CompilerError("Array-valued expression used where scalar expression is required",
-                            resolveSourceLoc(*expr, ctx.sm));
+                            loc);
     }
     if (value.type.isPackedStruct() && !value.leaves.empty()) {
         // Packed struct in scalar context: flatten leaves MSB-first into a single integer.
@@ -2708,17 +2718,21 @@ static ExprValue scalarizeExprValue(ExprValue value, const ExpressionSyntax* exp
             ? value.leaves[0]
             : ctx.graph.concat(value.leaves);
         node->type = dfgWidthType(value.type.width);
-        node->loc = resolveSourceLoc(*expr, ctx.sm);
+        node->loc = loc;
         return ExprValue{.type = Type::makeInteger(value.type.width, false), .scalar = node,
                          .leaves = {}, .leaf_paths = {}};
     }
+    if (value.type.isPackedStruct() && value.scalar) {
+        value.type = Type::makeInteger(value.type.width, false);
+        return value;
+    }
     if (value.type.isStruct()) {
         throw CompilerError("Array-valued expression used where scalar expression is required",
-                            resolveSourceLoc(*expr, ctx.sm));
+                            loc);
     }
     if (!value.scalar) {
         throw CompilerError("Expression did not produce a scalar DFG node",
-                            resolveSourceLoc(*expr, ctx.sm));
+                            loc);
     }
     return value;
 }
@@ -3332,7 +3346,17 @@ ExprValue buildExprScalarImpl(
             }
             // Package-qualified reference: pkg::MEMBER
             std::string pkgName  = std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-            std::string itemName = std::string(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+            const auto loc = resolveSourceLoc(*expr, ctx.sm);
+            const IdentifierSelectNameSyntax* selected = nullptr;
+            std::string itemName;
+            if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
+                selected = &scoped.right->as<IdentifierSelectNameSyntax>();
+                itemName = selected->identifier.valueText();
+            } else if (scoped.right->kind == SyntaxKind::IdentifierName) {
+                itemName = scoped.right->as<IdentifierNameSyntax>().identifier.valueText();
+            } else {
+                throw CompilerError("Unsupported package member name", loc);
+            }
             auto pkgIt = ctx.pkgRegistry.find(pkgName);
             if (pkgIt == ctx.pkgRegistry.end())
                 throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*expr, ctx.sm));
@@ -3340,6 +3364,12 @@ ExprValue buildExprScalarImpl(
             auto cit = pkgIt->second.constants.find(itemName);
             if (mit == pkgIt->second.enumMembers.end() && cit == pkgIt->second.constants.end())
                 throw CompilerError("Unknown package member: " + pkgName + "::" + itemName, resolveSourceLoc(*expr, ctx.sm));
+            if (selected) {
+                const ConstantValue& constant =
+                    mit == pkgIt->second.enumMembers.end() ? cit->second : mit->second;
+                return applyNameSelectors(exprValueFromConstantParam(itemName, constant, loc, ctx.graph),
+                                          *selected, ctx, loc);
+            }
             if (mit == pkgIt->second.enumMembers.end()) {
                 if (!cit->second.isBits() &&
                     !(cit->second.isAggregate() && cit->second.type().isPackedStruct())) {

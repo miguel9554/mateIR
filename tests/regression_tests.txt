@@ -782,3 +782,14 @@ cast_string_fail FAIL cast_string_fail.v:9:26: A cast to 'string' is not support
 cast_time_fail FAIL cast_time_fail.v:9:26: A cast to 'time' is not supported
 cast_real_operand_fail FAIL cast_real_operand_fail.v:7:29: Unsupported expression kind in constant evaluation: RealLiteralExpression
 cast_zero_width_fail FAIL cast_zero_width_fail.v:9:26: Width cast '0' must have positive width, got 0
+event_parenthesized PASS
+packed_struct_const_concat PASS
+event_iff_fail FAIL event_iff_fail.sv:5: && Event control 'iff' clauses are not supported
+event_bit_select_fail FAIL event_bit_select_fail.sv:6: && Bit-selected and part-selected edges are not supported
+event_mixed_fail FAIL event_mixed_fail.sv:5: && Mixed edge and level event lists are not supported
+event_level_list_fail FAIL event_level_list_fail.sv:5: && Event controls without edges are not supported
+event_level_slice_fail FAIL event_level_slice_fail.sv:5: && Event controls without edges are not supported
+unpacked_const_concat_fail FAIL unpacked_const_concat_fail.sv:9: && Array-valued expression used where scalar expression is required
+packed_struct_narrow_concat_fail FAIL packed_struct_narrow_concat_fail.sv:12: && Concatenation narrower than its packed struct-array target is not supported
+package_struct_array_range_fail FAIL package_struct_array_range_fail.sv:7: && Range-select on a packed array of structs is not supported
+packed_struct_partial_range_fail FAIL packed_struct_partial_range_fail.sv:12: && Range-select on unpacked array is not supported

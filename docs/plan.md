@@ -11,7 +11,8 @@ co-author lines. Previous plan (complete): `docs/plan_unnamed_types.md`. Backgro
 | 2. Event controls and struct constants | done, commit `28350c56`; job `step2-second-review-acceptance`: regression 781/781, DFG identical; Opus review accepted (third round). Codex session `01a28a94-3d77-7b91-b28e-de758453ed15`. Selects on whole packed structs are located errors (signals everywhere, constants in procedural code) until redesign step 2 |
 | 2b. Function-call and member cast widths | done, commit `dc88a2d1`; Codex session `01a29e79-8959-7950-b526-e08f79aca133`, job `step2b-cast-width-scope-acceptance`: 789/790 with only a wrong expectation in the new test, corrected and rerun alone; DFG identical; Opus review accepted (second round). Known gap: a struct-pattern key with the same name as a loop variable or formal is wrongly rejected in these forms (`pf(pk::in_t'{a:5})'(s)` inside `for (int a…)`, `constant_eval.cpp:823`); located error, parentheses avoid it. `$bits(sbcs_d.sbasize)'(..)` (`0548:556`) stays an error: survey row 29. Unsupported, found here: `localparam` in function bodies, named and default arguments in constant functions |
 | Redesign step 1: one parser | done, commit `7f55f5fa`; Codex session `01a29e8f-e9e8-7cf1-94fb-97c96c00c055`; jobs `indexing-step1-acceptance`, `indexing-step1-dfg-matrix-perf`, `indexing-range-pass-conversion`: 797/797, DFG identical, matrix 547 cells 0 worse 12 better, perf 13.03 s vs 12.90 s; full Opus review accepted (200+ probes). After the review the matrix tool was changed to count error -> MISMATCH as a regression |
-| Redesign step 2: static locations | in progress with Codex; brief: packed-struct bit selects, unpacked slices, concatenation targets, the leftovers of step 1 below |
+| Redesign step 2: static locations | done, commit `7160536e`; Codex session `01a29ec5-1b48-7581-bf77-f5b61da122d7`, middle part by the Sonnet `implementer`; job `indexing-step2-review-accept`: 821/821, matrix 1105 cells 0 worse, perf 12.93 s vs 12.88 s, DFG differences as approved (decision 7); Opus review accepted (second round) |
+| Async-reset flops without a reset value are an error | in progress with Codex, decision 8 |
 | Redesign step 3: runtime indices | approved, after step 2 |
 | 3. Cheshire rerun | first run with the step 2 build stops at `flat/0583_cheshire_soc.sv:881:10`, "Range-select on a packed array of structs is not supported" (log `build/cheshire-probe/plan-step3-full.log`); survey of the following stops: `docs/cheshire/elaboration-survey.md` (36 rows, still inside CVA6 `ex_stage`; serial link confirmed as a design change) |
 
@@ -48,7 +49,15 @@ Mate interprets event controls at elaboration, so modules that are not instantia
    - selects on whole packed structs: step 2 (constant index), step 3 (runtime index write);
    - selects on struct-array formals and return variables (silently wrong before): step 4.
 6. (2026-12-22) FAIL tests that become legal: the user approves the exact list before they change. Step 1's six were approved and converted.
-7. (2026-12-22) Still open, not blocking: serial link clocks; undriven bits, real latches and blocking assignments in `always_ff`; enum arithmetic.
+7. (2026-12-22) DFG gate for redesign step 2: the only allowed difference is chained constant selects collapsing into one slice (fewer SLICE nodes and
+   the CONST nodes that fed them, never more). Any other difference is rejected. Later steps compare against the step 2 commit.
+8. (2026-12-22) A flop in an async-reset block that the reset branch does not set to a constant (left out, or `b <= b`) is an INVALID construct: no standard-cell
+   flop has an async enable. Located error naming the flop and saying that; never modelled as an enable or a hold. Separate commit after redesign step 2, before
+   step 3. Cause: `docs/cheshire/HANDOFF.md`, silent wrong values. Approved: fix the RTL of `cordic` (`x`, `y`, `z`) and `counter_top` (`done`) by adding reset values;
+   add FAIL tests (left out, `b <= b`, active-high, a slice of a flop, no reset sibling).
+   Behaviour changes in redesign step 2: two drivers in one `assign` list, an array output port with another element width, and an unpacked array override whose
+   elements differ in sign are now errors; a narrow port or task output is extended to its packed struct target.
+9. (2026-12-22) Still open, not blocking: serial link clocks; undriven bits, real latches and blocking assignments in `always_ff`; enum arithmetic.
 
 ## Rules for every step
 

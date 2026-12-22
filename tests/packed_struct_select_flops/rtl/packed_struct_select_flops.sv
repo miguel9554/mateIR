@@ -19,12 +19,17 @@ module packed_struct_select_flops (
 
     assign narrow = d[1:0];
 
-    // Flops with a partial reset.
+    // Flops written through packed selects.
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) begin
             s[4:0] <= '0;
+            s[7:5] <= '0;
             n[7:0] <= '0;
-            for (int i = 0; i < 2; i++) arr[i][1:0] <= 2'b01;
+            n[15:8] <= '0;
+            for (int i = 0; i < 2; i++) begin
+                arr[i][1:0] <= 2'b01;
+                arr[i][7:2] <= '0;
+            end
         end else begin
             s[4:0] <= d[4:0];
             if (d[31]) s[7:5] <= d[7:5];

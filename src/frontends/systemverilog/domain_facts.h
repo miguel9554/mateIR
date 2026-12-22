@@ -152,6 +152,12 @@ struct FlopTriggerFact {
     std::optional<SourceLoc> assignment_loc;
 };
 
+struct FlopAssignmentFact {
+    int64_t low;
+    int64_t high;
+    std::optional<SourceLoc> loc;
+};
+
 struct FlopDomainFact {
     std::string flop_name;
     EventTriggerFact clock;
@@ -203,6 +209,8 @@ struct ModuleDomainFacts {
     std::map<std::string, YamlClockDomainFact> yaml_clocks;
     std::map<std::string, YamlResetDomainFact> yaml_resets;
     std::map<std::string, FlopTriggerFact> flop_triggers;
+    // Assignment sites by physical flop leaf and flattened bit range.
+    std::map<std::string, std::vector<FlopAssignmentFact>> async_flop_assignments;
     std::map<std::string, FlopDomainFact> flop_domains;
     std::vector<ChildInputConnectionFact> child_input_connections;
     std::map<std::string, ResolvedInputDomainFact> resolved_input_domains;

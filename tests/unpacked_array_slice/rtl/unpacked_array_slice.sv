@@ -49,8 +49,11 @@ module unpacked_array_slice (
 
     logic [7:0] held [4];
     always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) held[1:2] <= '{default: '0};
-        else begin
+        if (!rst_n) begin
+            held[1:2] <= '{default: '0};
+            held[0] <= '0;
+            held[3] <= '0;
+        end else begin
             held[1:2] <= mem[2:3];
             if (d[30]) held[0] <= d[23:16];
             held[3] <= d[31:24];

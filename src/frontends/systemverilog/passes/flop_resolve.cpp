@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -93,15 +94,31 @@ EventTriggerFact resolveTriggerAlias(const Module& resolved,
     return trigger;
 }
 
-bool isFlopQValue(const DFGNode* node, const std::string& flop_name) {
-    if (node->kind() == DFGOp::INPUT) {
-        return node->name == flop_name + ".q";
+[[noreturn]] void rejectNonconstantReset(
+    const std::string& flop_name,
+    std::span<const FlopAssignmentFact> assignments,
+    const std::optional<SourceLoc>& fallbackLoc,
+    int64_t low = 0,
+    int64_t high = INT64_MAX)
+{
+    auto loc = fallbackLoc;
+    for (auto it = assignments.rbegin(); it != assignments.rend(); ++it) {
+        if (it->loc && it->low <= high && low <= it->high) {
+            loc = it->loc;
+            break;
+        }
     }
-    if (node->kind() != DFGOp::SLICE) {
-        return false;
+    auto subject = std::format("flop '{}'", flop_name);
+    const char* verb = "is";
+    if (low == high) {
+        subject = std::format("bit [{}] of {}", high, subject);
+    } else if (high != INT64_MAX) {
+        subject = std::format("bits [{}:{}] of {}", high, low, subject);
+        verb = "are";
     }
-    auto* source = node->sliceSource().node;
-    return source->kind() == DFGOp::INPUT && source->name == flop_name + ".q";
+    throw CompilerError(
+        std::format("{} {} not assigned a constant in its async reset branch: "
+                    "no flop has an async enable", subject, verb), loc);
 }
 
 // The constant value of a reset branch (CONST, or SLICE/CONCAT of constants),
@@ -135,11 +152,13 @@ std::optional<BitVectorValue> constantValueOfNode(const DFGNode* node) {
     return std::nullopt;
 }
 
-bool extract_reset_from_concat(
+void extract_reset_from_concat(
     DFG& graph,
     const DFGNode* dNodeDriver,
     const std::vector<EventTriggerFact>& triggers,
     const std::string& flop_name,
+    std::span<const FlopAssignmentFact> assignments,
+    const std::optional<SourceLoc>& assignmentLoc,
     const Module& resolved,
     EventTriggerFact& reset,
     EventTriggerFact& clock,
@@ -208,10 +227,9 @@ bool extract_reset_from_concat(
     std::vector<DFGNode*> functionalParts;
     functionalParts.reserve(dNodeDriver->concatParts().size());
 
-    bool resetIsConst = true;
-    bool resetIsQ = true;
     std::vector<BitVectorValue> resetParts;
     int64_t partWidthSum = 0;
+    int64_t high = dNodeDriver->type ? dNodeDriver->type->width - 1 : -1;
 
     for (const auto& input : dNodeDriver->concatParts()) {
         auto* mux = input.node;
@@ -245,22 +263,14 @@ bool extract_reset_from_concat(
 
         partWidthSum += partWidth;
 
-        if (auto constValue = constantValueOfNode(resetBranch)) {
-            resetParts.push_back(constValue->resized(partWidth, false));
-            resetIsQ = false;
-        } else if (isFlopQValue(resetBranch, flop_name)) {
-            resetIsConst = false;
-        } else {
-            throw CompilerError(
-                "Unsupported reset CONCAT branch: " + resetBranch->str(),
-                resetBranch->loc ? resetBranch->loc : dNodeDriver->loc);
+        auto constValue = constantValueOfNode(resetBranch);
+        if (!constValue) {
+            if (high < 0) rejectNonconstantReset(flop_name, assignments, assignmentLoc);
+            const int64_t low = high - partWidth + 1;
+            rejectNonconstantReset(flop_name, assignments, assignmentLoc, low, high);
         }
-
-        if (!resetIsConst && !resetIsQ) {
-            throw CompilerError(
-                std::format("flop '{}' reset CONCAT mixes reset constants and retained .q slices", flop_name),
-                mux->loc);
-        }
+        resetParts.push_back(constValue->resized(partWidth, false));
+        high -= partWidth;
     }
 
     // The reset shape is recovered from D; parts that do not tile D exactly would silently
@@ -272,25 +282,20 @@ bool extract_reset_from_concat(
             dNodeDriver->loc);
     }
 
-    if (resetIsConst) {
-        reset_value = BitVectorValue::concat(resetParts);
-    } else if (!resetIsQ) {
-        throw CompilerError(
-            std::format("flop '{}' reset CONCAT is not a pure reset constant nor retained .q", flop_name),
-            dNodeDriver->loc);
-    }
+    reset_value = BitVectorValue::concat(resetParts);
 
     functionalLogic = functionalParts.size() == 1 ? functionalParts[0] : graph.concat(functionalParts);
     functionalLogic->type = dNodeDriver->type;
     functionalLogic->loc = dNodeDriver->loc;
-    return resetIsConst;
 }
 
-bool extract_reset(
+void extract_reset(
     DFG& graph,
     const DFGNode* dNodeDriver,
     const std::vector<EventTriggerFact>& triggers,
     const std::string& flop_name,
+    std::span<const FlopAssignmentFact> assignments,
+    const std::optional<SourceLoc>& assignmentLoc,
     const Module& resolved,
     EventTriggerFact& reset,
     EventTriggerFact& clock,
@@ -299,15 +304,13 @@ bool extract_reset(
 {
     if (dNodeDriver->kind() == DFGOp::CONCAT) {
         return extract_reset_from_concat(
-            graph, dNodeDriver, triggers, flop_name, resolved,
+            graph, dNodeDriver, triggers, flop_name, assignments, assignmentLoc, resolved,
             reset, clock, reset_value, functionalLogic);
     }
 
     // With 2 triggers the driver must be a reset MUX, or a CONCAT of reset MUX slices.
     if (dNodeDriver->kind() != DFGOp::MUX) {
-        throw CompilerError(std::format(
-            "flop '{}' has 2 triggers but its .d driver is neither MUX nor CONCAT-of-MUX (op={})",
-            flop_name, to_string(dNodeDriver->kind())), dNodeDriver->loc);
+        rejectNonconstantReset(flop_name, assignments, assignmentLoc);
     }
     if (!dNodeDriver->isBinaryMux()) {
         throw CompilerError(
@@ -341,18 +344,8 @@ bool extract_reset(
     expectedResetAssign = reset.edge == edge_t::POSEDGE ? mux_true : mux_else;
     functionalLogic = reset.edge == edge_t::POSEDGE ? mux_else : mux_true;
 
-    // Check the reset assignment is either a CONSTANT (has reset) or its .q value (NO reset)
-    bool has_reset;
-    if (auto constValue = constantValueOfNode(expectedResetAssign)) {
-        reset_value = *constValue;
-        has_reset = true;
-    } else if (isFlopQValue(expectedResetAssign, flop_name)) {
-        has_reset = false;
-    } else {
-        throw CompilerError("Unsupported MUX TRUE branch for reset: " + expectedResetAssign->str(), dNodeDriver->loc);
-    }
-
-    return has_reset;
+    reset_value = constantValueOfNode(expectedResetAssign);
+    if (!reset_value) rejectNonconstantReset(flop_name, assignments, assignmentLoc);
 }
 
 FlopInfo extractFlopClockAndReset(
@@ -396,29 +389,32 @@ FlopInfo extractFlopClockAndReset(
 
     EventTriggerFact clock;
     EventTriggerFact reset;
-    bool has_reset;
     std::optional<BitVectorValue> reset_value;
 
     if (triggers.size() == 1) {
         clock = triggers[0];
         functionalLogic = dNodeDriver;
-        has_reset = false;
     } else if (triggers.size() == 2) {
-        has_reset = extract_reset(
-            graph, dNodeDriver, triggers, flop_name, resolved,
+        std::span<const FlopAssignmentFact> assignments;
+        if (auto it = moduleFacts.async_flop_assignments.find(flop_name);
+            it != moduleFacts.async_flop_assignments.end()) {
+            assignments = it->second;
+        }
+        extract_reset(
+            graph, dNodeDriver, triggers, flop_name, assignments, triggerIt->second.assignment_loc, resolved,
             reset, clock, reset_value, functionalLogic);
     } else {
         throw CompilerError(std::format(
             "Trigger size not supported: {}", triggers.size()), dNode->loc);
     }
 
-    if (has_reset) {
+    if (reset_value) {
         flop.reset_value = reset_value;
     }
     moduleFacts.flop_domains[flop_name] = FlopDomainFact{
         .flop_name = flop_name,
         .clock = clock,
-        .reset = has_reset
+        .reset = reset_value
             ? std::optional<EventTriggerFact>(reset)
             : std::nullopt,
         .reset_value = flop.reset_value,

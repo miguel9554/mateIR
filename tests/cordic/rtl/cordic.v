@@ -129,6 +129,9 @@ module cordic #(
             cos_out <= 0;
             sin_out <= 0;
             i       <= 0;
+            x       <= 0;
+            y       <= 0;
+            z       <= 0;
 
         end
         else begin

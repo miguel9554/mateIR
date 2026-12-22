@@ -399,6 +399,15 @@ flop_slices_reset_unwritten_bits_fail FAIL not written by any reset block
 flop_slices_different_reset_edge_fail FAIL is written from blocks with different reset behavior
 flop_slices_cross_block_overlap_fail FAIL Overlapping partial writes
 flop_slices_scope_and_generate PASS
+async_reset_omitted_fail FAIL async_reset_omitted_fail.sv:6: && flop 'b' is not assigned a constant in its async reset branch: no flop has an async enable
+async_reset_self_fail FAIL async_reset_self_fail.sv:3: && flop 'b' is not assigned a constant in its async reset branch: no flop has an async enable
+async_reset_active_high_fail FAIL async_reset_active_high_fail.sv:4: && flop 'b' is not assigned a constant in its async reset branch: no flop has an async enable
+async_reset_slice_fail FAIL async_reset_slice_fail.sv:4: && bits [3:0] of flop 'b' are not assigned a constant in its async reset branch: no flop has an async enable
+async_reset_no_sibling_fail FAIL async_reset_no_sibling_fail.sv:4: && flop 'b' is not assigned a constant in its async reset branch: no flop has an async enable
+async_reset_cross_slice_fail FAIL async_reset_cross_slice_fail.sv:4: && bits [3:0] of flop 'b' are not assigned a constant in its async reset branch: no flop has an async enable
+async_reset_submodule_fail FAIL async_reset_child.sv:6: && flop 'g_reg.q' is not assigned a constant in its async reset branch: no flop has an async enable
+async_reset_struct_fail FAIL async_reset_struct_fail.sv:8: && flop 'q.b' is not assigned a constant in its async reset branch: no flop has an async enable
+async_reset_array_fail FAIL async_reset_array_fail.sv:6: && flop 'q[1]' is not assigned a constant in its async reset branch: no flop has an async enable
 ansi_port_inherit PASS
 packed_nd_select_write PASS
 packed_nd_select_read PASS

@@ -709,6 +709,14 @@ static void combineSequentialFlopWrites(ResolutionContext& ctx) {
 
         auto written = ws.block_written;
         ws.block_written.clear();
+        if (ctx.triggers.size() == 2 && ctx.domain_facts) {
+            auto& facts = ctx.domain_facts->getOrCreate(ctx.occurrence);
+            const auto leaf = ctx.symbols->qualifiedLeafName(ctx.symbols->withRole(key, TargetRole::Value));
+            auto& assignments = facts.async_flop_assignments[leaf];
+            for (const auto& range : written) {
+                assignments.push_back({range.low, range.high, range.loc});
+            }
+        }
         std::sort(written.begin(), written.end(),
                   [](const auto& a, const auto& b) { return a.low < b.low; });
         std::vector<WrittenRange> merged;

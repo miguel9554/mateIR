@@ -18,6 +18,7 @@ module counter#(
     always @(posedge clock or posedge a_rst) begin
         if (a_rst) begin
             count <= RESET_VAL;
+            done <= 0;
         end
         else begin
             if (reset) count <= 8'b0;

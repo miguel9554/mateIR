@@ -793,3 +793,12 @@ unpacked_const_concat_fail FAIL unpacked_const_concat_fail.sv:9: && Array-valued
 packed_struct_narrow_concat_fail FAIL packed_struct_narrow_concat_fail.sv:12: && Concatenation narrower than its packed struct-array target is not supported
 package_struct_array_range_fail FAIL package_struct_array_range_fail.sv:7: && Range-select on a packed array of structs is not supported
 packed_struct_partial_range_fail FAIL packed_struct_partial_range_fail.sv:12: && Range-select on unpacked array is not supported
+cast_call_member_width PASS
+cast_call_zero_width_fail FAIL cast_call_zero_width_fail.sv:2: && must have positive width, got 0
+cast_member_zero_width_fail FAIL cast_member_zero_width_fail.sv:4: && must have positive width, got 0
+cast_member_unknown_fail FAIL cast_member_unknown_fail.sv:5: && Unknown constant struct field: missing
+cast_member_nonintegral_fail FAIL cast_member_nonintegral_fail.sv:5: && is an unpacked aggregate constant, not an integer
+cast_member_signal_fail FAIL cast_member_signal_fail.sv:8: && 'signal' is not a constant
+cast_call_loop_var_fail FAIL cast_call_loop_var_fail.sv:13: && Variable 'j' is not constant in a width cast
+cast_call_formal_fail FAIL cast_call_formal_fail.sv:4: && Variable 'n' is not constant in a width cast
+cast_member_formal_fail FAIL cast_member_formal_fail.sv:7: && Variable 'c' is not constant in a width cast

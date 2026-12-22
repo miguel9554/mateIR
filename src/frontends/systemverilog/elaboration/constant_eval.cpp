@@ -778,16 +778,69 @@ std::optional<int64_t> staticBitsWidth(
     return std::nullopt;
 }
 
-CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
+static void requireConstantWidthNames(const SyntaxNode& node, const ConstScope& scope,
+                                      const slang::SourceManager* sm) {
+    const auto checkName = [&](std::string name) {
+        const auto loc = constantExprLoc(&node, sm);
+        const Symbol* symbol = scope.symbols->lookup(scope.scope, name, loc);
+        if (symbol && (symbol->kind == SymKind::LoopVar ||
+                       symbol->kind == SymKind::SubroutineLocal)) {
+            throwConstantError("Variable '" + name + "' is not constant in a width cast", loc);
+        }
+    };
+
+    switch (node.kind) {
+        case SyntaxKind::IdentifierName:
+            checkName(std::string(node.as<IdentifierNameSyntax>().identifier.valueText()));
+            return;
+        case SyntaxKind::IdentifierSelectName:
+            checkName(std::string(node.as<IdentifierSelectNameSyntax>().identifier.valueText()));
+            break;
+        case SyntaxKind::ScopedName: {
+            const auto& name = node.as<ScopedNameSyntax>();
+            if (!isPackageScopedName(name)) requireConstantWidthNames(*name.left, scope, sm);
+            // A field or package item is resolved relative to its qualifier.
+            if (name.right->kind == SyntaxKind::IdentifierSelectName) {
+                for (const auto* select : name.right->as<IdentifierSelectNameSyntax>().selectors) {
+                    requireConstantWidthNames(*select, scope, sm);
+                }
+            }
+            return;
+        }
+        case SyntaxKind::InvocationExpression: {
+            const auto& call = node.as<InvocationExpressionSyntax>();
+            if (call.left->kind == SyntaxKind::SystemName &&
+                call.left->as<SystemNameSyntax>().systemIdentifier.valueText() == "$bits") {
+                return;  // The argument is unevaluated.
+            }
+            if (call.arguments) requireConstantWidthNames(*call.arguments, scope, sm);
+            return;
+        }
+        default:
+            break;
+    }
+
+    for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+        if (const auto* child = node.childNode(i)) requireConstantWidthNames(*child, scope, sm);
+    }
+}
+
+CastTargetResolution resolveCastTarget(const SyntaxNode& targetSyntax,
                                        const ParameterContext& ctx,
                                        const PackageRegistry* pkgRegistry,
                                        const ConstScope& scope,
                                        const slang::SourceManager* sm) {
-    auto loc = sm ? std::optional<SourceLoc>(resolveSourceLoc(castTargetSyntax, *sm)) : std::nullopt;
+    auto loc = sm ? std::optional<SourceLoc>(resolveSourceLoc(targetSyntax, *sm)) : std::nullopt;
+    // Slang can wrap an ambiguous name in a NamedType, including dotted member names.
+    const SyntaxNode& castTargetSyntax = targetSyntax.kind == SyntaxKind::NamedType
+        ? static_cast<const SyntaxNode&>(*targetSyntax.as<NamedTypeSyntax>().name)
+        : targetSyntax;
 
     const auto resolveWidth = [&](const ExpressionSyntax& widthExpr,
                                   const std::string& debugName) -> CastTargetResolution {
-        int64_t widthValue = evaluateConstantExpr(&widthExpr, ctx, pkgRegistry, scope, sm);
+        int64_t widthValue = sm
+            ? evaluateConstantExpr(&widthExpr, ctx, *sm, targetSyntax, pkgRegistry, scope)
+            : evaluateConstantExpr(&widthExpr, ctx, pkgRegistry, scope, sm);
         if (widthValue <= 0) {
             throwConstantError(
                 std::format("Width cast '{}' must have positive width, got {}", debugName, widthValue),
@@ -827,35 +880,27 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
         };
     };
 
-    switch (castTargetSyntax.kind) {
-        case SyntaxKind::NamedType: {
-            const auto& namedType = castTargetSyntax.as<NamedTypeSyntax>();
-            if (namedType.name->kind == SyntaxKind::ScopedName) {
-                const auto& scoped = namedType.name->as<ScopedNameSyntax>();
-                if (auto resolved = tryResolvePackageNamedType(scoped)) {
-                    return *resolved;
+    const auto resolveMemberWidth = [&](const ExpressionSyntax& expr) -> CastTargetResolution {
+        const ExpressionSyntax* base = &expr;
+        while (base->kind != SyntaxKind::IdentifierName) {
+            if (base->kind == SyntaxKind::MemberAccessExpression) {
+                base = base->as<MemberAccessExpressionSyntax>().left;
+            } else if (base->kind == SyntaxKind::ScopedName) {
+                const auto& member = base->as<ScopedNameSyntax>();
+                if (member.separator.rawText() != "." ||
+                    member.right->kind != SyntaxKind::IdentifierName) {
+                    throwUnsupported("Unsupported width-cast target expression", loc);
                 }
-                throwConstantError(
-                    "Unknown type in cast: " +
-                        std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText()) +
-                        "::" +
-                        std::string(scoped.right->as<IdentifierNameSyntax>().identifier.valueText()),
-                    loc);
+                base = member.left;
+            } else {
+                throwUnsupported("Unsupported width-cast target expression", loc);
             }
-
-            std::string name(namedType.name->as<IdentifierNameSyntax>().identifier.valueText());
-            if (const ConstName resolved =
-                    resolveConstName(scope, &ctx, pkgRegistry, name, loc, false);
-                resolved.type) {
-                return CastTargetResolution{
-                    .kind = CastTargetResolution::Kind::NamedType,
-                    .type = *resolved.type,
-                    .width = resolved.type->width,
-                };
-            }
-            return resolveWidth(namedType.name->as<IdentifierNameSyntax>(), name);
         }
+        requireConstantWidthNames(expr, scope, sm);
+        return resolveWidth(expr, expr.toString());
+    };
 
+    switch (castTargetSyntax.kind) {
         case SyntaxKind::IdentifierName: {
             const auto& ident = castTargetSyntax.as<IdentifierNameSyntax>();
             std::string name(ident.identifier.valueText());
@@ -873,8 +918,13 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
 
         case SyntaxKind::ScopedName: {
             const auto& scoped = castTargetSyntax.as<ScopedNameSyntax>();
+            if (scoped.separator.rawText() == ".") return resolveMemberWidth(scoped);
             if (auto resolved = tryResolvePackageNamedType(scoped)) {
                 return *resolved;
+            }
+            if (scoped.left->kind != SyntaxKind::IdentifierName ||
+                scoped.right->kind != SyntaxKind::IdentifierName) {
+                throwUnsupported("Unsupported selector on package-qualified cast target", loc);
             }
             throwConstantError(
                 "Unknown type in cast: " +
@@ -884,16 +934,13 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& castTargetSyntax,
                 loc);
         }
 
-        case SyntaxKind::MemberAccessExpression: {
-            const auto& member = castTargetSyntax.as<MemberAccessExpressionSyntax>();
-            if (member.left->kind != SyntaxKind::IdentifierName) {
-                throwUnsupported("Unsupported width-cast target expression", loc);
-            }
-            const std::string qualified =
-                std::string(member.left->as<IdentifierNameSyntax>().identifier.valueText()) +
-                "." + std::string(member.name.valueText());
-            return resolveWidth(member, qualified);
-        }
+        case SyntaxKind::MemberAccessExpression:
+            return resolveMemberWidth(castTargetSyntax.as<MemberAccessExpressionSyntax>());
+
+        case SyntaxKind::InvocationExpression:
+            requireConstantWidthNames(castTargetSyntax, scope, sm);
+            return resolveWidth(castTargetSyntax.as<InvocationExpressionSyntax>(),
+                                castTargetSyntax.toString());
 
         case SyntaxKind::IntegerLiteralExpression: {
             const auto& literal = castTargetSyntax.as<LiteralExpressionSyntax>();

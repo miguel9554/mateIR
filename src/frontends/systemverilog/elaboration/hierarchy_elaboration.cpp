@@ -1,6 +1,7 @@
 #include <sstream>
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
 
+#include "frontends/systemverilog/elaboration/access_path.h"
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
@@ -380,65 +381,19 @@ static void bindInputPortLeaves(ModuleInstanceBinding& binding,
     }
 }
 
-// Collects the selectors of an output-port connection target (`v[7:4]`, `s.f[3:0]`,
-// `v3[2:1][1]`) in source order. Members and bases are resolved by the assignment path.
-static void collectPortTargetSelectors(const ExpressionSyntax& expr,
-                                       std::vector<const SelectorSyntax*>& out,
-                                       const SourceLoc& loc) {
-    switch (expr.kind) {
-        case SyntaxKind::IdentifierName:
-            return;
-        case SyntaxKind::IdentifierSelectName:
-            for (const auto* sel : expr.as<IdentifierSelectNameSyntax>().selectors)
-                out.push_back(sel->selector);
-            return;
-        case SyntaxKind::ElementSelectExpression: {
-            const auto& selectExpr = expr.as<ElementSelectExpressionSyntax>();
-            collectPortTargetSelectors(*selectExpr.left, out, loc);
-            out.push_back(selectExpr.select->selector);
-            return;
-        }
-        case SyntaxKind::MemberAccessExpression:
-            collectPortTargetSelectors(*expr.as<MemberAccessExpressionSyntax>().left, out, loc);
-            return;
-        case SyntaxKind::ScopedName: {
-            const auto& scoped = expr.as<ScopedNameSyntax>();
-            collectPortTargetSelectors(scoped.left->as<ExpressionSyntax>(), out, loc);
-            if (scoped.right->kind == SyntaxKind::IdentifierSelectName)
-                for (const auto* sel : scoped.right->as<IdentifierSelectNameSyntax>().selectors)
-                    out.push_back(sel->selector);
-            return;
-        }
-        default:
-            throw CompilerError(
-                "Unsupported output port connection target: " + std::string(toString(expr.kind)),
-                loc);
-    }
-}
-
-static void requireConstantPortSelector(const SelectorSyntax& sel, const std::string& portName,
+static void requireConstantPortSelector(const AccessStep& step, const std::string& portName,
                                         ResolutionContext& ctx, const SourceLoc& loc) {
     auto requireConst = [&](const ExpressionSyntax* e) {
         try {
-            evaluateConstantExpr(e, ctx.params, ctx.sm, sel, &ctx.pkgRegistry, ctx.constScope());
+            evaluateConstantExpr(e, ctx.params, ctx.sm, *step.selector, &ctx.pkgRegistry, ctx.constScope());
         } catch (const NotConstant& e) {
             throw CompilerError(
                 "Output port connection '" + portName +
                 "' requires constant select indices: " + e.what(), loc);
         }
     };
-    if (sel.kind == SyntaxKind::BitSelect) {
-        requireConst(sel.as<BitSelectSyntax>().expr);
-    } else if (sel.kind == SyntaxKind::SimpleRangeSelect ||
-               sel.kind == SyntaxKind::AscendingRangeSelect ||
-               sel.kind == SyntaxKind::DescendingRangeSelect) {
-        const auto& range = sel.as<RangeSelectSyntax>();
-        requireConst(range.left);
-        requireConst(range.right);
-    } else {
-        throw CompilerError("Unsupported select kind on output port connection: " +
-                            std::string(toString(sel.kind)), loc);
-    }
+    requireConst(step.first);
+    if (step.second) requireConst(step.second);
 }
 
 static void connectOutputPortLeaves(DFG& graph,
@@ -1012,30 +967,30 @@ void resolveNamedPortConnection(
             auto eloc = resolveSourceLoc(*expr, ctx.sm);
             // A port connection is a continuous assignment of the port to the target
             // (IEEE 1800-2023 23.3.3): selects must be constant.
-            std::vector<const SelectorSyntax*> selectors;
-            collectPortTargetSelectors(*expr, selectors, eloc);
-            for (const SelectorSyntax* sel : selectors)
-                requireConstantPortSelector(*sel, portName, ctx, eloc);
+            const auto path = parseAccessPath(*expr, ctx);
+            if (path.root.name.empty()) {
+                throw CompilerError("Unsupported output port connection target", eloc);
+            }
+            for (const auto& step : path.steps) {
+                if (step.kind != AccessStep::Kind::Member) {
+                    requireConstantPortSelector(step, portName, ctx, eloc);
+                }
+            }
 
-            // Selecting an element of a parent that has element leaves (packed array of
-            // structs, unpacked array): if the element is a struct or itself has element
-            // leaves, connect all of its leaves.
-            if (expr->kind == SyntaxKind::IdentifierSelectName) {
-                auto& isel = expr->as<IdentifierSelectNameSyntax>();
-                std::string baseName(isel.identifier.valueText());
-                bool allBitSelects = true;
-                for (const auto* sel : isel.selectors)
-                    allBitSelects = allBitSelects && sel->selector &&
-                                    sel->selector->kind == SyntaxKind::BitSelect;
+            // An element stored as separate leaves can bind directly to the child output.
+            if (path.root.expression == expr && path.root.package.empty()) {
+                const auto& baseName = path.root.name;
+                const bool allIndices = std::ranges::all_of(path.steps, [](const auto& step) {
+                    return step.kind == AccessStep::Kind::Index;
+                });
                 const Type* declared = lookupDeclaredType(baseName, ctx, eloc);
-                if (allBitSelects && declared && declared->hasElementLeaves()) {
+                if (allIndices && declared && declared->hasElementLeaves()) {
                     Type elem = *declared;
                     std::string elemBase = baseName;
                     bool ok = true;
-                    for (const SelectorSyntax* sel : selectors) {
-                        const auto& bitExpr = sel->as<BitSelectSyntax>().expr;
+                    for (const auto& step : path.steps) {
                         const int64_t i = evaluateConstantExpr(
-                            bitExpr, ctx.params, ctx.sm, *sel, &ctx.pkgRegistry, ctx.constScope());
+                            step.first, ctx.params, ctx.sm, *step.selector, &ctx.pkgRegistry, ctx.constScope());
                         if (!elem.hasElementLeaves()) { ok = false; break; }
                         const Dimension& dim = elem.outerDim();
                         const int64_t lo = std::min(dim.left, dim.right);
@@ -1069,7 +1024,10 @@ void resolveNamedPortConnection(
                     "' elaborated inside a procedural block", eloc);
             ExprValue value{.type = outputPort->type, .scalar = nullptr,
                             .leaves = {}, .leaf_paths = {}};
-            if (!outputPort->type.unpacked_dims.empty()) {
+            const bool rangeTarget = std::ranges::any_of(path.steps, [](const auto& step) {
+                return step.kind == AccessStep::Kind::Range;
+            });
+            if (!outputPort->type.unpacked_dims.empty() || (rangeTarget && outputPort->type.isStruct())) {
                 for (const auto& leaf : outputPort->binding.aggregate_leaves) {
                     auto* placeholder = getOrCreateOutputPlaceholder(
                         graph, binding, portName, leaf.name, leaf.path, leaf.leaf_type);

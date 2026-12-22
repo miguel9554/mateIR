@@ -1,5 +1,6 @@
 #include "frontends/systemverilog/elaboration/generate_elaboration.h"
 
+#include "frontends/systemverilog/elaboration/access_path.h"
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
@@ -90,12 +91,13 @@ static const MemberSyntax* selectCaseGenerateBlock(const CaseGenerateSyntax& cas
 // ============================================================================
 
 // Recursively collect LHS names of non-blocking assignments from a statement
-static void collectNBAFromStatement(const StatementSyntax* stmt, std::set<std::string>& out) {
+static void collectNBAFromStatement(const StatementSyntax* stmt, const slang::SourceManager& sm,
+                                    std::set<std::string>& out) {
     if (!stmt) return;
     switch (stmt->kind) {
         case SyntaxKind::TimingControlStatement: {
             auto& t = stmt->as<TimingControlStatementSyntax>();
-            collectNBAFromStatement(t.statement.get(), out);
+            collectNBAFromStatement(t.statement.get(), sm, out);
             break;
         }
         case SyntaxKind::SequentialBlockStatement: {
@@ -105,17 +107,17 @@ static void collectNBAFromStatement(const StatementSyntax* stmt, std::set<std::s
                     item->kind == SyntaxKind::ConditionalStatement ||
                     item->kind == SyntaxKind::SequentialBlockStatement ||
                     item->kind == SyntaxKind::TimingControlStatement) {
-                    collectNBAFromStatement(&item->as<StatementSyntax>(), out);
+                    collectNBAFromStatement(&item->as<StatementSyntax>(), sm, out);
                 }
             }
             break;
         }
         case SyntaxKind::ConditionalStatement: {
             auto& cond = stmt->as<ConditionalStatementSyntax>();
-            collectNBAFromStatement(cond.statement, out);
+            collectNBAFromStatement(cond.statement, sm, out);
             if (cond.elseClause) {
                 collectNBAFromStatement(
-                    &cond.elseClause->clause->as<StatementSyntax>(), out);
+                    &cond.elseClause->clause->as<StatementSyntax>(), sm, out);
             }
             break;
         }
@@ -125,25 +127,8 @@ static void collectNBAFromStatement(const StatementSyntax* stmt, std::set<std::s
                 auto& assign = exprStmt.expr->as<BinaryExpressionSyntax>();
                 // The flop is the declaration at the root of the target: `s.f <= x` and
                 // `a[i].f <= x` register `s` / `a`.
-                const ExpressionSyntax* root = assign.left;
-                while (true) {
-                    if (root->kind == SyntaxKind::MemberAccessExpression) {
-                        root = root->as<MemberAccessExpressionSyntax>().left;
-                    } else if (root->kind == SyntaxKind::ElementSelectExpression) {
-                        root = root->as<ElementSelectExpressionSyntax>().left;
-                    } else if (root->kind == SyntaxKind::ScopedName) {
-                        root = &root->as<ScopedNameSyntax>().left->as<ExpressionSyntax>();
-                    } else {
-                        break;
-                    }
-                }
-                if (root->kind == SyntaxKind::IdentifierName) {
-                    out.insert(std::string(
-                        root->as<IdentifierNameSyntax>().identifier.valueText()));
-                } else if (root->kind == SyntaxKind::IdentifierSelectName) {
-                    out.insert(std::string(
-                        root->as<IdentifierSelectNameSyntax>().identifier.valueText()));
-                }
+                const auto path = parseAccessPath(*assign.left, sm);
+                if (!path.root.name.empty() && path.root.package.empty()) out.insert(path.root.name);
             }
             break;
         }
@@ -153,14 +138,15 @@ static void collectNBAFromStatement(const StatementSyntax* stmt, std::set<std::s
 }
 
 // Scan a member list for all non-blocking assignment targets (= flop base names)
-static std::set<std::string> collectNBATargets(const SyntaxList<MemberSyntax>& members) {
+static std::set<std::string> collectNBATargets(const SyntaxList<MemberSyntax>& members,
+                                               const slang::SourceManager& sm) {
     std::set<std::string> result;
     for (const auto* m : members) {
         if (m->kind == SyntaxKind::AlwaysBlock ||
             m->kind == SyntaxKind::AlwaysFFBlock ||
             m->kind == SyntaxKind::AlwaysCombBlock) {
             auto& block = m->as<ProceduralBlockSyntax>();
-            collectNBAFromStatement(block.statement.get(), result);
+            collectNBAFromStatement(block.statement.get(), sm, result);
         }
         // Do NOT recurse into nested generate blocks — they have their own scopes
     }
@@ -188,7 +174,7 @@ static void collectGenerateNBATargetsFromMembers(const SyntaxList<MemberSyntax>&
                                                  SymbolTable& symbols,
                                                 ScopeId scope,
                                                  std::set<std::string>& out) {
-    auto directTargets = collectNBATargets(members);
+    auto directTargets = collectNBATargets(members, sm);
     out.insert(directTargets.begin(), directTargets.end());
     for (const auto* member : members) {
         collectGenerateNBATargetsFromMember(member, ctx, sm, pkgRegistry, symbols, scope, out);
@@ -461,8 +447,6 @@ void resolveGenerateMemberInPlace(
         ResolutionContext& ctx);
 
 // Forward declaration of helpers defined below
-static void collectNBAFromStatement(const StatementSyntax* stmt, std::set<std::string>& out);
-static std::set<std::string> collectNBATargets(const SyntaxList<MemberSyntax>& members);
 static void resolveGenerateScopeDecls(
     const SyntaxList<MemberSyntax>& members,
     const std::set<std::string>& nbaTargets,
@@ -605,7 +589,7 @@ void resolveGenerateMembersInPlace(
     registerGenerateLocalDecls(members, scopeCtx, scopeParams);
     // Only locally-declared signals with NBA assignments are generate-local flops; the
     // declarations below record them in the symbol table.
-    auto nbaTargets = collectNBATargets(members);
+    auto nbaTargets = collectNBATargets(members, scopeCtx.sm);
     // Pre-populate DFG nodes for all signal/net declarations
     resolveGenerateScopeDecls(members, nbaTargets, scopeCtx);
     // Process all members

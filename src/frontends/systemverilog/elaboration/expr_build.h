@@ -48,7 +48,8 @@ bool typeContainsStructValue(const Type& type);
 void rejectFrontendEnum(const ExprValue& value, const char* opName,
                         const std::optional<SourceLoc>& loc);
 
-bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs);
+bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs,
+                                     bool outerPackedSizeOnly = false);
 
 // Member views share their parent's packed storage.
 std::pair<Type, int64_t> packedMemberView(const Type& type, const std::string& name,

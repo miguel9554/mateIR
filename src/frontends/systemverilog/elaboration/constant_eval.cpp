@@ -1,3 +1,4 @@
+#include "frontends/systemverilog/elaboration/access_path.h"
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/constant_function.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
@@ -554,6 +555,10 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
         if (kind == ConstSelectKind::Range) {
             const int64_t left = evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
             const int64_t right = evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
+            if (type.isStruct() && type.unpacked_dims.empty()) {
+                const auto step = packedStepFromConstant(type, kind, left, right, loc);
+                return {step.after, std::nullopt, static_cast<int>(step.lowOffset)};
+            }
             validateRangeDirection(type.outerDim(), left, right, loc);
         }
         throwUnsupported(type.unpacked_dims.empty()
@@ -586,68 +591,26 @@ ConstantValue ConstantPathStep::read(const ConstantValue& base) const {
 
 ConstantLvalue resolveConstantLvalue(const ExpressionSyntax& expr, const ParameterContext& params,
     const PackageRegistry& registry, const ConstScope& scope, const slang::SourceManager& sm) {
-    const auto where = resolveSourceLoc(expr, sm);
-    const auto root = [&](std::string_view name) -> ConstantLvalue {
-        const auto* symbol = scope.symbols->lookup(scope.scope, std::string(name), where);
-        if (!symbol || !scope.frame->locals.contains(symbol->id)) {
-            throw CompilerError("Constant function may only write a local variable or its result", where);
-        }
-        return {symbol->id, {}};
-    };
-    const auto type = [&](const ConstantLvalue& path) -> const Type& {
-        return path.steps.empty() ? scope.frame->locals.at(path.root).type() : path.steps.back().type;
-    };
-    const auto select = [&](ConstantLvalue& path, const SelectorSyntax* selector) {
-        path.steps.push_back(constantSelectStep(type(path), selector, params, &registry, scope, &sm, &expr));
-    };
-    const auto nameSelects = [&](ConstantLvalue& path, const ExpressionSyntax& name) {
-        if (name.kind == SyntaxKind::IdentifierSelectName) {
-            for (const auto* step : name.as<IdentifierSelectNameSyntax>().selectors) {
-                select(path, step->selector);
-            }
-        }
-    };
-    switch (expr.kind) {
-        case SyntaxKind::IdentifierName:
-            return root(expr.as<IdentifierNameSyntax>().identifier.valueText());
-        case SyntaxKind::IdentifierSelectName: {
-            auto path = root(expr.as<IdentifierSelectNameSyntax>().identifier.valueText());
-            nameSelects(path, expr);
-            return path;
-        }
-        case SyntaxKind::MemberAccessExpression: {
-            const auto& member = expr.as<MemberAccessExpressionSyntax>();
-            auto path = resolveConstantLvalue(*member.left, params, registry, scope, sm);
-            path.steps.push_back(constantMemberStep(type(path), member.name.valueText(), where));
-            return path;
-        }
-        case SyntaxKind::ElementSelectExpression: {
-            const auto& selection = expr.as<ElementSelectExpressionSyntax>();
-            auto path = resolveConstantLvalue(*selection.left, params, registry, scope, sm);
-            select(path, selection.select->selector);
-            return path;
-        }
-        case SyntaxKind::ScopedName: {
-            const auto& member = expr.as<ScopedNameSyntax>();
-            if (isPackageScopedName(member)) break;
-            auto path = resolveConstantLvalue(*member.left, params, registry, scope, sm);
-            const auto& name = *member.right;
-            if (name.kind == SyntaxKind::IdentifierName) {
-                path.steps.push_back(constantMemberStep(type(path),
-                    name.as<IdentifierNameSyntax>().identifier.valueText(), where));
-            } else if (name.kind == SyntaxKind::IdentifierSelectName) {
-                path.steps.push_back(constantMemberStep(type(path),
-                    name.as<IdentifierSelectNameSyntax>().identifier.valueText(), where));
-                nameSelects(path, name);
-            } else {
-                break;
-            }
-            return path;
-        }
-        default:
-            break;
+    const auto access = parseAccessPath(expr, sm);
+    const auto& root = access.root;
+    const auto& where = root.loc;
+    if (root.name.empty() || !root.package.empty()) {
+        throw CompilerError("Unsupported constant function assignment target", where);
     }
-    throw CompilerError("Unsupported constant function assignment target", where);
+    const auto* symbol = scope.symbols->lookup(scope.scope, root.name, where);
+    if (!symbol || !scope.frame->locals.contains(symbol->id)) {
+        throw CompilerError("Constant function may only write a local variable or its result", where);
+    }
+    ConstantLvalue path{symbol->id, {}};
+    for (const auto& step : access.steps) {
+        const Type& type = path.steps.empty()
+            ? scope.frame->locals.at(path.root).type() : path.steps.back().type;
+        const auto at = resolveSourceLoc(*step.owner, sm);
+        path.steps.push_back(step.kind == AccessStep::Kind::Member
+            ? constantMemberStep(type, step.member, at)
+            : constantSelectStep(type, step.selector, params, &registry, scope, &sm, step.owner));
+    }
+    return path;
 }
 
 // A name's width is its bit-stream width (as $bits; aggregates included). Any other expression's
@@ -1091,10 +1054,6 @@ private:
     int concatWidth(const ExpressionSyntax* expr) const;
     BitVectorValue concatValue(const ExpressionSyntax* expr) const;
     ConstantValue memberBase(const ExpressionSyntax* expr, bool typeOnly) const;
-    ConstantValue applySelect(ConstantValue value, const SelectorSyntax* selector,
-                              const ExpressionSyntax* at, bool typeOnly) const;
-    ConstantValue applyNameSelects(ConstantValue value, const ExpressionSyntax* name,
-                                   const ExpressionSyntax* at, bool typeOnly) const;
     // An unpacked struct as a bit stream, first member in the MSBs (§6.24.3), and back.
     static BitVectorValue unpackedStructBits(const ConstantValue& value,
                                              const std::optional<SourceLoc>& at);
@@ -1581,111 +1540,78 @@ ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool type
                                    {bits.words().begin(), bits.words().end()});
 }
 
-ConstantValue ConstEvaluator::applySelect(ConstantValue value, const SelectorSyntax* selector,
-                                          const ExpressionSyntax* at, bool typeOnly) const {
-    const auto step = constantSelectStep(value.type(), selector, ctx_, pkgRegistry_, scope_, sm_,
-                                         at, typeOnly);
-    if (!step.element) (void)scalarConstantType(value, "Selected constant", loc(at));
-    return typeOnly ? zeroConstant(step.type) : step.read(value);
-}
-
-ConstantValue ConstEvaluator::applyNameSelects(ConstantValue value, const ExpressionSyntax* name,
-                                               const ExpressionSyntax* at, bool typeOnly) const {
-    if (name->kind == SyntaxKind::IdentifierSelectName) {
-        for (const auto* select : name->as<IdentifierSelectNameSyntax>().selectors) {
-            value = applySelect(std::move(value), select->selector, at, typeOnly);
+ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::string& what,
+                                          bool typeOnly) const {
+    const auto access = parseAccessPath(*expr, sm_);
+    const auto& root = access.root;
+    size_t firstStep = 0;
+    ConstantValue value;
+    if (!root.package.empty()) {
+        if (!pkgRegistry_) {
+            throwUnsupported("Package-qualified constant requires package registry", root.loc);
+        }
+        what = "Package constant " + root.package + "::" + root.name;
+        const auto pkg = pkgRegistry_->find(root.package);
+        if (pkg == pkgRegistry_->end()) {
+            throwConstantError("Unknown package: " + root.package, root.loc);
+        }
+        if (const auto member = pkg->second.enumMembers.find(root.name);
+            member != pkg->second.enumMembers.end()) {
+            value = member->second;
+        } else if (const auto constant = pkg->second.constants.find(root.name);
+                   constant != pkg->second.constants.end()) {
+            value = constant->second;
+        } else {
+            const auto* decl = scope_.symbols->findPackageDeclaration(root.package, root.name);
+            if (decl && (decl->kind == SymKind::Localparam || decl->kind == SymKind::EnumMember)) {
+                throwConstantError(what + " must be defined before the constant function call", root.loc);
+            }
+            throwConstantError("Unknown package member: " + root.package + "::" + root.name, root.loc);
+        }
+    } else if (root.name.empty()) {
+        if (access.steps.empty()) throwConstantError("[BUG] namedConstant on a non-name expression", loc(expr));
+        value = memberBase(root.expression, typeOnly);
+    } else {
+        const auto* first = access.steps.empty() ? nullptr : &access.steps.front();
+        if (first && first->kind == AccessStep::Kind::Member &&
+            root.expression->kind == SyntaxKind::IdentifierName) {
+            const auto resolved = resolveConstName(scope_, &ctx_, pkgRegistry_,
+                                                   root.name, loc(first->owner), false);
+            if (!resolved.value()) {
+                const auto param = ctx_.values.find(root.name + "." + first->member);
+                if (param != ctx_.values.end()) {
+                    what = "Constant member '" + first->member + "'";
+                    value = param->second;
+                    firstStep = 1;
+                }
+            }
+        }
+        if (firstStep == 0) {
+            what = "Parameter '" + root.name + "'";
+            const auto resolved = resolveConstName(scope_, &ctx_, pkgRegistry_, root.name, root.loc, true);
+            if (resolved.type) {
+                throwConstantError("Type name '" + root.name + "' cannot be used as an integer constant",
+                                   root.loc);
+            }
+            if (!resolved.value()) {
+                throwUnsupported("Parameter '" + root.name + "' not found in context", root.loc);
+            }
+            value = *resolved.value();
+        }
+    }
+    for (size_t i = firstStep; i < access.steps.size(); ++i) {
+        const auto& step = access.steps[i];
+        if (step.kind == AccessStep::Kind::Member) {
+            what = "Constant member '" + step.member + "'";
+            value = constantMemberStep(value.type(), step.member, loc(step.owner)).read(value);
+        } else {
+            if (step.owner->kind == SyntaxKind::ElementSelectExpression) what = "Selected constant";
+            value = constantSelectStep(value.type(), step.selector, ctx_, pkgRegistry_,
+                                       scope_, sm_, step.owner, typeOnly).read(value);
         }
     }
     return value;
 }
-
-ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::string& what,
-                                             bool typeOnly) const {
-    const auto identifier = [&](const ExpressionSyntax* name) -> std::string {
-        if (name->kind == SyntaxKind::IdentifierName) {
-            return std::string(name->as<IdentifierNameSyntax>().identifier.valueText());
-        }
-        if (name->kind == SyntaxKind::IdentifierSelectName) {
-            return std::string(name->as<IdentifierSelectNameSyntax>().identifier.valueText());
-        }
-        throwUnsupported("Unsupported name in constant expression", loc(name));
-    };
-    const auto field = [&](const ExpressionSyntax* base, const std::string& member) {
-        what = "Constant member '" + member + "'";
-        if (base->kind == SyntaxKind::IdentifierName) {
-            const std::string name = identifier(base);
-            const auto resolved = resolveConstName(scope_, &ctx_, pkgRegistry_, name, loc(expr), false);
-            if (!resolved.value()) {
-                // Interface port parameters are stored under their qualified name.
-                if (auto it = ctx_.values.find(name + "." + member); it != ctx_.values.end()) {
-                    return it->second;
-                }
-            }
-        }
-        const ConstantValue value = memberBase(base, typeOnly);
-        return constantMemberStep(value.type(), member, loc(expr)).read(value);
-    };
-
-    switch (expr->kind) {
-        case SyntaxKind::IdentifierName:
-        case SyntaxKind::IdentifierSelectName: {
-            const std::string name = identifier(expr);
-            what = "Parameter '" + name + "'";
-            const auto resolved = resolveConstName(scope_, &ctx_, pkgRegistry_, name, loc(expr), true);
-            if (resolved.type) {
-                throwConstantError("Type name '" + name + "' cannot be used as an integer constant",
-                                   loc(expr));
-            }
-            if (!resolved.value()) {
-                throwUnsupported("Parameter '" + name + "' not found in context", loc(expr));
-            }
-            return applyNameSelects(*resolved.value(), expr, expr, typeOnly);
-        }
-        case SyntaxKind::MemberAccessExpression: {
-            const auto& member = expr->as<MemberAccessExpressionSyntax>();
-            return field(member.left, std::string(member.name.valueText()));
-        }
-        case SyntaxKind::ElementSelectExpression: {
-            const auto& select = expr->as<ElementSelectExpressionSyntax>();
-            what = "Selected constant";
-            return applySelect(memberBase(select.left, typeOnly), select.select->selector, expr,
-                               typeOnly);
-        }
-        case SyntaxKind::ScopedName: {
-            const auto& scoped = expr->as<ScopedNameSyntax>();
-            const std::string itemName = identifier(scoped.right);
-            if (!isPackageScopedName(scoped)) {
-                return applyNameSelects(field(scoped.left, itemName), scoped.right, expr, typeOnly);
-            }
-            if (!pkgRegistry_) {
-                throwUnsupported("Package-qualified constant requires package registry", loc(expr));
-            }
-            const std::string pkgName = identifier(scoped.left);
-            what = "Package constant " + pkgName + "::" + itemName;
-            auto pkgIt = pkgRegistry_->find(pkgName);
-            if (pkgIt == pkgRegistry_->end()) {
-                throwConstantError("Unknown package: " + pkgName, loc(expr));
-            }
-            auto memberIt = pkgIt->second.enumMembers.find(itemName);
-            if (memberIt != pkgIt->second.enumMembers.end()) {
-                return applyNameSelects(memberIt->second, scoped.right, expr, typeOnly);
-            }
-            auto constantIt = pkgIt->second.constants.find(itemName);
-            if (constantIt != pkgIt->second.constants.end()) {
-                return applyNameSelects(constantIt->second, scoped.right, expr, typeOnly);
-            }
-            const auto* decl = scope_.symbols->findPackageDeclaration(pkgName, itemName);
-            if (decl && (decl->kind == SymKind::Localparam || decl->kind == SymKind::EnumMember)) {
-                throwConstantError(what + " must be defined before the constant function call",
-                                   loc(expr));
-            }
-            throwConstantError("Unknown package member: " + pkgName + "::" + itemName, loc(expr));
-        }
-        default:
-            throwConstantError("[BUG] namedConstant on a non-name expression", loc(expr));
-    }
-}
-
 Type ConstEvaluator::castTargetType(const CastExpressionSyntax& cast, bool& sizeCast) const {
     const auto target = resolveCastTarget(*cast.left, ctx_, pkgRegistry_, scope_, sm_);
     sizeCast = target.kind == CastTargetResolution::Kind::Width;
@@ -2269,6 +2195,10 @@ ConstantValue convertConstantToType(const ConstantValue& value, const Type& targ
             throwConstantError("an aggregate of another type cannot be assigned to " +
                                    describeOperandType(&target) + " (IEEE 1800-2023 10.9)",
                                loc);
+        }
+        if (given.packed_dims != target.packed_dims &&
+            sameAggregateStructTypedefShape(given, target, true)) {
+            return ConstantValue::aggregate(target, value.asAggregate().elements);
         }
         return value;
     }

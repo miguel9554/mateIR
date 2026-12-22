@@ -1,5 +1,6 @@
 #include "frontends/systemverilog/elaboration/expr_build.h"
 
+#include "frontends/systemverilog/elaboration/access_path.h"
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/expr_types.h"
 #include "frontends/systemverilog/elaboration/select_path.h"
@@ -891,8 +892,23 @@ static ExprValue applySelector(const ExprValue& input,
         }
         if (value.type.isStruct() && !value.type.packed_dims.empty() &&
             value.type.unpacked_dims.empty()) {
-            throw CompilerError(
-                "Range-select on a packed array of structs is not supported", loc);
+            if (selector.kind != SyntaxKind::SimpleRangeSelect || value.leaves.empty()) {
+                throw CompilerError("Range-select on a packed array of structs is not supported", loc);
+            }
+            const auto path = resolveSelectPath(value.type, {&selector}, ctx, loc);
+            const auto& step = path.steps.front();
+            const Type element = value.type.elementType();
+            const size_t group = aggregateValueLeafCount(element);
+            const size_t start = (value.type.width - step.lowOffset - step.width) / element.width * group;
+            const size_t count = static_cast<size_t>(step.after.outerDim().size()) * group;
+            return ExprValue{
+                .type = step.after,
+                .leaves = {value.leaves.begin() + start, value.leaves.begin() + start + count},
+                .leaf_paths = {value.leaf_paths.begin() + start, value.leaf_paths.begin() + start + count},
+                .leaf_types = {value.leaf_types.begin() + start, value.leaf_types.begin() + start + count},
+                .leaf_unassigned = leafUnassignedRange(value, start, count),
+                .struct_array_range = true,
+            };
         }
         if (value.type.isUnpackedStruct()) {
             throw CompilerError("Range-select of an unpacked struct is not allowed", loc);
@@ -926,19 +942,6 @@ static ExprValue applySelector(const ExprValue& input,
     return ExprValue{.type = step.after, .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
 
-static ExprValue applyNameSelectors(ExprValue value, const IdentifierSelectNameSyntax& name,
-                                    ResolutionContext& ctx, const SourceLoc& loc) {
-    for (const auto* elemSelect : name.selectors) {
-        if (!elemSelect->selector) {
-            throw CompilerError("Empty selector not allowed.", loc);
-        }
-        value = applySelector(value, *elemSelect->selector, ctx, loc);
-    }
-    if (value.type.hasElementLeaves() && value.leaves.empty()) {
-        throw CompilerError("Array expression has no leaf binding", loc);
-    }
-    return value;
-}
 
 static std::string frontendTypeName(const Type& type) {
     if (type.isEnum()) return type.enumInfo().type_name;
@@ -972,14 +975,21 @@ bool typeContainsStructValue(const Type& type) {
     return typeContainsStructValue(elem);
 }
 
-bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs) {
+bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs, bool outerPackedSizeOnly) {
     if (lhs.width != rhs.width || lhs.unpacked_dims != rhs.unpacked_dims) {
         return false;
     }
     // Integral elements (a union is one) connect by width even when their packed ranges or
     // signs differ.
     if (!lhs.isStruct() && !rhs.isStruct()) return true;
-    if (!lhs.isStruct() || !rhs.isStruct() || lhs.packed_dims != rhs.packed_dims) return false;
+    if (!lhs.isStruct() || !rhs.isStruct() || lhs.packed_dims.size() != rhs.packed_dims.size()) return false;
+    if (outerPackedSizeOnly && lhs.unpacked_dims.empty() && !lhs.packed_dims.empty()) {
+        if (lhs.outerDim().size() != rhs.outerDim().size() ||
+            !std::equal(lhs.packed_dims.begin() + 1, lhs.packed_dims.end(),
+                        rhs.packed_dims.begin() + 1)) return false;
+    } else if (lhs.packed_dims != rhs.packed_dims) {
+        return false;
+    }
 
     const auto& left = lhs.structInfo();
     const auto& right = rhs.structInfo();
@@ -2465,216 +2475,95 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
         return buildAssignmentPatternExprValueForTarget(patternExpr, targetType, ctx, loc);
     }
 
-    if (expr->kind == SyntaxKind::IdentifierName) {
-        auto& name = expr->as<IdentifierNameSyntax>();
-        return exprValueFromIdentifierRaw(
-            std::string(name.identifier.valueText()),
-            resolveSourceLoc(*expr, ctx.sm), ctx);
-    }
-
-    if (expr->kind == SyntaxKind::IdentifierSelectName) {
-        auto& name = expr->as<IdentifierSelectNameSyntax>();
-        std::string baseName(name.identifier.valueText());
-        const auto loc = resolveSourceLoc(*expr, ctx.sm);
-        return applyNameSelectors(exprValueFromIdentifierRaw(baseName, loc, ctx), name, ctx, loc);
-    }
-
-    if (expr->kind == SyntaxKind::ElementSelectExpression) {
-        const auto& selectExpr = expr->as<ElementSelectExpressionSyntax>();
-        ExprValue value = buildExprValueRaw(selectExpr.left, ctx);
-        if (!selectExpr.select->selector) {
-            throw CompilerError("Empty selector not allowed.", resolveSourceLoc(*expr, ctx.sm));
-        }
-        return applySelector(value, *selectExpr.select->selector, ctx, resolveSourceLoc(*expr, ctx.sm));
-    }
-
-    if (expr->kind == SyntaxKind::MemberAccessExpression) {
-        const auto& member = expr->as<MemberAccessExpressionSyntax>();
-        // Interface member access: `bus.sig` resolves directly to the lowered
-        // node "bus.sig" (or qualified parameter "bus.W").
-        if (member.left->kind == SyntaxKind::IdentifierName) {
-            std::string baseName(
-                member.left->as<IdentifierNameSyntax>().identifier.valueText());
-            if (isIfaceBaseName(ctx, baseName)) {
-                auto loc = resolveSourceLoc(*expr, ctx.sm);
-                return exprValueFromIdentifierRaw(
-                    resolveIfaceMemberName(
-                        ctx, baseName, std::string(member.name.valueText()), loc),
-                    loc, ctx);
-            }
-        }
-        if (member.left->kind == SyntaxKind::IdentifierSelectName) {
-            const auto& name = member.left->as<IdentifierSelectNameSyntax>();
-            std::string baseName(name.identifier.valueText());
-            if (isIfaceBaseName(ctx, baseName)) {
-                auto loc = resolveSourceLoc(*expr, ctx.sm);
-                ExprValue value = exprValueFromIdentifierRaw(
-                    resolveIfaceMemberName(
-                        ctx, baseName, std::string(member.name.valueText()), loc),
-                    loc, ctx);
-                for (const auto& elemSelect : name.selectors) {
-                    if (!elemSelect->selector) {
-                        throw CompilerError("Empty selector not allowed.", loc);
-                    }
-                    value = applySelector(value, *elemSelect->selector, ctx, loc);
+    switch (expr->kind) {
+        case SyntaxKind::IdentifierName:
+            return exprValueFromIdentifierRaw(
+                std::string(expr->as<IdentifierNameSyntax>().identifier.valueText()),
+                resolveSourceLoc(*expr, ctx.sm), ctx);
+        case SyntaxKind::IdentifierSelectName:
+        case SyntaxKind::ElementSelectExpression:
+        case SyntaxKind::MemberAccessExpression:
+        case SyntaxKind::ScopedName: {
+            const auto path = parseAccessPath(*expr, ctx);
+            const auto& root = path.root;
+            size_t firstStep = 0;
+            ExprValue value;
+            if (!root.package.empty()) {
+                const auto pkg = ctx.pkgRegistry.find(root.package);
+                if (pkg == ctx.pkgRegistry.end()) {
+                    throw CompilerError("Unknown package: " + root.package, root.loc);
                 }
-                return value;
-            }
-        }
-        if (member.left->kind == SyntaxKind::ElementSelectExpression) {
-            std::vector<const ElementSelectSyntax*> selectors;
-            const ExpressionSyntax* baseExpr = member.left;
-            while (baseExpr->kind == SyntaxKind::ElementSelectExpression) {
-                const auto& selectExpr = baseExpr->as<ElementSelectExpressionSyntax>();
-                selectors.push_back(selectExpr.select);
-                baseExpr = selectExpr.left;
-            }
-            if (baseExpr->kind == SyntaxKind::IdentifierName) {
-                std::string baseName(baseExpr->as<IdentifierNameSyntax>().identifier.valueText());
-                if (isIfaceBaseName(ctx, baseName)) {
-                    auto loc = resolveSourceLoc(*expr, ctx.sm);
-                    ExprValue value = exprValueFromIdentifierRaw(
-                        resolveIfaceMemberName(
-                            ctx, baseName, std::string(member.name.valueText()), loc),
-                        loc, ctx);
-                    for (auto it = selectors.rbegin(); it != selectors.rend(); ++it) {
-                        if (!(*it)->selector) {
-                            throw CompilerError("Empty selector not allowed.", loc);
-                        }
-                        value = applySelector(value, *(*it)->selector, ctx, loc);
-                    }
-                    return value;
+                const auto member = pkg->second.enumMembers.find(root.name);
+                const auto constant = pkg->second.constants.find(root.name);
+                if (member == pkg->second.enumMembers.end() && constant == pkg->second.constants.end()) {
+                    throw CompilerError("Unknown package member: " + root.package + "::" + root.name,
+                                        root.loc);
                 }
-            }
-        }
-        ExprValue base = buildExprValueRaw(member.left, ctx);
-        return selectStructField(base, std::string(member.name.valueText()), ctx, resolveSourceLoc(*expr, ctx.sm));
-    }
-
-    if (expr->kind == SyntaxKind::ScopedName) {
-        const auto& scoped = expr->as<ScopedNameSyntax>();
-        bool treatAsFieldAccess = !isPackageScopedName(scoped) ||
-                                  scoped.left->kind != SyntaxKind::IdentifierName;
-        if (!treatAsFieldAccess && scoped.left->kind == SyntaxKind::IdentifierName) {
-            std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-            treatAsFieldAccess = lookupDeclaredType(baseName, ctx, resolveSourceLoc(*expr, ctx.sm)) != nullptr;
-        }
-        if (treatAsFieldAccess) {
-            // Interface member access ("bus.sig" parses as ScopedName in some
-            // contexts): resolve directly to the lowered node "bus.sig".
-            if (scoped.left->kind == SyntaxKind::IdentifierName) {
-                std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-                if (isIfaceBaseName(ctx, baseName)) {
-                    auto loc = resolveSourceLoc(*expr, ctx.sm);
-                    std::string memberName;
-                    if (scoped.right->kind == SyntaxKind::IdentifierName) {
-                        memberName = std::string(
-                            scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                    } else if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
-                        memberName = std::string(
-                            scoped.right->as<IdentifierSelectNameSyntax>().identifier.valueText());
-                    } else {
-                        throw CompilerError("Unsupported interface member selector", loc);
+                const bool isEnum = member != pkg->second.enumMembers.end();
+                const ConstantValue& data = isEnum ? member->second : constant->second;
+                const bool selected = root.expression->kind == SyntaxKind::IdentifierSelectName;
+                if (selected || (!data.isBits() && !data.type().isPackedStruct() &&
+                                 (data.type().isStruct() || !data.type().unpacked_dims.empty()))) {
+                    value = exprValueFromConstantParam(root.name, data, root.loc, ctx.graph);
+                } else {
+                    if (!data.isBits() && !(data.isAggregate() && data.type().isPackedStruct())) {
+                        throw CompilerError("Package constant " + root.package + "::" + root.name +
+                                                " is not a bit-vector constant", root.loc);
                     }
-                    ExprValue value = exprValueFromIdentifierRaw(
-                        resolveIfaceMemberName(ctx, baseName, memberName, loc), loc, ctx);
-                    if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
-                        const auto& name = scoped.right->as<IdentifierSelectNameSyntax>();
-                        for (const auto& elemSelect : name.selectors) {
-                            if (!elemSelect->selector) {
-                                throw CompilerError("Empty selector not allowed.", loc);
+                    auto* node = isEnum ? ctx.graph.constant(data.toBitVectorValue())
+                                        : constantNodeOfValue(ctx, data);
+                    node->type = dfgWidthType(data.type());
+                    node->loc = root.loc;
+                    value = scalarValue(data.type(), node);
+                }
+            } else if (root.name.empty()) {
+                value = buildExprValueRaw(root.expression, ctx);
+            } else {
+                if (!path.steps.empty()) {
+                    const auto& step = path.steps.front();
+                    if (step.kind == AccessStep::Kind::Member &&
+                        step.owner->kind == SyntaxKind::ScopedName &&
+                        root.expression->kind == SyntaxKind::IdentifierName &&
+                        step.owner->as<ScopedNameSyntax>().right->kind == SyntaxKind::IdentifierName) {
+                        const auto loc = resolveSourceLoc(*step.owner, ctx.sm);
+                        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, root.name, loc);
+                        const bool scopeConstant = sym &&
+                            ctx.symbols->scope(sym->scope).kind != ScopeKind::Package &&
+                            (sym->kind == SymKind::Param || sym->kind == SymKind::Localparam ||
+                             sym->kind == SymKind::Genvar || sym->kind == SymKind::EnumMember ||
+                             sym->kind == SymKind::LoopVar);
+                        const auto data = ctx.params.values.find(root.name);
+                        if (scopeConstant && data != ctx.params.values.end()) {
+                            if (data->second.type().isUnion()) {
+                                throw CompilerError("member select of a union constant is not supported", loc);
                             }
-                            value = applySelector(value, *elemSelect->selector, ctx, loc);
+                            value = constantValueToExprValue(data->second.field(step.member), ctx, loc,
+                                                            root.name + "." + step.member);
+                            firstStep = 1;
                         }
                     }
-                    return value;
+                }
+                if (firstStep == 0) value = exprValueFromIdentifierRaw(root.name, root.loc, ctx);
+            }
+            for (size_t i = firstStep; i < path.steps.size(); ++i) {
+                const auto& step = path.steps[i];
+                const auto loc = resolveSourceLoc(*step.owner, ctx.sm);
+                if (step.kind == AccessStep::Kind::Member) {
+                    value = selectStructField(value, step.member, ctx, loc);
+                } else {
+                    value = applySelector(value, *step.selector, ctx, loc);
+                    if (value.type.hasElementLeaves() && value.leaves.empty()) {
+                        throw CompilerError("Array expression has no leaf binding", loc);
+                    }
                 }
             }
-            if (scoped.left->kind == SyntaxKind::IdentifierSelectName) {
-                const auto& leftName = scoped.left->as<IdentifierSelectNameSyntax>();
-                std::string baseName(leftName.identifier.valueText());
-                if (isIfaceBaseName(ctx, baseName)) {
-                    auto loc = resolveSourceLoc(*expr, ctx.sm);
-                    std::string memberName;
-                    if (scoped.right->kind == SyntaxKind::IdentifierName) {
-                        memberName = std::string(
-                            scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                    } else if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
-                        memberName = std::string(
-                            scoped.right->as<IdentifierSelectNameSyntax>().identifier.valueText());
-                    } else {
-                        throw CompilerError("Unsupported interface member selector", loc);
-                    }
-                    ExprValue value = exprValueFromIdentifierRaw(
-                        resolveIfaceMemberName(ctx, baseName, memberName, loc), loc, ctx);
-                    for (const auto& elemSelect : leftName.selectors) {
-                        if (!elemSelect->selector) {
-                            throw CompilerError("Empty selector not allowed.", loc);
-                        }
-                        value = applySelector(value, *elemSelect->selector, ctx, loc);
-                    }
-                    if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
-                        const auto& name = scoped.right->as<IdentifierSelectNameSyntax>();
-                        for (const auto& elemSelect : name.selectors) {
-                            if (!elemSelect->selector) {
-                                throw CompilerError("Empty selector not allowed.", loc);
-                            }
-                            value = applySelector(value, *elemSelect->selector, ctx, loc);
-                        }
-                    }
-                    return value;
-                }
+            if (!root.package.empty() && ieee::checkEnabled() && value.scalar) {
+                ieee::recordExpr(toString(expr->kind), *value.scalar, value.type);
             }
-            if (scoped.left->kind == SyntaxKind::IdentifierName &&
-                scoped.right->kind == SyntaxKind::IdentifierName) {
-                std::string baseName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-                std::string fieldName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                // A constant of this scope (not shadowed by a signal, not a package constant:
-                // those resolve through exprValueFromIdentifier below).
-                const Symbol* baseSym =
-                    ctx.symbols->lookup(ctx.current_scope, baseName, resolveSourceLoc(*expr, ctx.sm));
-                const bool scopeConstant = baseSym &&
-                    ctx.symbols->scope(baseSym->scope).kind != ScopeKind::Package &&
-                    (baseSym->kind == SymKind::Param || baseSym->kind == SymKind::Localparam ||
-                     baseSym->kind == SymKind::Genvar || baseSym->kind == SymKind::EnumMember ||
-                     baseSym->kind == SymKind::LoopVar);
-                auto valueIt = ctx.params.values.find(baseName);
-                if (scopeConstant && valueIt != ctx.params.values.end()) {
-                    if (valueIt->second.type().kind == TypeKind::Union) {
-                        throw CompilerError("member select of a union constant is not supported",
-                                            resolveSourceLoc(*expr, ctx.sm));
-                    }
-                    return constantValueToExprValue(
-                        valueIt->second.field(fieldName),
-                        ctx,
-                        resolveSourceLoc(*expr, ctx.sm),
-                        baseName + "." + fieldName);
-                }
-            }
-            ExprValue base = buildExprValueRaw(&scoped.left->as<ExpressionSyntax>(), ctx);
-            if (scoped.right->kind == SyntaxKind::IdentifierName) {
-                return selectStructField(
-                    base,
-                    std::string(scoped.right->as<IdentifierNameSyntax>().identifier.valueText()),
-                    ctx,
-                    resolveSourceLoc(*expr, ctx.sm));
-            }
-            if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
-                const auto& name = scoped.right->as<IdentifierSelectNameSyntax>();
-                ExprValue value = selectStructField(
-                    base,
-                    std::string(name.identifier.valueText()),
-                    ctx,
-                    resolveSourceLoc(*expr, ctx.sm));
-                for (const auto& elemSelect : name.selectors) {
-                    if (!elemSelect->selector) {
-                        throw CompilerError("Empty selector not allowed.", resolveSourceLoc(*expr, ctx.sm));
-                    }
-                    value = applySelector(value, *elemSelect->selector, ctx, resolveSourceLoc(*expr, ctx.sm));
-                }
-                return value;
-            }
+            return value;
         }
+        default:
+            break;
     }
 
     ExprValue value = buildExprScalarImpl(expr, ctx);
@@ -3031,7 +2920,7 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
         }
         ExprValue value = buildExprValue(expr, ctx);
-        if (!sameAggregateStructTypedefShape(value.type, targetType)) {
+        if (!sameAggregateStructTypedefShape(value.type, targetType, value.struct_array_range)) {
             bool rhsStructAggregate = typeContainsStructValue(value.type);
             if (rhsStructAggregate) {
                 throw CompilerError("whole-struct assignment requires matching typedef names", loc);
@@ -3330,68 +3219,6 @@ ExprValue buildExprScalarImpl(
             return fill;
         }
 
-        case SyntaxKind::ScopedName: {
-            // Struct-like scoped access on declared objects (e.g. s.a)
-            auto& scoped = expr->as<ScopedNameSyntax>();
-            bool treatAsFieldAccess = !isPackageScopedName(scoped) ||
-                                      scoped.left->kind != SyntaxKind::IdentifierName;
-            if (!treatAsFieldAccess && scoped.left->kind == SyntaxKind::IdentifierName) {
-                std::string baseName = std::string(
-                    scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-                treatAsFieldAccess =
-                    lookupDeclaredType(baseName, ctx, resolveSourceLoc(*expr, ctx.sm)) != nullptr;
-            }
-            if (treatAsFieldAccess) {
-                return buildScalarExprValue(expr, ctx);
-            }
-            // Package-qualified reference: pkg::MEMBER
-            std::string pkgName  = std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-            const auto loc = resolveSourceLoc(*expr, ctx.sm);
-            const IdentifierSelectNameSyntax* selected = nullptr;
-            std::string itemName;
-            if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
-                selected = &scoped.right->as<IdentifierSelectNameSyntax>();
-                itemName = selected->identifier.valueText();
-            } else if (scoped.right->kind == SyntaxKind::IdentifierName) {
-                itemName = scoped.right->as<IdentifierNameSyntax>().identifier.valueText();
-            } else {
-                throw CompilerError("Unsupported package member name", loc);
-            }
-            auto pkgIt = ctx.pkgRegistry.find(pkgName);
-            if (pkgIt == ctx.pkgRegistry.end())
-                throw CompilerError("Unknown package: " + pkgName, resolveSourceLoc(*expr, ctx.sm));
-            auto mit = pkgIt->second.enumMembers.find(itemName);
-            auto cit = pkgIt->second.constants.find(itemName);
-            if (mit == pkgIt->second.enumMembers.end() && cit == pkgIt->second.constants.end())
-                throw CompilerError("Unknown package member: " + pkgName + "::" + itemName, resolveSourceLoc(*expr, ctx.sm));
-            if (selected) {
-                const ConstantValue& constant =
-                    mit == pkgIt->second.enumMembers.end() ? cit->second : mit->second;
-                return applyNameSelectors(exprValueFromConstantParam(itemName, constant, loc, ctx.graph),
-                                          *selected, ctx, loc);
-            }
-            if (mit == pkgIt->second.enumMembers.end()) {
-                if (!cit->second.isBits() &&
-                    !(cit->second.isAggregate() && cit->second.type().isPackedStruct())) {
-                    if (cit->second.type().isStruct() || !cit->second.type().unpacked_dims.empty()) {
-                        // An unpacked struct / array constant: one CONST per leaf.
-                        return exprValueFromConstantParam(itemName, cit->second,
-                                                          resolveSourceLoc(*expr, ctx.sm), ctx.graph);
-                    }
-                    throw CompilerError("Package constant " + pkgName + "::" + itemName +
-                                            " is not a bit-vector constant",
-                                        resolveSourceLoc(*expr, ctx.sm));
-                }
-                auto* n = constantNodeOfValue(ctx, cit->second);
-                n->type = dfgWidthType(cit->second.type());
-                n->loc  = resolveSourceLoc(*expr, ctx.sm);
-                return scalarValue(cit->second.type(), n);
-            }
-            auto* n = ctx.graph.constant(mit->second.toBitVectorValue());
-            n->type = dfgWidthType(mit->second.type());
-            n->loc  = resolveSourceLoc(*expr, ctx.sm);
-            return scalarValue(mit->second.type(), n);
-        }
 
         case SyntaxKind::ParenthesizedExpression: {
             auto& paren = expr->as<ParenthesizedExpressionSyntax>();

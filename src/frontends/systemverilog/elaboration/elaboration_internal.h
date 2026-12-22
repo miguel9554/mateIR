@@ -205,6 +205,7 @@ struct ResolutionState {
     // declares into / looks up from. Shadow-only in step 3b.
     SymbolTable* symbols = nullptr;
     ScopeId current_scope = InvalidScope;
+    std::set<SymbolId> flattened_struct_array_symbols;
 
     // The scope constant evaluation and type resolution resolve names in.
     ConstScope constScope() const {
@@ -218,11 +219,11 @@ struct ResolutionState {
         current_scope = symbols->addScope(current_scope, kind, std::move(path));
     }
     // Declares a symbol in current_scope.
-    void declareSymbol(std::string name, SymKind kind, Type type, SymbolTarget target,
-                       std::optional<SourceLoc> loc = std::nullopt) {
+    SymbolId declareSymbol(std::string name, SymKind kind, Type type, SymbolTarget target,
+                           std::optional<SourceLoc> loc = std::nullopt) {
         if (!symbols) throw CompilerError("declareSymbol: no symbol table in this context");
-        symbols->declare(current_scope, std::move(name), kind, std::move(type), std::move(target),
-                         std::move(loc));
+        return symbols->declare(current_scope, std::move(name), kind, std::move(type),
+                                std::move(target), std::move(loc));
     }
     // Generate-scope fields:
     // instance_path: the generate scope path (e.g. "g_lane[0]") — empty for top-level
@@ -424,6 +425,7 @@ struct ExprValue {
     // other use needs the value complete (requireAssigned).
     std::shared_ptr<const UnassignedRead> unassigned;
     std::vector<std::shared_ptr<const UnassignedRead>> leaf_unassigned;
+    bool struct_array_range = false;
 };
 
 // The leaf types of aggregate `type`, in collectAggregateLeafPlan order.

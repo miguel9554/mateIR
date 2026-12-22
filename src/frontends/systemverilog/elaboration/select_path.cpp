@@ -145,7 +145,7 @@ SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t
     const int64_t offB = packedIndexOffsetFromLsb(base.dim, idxB, loc);
     step.lowOffset = std::min(offA, offB) * base.stride;
     step.width = (std::llabs(offA - offB) + 1) * base.stride;
-    if (indexed || base.stride == 1) {
+    if (indexed || (base.stride == 1 && !cur.hasElementLeaves())) {
         // Indexed part-selects, and range selects of a bit vector (stride 1: a part-select),
         // are flat unsigned [w-1:0].
         step.after = Type::makeInteger(static_cast<int>(step.width), false);

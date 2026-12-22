@@ -1,5 +1,6 @@
 #include "frontends/systemverilog/elaboration/elaboration.h"
 
+#include "frontends/systemverilog/elaboration/access_path.h"
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/constant_function.h"
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
@@ -2185,6 +2186,239 @@ static DFGNode* constantAtWidth(ResolutionContext& ctx, int64_t value, int width
     return c;
 }
 
+struct WriteSelection {
+    std::string indexSuffix;
+    bool hasRangeSelect = false;
+    int64_t rangeHigh = 0;
+    int64_t rangeLow = 0;
+    std::optional<Type> currentSelectedType;
+    std::optional<Type> indexedTargetType;
+    bool inUnionView = false;
+    bool hasDynamicBitSelect = false;
+    bool hasDynamicRangeSelect = false;
+    SelectStep dynamicStep{};
+    Type dynamicBeforeType;
+    int64_t dynamicBase = 0;
+    Type dynamicTargetType;
+    bool structArrayRange = false;
+};
+
+static WriteSelection resolveWriteSelection(const AccessPath& access, const std::string& baseName,
+                                            const SourceLoc& assignLoc, ResolutionContext& ctx,
+                                            bool prefixOnly = false) {
+    // Build the full element name for LHS by evaluating selectors statically.
+    // Range selects (e.g. word_out[3:0]) are handled via canonical partial-write state.
+    WriteSelection result;
+    auto& [indexSuffix, hasRangeSelect, rangeHigh, rangeLow, currentSelectedType,
+           indexedTargetType, inUnionView, hasDynamicBitSelect, hasDynamicRangeSelect,
+           dynamicStep, dynamicBeforeType, dynamicBase, dynamicTargetType, structArrayRange] = result;
+    int64_t viewLow = 0;
+    const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx, assignLoc);
+    if (targetDeclaredType) {
+        currentSelectedType = *targetDeclaredType;
+        indexedTargetType = *targetDeclaredType;
+    }
+
+    // Packed selects form one run that resolveSelectPath types and offsets; every offset,
+    // width and index map below comes from its steps. Unpacked-array and packed-struct-array
+    // element selects are routed by name suffix here.
+    std::vector<const SelectorSyntax*> packedRun;
+    auto flushPackedRun = [&]() {
+        if (packedRun.empty()) return;
+        // currentSelectedType is the type the run starts from (unchanged while collecting).
+        const Type runBaseType = *currentSelectedType;
+        // Struct targets are stored per field leaf, so a select over the whole struct has no
+        // single value to update.
+        if (runBaseType.isStruct() && !inUnionView) {
+            throw CompilerError(
+                "Bit/part-select write to packed struct '" + baseName + indexSuffix +
+                    "' is not supported yet; assign its fields or the whole struct",
+                assignLoc);
+        }
+        const SelectPath path = resolveSelectPath(runBaseType, packedRun, ctx, assignLoc);
+        int64_t staticLow = viewLow;
+        for (size_t i = 0; i < path.steps.size(); ++i) {
+            const SelectStep& step = path.steps[i];
+            if (step.kind == SelectStep::Kind::Static) {
+                staticLow += step.lowOffset;
+                continue;
+            }
+            if (i + 1 != path.steps.size()) {
+                throw CompilerError(
+                    "A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
+            }
+            dynamicStep = step;
+            dynamicBase = staticLow;
+            dynamicBeforeType = i == 0 ? runBaseType : path.steps[i - 1].after;
+            dynamicTargetType = indexedTargetType ? *indexedTargetType : runBaseType;
+            break;
+        }
+        const SelectStep& last = path.steps.back();
+        if (prefixOnly && last.kind != SelectStep::Kind::Static) return;
+        if (last.kind == SelectStep::Kind::Static) {
+            hasRangeSelect = true;
+            rangeLow = staticLow;
+            rangeHigh = staticLow + last.width - 1;
+            viewLow = staticLow;
+        } else if (dynamicStep.op == SelectOp::Element) {
+            hasDynamicBitSelect = true;
+        } else {
+            hasDynamicRangeSelect = true;
+            if (dynamicStep.stride != 1) {
+                throw CompilerError(
+                    "Dynamic range on LHS only supported for single-bit elements: " + baseName,
+                    assignLoc);
+            }
+            if (path.steps.size() != 1) {
+                throw CompilerError(
+                    "Dynamic range on LHS after a static select is not supported: " + baseName,
+                    assignLoc);
+            }
+            if (dynamicStep.count > dynamicBeforeType.width) {
+                throw CompilerError(
+                    std::format("Dynamic range on LHS has invalid width {} for {}-bit target: {}",
+                                dynamicStep.count, dynamicBeforeType.width, baseName),
+                    assignLoc);
+            }
+            if (!dynamicStep.indexDescending) {
+                throw CompilerError(
+                    "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
+                    assignLoc);
+            }
+        }
+        currentSelectedType = last.after;
+        packedRun.clear();
+    };
+
+    auto applyMember = [&](const std::string& field) {
+        flushPackedRun();
+        if (hasDynamicBitSelect || hasDynamicRangeSelect) {
+            throw CompilerError("A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
+        }
+        if (currentSelectedType && (inUnionView || currentSelectedType->isUnion())) {
+            const auto [type, offset] = packedMemberView(*currentSelectedType, field, assignLoc);
+            inUnionView = true;
+            viewLow += offset;
+            currentSelectedType = type;
+            return;
+        }
+        if (!currentSelectedType || !currentSelectedType->isStruct()) {
+            throw CompilerError("Member access on non-struct LHS", assignLoc);
+        }
+        const Type* fieldType = nullptr;
+        for (const auto& member : currentSelectedType->structInfo().fields) {
+            if (member.name == field) {
+                fieldType = member.type.get();
+                break;
+            }
+        }
+        if (!fieldType) {
+            throw CompilerError(
+                std::format("Unknown field '{}' on struct type '{}'", field, currentSelectedType->structInfo().type_name),
+                assignLoc);
+        }
+        indexSuffix += "." + field;
+        currentSelectedType = *fieldType;
+        indexedTargetType = *fieldType;
+    };
+
+    try {
+        size_t membersApplied = 0;
+        for (const auto& step : access.steps) {
+            if (step.kind == AccessStep::Kind::Member) {
+                applyMember(step.member);
+                ++membersApplied;
+                continue;
+            }
+            const SelectorSyntax& selector = *step.selector;
+            const bool isBitSelect = step.kind == AccessStep::Kind::Index;
+            if (packedRun.empty() && currentSelectedType && currentSelectedType->hasElementLeaves() &&
+                !inUnionView) {
+                if (!isBitSelect) {
+                    if (step.kind == AccessStep::Kind::Range && currentSelectedType->isStruct() &&
+                        currentSelectedType->unpacked_dims.empty()) {
+                        const auto range = resolveSelectPath(*currentSelectedType, {&selector}, ctx, step.loc);
+                        currentSelectedType = range.steps.front().after;
+                        indexedTargetType = currentSelectedType;
+                        structArrayRange = true;
+                        continue;
+                    }
+                    validateArraySliceDirection(currentSelectedType->outerDim(), selector, ctx, assignLoc);
+                    throw CompilerError(
+                        (currentSelectedType->isStruct() && currentSelectedType->unpacked_dims.empty())
+                            ? "Range-select on a packed array of structs is not supported"
+                            : "Range-select on unpacked array is not supported",
+                        assignLoc);
+                }
+                const auto* selectorExpr = step.first;
+                std::optional<int64_t> staticIdx;
+                try {
+                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
+                } catch (const NotConstant&) {
+                }
+                if (!staticIdx) {
+                    if (prefixOnly) break;
+                    throw CompilerError(
+                        "Dynamic index on an unpacked array element on LHS is not supported: " + baseName,
+                        assignLoc);
+                }
+                if (membersApplied != 0 || structArrayRange) {
+                    const Dimension& dim = currentSelectedType->outerDim();
+                    if (*staticIdx < std::min(dim.left, dim.right) ||
+                        *staticIdx > std::max(dim.left, dim.right)) {
+                        throw CompilerError(
+                            std::format("Unpacked index {} out of bounds [{}:{}]",
+                                        *staticIdx, dim.left, dim.right), assignLoc);
+                    }
+                }
+                indexSuffix += "[" + std::to_string(*staticIdx) + "]";
+                currentSelectedType = currentSelectedType->elementType();
+                indexedTargetType = currentSelectedType;
+                structArrayRange = false;
+                continue;
+            }
+            if (packedRun.empty() && !currentSelectedType) {
+                // No declared type: only a constant index can still route by name suffix.
+                std::optional<int64_t> staticIdx;
+                if (isBitSelect) {
+                    const auto* selectorExpr = step.first;
+                    try {
+                        staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
+                    } catch (const NotConstant&) {
+                    }
+                }
+                if (!staticIdx) {
+                    throw CompilerError(
+                        "Cannot resolve the declared type for a select on LHS: " + baseName,
+                        assignLoc);
+                }
+                indexSuffix += "[" + std::to_string(*staticIdx) + "]";
+                if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx, assignLoc)) {
+                    currentSelectedType = *indexedType;
+                    indexedTargetType = *indexedType;
+                } else {
+                    indexedTargetType.reset();
+                }
+                continue;
+            }
+            packedRun.push_back(&selector);
+            if (prefixOnly) {
+                flushPackedRun();
+                if (dynamicStep.kind != SelectStep::Kind::Static) break;
+            }
+        }
+        if (!prefixOnly) flushPackedRun();
+    } catch (const CompilerError&) {
+        if (!prefixOnly) throw;
+    }
+    if (inUnionView && !hasDynamicBitSelect && !hasDynamicRangeSelect) {
+        rangeLow = viewLow;
+        rangeHigh = viewLow + currentSelectedType->width - 1;
+        hasRangeSelect = viewLow != 0 || currentSelectedType->width != indexedTargetType->width;
+    }
+    return result;
+}
+
 static void resolveAssignImpl(const ExpressionSyntax* left,
         const ExpressionSyntax* right,
         const SourceLoc& assignLoc,
@@ -2509,110 +2743,33 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         return;
     }
 
-    // Normalize the LHS into base name + unpacked/packed selectors + member suffix.
-    std::string baseName;
-    std::vector<const ElementSelectSyntax*> selectors;
-    std::vector<std::string> memberSuffix;
-    // memberSuffix.size() when each selector was seen, so selectors and members apply in
-    // source order (`s.f[3:0]` selects within f; `a[1].f` selects the element first).
-    std::vector<size_t> selectorMemberDepth;
-    auto addSelector = [&](const ElementSelectSyntax* selector) {
-        selectors.push_back(selector);
-        selectorMemberDepth.push_back(memberSuffix.size());
-    };
-    // Interface member target: fold "bus.sig" into the base name so the write
-    // goes to the lowered node "bus.sig", with direction enforcement. Returns
-    // false when baseName is not an interface port/instance.
-    auto foldIfaceMember = [&](std::string& baseName,
-                               const std::string& memberName) -> bool {
-        if (!memberSuffix.empty() || !isIfaceBaseName(ctx, baseName)) {
-            return false;
-        }
+    const auto path = left ? parseAccessPath(*left, ctx) : AccessPath{};
+    const std::string baseName = left ? path.root.name : *netTarget;
+    if (left && (baseName.empty() || !path.root.package.empty())) {
+        throw CompilerError("Left can only be variable name: " + std::string(toString(left->kind)),
+                            assignLoc);
+    }
+    if (!path.root.interfaceBase.empty()) {
+        const auto& iface = path.root.interfaceBase;
+        const auto& member = path.root.interfaceMember;
         if (ctx.is_sequential) {
             throw CompilerError(
-                "Assignment to interface member '" + baseName + "." + memberName +
+                "Assignment to interface member '" + iface + "." + member +
                 "' inside a sequential block is not supported; register the value "
-                "in a local flop and drive the member with a continuous assign",
-                assignLoc);
+                "in a local flop and drive the member with a continuous assign", assignLoc);
         }
-        if (const auto* port = lookupIfacePortView(ctx, baseName)) {
-            auto dirIt = port->member_is_output.find(memberName);
-            if (dirIt != port->member_is_output.end() && !dirIt->second) {
+        if (const auto* port = lookupIfacePortView(ctx, iface)) {
+            const auto dir = port->member_is_output.find(member);
+            if (dir != port->member_is_output.end() && !dir->second) {
                 throw CompilerError(
-                    "Cannot drive interface member '" + baseName + "." + memberName +
+                    "Cannot drive interface member '" + iface + "." + member +
                     "': it is an input of modport '" + port->modport_name +
                     "' of interface '" + port->interface_name + "'", assignLoc);
             }
         }
-        baseName = resolveIfaceMemberName(ctx, baseName, memberName, assignLoc);
-        return true;
-    };
-    std::function<void(const ExpressionSyntax*)> parseLhs = [&](const ExpressionSyntax* expr) {
-        if (!expr) {
-            throw CompilerError("Null LHS expression", assignLoc);
-        }
-        switch (expr->kind) {
-            case SyntaxKind::IdentifierName: {
-                baseName = expr->as<IdentifierNameSyntax>().identifier.valueText();
-                return;
-            }
-            case SyntaxKind::IdentifierSelectName: {
-                const auto& identifier = expr->as<IdentifierSelectNameSyntax>();
-                baseName = identifier.identifier.valueText();
-                for (const auto& elemSelect : identifier.selectors) {
-                    addSelector(elemSelect);
-                }
-                return;
-            }
-            case SyntaxKind::ElementSelectExpression: {
-                const auto& selectExpr = expr->as<ElementSelectExpressionSyntax>();
-                parseLhs(selectExpr.left);
-                addSelector(selectExpr.select);
-                return;
-            }
-            case SyntaxKind::MemberAccessExpression: {
-                const auto& member = expr->as<MemberAccessExpressionSyntax>();
-                parseLhs(member.left);
-                std::string memberName(member.name.valueText());
-                if (foldIfaceMember(baseName, memberName)) return;
-                memberSuffix.push_back(memberName);
-                return;
-            }
-            case SyntaxKind::ScopedName: {
-                const auto& scoped = expr->as<ScopedNameSyntax>();
-                parseLhs(&scoped.left->as<ExpressionSyntax>());
-                // Note: "bus.sig" parses as ScopedName in continuous-assign
-                // LHS position, as MemberAccessExpression in procedural code.
-                if (scoped.right->kind == SyntaxKind::IdentifierName) {
-                    std::string memberName(
-                        scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-                    if (foldIfaceMember(baseName, memberName)) return;
-                    memberSuffix.push_back(memberName);
-                    return;
-                }
-                if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
-                    const auto& name = scoped.right->as<IdentifierSelectNameSyntax>();
-                    std::string memberName(name.identifier.valueText());
-                    if (!foldIfaceMember(baseName, memberName)) {
-                        memberSuffix.push_back(memberName);
-                    }
-                    for (const auto& elemSelect : name.selectors) {
-                        addSelector(elemSelect);
-                    }
-                    return;
-                }
-                throw CompilerError("Unsupported scoped LHS selector", assignLoc);
-            }
-            default:
-                throw CompilerError(
-                    "Left can only be variable name: " + std::string(toString(expr->kind)),
-                    assignLoc);
-        }
-    };
-    if (left) parseLhs(left);
-    else baseName = *netTarget;
+    }
 
-    if (selectors.empty() && memberSuffix.empty()) {
+    if (path.steps.empty()) {
         if (const auto* declaredType = lookupDeclaredType(baseName, ctx, assignLoc);
             declaredType && !declaredType->unpacked_dims.empty()) {
             // Deferred assignment patterns are normally built after full LHS
@@ -2687,247 +2844,27 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
     }
 
-    // Build the full element name for LHS by evaluating selectors statically.
-    // Range selects (e.g. word_out[3:0]) are handled via canonical partial-write state.
-    std::string indexSuffix;
-    bool hasRangeSelect = false;
-    int64_t rangeHigh = 0, rangeLow = 0;
-    std::optional<Type> currentSelectedType;
-    // Type of the indexed target (baseName + indexSuffix); rangeLow/rangeHigh
-    // are offsets within it. Not narrowed by packed bit/range selects.
-    std::optional<Type> indexedTargetType;
-    bool inUnionView = false;
-    int64_t viewLow = 0;
-    const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx, assignLoc);
-    if (targetDeclaredType) {
-        currentSelectedType = *targetDeclaredType;
-        indexedTargetType = *targetDeclaredType;
-    }
-
-    // Packed selects form one run that resolveSelectPath types and offsets; every offset,
-    // width and index map below comes from its steps. Unpacked-array and packed-struct-array
-    // element selects are routed by name suffix here.
-    std::vector<const SelectorSyntax*> packedRun;
-    bool hasDynamicBitSelect = false;
-    bool hasDynamicRangeSelect = false;
-    SelectStep dynamicStep;              // the trailing dynamic step of the run
+    auto selection = resolveWriteSelection(path, baseName, assignLoc, ctx);
+    auto& [indexSuffix, hasRangeSelect, rangeHigh, rangeLow, currentSelectedType,
+           indexedTargetType, inUnionView, hasDynamicBitSelect, hasDynamicRangeSelect,
+           dynamicStep, dynamicBeforeType, dynamicBase, dynamicTargetType, structArrayRange] = selection;
     DFGNode* dynamicIndexNode = nullptr;
-    Type dynamicIndexType;  // IEEE type of dynamicIndexNode
-    Type dynamicBeforeType;              // type the dynamic step selects from
-    int64_t dynamicBase = 0;             // static offset of the dynamic window inside the target
-    Type dynamicTargetType;              // indexed target the dynamic write rebuilds
-
-    auto flushPackedRun = [&]() {
-        if (packedRun.empty()) return;
-        // currentSelectedType is the type the run starts from (unchanged while collecting).
-        const Type runBaseType = *currentSelectedType;
-        // Struct targets are stored per field leaf, so a select over the whole struct has no
-        // single value to update.
-        if (runBaseType.isStruct() && !inUnionView) {
-            throw CompilerError(
-                "Bit/part-select write to packed struct '" + baseName + indexSuffix +
-                    "' is not supported yet; assign its fields or the whole struct",
-                assignLoc);
+    Type dynamicIndexType;
+    if (hasDynamicBitSelect || hasDynamicRangeSelect) {
+        ExprValue indexValue = buildScalarExprValue(dynamicStep.index, ctx);
+        dynamicIndexNode = indexValue.scalar;
+        dynamicIndexType = indexValue.type;
+        if (hasDynamicRangeSelect && dynamicStep.indexBase != 0) {
+            // Subtract at (at least) 32 bits, result signed so the base may go negative.
+            DFGNode* wideIndex = indexAtCompareWidth(ctx, dynamicIndexNode, dynamicIndexType,
+                                                     std::abs(dynamicStep.indexBase), 32, assignLoc);
+            const int subWidth = wideIndex->type->width;
+            dynamicIndexNode = ctx.graph.sub(
+                wideIndex, constantAtWidth(ctx, dynamicStep.indexBase, subWidth, assignLoc));
+            dynamicIndexNode->type = dfgWidthType(subWidth);
+            dynamicIndexType = Type::makeInteger(subWidth, true);
+            dynamicIndexNode->loc = assignLoc;
         }
-        const SelectPath path = resolveSelectPath(runBaseType, packedRun, ctx, assignLoc);
-        int64_t staticLow = inUnionView ? viewLow : 0;
-        for (size_t i = 0; i < path.steps.size(); ++i) {
-            const SelectStep& step = path.steps[i];
-            if (step.kind == SelectStep::Kind::Static) {
-                staticLow += step.lowOffset;
-                continue;
-            }
-            if (i + 1 != path.steps.size()) {
-                throw CompilerError(
-                    "A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
-            }
-            dynamicStep = step;
-            dynamicBase = staticLow;
-            dynamicBeforeType = i == 0 ? runBaseType : path.steps[i - 1].after;
-            dynamicTargetType = indexedTargetType ? *indexedTargetType : runBaseType;
-            break;
-        }
-        const SelectStep& last = path.steps.back();
-        if (last.kind == SelectStep::Kind::Static) {
-            hasRangeSelect = true;
-            rangeLow = staticLow;
-            rangeHigh = staticLow + last.width - 1;
-            viewLow = staticLow;
-        } else if (dynamicStep.op == SelectOp::Element) {
-            hasDynamicBitSelect = true;
-            {
-                ExprValue indexValue = buildScalarExprValue(dynamicStep.index, ctx);
-                dynamicIndexNode = indexValue.scalar;
-                dynamicIndexType = indexValue.type;
-            }
-        } else {
-            hasDynamicRangeSelect = true;
-            if (dynamicStep.stride != 1) {
-                throw CompilerError(
-                    "Dynamic range on LHS only supported for single-bit elements: " + baseName,
-                    assignLoc);
-            }
-            if (path.steps.size() != 1) {
-                throw CompilerError(
-                    "Dynamic range on LHS after a static select is not supported: " + baseName,
-                    assignLoc);
-            }
-            if (dynamicStep.count > dynamicBeforeType.width) {
-                throw CompilerError(
-                    std::format("Dynamic range on LHS has invalid width {} for {}-bit target: {}",
-                                dynamicStep.count, dynamicBeforeType.width, baseName),
-                    assignLoc);
-            }
-            if (!dynamicStep.indexDescending) {
-                throw CompilerError(
-                    "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
-                    assignLoc);
-            }
-            {
-                ExprValue indexValue = buildScalarExprValue(dynamicStep.index, ctx);
-                dynamicIndexNode = indexValue.scalar;
-                dynamicIndexType = indexValue.type;
-            }
-            if (dynamicStep.indexBase != 0) {
-                // Subtract at (at least) 32 bits, result signed so the base may go negative.
-                DFGNode* wideIndex = indexAtCompareWidth(ctx, dynamicIndexNode, dynamicIndexType,
-                                                         std::abs(dynamicStep.indexBase), 32, assignLoc);
-                const int subWidth = wideIndex->type->width;
-                dynamicIndexNode = ctx.graph.sub(
-                    wideIndex, constantAtWidth(ctx, dynamicStep.indexBase, subWidth, assignLoc));
-                dynamicIndexNode->type = dfgWidthType(subWidth);
-                dynamicIndexType = Type::makeInteger(subWidth, true);
-                dynamicIndexNode->loc = assignLoc;
-            }
-        }
-        currentSelectedType = last.after;
-        packedRun.clear();
-    };
-
-    auto applyMember = [&](const std::string& field) {
-        flushPackedRun();
-        if (hasDynamicBitSelect || hasDynamicRangeSelect) {
-            throw CompilerError("A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
-        }
-        if (currentSelectedType && (inUnionView || currentSelectedType->isUnion())) {
-            const auto [type, offset] = packedMemberView(*currentSelectedType, field, assignLoc);
-            inUnionView = true;
-            viewLow += offset;
-            currentSelectedType = type;
-            return;
-        }
-        if (!currentSelectedType || !currentSelectedType->isStruct()) {
-            throw CompilerError("Member access on non-struct LHS", assignLoc);
-        }
-        AggregatePathElem wanted{
-            .kind = AggregatePathElemKind::Field,
-            .field_name = field,
-            .index = 0,
-        };
-        const Type* fieldType = nullptr;
-        for (const auto& member : currentSelectedType->structInfo().fields) {
-            if (member.name == field) {
-                fieldType = member.type.get();
-                break;
-            }
-        }
-        if (!fieldType) {
-            throw CompilerError(
-                std::format("Unknown field '{}' on struct type '{}'", field, currentSelectedType->structInfo().type_name),
-                assignLoc);
-        }
-        indexSuffix += "." + field;
-        currentSelectedType = *fieldType;
-        indexedTargetType = *fieldType;
-    };
-
-    size_t membersApplied = 0;
-    for (size_t selIdx = 0; selIdx < selectors.size(); ++selIdx) {
-        const auto* elemSelect = selectors[selIdx];
-        while (membersApplied < selectorMemberDepth[selIdx]) {
-            applyMember(memberSuffix[membersApplied++]);
-        }
-        if (!elemSelect->selector) {
-            throw CompilerError("Empty selector not allowed.", assignLoc);
-        }
-        const SelectorSyntax& selector = *elemSelect->selector;
-        const bool isBitSelect = selector.kind == SyntaxKind::BitSelect;
-        if (!isBitSelect && selector.kind != SyntaxKind::SimpleRangeSelect &&
-            selector.kind != SyntaxKind::AscendingRangeSelect &&
-            selector.kind != SyntaxKind::DescendingRangeSelect) {
-            throw CompilerError(
-                "Unsupported selector kind on LHS: " + std::string(toString(selector.kind)),
-                assignLoc);
-        }
-        if (packedRun.empty() && currentSelectedType && currentSelectedType->hasElementLeaves() &&
-            !inUnionView) {
-            if (!isBitSelect) {
-                validateArraySliceDirection(currentSelectedType->outerDim(), selector, ctx, assignLoc);
-                throw CompilerError(
-                    (currentSelectedType->isStruct() && currentSelectedType->unpacked_dims.empty())
-                        ? "Range-select on a packed array of structs is not supported"
-                        : "Range-select on unpacked array is not supported",
-                    assignLoc);
-            }
-            const auto& selectorExpr = selector.as<BitSelectSyntax>().expr;
-            std::optional<int64_t> staticIdx;
-            try {
-                staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
-            } catch (const NotConstant&) {
-            }
-            if (!staticIdx) {
-                throw CompilerError(
-                    "Dynamic index on an unpacked array element on LHS is not supported: " + baseName,
-                    assignLoc);
-            }
-            if (membersApplied != 0) {
-                const Dimension& dim = currentSelectedType->outerDim();
-                if (*staticIdx < std::min(dim.left, dim.right) ||
-                    *staticIdx > std::max(dim.left, dim.right)) {
-                    throw CompilerError(
-                        std::format("Unpacked index {} out of bounds [{}:{}]",
-                                    *staticIdx, dim.left, dim.right), assignLoc);
-                }
-            }
-            indexSuffix += "[" + std::to_string(*staticIdx) + "]";
-            currentSelectedType = currentSelectedType->elementType();
-            indexedTargetType = currentSelectedType;
-            continue;
-        }
-        if (packedRun.empty() && !currentSelectedType) {
-            // No declared type: only a constant index can still route by name suffix.
-            std::optional<int64_t> staticIdx;
-            if (isBitSelect) {
-                const auto& selectorExpr = selector.as<BitSelectSyntax>().expr;
-                try {
-                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
-                } catch (const NotConstant&) {
-                }
-            }
-            if (!staticIdx) {
-                throw CompilerError(
-                    "Cannot resolve the declared type for a select on LHS: " + baseName,
-                    assignLoc);
-            }
-            indexSuffix += "[" + std::to_string(*staticIdx) + "]";
-            if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx, assignLoc)) {
-                currentSelectedType = *indexedType;
-                indexedTargetType = *indexedType;
-            } else {
-                indexedTargetType.reset();
-            }
-            continue;
-        }
-        packedRun.push_back(&selector);
-    }
-    while (membersApplied < memberSuffix.size()) {
-        applyMember(memberSuffix[membersApplied++]);
-    }
-    flushPackedRun();
-    if (inUnionView && !hasDynamicBitSelect && !hasDynamicRangeSelect) {
-        rangeLow = viewLow;
-        rangeHigh = viewLow + currentSelectedType->width - 1;
-        hasRangeSelect = viewLow != 0 || currentSelectedType->width != indexedTargetType->width;
     }
 
     std::optional<Type> assignmentTargetType;
@@ -2992,7 +2929,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         std::string lhsBase = baseName + indexSuffix;
         collectAggregateLeafPlan(*assignmentTargetType, lhsBase, {}, lhsPlan);
 
-        bool matches = sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type);
+        const bool outerBySize = structArrayRange || RHSvalue.struct_array_range;
+        bool matches = sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type, outerBySize);
         if (!assignmentTargetType->unpacked_dims.empty()) {
             const auto& lhsDims = assignmentTargetType->unpacked_dims;
             const auto& rhsDims = RHSvalue.type.unpacked_dims;
@@ -3004,7 +2942,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
         if (!matches || RHSvalue.leaves.empty()) {
             if (typeContainsStructValue(RHSvalue.type) &&
-                    !sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type)) {
+                    !sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type, outerBySize)) {
                 throw CompilerError(
                     "whole-struct assignment requires matching typedef names",
                     assignLoc);
@@ -3643,8 +3581,9 @@ SubroutineResult inlineSubroutineCall(
                                                  formal.type.isSigned(), ctx,
                                                  resolveSourceLoc(*actual, ctx.sm));
             }
-            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{},
-                              formal.loc);
+            const auto id = sub.declareSymbol(
+                formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{}, formal.loc);
+            if (formal.type.isStruct()) sub.flattened_struct_array_symbols.insert(id);
             writeWholeTarget(sub, writeKey(sub, formal.name, std::nullopt), actualValue.scalar,
                              resolveSourceLoc(*actual, ctx.sm));
             continue;
@@ -3676,8 +3615,11 @@ SubroutineResult inlineSubroutineCall(
         const Type retVarType = (returnVarType->isStruct() && !returnVarType->isSingleStruct())
                                     ? Type::makeInteger(returnVarType->width, false)
                                     : *returnVarType;
-        sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{},
-                          resolveSourceLoc(*decl->prototype, sub.sm));
+        const auto id = sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{},
+                                          resolveSourceLoc(*decl->prototype, sub.sm));
+        if (returnVarType->isStruct() && !returnVarType->isSingleStruct()) {
+            sub.flattened_struct_array_symbols.insert(id);
+        }
         if (returnVarType->isSingleStruct()) {
             declareLocalAggregateValue(sub, retName, retVarType);
         }
@@ -3848,26 +3790,6 @@ static bool isAssignmentKind(SyntaxKind kind) {
     }
 }
 
-// The root identifier of an assignment target (`x`, `x[i]`, `x.f`, `x[i].f`); empty otherwise.
-static std::string lhsRootName(const ExpressionSyntax* expr) {
-    while (expr) {
-        switch (expr->kind) {
-            case SyntaxKind::IdentifierName:
-                return std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
-            case SyntaxKind::IdentifierSelectName:
-                return std::string(expr->as<IdentifierSelectNameSyntax>().identifier.valueText());
-            case SyntaxKind::ElementSelectExpression:
-                expr = expr->as<ElementSelectExpressionSyntax>().left;
-                break;
-            case SyntaxKind::MemberAccessExpression:
-                expr = expr->as<MemberAccessExpressionSyntax>().left;
-                break;
-            default:
-                return {};
-        }
-    }
-    return {};
-}
 
 void resolveExpressionStatementInPlace(
         const ExpressionStatementSyntax* exprStatement,
@@ -3885,8 +3807,9 @@ void resolveExpressionStatementInPlace(
     // Module targets stay nonblocking-only.
     bool localTarget = false;
     if (ctx.is_sequential && isAssignmentKind(expr->kind)) {
-        const std::string root = lhsRootName(expr->as<BinaryExpressionSyntax>().left);
-        const Symbol* sym = root.empty() ? nullptr :
+        const auto path = parseAccessPath(*expr->as<BinaryExpressionSyntax>().left, ctx);
+        const auto& root = path.root.name;
+        const Symbol* sym = root.empty() || !path.root.package.empty() ? nullptr :
             ctx.symbols->lookup(ctx.current_scope, root, resolveSourceLoc(*expr, ctx.sm));
         if (sym && sym->kind == SymKind::SubroutineLocal) {
             if (expr->kind == SyntaxKind::NonblockingAssignmentExpression) {
@@ -4710,10 +4633,6 @@ public:
     }
 
 private:
-    struct Step {
-        const SelectorSyntax* select = nullptr;  // a select, else a member access:
-        std::string member;
-    };
     ResolutionContext& ctx;
     // While scanning a callee body: its formals and locals (not targets of the calling block),
     // and the bodies already entered (recursion guard).
@@ -4727,57 +4646,12 @@ private:
         return false;
     }
 
-    // Root name and the select / member steps applied to it, in source order; false when the
-    // expression is not a name path.
-    bool unwind(const ExpressionSyntax* expr, std::string& root, std::vector<Step>& steps) {
-        if (!expr) return false;
-        switch (expr->kind) {
-            case SyntaxKind::IdentifierName:
-                root = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
-                return true;
-            case SyntaxKind::IdentifierSelectName: {
-                const auto& name = expr->as<IdentifierSelectNameSyntax>();
-                root = std::string(name.identifier.valueText());
-                for (const auto* sel : name.selectors) steps.push_back({sel->selector, {}});
-                return true;
-            }
-            case SyntaxKind::ElementSelectExpression: {
-                const auto& sel = expr->as<ElementSelectExpressionSyntax>();
-                if (!unwind(sel.left, root, steps)) return false;
-                steps.push_back({sel.select->selector, {}});
-                return true;
-            }
-            case SyntaxKind::MemberAccessExpression: {
-                const auto& member = expr->as<MemberAccessExpressionSyntax>();
-                if (!unwind(member.left, root, steps)) return false;
-                steps.push_back({nullptr, std::string(member.name.valueText())});
-                return true;
-            }
-            case SyntaxKind::ScopedName: {
-                const auto& scoped = expr->as<ScopedNameSyntax>();
-                if (!unwind(scoped.left, root, steps)) return false;
-                if (scoped.right->kind == SyntaxKind::IdentifierName) {
-                    steps.push_back({nullptr, std::string(
-                        scoped.right->as<IdentifierNameSyntax>().identifier.valueText())});
-                    return true;
-                }
-                if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
-                    const auto& name = scoped.right->as<IdentifierSelectNameSyntax>();
-                    steps.push_back({nullptr, std::string(name.identifier.valueText())});
-                    for (const auto* sel : name.selectors) steps.push_back({sel->selector, {}});
-                    return true;
-                }
-                return false;
-            }
-            case SyntaxKind::ParenthesizedExpression:
-                return unwind(expr->as<ParenthesizedExpressionSyntax>().expression, root, steps);
-            default:
-                return false;
-        }
-    }
 
     void collect(const ExpressionSyntax* expr) {
         if (!expr) return;
+        while (expr->kind == SyntaxKind::ParenthesizedExpression) {
+            expr = expr->as<ParenthesizedExpressionSyntax>().expression;
+        }
         if (expr->kind == SyntaxKind::ConcatenationExpression) {
             for (const auto* elem : expr->as<ConcatenationExpressionSyntax>().expressions) collect(elem);
             return;
@@ -4788,82 +4662,23 @@ private:
             }
             return;
         }
-        std::string root;
-        std::vector<Step> steps;
-        if (!unwind(expr, root, steps)) return;
-        if (shadowed(root)) return;  // a block-local, or a callee's own variable
-        // `bus.sig` of an interface is the flattened member symbol "bus.sig".
-        // For an interface array (`bus[0].sig`) the member symbol is "bus.sig" and the selects
-        // before the member apply to it.
-        if (isIfaceBaseName(ctx, root)) {
-            for (size_t k = 0; k < steps.size(); ++k) {
-                if (steps[k].select) continue;
-                root += "." + steps[k].member;
-                steps.erase(steps.begin() + static_cast<std::ptrdiff_t>(k));
-                break;
-            }
-        }
-        addPrefix(root, steps, resolveSourceLoc(*expr, ctx.sm));
-    }
-
-    void addPrefix(const std::string& root, const std::vector<Step>& steps, const SourceLoc& loc) {
-        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, root, loc);
+        auto path = parseAccessPath(*expr, ctx);
+        const auto& root = path.root;
+        if (root.name.empty() || !root.package.empty() ||
+            shadowed(root.interfaceBase.empty() ? root.name : root.interfaceBase)) return;
+        const auto loc = resolveSourceLoc(*expr, ctx.sm);
+        const Symbol* sym = ctx.symbols->lookup(ctx.current_scope, root.name, loc);
         if (!sym || !sym->typed) return;
         if (sym->kind != SymKind::Net && sym->kind != SymKind::Var && sym->kind != SymKind::Port) return;
-        Type cur = sym->type;
-        BlockWritePrefix prefix;
-        int64_t bitBase = 0;
-        bool unionView = false;
-        for (const auto& step : steps) {
-            if (!step.select) {  // member access
-                if (unionView || cur.isUnion()) {
-                    try {
-                        auto [type, low] = packedMemberView(cur, step.member, loc);
-                        unionView = true;
-                        bitBase += low;
-                        cur = std::move(type);
-                        prefix.bits = {{bitBase + cur.width - 1, bitBase}};
-                        continue;
-                    } catch (const CompilerError&) {
-                        break;
-                    }
-                }
-                if (prefix.bits || !cur.isStruct() || !cur.unpacked_dims.empty() || !cur.packed_dims.empty()) break;
-                const Type* fieldType = nullptr;
-                for (const auto& field : cur.structInfo().fields) {
-                    if (field.name == step.member) fieldType = field.type.get();
-                }
-                if (!fieldType) break;
-                prefix.leaf += "." + step.member;
-                const Type next = *fieldType;
-                cur = next;
-                continue;
+        auto selection = resolveWriteSelection(path, root.name, loc, ctx, true);
+        BlockWritePrefix prefix{std::move(selection.indexSuffix), std::nullopt};
+        if (selection.hasRangeSelect) prefix.bits = {{selection.rangeHigh, selection.rangeLow}};
+        if (selection.structArrayRange) {
+            const auto dim = selection.currentSelectedType->outerDim();
+            for (int64_t index = std::min(dim.left, dim.right); index <= std::max(dim.left, dim.right); ++index) {
+                prefixes[sym->id].push_back({prefix.leaf + "[" + std::to_string(index) + "]", std::nullopt});
             }
-            if (cur.hasElementLeaves() && !unionView) {  // element stored as its own leaf
-                if (step.select->kind != SyntaxKind::BitSelect) break;
-                const auto& expr = *step.select->as<BitSelectSyntax>().expr;
-                int64_t idx = 0;
-                try {
-                    idx = evaluateConstantExpr(&expr, ctx.params, ctx.sm, expr, &ctx.pkgRegistry,
-                                               ctx.constScope().withoutFunctionCalls());
-                } catch (const NotConstant&) {
-                    break;  // dynamic: the prefix is everything below this point
-                }
-                prefix.leaf += "[" + std::to_string(idx) + "]";
-                const Type next = cur.elementType();
-                cur = next;
-                continue;
-            }
-            try {  // packed bit / part select
-                const SelectPath path = resolveSelectPath(cur, {step.select}, ctx, std::nullopt);
-                const SelectStep& sel = path.steps.front();
-                if (sel.kind != SelectStep::Kind::Static) break;
-                bitBase += sel.lowOffset;
-                prefix.bits = {{bitBase + sel.width - 1, bitBase}};
-                cur = sel.after;
-            } catch (const CompilerError&) {
-                break;  // reported when the assignment itself is elaborated
-            }
+            return;
         }
         prefixes[sym->id].push_back(std::move(prefix));
     }

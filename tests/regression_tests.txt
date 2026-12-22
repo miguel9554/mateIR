@@ -375,7 +375,7 @@ packed_array_named_types PASS
 packed_array_named_types_unpacked_fail FAIL packed dimensions cannot be applied to a type that has unpacked dimensions
 packed_array_of_structs PASS
 packed_array_of_structs_oob_fail FAIL out of bounds
-packed_array_of_structs_range_fail FAIL Range-select on a packed array of structs is not supported
+packed_array_of_structs_range PASS
 packed_array_of_structs_unpacked_concat_fail FAIL Cannot concatenate an unpacked array constant
 packed_struct_array_port_conn PASS
 packed_member_pattern_items PASS
@@ -510,10 +510,10 @@ output_port_select_overlap_fail FAIL Overlapping partial writes for target 'v'
 const_select_localparam PASS
 packed_array_range_select PASS
 port_target_stale_seq PASS
-struct_array_range_rhs_fail FAIL Range-select on a packed array of structs is not supported
-struct_array_range_lhs_fail FAIL Range-select on a packed array of structs is not supported
-struct_array_range_localparam_fail FAIL Range-select on a packed array of structs is not supported
-struct_array_range_port_fail FAIL Range-select on a packed array of structs is not supported
+struct_array_range_rhs PASS
+struct_array_range_lhs PASS
+struct_array_range_localparam PASS
+struct_array_range_port PASS
 literal_types PASS
 param_literal_types PASS
 param_override_types PASS
@@ -791,7 +791,7 @@ event_level_list_fail FAIL event_level_list_fail.sv:5: && Event controls without
 event_level_slice_fail FAIL event_level_slice_fail.sv:5: && Event controls without edges are not supported
 unpacked_const_concat_fail FAIL unpacked_const_concat_fail.sv:9: && Array-valued expression used where scalar expression is required
 packed_struct_narrow_concat_fail FAIL packed_struct_narrow_concat_fail.sv:12: && Concatenation narrower than its packed struct-array target is not supported
-package_struct_array_range_fail FAIL package_struct_array_range_fail.sv:7: && Range-select on a packed array of structs is not supported
+package_struct_array_range PASS
 packed_struct_partial_range_fail FAIL packed_struct_partial_range_fail.sv:12: && Range-select on unpacked array is not supported
 cast_call_member_width PASS
 cast_call_zero_width_fail FAIL cast_call_zero_width_fail.sv:2: && must have positive width, got 0
@@ -802,3 +802,10 @@ cast_member_signal_fail FAIL cast_member_signal_fail.sv:8: && 'signal' is not a 
 cast_call_loop_var_fail FAIL cast_call_loop_var_fail.sv:13: && Variable 'j' is not constant in a width cast
 cast_call_formal_fail FAIL cast_call_formal_fail.sv:4: && Variable 'n' is not constant in a width cast
 cast_member_formal_fail FAIL cast_member_formal_fail.sv:7: && Variable 'c' is not constant in a width cast
+struct_array_ranges PASS
+struct_array_formal_select_fail FAIL struct_array_formal_select_fail.sv:4: && Select on flattened struct-array
+struct_array_return_select_fail FAIL struct_array_return_select_fail.sv:5: && Select on flattened struct-array
+struct_array_runtime_range_fail FAIL struct_array_runtime_range_fail.sv:6: && is not a constant
+struct_array_oob_range_fail FAIL struct_array_oob_range_fail.sv:5: && Packed index 4 out of bounds
+struct_array_reversed_range_fail FAIL struct_array_reversed_range_fail.sv:5: && opposite direction
+struct_array_unassigned_range_fail FAIL struct_array_unassigned_range_fail.sv:6: && read before assigned

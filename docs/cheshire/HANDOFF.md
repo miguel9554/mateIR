@@ -179,6 +179,11 @@ at `flat/0331_clint_reg_pkg.sv:69:28` with no new dimension diagnostics.
 - A nested `?:` with mixed signedness can extend an inner arm too early when assigned to a struct.
 - With `typedef logic signed [7:0] s8; typedef s8 [3:0] sm_t;`, `s[1]` loses its sign.
 - A packed array of a signed enum is treated as signed as a whole.
+- Found 2026-12-22 in the review of redesign step 1 (older bugs; probes in `build/snippets/rvidx1/`):
+  - `localparam p_t [1:0] L = AG;` with `AG` a 4-element pattern constant keeps all 4 elements (`convertConstantToType`, `k05.sv`).
+  - Flops assigned only in the `else` of an async reset, with no reset value, mismatch Verilator around reset (`h17b.sv`). Cause unknown.
+
+Since redesign step 1 the struct-array formal and return cases above are located errors, not silent.
 
 The saved subroutine patch in `docs/wip-subroutine-packed-types/` over-rejects `?:` with
 assignment-pattern arms.

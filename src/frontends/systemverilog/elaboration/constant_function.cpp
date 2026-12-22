@@ -30,6 +30,12 @@ ConstantValue zeroConstant(const Type& type) {
 }
 
 void ConstantPathStep::write(ConstantValue& base, ConstantValue value) const {
+    if (count) {
+        auto elements = base.asAggregate().elements;
+        for (size_t i = 0; i < count; ++i) elements.at(first + i) = value.element(i);
+        base = ConstantValue::aggregate(base.type(), std::move(elements));
+        return;
+    }
     if (element) {
         auto elements = base.asAggregate().elements;
         elements.at(*element) = std::move(value);

@@ -26,6 +26,30 @@ class Shape:
     member: str = ""
     unpacked: bool = False
     illegal: bool = False
+    lo: int = 0  # lowest index of the selected dimension
+    ascending: bool = False
+    others: tuple = ()  # (target, value) pairs driving what the selection does not reach
+
+    def index(self, i):
+        return self.lo + i
+
+    def selector(self, name, selector):
+        """The form's selector, written with this shape's declared indices."""
+        if name.startswith("runtime"):
+            return selector
+        if name == "out_of_bounds":
+            return selector
+        if name == "index":
+            return str(self.index(1))
+        if name == "range":
+            left, right = (1, 2) if self.ascending else (2, 1)
+            return f"{self.index(left)}:{self.index(right)}"
+        return f"{self.index(1)}+:2" if name == "indexed_up" else f"{self.index(2)}-:2"
+
+    def position(self, index):
+        """Element position, from the low end, of the bits of d it starts with."""
+        reverse = self.ascending and not self.unpacked
+        return self.count - 1 - (index - self.lo) if reverse else index - self.lo
 
     @property
     def value(self):
@@ -34,7 +58,7 @@ class Shape:
     def observe(self, count):
         if not self.unpacked:
             return self.value
-        return "{" + ", ".join(f"{self.value}[{i}]" for i in range(count - 1, -1, -1)) + "}"
+        return "{" + ", ".join(f"{self.value}[{self.index(i)}]" for i in range(count - 1, -1, -1)) + "}"
 
 
 TYPES = (
@@ -55,6 +79,20 @@ TYPES = (
           "logic [7:0]", 8, member=".a"),
     Shape("packed_struct_struct_array_field", "struct packed {word_t [3:0] a;} v;",
           "word_t", 8, member=".a"),
+    Shape("vector_ascending", "logic [0:3] v;", "logic", 1, ascending=True),
+    Shape("vector_offset", "logic [7:4] v;", "logic", 1, lo=4),
+    Shape("packed_dimensions_ascending", "logic [0:3][7:0] v;", "logic [7:0]", 8, ascending=True),
+    Shape("packed_struct_array_ascending", "word_t [0:3] v;", "word_t", 8, ascending=True),
+    Shape("packed_struct_array_offset", "word_t [7:4] v;", "word_t", 8, lo=4),
+    Shape("unpacked_array_ascending", "logic [7:0] v [0:3];", "logic [7:0]", 8, unpacked=True,
+          ascending=True),
+    Shape("unpacked_array_offset", "logic [7:0] v [7:4];", "logic [7:0]", 8, unpacked=True, lo=4),
+    Shape("unpacked_struct_array_ascending", "word_t v [2:5];", "word_t", 8, unpacked=True,
+          lo=2, ascending=True),
+    Shape("member_below_unpacked_array", "vec_t v [1:0];", "logic [7:0]", 8, member="[1].a",
+          others=(("v[0]", "'0"),)),
+    Shape("member_below_packed_array", "word_t [1:0] v;", "logic", 1, member="[1].data",
+          others=(("v[1].tag", "d[31:28]"), ("v[0]", "d[27:20]"))),
 )
 FORMS = (
     ("index", "1", (1,)),
@@ -65,31 +103,43 @@ FORMS = (
     ("indexed_down", "2-:2", (2, 1)),
     ("runtime_indexed_down", "i-:2", (2, 1)),
 )
-CONSUMERS = ("read", "write", "constant", "constant_write", "input_port", "output_port")
+CONSUMERS = ("read", "write", "flop_write", "constant", "constant_write", "input_port", "output_port")
 
 TYPEDEFS = """
 package matrix_types;
     typedef struct packed {logic [3:0] tag, data;} word_t;
     typedef union packed {logic [7:0] bits; word_t word;} union_t;
     typedef enum logic [7:0] { ZERO = 0, ONE = 1 } enum_t;
+    typedef struct packed {logic [3:0][7:0] a;} vec_t;
 endpackage
 """
 
 def constant_oracle(shape, indices, write):
-    # Verilator cannot fold some functions assigning into aggregates. The
-    # generated constant arguments are fixed, so compare the resulting bytes.
+    """Verilator folds these functions wrongly or not at all; the constant arguments are
+    fixed, so compare the resulting elements. `indices` is the selection, left to right."""
     d = 0xA1B2C3D4
-    if write:
-        low_bit = min(indices) * 8
-        mask = (1 << (len(indices) * 8)) - 1
-        value = (d & ~(mask << low_bit)) | (((d >> 16) & mask) << low_bit)
-        return f"32'h{value:08X}"
-    selected = (d >> (min(indices) * 8)) & ((1 << (len(indices) * 8)) - 1)
-    return f"{len(indices) * 8}'h{selected:X}"
+    mask = (1 << shape.width) - 1
+    elements = [(d >> (p * shape.width)) & mask for p in range(shape.count)]
+    positions = [shape.position(i) for i in indices]
+    if not write:
+        selected = 0
+        for p in positions:
+            selected = (selected << shape.width) | elements[p]
+        return f"{len(indices) * shape.width}'h{selected:X}"
+    for k, p in enumerate(positions):
+        if shape.unpacked and len(indices) > 1:
+            elements[p] = (d >> (((p + 2) % shape.count) * shape.width)) & mask
+        else:
+            elements[p] = (d >> (16 + (len(indices) - 1 - k) * shape.width)) & mask
+    value = sum(e << (p * shape.width) for p, e in enumerate(elements))
+    return f"{shape.count * shape.width}'h{value:X}"
 
 
 def source(shape, form, consumer):
-    name, selector, indices = form
+    name, selector, positions = form
+    selector = shape.selector(name, selector)
+    indices = positions if name == "out_of_bounds" else tuple(
+        sorted((shape.index(i) for i in positions), reverse=not shape.ascending))
     runtime = name.startswith("runtime")
     count = len(indices)
     width = shape.width * count
@@ -100,26 +150,40 @@ def source(shape, form, consumer):
     child = ""
     initializer = [f"{shape.value} = d[{full_width - 1}:0];"]
     if shape.unpacked:
-        initializer = [f"{shape.value}[{i}] = d[{i * shape.width} +: {shape.width}];"
+        initializer = [f"{shape.value}[{shape.index(i)}] = d[{i * shape.width} +: {shape.width}];"
                        for i in range(shape.count)]
     if shape.illegal:
         initializer = ["v.a = d[7:0];"]
+    initializer += [f"{target_name} = {value};" for target_name, value in shape.others]
     init = " ".join(initializer)
     replacement = f"{width}'(d[31:16])"
     if shape.element == "enum_t" and count == 1:
         replacement = "enum_t'(d[23:16])"
     if unpacked_slice:
-        replacement = "'{" + ", ".join(f"d[{i * shape.width} +: {shape.width}]" for i in indices) + "}"
+        # Other elements' bits, so that the write changes the value.
+        replacement = "'{" + ", ".join(
+            f"d[{(shape.position(i) + 2) % shape.count * shape.width} +: {shape.width}]"
+            for i in indices) + "}"
     observe = shape.observe(shape.count)
     if shape.illegal:
         observe = "v.a"
     viewed = target
+    slice_copy = ""
     if unpacked_slice:
-        viewed = "{>>{" + target + "}}"
-    if consumer in ("read", "write"):
+        # A slice is read through an array of its shape: mate has no streaming operator.
+        slice_copy = f"{shape.element} part [1:0];"
+        viewed = "{part[1], part[0]}"
+        init_copy = f" part = {target};"
+    if consumer == "flop_write":
+        flop_init = " ".join(line.replace(" = ", " <= ", 1) for line in initializer)
+        logic = (f"{shape.declaration} always_ff @(posedge clk) begin {flop_init} "
+                 f"if (d[0]) {target} <= {replacement}; end assign result = {observe};")
+    elif consumer in ("read", "write"):
         update = "" if consumer == "read" else f"{target} = {replacement};"
         expression = viewed if consumer == "read" else observe
-        logic = f"{shape.declaration} always_comb begin {init} {update} result = {expression}; end"
+        copy = init_copy if unpacked_slice and consumer == "read" else ""
+        declare = slice_copy if copy else ""
+        logic = f"{shape.declaration} {declare} always_comb begin {init} {update}{copy} result = {expression}; end"
     elif consumer in ("constant", "constant_write"):
         update = "" if consumer == "constant" else f"{target} = {replacement};"
         expression = viewed if consumer == "constant" else observe
@@ -129,15 +193,19 @@ def source(shape, form, consumer):
             shape.name == "packed_struct_vector_array_field"
             or shape.name == "packed_struct_struct_array_field" and name in ("index", "runtime_index", "range")
             or shape.name in ("unpacked_struct_array", "unpacked_struct_array_field") and count == 1
+            or count > 1 and (shape.unpacked or shape.element == "word_t")
+            or shape.name.startswith("unpacked_struct_array") or shape.others
         )
         logic = f"""
     function automatic logic [{result_width - 1}:0] eval(input logic [31:0] d, input int i);
         {shape.declaration}
+        {slice_copy if consumer == "constant" else ""}
         {init}
         {update}
+        {init_copy if unpacked_slice and consumer == "constant" else ""}
         return {expression};
     endfunction
-    localparam logic [{result_width - 1}:0] folded = eval(32'hA1B2C3D4, {2 if 'down' in name else 1});
+    localparam logic [{result_width - 1}:0] folded = eval(32'hA1B2C3D4, {shape.index(2 if 'down' in name else 1)});
 """
         if oracle:
             literal = constant_oracle(shape, indices, consumer == "constant_write")
@@ -160,16 +228,17 @@ def source(shape, form, consumer):
             drive = f"assign y[1] = x[{width - 1}:{shape.width}]; assign y[0] = x[{shape.width - 1}:0];"
         child = f"module sub import matrix_types::*; (input logic [{width - 1}:0] x, output {port}); {drive} endmodule"
         outside = []
-        if not shape.illegal and shape.name != "packed_struct":
+        outside += [f"assign {target_name} = {value};" for target_name, value in shape.others]
+        if not shape.illegal:
             for i in range(shape.count):
-                if i not in indices:
+                if shape.index(i) not in indices:
                     fill = f"d[{i * shape.width} +: {shape.width}]"
                     if shape.element == "enum_t":
                         fill = f"enum_t'({fill})"
-                    outside.append(f"assign {shape.value}[{i}] = {fill};")
+                    outside.append(f"assign {shape.value}[{shape.index(i)}] = {fill};")
         logic = (f"{shape.declaration} sub u(.x(d[{width - 1}:0]), .y({target}));"
                  f" {' '.join(outside)} assign result = {observe};")
-    index = "1 + int'(idx)" if "down" not in name else "2 + int'(idx)"
+    index = f"{shape.index(2 if 'down' in name else 1)} + int'(idx)"
     return TYPEDEFS + f"""
 module matrix import matrix_types::*; (
     input logic clk, input logic [31:0] d, input logic idx, output logic [{result_width - 1}:0] q

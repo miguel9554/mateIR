@@ -10,8 +10,40 @@
 //   - a plain vector (no packed dim) is [width-1:0]
 
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
+#include "frontends/systemverilog/elaboration/access_path.h"
+
+#include <functional>
+#include <span>
 
 namespace mate {
+
+// A contiguous interval in declaration order. Offsets are measured from the
+// low end of the storage, including across unpacked elements.
+struct Place {
+    Type type;
+    int64_t lowBit;
+    int64_t width;
+    bool packedSelection = false;
+};
+
+struct LeafSegment {
+    size_t leaf;
+    int64_t leafLow;
+    int64_t width;
+    int64_t valueLow;
+};
+
+using IndexEval = std::function<std::optional<int64_t>(const slang::syntax::ExpressionSyntax*, bool)>;
+
+// The callback's second argument is true for an operand that must be constant.
+// A nonconstant index or indexed-select base has no static location.
+std::optional<Place> resolvePlace(const Type& root, std::span<const AccessStep> steps,
+                                  const IndexEval& evaluate,
+                                  std::vector<Place>* prefixes = nullptr,
+                                  bool writeTarget = false);
+std::vector<LeafSegment> segments(const Type& root, const Place& place,
+                                  std::vector<AggregateLeafBinding>* bindings = nullptr,
+                                  const std::string& baseName = {});
 
 enum class SelectOp { Element, IndexedUp, IndexedDown };
 

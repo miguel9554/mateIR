@@ -977,57 +977,15 @@ void resolveNamedPortConnection(
                 }
             }
 
-            // An element stored as separate leaves can bind directly to the child output.
-            if (path.root.expression == expr && path.root.package.empty()) {
-                const auto& baseName = path.root.name;
-                const bool allIndices = std::ranges::all_of(path.steps, [](const auto& step) {
-                    return step.kind == AccessStep::Kind::Index;
-                });
-                const Type* declared = lookupDeclaredType(baseName, ctx, eloc);
-                if (allIndices && declared && declared->hasElementLeaves()) {
-                    Type elem = *declared;
-                    std::string elemBase = baseName;
-                    bool ok = true;
-                    for (const auto& step : path.steps) {
-                        const int64_t i = evaluateConstantExpr(
-                            step.first, ctx.params, ctx.sm, *step.selector, &ctx.pkgRegistry, ctx.constScope());
-                        if (!elem.hasElementLeaves()) { ok = false; break; }
-                        const Dimension& dim = elem.outerDim();
-                        const int64_t lo = std::min(dim.left, dim.right);
-                        const int64_t hi = std::max(dim.left, dim.right);
-                        if (i < lo || i > hi)
-                            throw CompilerError(
-                                "Select index " + std::to_string(i) + " on '" + baseName +
-                                "' is out of bounds [" + std::to_string(dim.left) + ":" +
-                                std::to_string(dim.right) + "]", eloc);
-                        elem = elem.elementType();
-                        elemBase += "[" + std::to_string(i) + "]";
-                    }
-                    if (ok && (elem.isSingleStruct() || elem.hasElementLeaves())) {
-                        if (!outputPort->type.isStruct() && outputPort->type.unpacked_dims.empty() &&
-                                !elem.isPackedStruct())
-                            throw CompilerError(
-                                "Output port '" + portName + "' is not an aggregate but '" +
-                                elemBase + "' is", eloc);
-                        connectOutputPortLeaves(graph, binding, *outputPort, elemBase, elem, ctx, eloc);
-                        return;
-                    }
-                }
-            }
-
-            // Any other target is driven exactly like the left side of an assignment: the
-            // placeholder is the value, and member / unpacked / packed selects resolve
-            // through the assignment path (SelectPath for packed offsets).
+            // The target is driven exactly like the left side of an assignment: the
+            // placeholder is the value, and resolvePlace() resolves the selects.
             if (ctx.in_procedural_block)
                 throw CompilerError(
                     "Output port connection '" + portName +
                     "' elaborated inside a procedural block", eloc);
             ExprValue value{.type = outputPort->type, .scalar = nullptr,
                             .leaves = {}, .leaf_paths = {}};
-            const bool rangeTarget = std::ranges::any_of(path.steps, [](const auto& step) {
-                return step.kind == AccessStep::Kind::Range;
-            });
-            if (!outputPort->type.unpacked_dims.empty() || (rangeTarget && outputPort->type.isStruct())) {
+            if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
                 for (const auto& leaf : outputPort->binding.aggregate_leaves) {
                     auto* placeholder = getOrCreateOutputPlaceholder(
                         graph, binding, portName, leaf.name, leaf.path, leaf.leaf_type);

@@ -78,8 +78,6 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const ConstantValue& cv,
                                             const std::optional<SourceLoc>& loc,
                                             DFG& graph);
-static ExprValue selectStaticElement(const ExprValue& value, int64_t idx,
-                                    const std::optional<SourceLoc>& loc);
 static ExprValue selectDynamicElement(const ExprValue& value,
                                        const ExprValue& selector,
                                        ResolutionContext& ctx,
@@ -89,14 +87,6 @@ static ExprValue selectDynamicPackedElement(const ExprValue& value,
                                               const ExprValue& selector,
                                               ResolutionContext& ctx,
                                               const std::optional<SourceLoc>& loc);
-static ExprValue selectStructField(const ExprValue& value,
-                                   const std::string& fieldName,
-                                   ResolutionContext& ctx,
-                                   const std::optional<SourceLoc>& loc);
-static ExprValue applySelector(const ExprValue& input,
-                               const SelectorSyntax& selector,
-                               ResolutionContext& ctx,
-                               const std::optional<SourceLoc>& loc);
 static std::string frontendTypeName(const Type& type);
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
                                    const ExprValue& rhs,
@@ -502,63 +492,6 @@ static std::shared_ptr<const UnassignedRead> leafUnassigned(const ExprValue& val
     return i < value.leaf_unassigned.size() ? value.leaf_unassigned[i] : nullptr;
 }
 
-// The markers of leaves [start, start + count) of `value`; empty when none is set.
-static std::vector<std::shared_ptr<const UnassignedRead>> leafUnassignedRange(
-        const ExprValue& value, size_t start, size_t count) {
-    std::vector<std::shared_ptr<const UnassignedRead>> out;
-    bool any = false;
-    for (size_t i = 0; i < count; ++i) {
-        out.push_back(leafUnassigned(value, start + i));
-        any = any || out.back();
-    }
-    if (!any) out.clear();
-    return out;
-}
-
-static ExprValue selectStaticElement(const ExprValue& value, int64_t idx,
-                                    const std::optional<SourceLoc>& loc) {
-    if (!value.type.hasElementLeaves()) {
-        throw CompilerError("Static element index on non-array expression");
-    }
-    const Dimension dim = value.type.outerDim();
-    size_t pos;
-    try {
-        pos = linearUnpackedIndex({dim}, {idx});
-    } catch (const CompilerError& error) {
-        throw CompilerError(error.what(), loc);
-    }
-    Type childType = value.type.elementType();
-    size_t groupSize = aggregateValueLeafCount(childType);
-    size_t start = pos * groupSize;
-    if (start + groupSize > value.leaves.size()) {
-        throw CompilerError("Static unpacked index leaf range out of bounds");
-    }
-    if (childType.unpacked_dims.empty() && !childType.isStruct()) {
-        return ExprValue{.type = childType, .scalar = value.leaves[start], .leaves = {}, .leaf_paths = {},
-                         .leaf_types = {}, .fill_literal = false,
-                         .unassigned = leafUnassigned(value, start)};
-    }
-    std::vector<AggregatePath> childPaths;
-    childPaths.reserve(groupSize);
-    for (size_t i = 0; i < groupSize; ++i) {
-        AggregatePath path = value.leaf_paths[start + i];
-        if (!path.empty()) path.erase(path.begin());
-        childPaths.push_back(std::move(path));
-    }
-    return ExprValue{
-        .type = childType,
-        .scalar = nullptr,
-        .leaves = std::vector<DFGNode*>(value.leaves.begin() + start,
-                                        value.leaves.begin() + start + groupSize),
-        .leaf_paths = std::move(childPaths),
-        .leaf_types = std::vector<Type>(value.leaf_types.begin() + start,
-                                        value.leaf_types.begin() + start + groupSize),
-        .fill_literal = false,
-        .unassigned = nullptr,
-        .leaf_unassigned = leafUnassignedRange(value, start, groupSize),
-    };
-}
-
 // Keys of a dynamic read on a self-determined selector (IEEE 1800-2023 §11.5.1). The index of
 // each key is a source index (not an offset); only indices the selector type can represent get
 // a key, and the key is the index's raw bit pattern at the selector width.
@@ -742,77 +675,53 @@ static std::shared_ptr<const UnassignedRead> sliceUnassigned(
     return narrowed;
 }
 
-static ExprValue selectStructField(const ExprValue& value,
-                                   const std::string& fieldName,
-                                   ResolutionContext& ctx,
-                                   const std::optional<SourceLoc>& loc) {
-    if (value.type.isUnion()) {
-        const auto [type, low] = packedMemberView(value.type, fieldName, loc);
-        ExprValue view = value;
-        view.type = type;
-        if (type.isStruct()) return buildAggregateLeavesFromScalar(view, type, ctx, loc);
-        return view;
-    }
-    if (!value.type.isStruct()) {
-        throw CompilerError("Member access on non-struct expression", loc);
-    }
-    if (value.type.isPackedStruct() && value.type.isSingleStruct() && value.scalar) {
-        return selectStructField(buildAggregateLeavesFromScalar(value, value.type, ctx, loc),
-                                 fieldName, ctx, loc);
-    }
-    const auto& fields = value.type.structInfo().fields;
-    const Type* fieldType = nullptr;
-    for (const auto& field : fields) {
-        if (field.name == fieldName) {
-            fieldType = field.type.get();
-            break;
+static ExprValue readStaticPlace(const ExprValue& value, const Place& place,
+                                 ResolutionContext& ctx, const std::optional<SourceLoc>& loc,
+                                 bool rangeRead) {
+    const bool aggregate = place.type.isAggregate();
+    ExprValue result{.type = place.type, .scalar = nullptr, .leaves = {}, .leaf_paths = {}};
+    std::vector<AggregateLeafBinding> selectedPlan;
+    if (aggregate) collectAggregateLeafPlan(place.type, "", {}, selectedPlan);
+    const auto layout = segments(value.type, place);
+    for (const auto& segment : layout) {
+        DFGNode* node = value.scalar ? value.scalar : value.leaves.at(segment.leaf);
+        const Type& sourceType = value.scalar ? value.type : value.leaf_types.at(segment.leaf);
+        auto marker = value.scalar ? value.unassigned : leafUnassigned(value, segment.leaf);
+        const bool fullLeaf = !segment.leafLow && segment.width == sourceType.width;
+        const bool preserveSlice = place.packedSelection && !aggregate && layout.size() == 1;
+        if (!fullLeaf || preserveSlice) {
+            node = ctx.graph.slice(node, ctx.graph.constant(segment.leafLow + segment.width - 1),
+                                   ctx.graph.constant(segment.leafLow));
+            node->type = preserveSlice ? dfgWidthType(place.type)
+                                       : dfgWidthType(static_cast<int>(segment.width));
+            node->loc = loc;
+            marker = sliceUnassigned(marker, segment.leafLow, segment.width);
+        }
+        if (aggregate) {
+            result.leaf_paths.push_back(selectedPlan.at(result.leaves.size()).path);
+            result.leaf_types.push_back(fullLeaf ? sourceType : selectedPlan.at(result.leaves.size()).leaf_type);
+            result.leaf_unassigned.push_back(std::move(marker));
+            result.leaves.push_back(node);
+        } else if (layout.size() == 1) {
+            result.scalar = node;
+            result.unassigned = std::move(marker);
+        } else {
+            if (marker && !ctx.in_unevaluated_operand) throwReadBeforeAssigned(*marker, marker->ranges, loc);
+            result.leaves.push_back(node);
         }
     }
-    if (!fieldType) {
-        throw CompilerError(
-            std::format("Unknown field '{}' on struct type '{}'", fieldName, value.type.structInfo().type_name),
-            loc);
+    if (!aggregate && !result.scalar) {
+        result.scalar = ctx.graph.concat(result.leaves);
+        result.scalar->type = dfgWidthType(place.type);
+        result.scalar->loc = loc;
+        result.leaves.clear();
     }
-
-    AggregatePathElem elem{
-        .kind = AggregatePathElemKind::Field,
-        .field_name = fieldName,
-        .index = 0,
-    };
-    std::vector<DFGNode*> leaves;
-    std::vector<AggregatePath> paths;
-    std::vector<Type> leafTypes;
-    std::vector<std::shared_ptr<const UnassignedRead>> leafMarkers;
-    bool anyMarker = false;
-    for (size_t i = 0; i < value.leaves.size(); ++i) {
-        if (i >= value.leaf_paths.size() || value.leaf_paths[i].empty()) continue;
-        const auto& head = value.leaf_paths[i].front();
-        if (head.kind == elem.kind && head.field_name == elem.field_name) {
-            leafMarkers.push_back(leafUnassigned(value, i));
-            anyMarker = anyMarker || leafMarkers.back();
-            leaves.push_back(value.leaves[i]);
-            leafTypes.push_back(value.leaf_types.at(i));
-            AggregatePath tail = value.leaf_paths[i];
-            tail.erase(tail.begin());
-            paths.push_back(std::move(tail));
-        }
-    }
-    if (leaves.empty()) {
-        throw CompilerError(
-            std::format("Unknown field '{}' on struct type '{}'", fieldName, value.type.structInfo().type_name),
-            loc);
-    }
-    Type outType = *fieldType;
-    if (!outType.unpacked_dims.empty() || outType.isStruct()) {
-        if (!anyMarker) leafMarkers.clear();
-        return ExprValue{.type = outType, .scalar = nullptr, .leaves = std::move(leaves),
-                         .leaf_paths = std::move(paths), .leaf_types = std::move(leafTypes),
-                         .fill_literal = false, .unassigned = nullptr,
-                         .leaf_unassigned = std::move(leafMarkers)};
-    }
-    return ExprValue{.type = outType, .scalar = leaves.front(), .leaves = {}, .leaf_paths = {},
-                     .leaf_types = {}, .fill_literal = false, .unassigned = leafMarkers.front()};
+    result.range_value = rangeRead && aggregate &&
+                         (!place.type.unpacked_dims.empty() ||
+                          (place.type.isStruct() && !place.type.packed_dims.empty()));
+    return result;
 }
+
 
 // Lowers one dynamic indexed part-select ([i +: w] / [i -: w]) over `value`: one exact key per
 // start index the selector can represent whose window intersects the dimension. A partly
@@ -861,81 +770,32 @@ static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep
     return buildDynamicReadMux(ctx, sel, reads, flat, loc);
 }
 
-static ExprValue applySelector(const ExprValue& input,
-                               const SelectorSyntax& selector,
-                               ResolutionContext& ctx,
-                               const std::optional<SourceLoc>& loc) {
-    ExprValue value = input;
-    if (selector.kind == SyntaxKind::BitSelect && value.type.hasElementLeaves()) {
-        const auto& bitSelect = selector.as<BitSelectSyntax>();
-        std::optional<int64_t> constIdx;
-        try {
-            constIdx = evaluateConstantExpr(bitSelect.expr, ctx.params, ctx.sm, *bitSelect.expr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
-        } catch (const NotConstant&) {
-            // Not a constant index: dynamic select below.
-        }
-        if (constIdx) {
-            return selectStaticElement(value, *constIdx, loc);
-        }
-        const ExprValue selectorValue = buildScalarExprValue(bitSelect.expr, ctx);
-        return selectDynamicElement(value, selectorValue, ctx, loc);
+static ExprValue applyRuntimeSelector(const ExprValue& value,
+                                      const AccessStep& access,
+                                      ResolutionContext& ctx,
+                                      const std::optional<SourceLoc>& loc) {
+    if (access.kind == AccessStep::Kind::Index && value.type.hasElementLeaves()) {
+        return selectDynamicElement(value, buildScalarExprValue(access.first, ctx), ctx, loc);
     }
-    if (selector.kind == SyntaxKind::BitSelect) {
-        if (!value.scalar) {
-            throw CompilerError("Packed bit-select on aggregate-valued expression", loc);
-        }
-    } else if (selector.kind == SyntaxKind::SimpleRangeSelect ||
-               selector.kind == SyntaxKind::AscendingRangeSelect ||
-               selector.kind == SyntaxKind::DescendingRangeSelect) {
-        if (value.type.hasElementLeaves()) {
-            validateArraySliceDirection(value.type.outerDim(), selector, ctx, loc);
-        }
-        if (value.type.isStruct() && !value.type.packed_dims.empty() &&
-            value.type.unpacked_dims.empty()) {
-            if (selector.kind != SyntaxKind::SimpleRangeSelect || value.leaves.empty()) {
-                throw CompilerError("Range-select on a packed array of structs is not supported", loc);
-            }
-            const auto path = resolveSelectPath(value.type, {&selector}, ctx, loc);
-            const auto& step = path.steps.front();
-            const Type element = value.type.elementType();
-            const size_t group = aggregateValueLeafCount(element);
-            const size_t start = (value.type.width - step.lowOffset - step.width) / element.width * group;
-            const size_t count = static_cast<size_t>(step.after.outerDim().size()) * group;
-            return ExprValue{
-                .type = step.after,
-                .leaves = {value.leaves.begin() + start, value.leaves.begin() + start + count},
-                .leaf_paths = {value.leaf_paths.begin() + start, value.leaf_paths.begin() + start + count},
-                .leaf_types = {value.leaf_types.begin() + start, value.leaf_types.begin() + start + count},
-                .leaf_unassigned = leafUnassignedRange(value, start, count),
-                .struct_array_range = true,
-            };
-        }
-        if (value.type.isUnpackedStruct()) {
-            throw CompilerError("Range-select of an unpacked struct is not allowed", loc);
-        }
-        if (!value.scalar || !value.type.unpacked_dims.empty() || value.type.isStruct()) {
-            throw CompilerError("Range-select on unpacked array is not supported", loc);
-        }
-    } else {
-        throw CompilerError("Unsupported selector kind: " + std::string(toString(selector.kind)), loc);
+    if (value.type.isUnpackedStruct() && access.kind != AccessStep::Kind::Index) {
+        throw CompilerError("Range-select of an unpacked struct is not allowed", loc);
     }
-
-    // Offsets and result types come only from the SelectPath.
-    const SelectPath path = resolveSelectPath(value.type, {&selector}, ctx, loc);
+    if (access.kind != AccessStep::Kind::Index && value.type.isStruct() &&
+        !value.type.packed_dims.empty() && value.type.unpacked_dims.empty()) {
+        throw CompilerError("Range-select on a packed array of structs is not supported", loc);
+    }
+    if (!value.scalar) {
+        throw CompilerError(access.kind == AccessStep::Kind::Index
+            ? "Packed bit-select on aggregate-valued expression"
+            : "Range-select on unpacked array is not supported", loc);
+    }
+    const SelectPath path = resolveSelectPath(value.type, {access.selector}, ctx, loc);
     const SelectStep& step = path.steps.front();
-    if (step.kind == SelectStep::Kind::Static) {
-        auto selected = sliceUnassigned(value.unassigned, step.lowOffset, step.width);
-        auto* sliceNode = ctx.graph.slice(value.scalar,
-                                          ctx.graph.constant(step.lowOffset + step.width - 1),
-                                          ctx.graph.constant(step.lowOffset));
-        sliceNode->loc = loc;
-        sliceNode->type = dfgWidthType(step.after);
-        return ExprValue{.type = step.after, .scalar = sliceNode, .leaves = {}, .leaf_paths = {},
-                         .leaf_types = {}, .fill_literal = false, .unassigned = std::move(selected)};
+    if (step.kind != SelectStep::Kind::Dynamic) {
+        throw CompilerError("Static selector reached runtime read lowering", loc);
     }
     if (step.op == SelectOp::Element) {
-        const ExprValue selector = buildScalarExprValue(step.index, ctx);
-        return selectDynamicPackedElement(value, step, selector, ctx, loc);
+        return selectDynamicPackedElement(value, step, buildScalarExprValue(step.index, ctx), ctx, loc);
     }
     DFGNode* node = lowerDynamicIndexedPart(value, step, ctx, loc);
     node->type = dfgWidthType(step.after);
@@ -975,18 +835,33 @@ bool typeContainsStructValue(const Type& type) {
     return typeContainsStructValue(elem);
 }
 
-bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs, bool outerPackedSizeOnly) {
-    if (lhs.width != rhs.width || lhs.unpacked_dims != rhs.unpacked_dims) {
+bool sameUnpackedShape(const std::vector<Dimension>& lhs, const std::vector<Dimension>& rhs,
+                       bool outerSizeOnly) {
+    if (lhs == rhs) return true;
+    return outerSizeOnly && !lhs.empty() && lhs.size() == rhs.size() &&
+           lhs.front().size() == rhs.front().size() &&
+           std::equal(lhs.begin() + 1, lhs.end(), rhs.begin() + 1);
+}
+
+bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs, bool outerSizeOnly) {
+    if (lhs.width != rhs.width ||
+        !sameUnpackedShape(lhs.unpacked_dims, rhs.unpacked_dims, outerSizeOnly)) {
         return false;
     }
     // Integral elements (a union is one) connect by width even when their packed ranges or
     // signs differ.
     if (!lhs.isStruct() && !rhs.isStruct()) return true;
-    if (!lhs.isStruct() || !rhs.isStruct() || lhs.packed_dims.size() != rhs.packed_dims.size()) return false;
-    if (outerPackedSizeOnly && lhs.unpacked_dims.empty() && !lhs.packed_dims.empty()) {
-        if (lhs.outerDim().size() != rhs.outerDim().size() ||
-            !std::equal(lhs.packed_dims.begin() + 1, lhs.packed_dims.end(),
-                        rhs.packed_dims.begin() + 1)) return false;
+    if (!lhs.isStruct() || !rhs.isStruct()) return false;
+    if (outerSizeOnly && lhs.unpacked_dims.empty() && lhs.packed_dims != rhs.packed_dims) {
+        // Both ranges of equal size, or a one-element range against a single struct (the widths
+        // are equal, so the extra outer dimension has size one).
+        const auto& longer = lhs.packed_dims.size() >= rhs.packed_dims.size() ? lhs : rhs;
+        const auto& shorter = &longer == &lhs ? rhs : lhs;
+        const size_t extra = longer.packed_dims.size() - shorter.packed_dims.size();
+        if (extra > 1 || longer.packed_dims.empty()) return false;
+        if (!extra && longer.outerDim().size() != shorter.outerDim().size()) return false;
+        if (!std::equal(longer.packed_dims.begin() + 1, longer.packed_dims.end(),
+                        shorter.packed_dims.begin() + (extra ? 0 : 1))) return false;
     } else if (lhs.packed_dims != rhs.packed_dims) {
         return false;
     }
@@ -1096,7 +971,8 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
 static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
                                const ExprValue& falseValue, ResolutionContext& ctx,
                                const std::optional<SourceLoc>& loc) {
-    if (!sameAggregateStructTypedefShape(trueValue.type, falseValue.type)) {
+    const bool rangeArm = trueValue.range_value || falseValue.range_value;
+    if (!sameAggregateStructTypedefShape(trueValue.type, falseValue.type, rangeArm)) {
         throw CompilerError("whole-struct conditional requires matching typedef names", loc);
     }
     if (trueValue.leaves.size() != falseValue.leaves.size() ||
@@ -1108,7 +984,8 @@ static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
     std::vector<Type> leafTypes;
     leaves.reserve(trueValue.leaves.size());
     for (size_t i = 0; i < trueValue.leaves.size(); ++i) {
-        if (!aggregatePathEqual(trueValue.leaf_paths[i], falseValue.leaf_paths[i])) {
+        // The arms of a range keep their own numbering; leaves pair by position.
+        if (!rangeArm && !aggregatePathEqual(trueValue.leaf_paths[i], falseValue.leaf_paths[i])) {
             throw CompilerError("whole-struct conditional leaf path mismatch", loc);
         }
         ExprValue lhsLeaf{.type = trueValue.leaf_types.at(i), .scalar = trueValue.leaves[i],
@@ -1130,6 +1007,7 @@ static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
         .leaves = std::move(leaves),
         .leaf_paths = trueValue.leaf_paths,
         .leaf_types = std::move(leafTypes),
+        .range_value = rangeArm,
     };
 }
 
@@ -1155,7 +1033,8 @@ ExprValue buildConditionalExprValueForTarget(
     ExprValue falseValue = buildValueForTargetType(
         cond.right, targetType, ctx, loc, allowAggregateScalarBroadcast);
 
-    if (!sameAggregateStructTypedefShape(trueValue.type, falseValue.type)) {
+    const bool rangeArm = trueValue.range_value || falseValue.range_value;
+    if (!sameAggregateStructTypedefShape(trueValue.type, falseValue.type, rangeArm)) {
         throw CompilerError("whole-struct conditional requires matching typedef names", loc);
     }
     if (trueValue.leaves.size() != falseValue.leaves.size() ||
@@ -2545,16 +2424,57 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                 }
                 if (firstStep == 0) value = exprValueFromIdentifierRaw(root.name, root.loc, ctx);
             }
-            for (size_t i = firstStep; i < path.steps.size(); ++i) {
-                const auto& step = path.steps[i];
-                const auto loc = resolveSourceLoc(*step.owner, ctx.sm);
-                if (step.kind == AccessStep::Kind::Member) {
-                    value = selectStructField(value, step.member, ctx, loc);
-                } else {
-                    value = applySelector(value, *step.selector, ctx, loc);
-                    if (value.type.hasElementLeaves() && value.leaves.empty()) {
-                        throw CompilerError("Array expression has no leaf binding", loc);
+            while (firstStep < path.steps.size()) {
+                const auto remaining = std::span(path.steps).subspan(firstStep);
+                std::vector<Place> prefixes;
+                resolvePlace(value.type, remaining,
+                    [&](const ExpressionSyntax* index, bool required) -> std::optional<int64_t> {
+                        try {
+                            return evaluateConstantExpr(index, ctx.params, ctx.sm, *index,
+                                &ctx.pkgRegistry, required ? ctx.constScope()
+                                                           : ctx.constScope().withoutFunctionCalls());
+                        } catch (const NotConstant&) {
+                            if (required) throw;
+                            return std::nullopt;
+                        }
+                    }, &prefixes);
+
+                // Preserve the field slice nodes generated at scalar view boundaries.
+                int64_t viewLow = 0;
+                if (!prefixes.empty() && value.scalar && value.type.isStruct()) {
+                    value = buildAggregateLeavesFromScalar(value, value.type, ctx,
+                        resolveSourceLoc(*remaining.front().owner, ctx.sm));
+                }
+                bool viewIsFinal = false;
+                for (size_t i = 0; i < prefixes.size(); ++i) {
+                    const Type& before = i == 0 ? value.type : prefixes[i - 1].type;
+                    if (!before.isUnion() || !prefixes[i].type.isStruct()) continue;
+                    if (i != 0) {
+                        Place parent = prefixes[i - 1];
+                        parent.lowBit -= viewLow;
+                        value = readStaticPlace(value, parent, ctx,
+                            resolveSourceLoc(*remaining[i - 1].owner, ctx.sm), false);
                     }
+                    value.type = prefixes[i].type;
+                    value = buildAggregateLeavesFromScalar(value, value.type, ctx,
+                        resolveSourceLoc(*remaining[i].owner, ctx.sm));
+                    viewLow = prefixes[i].lowBit;
+                    viewIsFinal = i + 1 == prefixes.size();
+                }
+                if (!prefixes.empty() && !viewIsFinal) {
+                    auto selected = prefixes.back();
+                    selected.lowBit -= viewLow;
+                    const auto& step = remaining[prefixes.size() - 1];
+                    value = readStaticPlace(value, selected, ctx, resolveSourceLoc(*step.owner, ctx.sm),
+                                            step.kind != AccessStep::Kind::Index &&
+                                            step.kind != AccessStep::Kind::Member);
+                }
+
+                firstStep += prefixes.size();
+                if (firstStep < path.steps.size()) {
+                    const auto& runtime = path.steps[firstStep++];
+                    value = applyRuntimeSelector(value, runtime, ctx,
+                                                 resolveSourceLoc(*runtime.owner, ctx.sm));
                 }
             }
             if (!root.package.empty() && ieee::checkEnabled() && value.scalar) {
@@ -2636,7 +2556,7 @@ static std::optional<ExprValue> defaultOfStructType(const ExpressionSyntax* defa
         return buildValueForTargetType(defaultExpr, type, ctx, loc, true);
     }
     ExprValue value = buildExprValue(defaultExpr, ctx);
-    if (!sameAggregateStructTypedefShape(value.type, type)) return std::nullopt;
+    if (!sameAggregateStructTypedefShape(value.type, type, value.range_value)) return std::nullopt;
     return value;
 }
 
@@ -2651,7 +2571,7 @@ static ExprValue buildMemberDefault(const ExpressionSyntax* expr, const Type& ty
         return buildValueForTargetType(expr, type, ctx, loc, true);
     }
     ExprValue whole = buildExprValue(expr, ctx);
-    if (sameAggregateStructTypedefShape(whole.type, type)) return whole;
+    if (sameAggregateStructTypedefShape(whole.type, type, whole.range_value)) return whole;
 
     const ExprValue element = buildMemberDefault(expr, type.elementType(), patternExpr, ctx, loc);
     std::vector<DFGNode*> leaves;
@@ -2920,7 +2840,7 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
         }
         ExprValue value = buildExprValue(expr, ctx);
-        if (!sameAggregateStructTypedefShape(value.type, targetType, value.struct_array_range)) {
+        if (!sameAggregateStructTypedefShape(value.type, targetType, value.range_value)) {
             bool rhsStructAggregate = typeContainsStructValue(value.type);
             if (rhsStructAggregate) {
                 throw CompilerError("whole-struct assignment requires matching typedef names", loc);
@@ -2951,6 +2871,17 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
         }
         if (targetType.isStruct() && value.scalar && value.leaves.empty()) {
             return buildAggregateLeavesFromScalar(value, targetType, ctx, loc);
+        }
+        if (value.range_value) {
+            // The value takes the target's numbering.
+            if (!value.leaves.empty()) {
+                std::vector<AggregateLeafBinding> plan;
+                collectAggregateLeafPlan(targetType, "", {}, plan);
+                value.leaf_paths.clear();
+                for (const auto& leaf : plan) value.leaf_paths.push_back(leaf.path);
+            }
+            value.type = targetType;
+            value.range_value = false;
         }
         return value;
     }

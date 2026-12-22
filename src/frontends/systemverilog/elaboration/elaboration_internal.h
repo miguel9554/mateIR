@@ -425,7 +425,9 @@ struct ExprValue {
     // other use needs the value complete (requireAssigned).
     std::shared_ptr<const UnassignedRead> unassigned;
     std::vector<std::shared_ptr<const UnassignedRead>> leaf_unassigned;
-    bool struct_array_range = false;
+    // Read through a range or indexed select: its outer dimension compares by size, and a
+    // one-element range of a struct array is also a single struct.
+    bool range_value = false;
 };
 
 // The leaf types of aggregate `type`, in collectAggregateLeafPlan order.

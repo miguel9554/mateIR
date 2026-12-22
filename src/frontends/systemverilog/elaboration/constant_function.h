@@ -22,6 +22,9 @@ struct ConstantPathStep {
     Type type;
     std::optional<size_t> element;
     int lowBit = 0;
+    // A slice of an unpacked array: `count` elements from position `first` (0 = none).
+    size_t first = 0;
+    size_t count = 0;
 
     ConstantValue read(const ConstantValue& base) const;
     void write(ConstantValue& base, ConstantValue value) const;

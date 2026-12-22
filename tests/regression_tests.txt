@@ -486,9 +486,9 @@ concat_select_dynamic PASS
 concat_select_static PASS
 concat_select_indexed PASS
 concat_select_forms PASS
-packed_chain_select_multi_oob_fail FAIL packed_chain_select_multi_oob_fail.v:6:16: Packed index 4 out of bounds [3:0]
-packed_chain_select_plain_range_oob_fail FAIL packed_chain_select_plain_range_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]
-packed_chain_select_plain_indexed_oob_fail FAIL packed_chain_select_plain_indexed_oob_fail.v:5:16: Packed index 9 out of bounds [7:0]
+packed_chain_select_multi_oob_fail FAIL packed_chain_select_multi_oob_fail.v:6:17: Packed index 4 out of bounds [3:0]
+packed_chain_select_plain_range_oob_fail FAIL packed_chain_select_plain_range_oob_fail.v:5:18: Packed index 9 out of bounds [7:0]
+packed_chain_select_plain_indexed_oob_fail FAIL packed_chain_select_plain_indexed_oob_fail.v:5:18: Packed index 9 out of bounds [7:0]
 chain_select_unpacked_elem PASS
 chain_select_struct_member PASS
 chain_select_gen_flop PASS
@@ -499,13 +499,13 @@ lhs_dynamic_select_forms PASS
 lhs_struct_member_select PASS
 dyn_elem_write_multi PASS
 int_atom_select PASS
-struct_whole_part_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet
+struct_whole_part_select_write PASS
 struct_whole_dynamic_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet
 output_port_select_targets PASS
 output_port_select_dynamic_fail FAIL requires constant select indices
 output_port_select_oob_fail FAIL Packed index 9 out of bounds
 output_port_select_chain_oob_fail FAIL Packed index 3 out of bounds [2:1]
-output_port_select_struct_fail FAIL Bit/part-select write to packed struct 's' is not supported yet
+output_port_select_struct_fail FAIL output_port_select_struct_fail.sv:11: && Struct member 's.a' is never driven
 output_port_select_overlap_fail FAIL Overlapping partial writes for target 'v'
 const_select_localparam PASS
 packed_array_range_select PASS
@@ -737,7 +737,7 @@ union_dims_fail FAIL union_dims_fail.sv:8:13: packed dimensions on a union decla
 union_anonymous_member PASS
 union_unpacked_member_fail FAIL union_unpacked_member_fail.sv:9:32: union member 'bad' has an unpacked type
 union_pattern_fail FAIL union_pattern_fail.sv:11:12: assignment patterns for unions are not supported; assign a member
-union_unknown_member_fail FAIL union_unknown_member_fail.sv:12:28: Unknown member 'nope'
+union_unknown_member_fail FAIL union_unknown_member_fail.sv:12:30: Unknown member 'nope'
 union_dynamic_member_write_fail FAIL union_dynamic_member_write_fail.sv:13:9: A dynamic select on LHS must be the last selector
 union_constant_member_fail FAIL union_constant_member_fail.sv:11:28: member select of a union constant is not supported
 union_offsets PASS
@@ -746,14 +746,14 @@ union_top_ports PASS
 union_signed_member PASS
 union_modport_members PASS
 union_generate PASS
-reversed_select_read_fail FAIL reversed_select_read_fail.sv:7:28: Select [0:3] has the opposite direction to declared range [7:0]
-reversed_select_write_fail FAIL reversed_select_write_fail.sv:10:9: Select [3:0] has the opposite direction to declared range [0:7]
-reversed_select_packed_fail FAIL reversed_select_packed_fail.sv:9:21: Select [0:1] has the opposite direction to declared range [1:0]
-reversed_select_unpacked_read_fail FAIL reversed_select_unpacked_read_fail.sv:12:24: Select [1:0] has the opposite direction to declared range [0:3]
-reversed_select_unpacked_write_fail FAIL reversed_select_unpacked_write_fail.sv:10:12: Select [0:1] has the opposite direction to declared range [3:0]
-reversed_select_struct_fail FAIL reversed_select_struct_fail.sv:10:28: Select [3:0] has the opposite direction to declared range [0:7]
-reversed_select_union_fail FAIL reversed_select_union_fail.sv:11:9: Select [3:0] has the opposite direction to declared range [0:7]
-reversed_select_port_fail FAIL reversed_select_port_fail.sv:9:48: Select [3:0] has the opposite direction to declared range [0:7]
+reversed_select_read_fail FAIL reversed_select_read_fail.sv:7:29: Select [0:3] has the opposite direction to declared range [7:0]
+reversed_select_write_fail FAIL reversed_select_write_fail.sv:10:10: Select [3:0] has the opposite direction to declared range [0:7]
+reversed_select_packed_fail FAIL reversed_select_packed_fail.sv:9:25: Select [0:1] has the opposite direction to declared range [1:0]
+reversed_select_unpacked_read_fail FAIL reversed_select_unpacked_read_fail.sv:12:25: Select [1:0] has the opposite direction to declared range [0:3]
+reversed_select_unpacked_write_fail FAIL reversed_select_unpacked_write_fail.sv:10:13: Select [0:1] has the opposite direction to declared range [3:0]
+reversed_select_struct_fail FAIL reversed_select_struct_fail.sv:10:34: Select [3:0] has the opposite direction to declared range [0:7]
+reversed_select_union_fail FAIL reversed_select_union_fail.sv:11:15: Select [3:0] has the opposite direction to declared range [0:7]
+reversed_select_port_fail FAIL reversed_select_port_fail.sv:9:49: Select [3:0] has the opposite direction to declared range [0:7]
 reversed_select_constant_fail FAIL reversed_select_constant_fail.sv:8:32: Select [3:0] has the opposite direction to declared range [0:7]
 select_direction_legal PASS
 comb_loop_real_fail FAIL comb_loop_real_fail.sv:7:16: Combinational loop(s) detected in module 'comb_loop_real_fail' involving signal 'o'
@@ -792,7 +792,7 @@ event_level_slice_fail FAIL event_level_slice_fail.sv:5: && Event controls witho
 unpacked_const_concat_fail FAIL unpacked_const_concat_fail.sv:9: && Array-valued expression used where scalar expression is required
 packed_struct_narrow_concat_fail FAIL packed_struct_narrow_concat_fail.sv:12: && Concatenation narrower than its packed struct-array target is not supported
 package_struct_array_range PASS
-packed_struct_partial_range_fail FAIL packed_struct_partial_range_fail.sv:12: && Range-select on unpacked array is not supported
+packed_struct_partial_range_fail FAIL packed_struct_partial_range_fail.sv:12: && bits [1:0] of 'w.tag' read before assigned
 cast_call_member_width PASS
 cast_call_zero_width_fail FAIL cast_call_zero_width_fail.sv:2: && must have positive width, got 0
 cast_member_zero_width_fail FAIL cast_member_zero_width_fail.sv:4: && must have positive width, got 0
@@ -809,3 +809,27 @@ struct_array_runtime_range_fail FAIL struct_array_runtime_range_fail.sv:6: && is
 struct_array_oob_range_fail FAIL struct_array_oob_range_fail.sv:5: && Packed index 4 out of bounds
 struct_array_reversed_range_fail FAIL struct_array_reversed_range_fail.sv:5: && opposite direction
 struct_array_unassigned_range_fail FAIL struct_array_unassigned_range_fail.sv:6: && read before assigned
+struct_bits_unassigned_read_fail FAIL struct_bits_unassigned_read_fail.sv:8: && bits [2:2] of 'w.b' read before assigned
+struct_bits_unassigned_cross_fail FAIL struct_bits_unassigned_cross_fail.sv:6: && bits [0:0] of 'w.b' read before assigned
+struct_bits_overlap_fail FAIL struct_bits_overlap_fail.sv:5: && Multiple drivers for target 's.b'
+struct_bits_latch_fail FAIL struct_bits_latch_fail.sv:7: && Target 's.a' not assigned in all branches
+struct_bits_oob_fail FAIL struct_bits_oob_fail.sv:6: && Packed index 8 out of bounds [7:0]
+unpacked_slice_oob_read_fail FAIL unpacked_slice_oob_read_fail.sv:5: && unpacked index 4 out of bounds [0, 3]
+unpacked_slice_oob_write_fail FAIL unpacked_slice_oob_write_fail.sv:5: && Unpacked index 4 out of bounds [0:3]
+unpacked_slice_overlap_fail FAIL unpacked_slice_overlap_fail.sv:6: && Multiple drivers for target 'mem[2]'
+concat_target_dup_bit_fail FAIL concat_target_dup_bit_fail.sv:3: && Concatenation target names a bit of 'v' more than once
+concat_seq_dup_fail FAIL concat_seq_dup_fail.sv:3: && Concatenation target names a bit of 'v' more than once
+struct_port_bits_overlap_fail FAIL struct_port_bits_overlap_fail.sv:7: && Multiple drivers for target 's.a'
+unpacked_struct_select_write_fail FAIL unpacked_struct_select_write_fail.sv:4: && Range-select of an unpacked struct is not allowed
+packed_struct_bit_select PASS
+param_unpacked_override_order PASS
+concat_repeated_plain_target PASS
+packed_struct_segment_dependencies PASS
+packed_struct_segment_real_loop_fail FAIL packed_struct_segment_real_loop_fail.sv: && Combinational loop(s) detected
+packed_struct_select_flops PASS
+unpacked_array_slice PASS
+assign_list_overlap_fail FAIL assign_list_overlap_fail.sv:4: && Multiple drivers for target 'v.y'
+port_select_targets PASS
+port_unpacked_element_width_fail FAIL port_unpacked_element_width_fail.sv:7: && Array element widths differ: 4-bit source, 8-bit target
+struct_array_range_values PASS
+const_select_paths PASS

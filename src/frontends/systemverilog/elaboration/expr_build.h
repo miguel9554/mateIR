@@ -48,6 +48,8 @@ bool typeContainsStructValue(const Type& type);
 void rejectFrontendEnum(const ExprValue& value, const char* opName,
                         const std::optional<SourceLoc>& loc);
 
+bool sameUnpackedShape(const std::vector<Dimension>& lhs, const std::vector<Dimension>& rhs,
+                       bool outerSizeOnly);
 bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs,
                                      bool outerPackedSizeOnly = false);
 

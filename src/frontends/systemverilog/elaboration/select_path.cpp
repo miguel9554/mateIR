@@ -145,7 +145,7 @@ SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t
     const int64_t offB = packedIndexOffsetFromLsb(base.dim, idxB, loc);
     step.lowOffset = std::min(offA, offB) * base.stride;
     step.width = (std::llabs(offA - offB) + 1) * base.stride;
-    if (indexed || (base.stride == 1 && !cur.hasElementLeaves())) {
+    if (indexed || base.plain || (base.stride == 1 && !cur.hasElementLeaves())) {
         // Indexed part-selects, and range selects of a bit vector (stride 1: a part-select),
         // are flat unsigned [w-1:0].
         step.after = Type::makeInteger(static_cast<int>(step.width), false);
@@ -207,6 +207,167 @@ static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
     step.width = width * idim.stride;
     step.after = Type::makeInteger(static_cast<int>(width * idim.stride), false);
     return step;
+}
+
+static int64_t storageWidth(const Type& type) {
+    if (!type.unpacked_dims.empty()) {
+        return type.outerDim().size() * storageWidth(type.elementType());
+    }
+    if (!type.isUnpackedStruct()) return type.width;
+    int64_t width = 0;
+    for (const auto& field : type.structInfo().fields) width += storageWidth(*field.type);
+    return width;
+}
+
+std::optional<Place> resolvePlace(const Type& root, std::span<const AccessStep> steps,
+                                  const IndexEval& evaluate, std::vector<Place>* prefixes,
+                                  bool writeTarget) {
+    Place place{root, 0, storageWidth(root)};
+    const auto update = [&](Place selected) {
+        place = std::move(selected);
+        if (prefixes) prefixes->push_back(place);
+    };
+    using Kind = AccessStep::Kind;
+    for (const auto& step : steps) {
+        const Type& type = place.type;
+        if (step.kind == Kind::Member) {
+            if (type.hasElementLeaves() || (!type.isStruct() && !type.isUnion())) {
+                throw CompilerError("Member access on non-struct expression", step.loc);
+            }
+            const auto& fields = type.isUnion() ? type.unionInfo().members : type.structInfo().fields;
+            int64_t offset = place.width;
+            auto field = fields.begin();
+            for (; field != fields.end(); ++field) {
+                if (!type.isUnion()) offset -= storageWidth(*field->type);
+                if (field->name == step.member) break;
+            }
+            if (field == fields.end()) {
+                const auto& name = type.isUnion() ? type.unionInfo().type_name : type.structInfo().type_name;
+                throw CompilerError(std::format("Unknown {} '{}' on {} type '{}'",
+                                    type.isUnion() ? "member" : "field", step.member,
+                                    type.isUnion() ? "union" : "struct", name),
+                                    step.loc);
+            }
+            const auto& selected = *field->type;
+            update({selected, place.lowBit + (type.isUnion() ? 0 : offset), storageWidth(selected)});
+            continue;
+        }
+
+        const auto a = evaluate(step.first, step.kind == Kind::Range);
+        const auto b = step.second ? evaluate(step.second, true) : std::optional<int64_t>(0);
+        if (!a || !b) return std::nullopt;
+
+        if (!type.unpacked_dims.empty()) {
+            const auto dim = type.outerDim();
+            const auto element = type.elementType();
+            const int64_t stride = storageWidth(element);
+            int64_t end = *a;
+            if (step.kind == Kind::Range) {
+                end = *b;
+                validateRangeDirection(dim, *a, end, step.loc);
+            } else if (step.kind != Kind::Index) {
+                if (*b <= 0) throw CompilerError("Indexed part-select width must be positive", step.loc);
+                const int64_t delta = step.kind == Kind::IndexedUp ? *b - 1 : -(*b - 1);
+                if (__builtin_add_overflow(*a, delta, &end)) {
+                    throw CompilerError("Indexed part-select endpoint out of bounds", step.loc);
+                }
+            }
+            const auto offset = [&](int64_t i) -> int64_t {
+                try {
+                    return dim.size() - 1 - linearUnpackedIndex({dim}, {i});
+                } catch (const CompilerError& error) {
+                    if (writeTarget) {
+                        throw CompilerError(std::format("Unpacked index {} out of bounds [{}:{}]",
+                                            i, dim.left, dim.right), step.loc);
+                    }
+                    throw CompilerError(error.what(), step.loc);
+                }
+            };
+            const auto low = offset(*a);
+            const auto high = offset(end);
+            Type after = step.kind == Kind::Index ? element : type;
+            if (step.kind != Kind::Index) {
+                after.unpacked_dims.front() = dim.left <= dim.right
+                    ? Dimension{static_cast<int>(std::min(*a, end)), static_cast<int>(std::max(*a, end))}
+                    : Dimension{static_cast<int>(std::max(*a, end)), static_cast<int>(std::min(*a, end))};
+            }
+            update({std::move(after), place.lowBit + std::min(low, high) * stride,
+                    (std::llabs(high - low) + 1) * stride});
+            continue;
+        }
+
+        if (type.isUnpackedStruct()) {
+            throw CompilerError(step.kind == Kind::Index
+                ? "Packed bit-select on aggregate-valued expression"
+                : "Range-select of an unpacked struct is not allowed", step.loc);
+        }
+        const auto kind = step.kind == Kind::Index ? ConstSelectKind::Element
+                         : step.kind == Kind::Range ? ConstSelectKind::Range
+                         : step.kind == Kind::IndexedUp ? ConstSelectKind::IndexedUp
+                                                       : ConstSelectKind::IndexedDown;
+        const auto packed = packedStepFromConstant(type, kind, *a, *b, step.loc);
+        update({packed.after, place.lowBit + packed.lowOffset, packed.width, true});
+    }
+    return place;
+}
+
+static size_t storageLeafCount(const Type& type) {
+    if (type.hasElementLeaves()) {
+        return type.outerDim().size() * storageLeafCount(type.elementType());
+    }
+    if (!type.isStruct()) return 1;
+    size_t count = 0;
+    for (const auto& field : type.structInfo().fields) count += storageLeafCount(*field.type);
+    return count;
+}
+
+std::vector<LeafSegment> segments(const Type& root, const Place& place,
+                                  std::vector<AggregateLeafBinding>* bindings,
+                                  const std::string& baseName) {
+    std::vector<LeafSegment> out;
+    const int64_t end = place.lowBit + place.width;
+    AggregatePath path;
+    auto visit = [&](auto&& self, const Type& type, int64_t low, int64_t high,
+                     size_t leaf, const std::string& name) -> void {
+        if (high <= place.lowBit || low >= end) return;
+        if (type.hasElementLeaves()) {
+            const auto dim = type.outerDim();
+            const Type element = type.elementType();
+            const int64_t stride = storageWidth(element);
+            const size_t leaves = storageLeafCount(element);
+            const int64_t first = (high - std::min(high, end)) / stride;
+            const int64_t last = (high - std::max(low, place.lowBit) - 1) / stride;
+            for (int64_t i = first; i <= last; ++i) {
+                const int64_t index = dim.left + (dim.left <= dim.right ? i : -i);
+                const int64_t elementHigh = high - i * stride;
+                if (bindings) path.push_back({AggregatePathElemKind::Index, "", index});
+                self(self, element, elementHigh - stride, elementHigh, leaf + i * leaves,
+                     bindings ? name + "[" + std::to_string(index) + "]" : std::string{});
+                if (bindings) path.pop_back();
+            }
+            return;
+        }
+        if (type.isStruct()) {
+            for (const auto& field : type.structInfo().fields) {
+                const int64_t fieldLow = high - storageWidth(*field.type);
+                if (bindings) path.push_back({AggregatePathElemKind::Field, field.name, 0});
+                self(self, *field.type, fieldLow, high, leaf,
+                     bindings ? name + "." + field.name : std::string{});
+                if (bindings) path.pop_back();
+                leaf += storageLeafCount(*field.type);
+                high = fieldLow;
+            }
+            return;
+        }
+        const int64_t a = std::max(low, place.lowBit);
+        const int64_t b = std::min(high, end);
+        if (a < b) {
+            out.push_back({leaf, a - low, b - a, a - place.lowBit});
+            if (bindings) bindings->push_back({nullptr, name, path, type});
+        }
+    };
+    visit(visit, root, 0, storageWidth(root), 0, baseName);
+    return out;
 }
 
 SelectPath resolveSelectPath(const Type& baseType,

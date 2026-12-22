@@ -551,19 +551,24 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
                              std::string(toString(selector->kind)), loc);
     }
     const auto& range = selector->as<RangeSelectSyntax>();
-    if (type.hasElementLeaves()) {
-        if (kind == ConstSelectKind::Range) {
-            const int64_t left = evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
-            const int64_t right = evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
-            if (type.isStruct() && type.unpacked_dims.empty()) {
-                const auto step = packedStepFromConstant(type, kind, left, right, loc);
-                return {step.after, std::nullopt, static_cast<int>(step.lowOffset)};
-            }
-            validateRangeDirection(type.outerDim(), left, right, loc);
-        }
-        throwUnsupported(type.unpacked_dims.empty()
-                             ? "Range-select on a packed array of structs is not supported"
-                             : "Range-select on unpacked array is not supported", loc);
+    if (type.hasElementLeaves() && !type.unpacked_dims.empty()) {
+        const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
+        const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
+        const AccessStep access{
+            kind == ConstSelectKind::Range ? AccessStep::Kind::Range
+                : kind == ConstSelectKind::IndexedUp ? AccessStep::Kind::IndexedUp
+                                                     : AccessStep::Kind::IndexedDown,
+            loc, {}, range.left, range.right};
+        const auto place = resolvePlace(type, {&access, 1},
+            [&](const ExpressionSyntax* expr, bool) -> std::optional<int64_t> {
+                return expr == range.left ? a : b;
+            }, nullptr, /*writeTarget=*/true);
+        // Elements are stored left to right; a Place counts from the low end.
+        const size_t count = static_cast<size_t>(place->type.outerDim().size());
+        const size_t stride = static_cast<size_t>(place->width) / count;
+        const size_t first = static_cast<size_t>(type.outerDim().size()) - count -
+                             static_cast<size_t>(place->lowBit) / stride;
+        return {place->type, std::nullopt, 0, first, count};
     }
     const auto widthScope = scope.frame ? scope.withoutFunctionCalls() : scope;
     const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry,
@@ -585,6 +590,11 @@ static ConstantPathStep constantMemberStep(const Type& type, std::string_view me
 
 ConstantValue ConstantPathStep::read(const ConstantValue& base) const {
     if (element) return base.element(*element);
+    if (count) {
+        std::vector<ConstantValue> elements;
+        for (size_t i = 0; i < count; ++i) elements.push_back(base.element(first + i));
+        return ConstantValue::array(type, std::move(elements));
+    }
     const auto bits = base.toBitVectorValue().slice(lowBit + type.width - 1, lowBit);
     return ConstantValue::bitWords(type, {bits.words().begin(), bits.words().end()});
 }
@@ -2198,6 +2208,13 @@ ConstantValue convertConstantToType(const ConstantValue& value, const Type& targ
         }
         if (given.packed_dims != target.packed_dims &&
             sameAggregateStructTypedefShape(given, target, true)) {
+            // A one-element range of a struct array is also a single struct.
+            if (given.packed_dims.size() > target.packed_dims.size()) {
+                return convertConstantToType(value.element(0), target, loc);
+            }
+            if (given.packed_dims.size() < target.packed_dims.size()) {
+                return ConstantValue::aggregate(target, {value});
+            }
             return ConstantValue::aggregate(target, value.asAggregate().elements);
         }
         return value;

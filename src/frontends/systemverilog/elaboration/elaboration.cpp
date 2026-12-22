@@ -2186,6 +2186,50 @@ static DFGNode* constantAtWidth(ResolutionContext& ctx, int64_t value, int width
     return c;
 }
 
+struct StaticWriteSegment {
+    LeafSegment part;
+    AggregateLeafBinding leaf;
+};
+
+// Project a segment through a concatenation so its write depends only on the
+// operands that supply its bits. The loop checker treats a concat as one node.
+static DFGNode* sliceWriteSegment(ResolutionContext& ctx, DFGNode* source, int64_t low,
+                                  int64_t width, const SourceLoc& loc) {
+    if (source->kind() == DFGOp::CONCAT) {
+        int64_t end = 0;
+        for (const auto& input : source->concatParts()) {
+            if (input.port != 0 || !input.node->type || input.node->type->width <= 0) {
+                end = 0;
+                break;
+            }
+            end += input.node->type->width;
+        }
+        if (low + width <= end) {
+            std::vector<DFGNode*> parts;
+            for (const auto& input : source->concatParts()) {
+                const int64_t start = end - input.node->type->width;
+                const int64_t a = std::max(start, low);
+                const int64_t b = std::min(end, low + width);
+                if (a < b) {
+                    parts.push_back(a == start && b == end ? input.node
+                        : sliceWriteSegment(ctx, input.node, a - start, b - a, loc));
+                }
+                end = start;
+            }
+            if (parts.size() == 1) return parts.front();
+            auto* concat = ctx.graph.concat(parts);
+            concat->type = dfgWidthType(static_cast<int>(width));
+            concat->loc = loc;
+            return concat;
+        }
+    }
+    auto* slice = ctx.graph.slice(source, ctx.graph.constant(low + width - 1),
+                                  ctx.graph.constant(low));
+    slice->type = dfgWidthType(static_cast<int>(width));
+    slice->loc = loc;
+    return slice;
+}
+
 struct WriteSelection {
     std::string indexSuffix;
     bool hasRangeSelect = false;
@@ -2201,6 +2245,8 @@ struct WriteSelection {
     int64_t dynamicBase = 0;
     Type dynamicTargetType;
     bool structArrayRange = false;
+    std::vector<StaticWriteSegment> staticSegments;
+    bool unpackedArrayRange = false;
 };
 
 static WriteSelection resolveWriteSelection(const AccessPath& access, const std::string& baseName,
@@ -2211,10 +2257,59 @@ static WriteSelection resolveWriteSelection(const AccessPath& access, const std:
     WriteSelection result;
     auto& [indexSuffix, hasRangeSelect, rangeHigh, rangeLow, currentSelectedType,
            indexedTargetType, inUnionView, hasDynamicBitSelect, hasDynamicRangeSelect,
-           dynamicStep, dynamicBeforeType, dynamicBase, dynamicTargetType, structArrayRange] = result;
+           dynamicStep, dynamicBeforeType, dynamicBase, dynamicTargetType, structArrayRange,
+           staticSegments, unpackedArrayRange] = result;
     int64_t viewLow = 0;
     const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx, assignLoc);
     if (targetDeclaredType) {
+        std::vector<Place> prefixes;
+        const auto location = [&]() -> std::optional<Place> {
+            try {
+                return resolvePlace(*targetDeclaredType, access.steps,
+                    [&](const ExpressionSyntax* index, bool required) -> std::optional<int64_t> {
+                        try {
+                            return evaluateConstantExpr(index, ctx.params, ctx.sm, *index, &ctx.pkgRegistry,
+                                required ? ctx.constScope() : ctx.constScope().withoutFunctionCalls());
+                        } catch (const NotConstant&) {
+                            if (required) throw;
+                            return std::nullopt;
+                        }
+                    }, &prefixes, /*writeTarget=*/true);
+            } catch (const CompilerError&) {
+                if (!prefixOnly) throw;
+                return std::nullopt;
+            }
+        }();
+        if (location) {
+            currentSelectedType = location->type;
+            for (size_t i = 0; i < prefixes.size(); ++i) {
+                const Type& before = i == 0 ? *targetDeclaredType : prefixes[i - 1].type;
+                if (before.isUnion() && access.steps[i].kind == AccessStep::Kind::Member) inUnionView = true;
+            }
+            if (!access.steps.empty() && access.steps.back().kind != AccessStep::Kind::Index &&
+                    access.steps.back().kind != AccessStep::Kind::Member) {
+                structArrayRange = location->type.isStruct() && !location->type.packed_dims.empty();
+                unpackedArrayRange = !location->type.unpacked_dims.empty();
+            }
+            std::vector<AggregateLeafBinding> plan;
+            const auto parts = segments(*targetDeclaredType, *location, &plan, baseName);
+            for (size_t i = 0; i < parts.size(); ++i) {
+                staticSegments.push_back({parts[i], std::move(plan[i])});
+            }
+            if (staticSegments.size() == 1) {
+                const auto& [part, leaf] = staticSegments.front();
+                indexSuffix = leaf.name.substr(baseName.size());
+                indexedTargetType = leaf.leaf_type;
+                rangeLow = part.leafLow;
+                rangeHigh = rangeLow + part.width - 1;
+                const bool partialLeaf = rangeLow || part.width != leaf.leaf_type.width;
+                hasRangeSelect = partialLeaf ||
+                    (!location->type.isAggregate() && location->packedSelection && !inUnionView);
+            } else {
+                hasRangeSelect = !location->type.isAggregate();
+            }
+            return result;
+        }
         currentSelectedType = *targetDeclaredType;
         indexedTargetType = *targetDeclaredType;
     }
@@ -2515,16 +2610,26 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     };
 
     if (right && right->kind == SyntaxKind::AssignmentPatternExpression) {
+        // A slice of an unpacked array is an array target too: it is handled below, after the
+        // target is resolved.
+        bool sliceTarget = false;
         if (left && left->kind != SyntaxKind::IdentifierName) {
-            throw CompilerError(
-                "Assignment patterns are only supported for whole-array assignments",
-                assignLoc);
+            const auto target = parseAccessPath(*left, ctx);
+            sliceTarget = !target.steps.empty() &&
+                          target.steps.back().kind != AccessStep::Kind::Index &&
+                          target.steps.back().kind != AccessStep::Kind::Member;
+            if (!sliceTarget) {
+                throw CompilerError(
+                    "Assignment patterns are only supported for whole-array assignments",
+                    assignLoc);
+            }
         }
 
-        std::string baseName = left
-            ? std::string(left->as<IdentifierNameSyntax>().identifier.valueText())
-            : *netTarget;
-        const auto* declaredType = lookupDeclaredType(baseName, ctx, assignLoc);
+        std::string baseName = sliceTarget ? std::string()
+            : left ? std::string(left->as<IdentifierNameSyntax>().identifier.valueText())
+                   : *netTarget;
+        const auto* declaredType = sliceTarget ? nullptr
+            : lookupDeclaredType(baseName, ctx, assignLoc);
         if (!declaredType || declaredType->unpacked_dims.empty() || typeContainsStructValue(*declaredType)) {
             // Struct-literal assignment patterns are handled below after full LHS normalization.
         } else {
@@ -2650,108 +2755,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             : buildExprValue(right, ctx);
     DFGNode* RHSexprNode = RHSvalue.scalar;
 
-    // LHS concatenation: {elem_n, ..., elem_0} = RHS
-    // Decompose RHS into slices and assign each to the corresponding element.
-    if (left && left->kind == SyntaxKind::ConcatenationExpression) {
-        if (rhsChainNeedsTarget) {
-            // An LHS concatenation is an unsigned vector of the summed element widths (§11.6).
-            int concatWidth = 0;
-            for (const auto* elemExpr : left->as<ConcatenationExpressionSyntax>().expressions) {
-                if (elemExpr->kind != SyntaxKind::IdentifierName) break;  // rejected below
-                std::string elemName(elemExpr->as<IdentifierNameSyntax>().identifier.valueText());
-                std::string key = (ctx.is_sequential && isFlopName(elemName))
-                    ? elemName + ".d" : elemName;
-                DFGNode* elemNode = nullptr;
-                if (auto it = ctx.local_nodes.find(key); it != ctx.local_nodes.end()) {
-                    elemNode = it->second;
-                } else {
-                    elemNode = lookupNamedNodeInModule(ctx, key);
-                }
-                if (!elemNode || !elemNode->hasType()) { concatWidth = 0; break; }
-                concatWidth += elemNode->type->width;
-            }
-            if (concatWidth > 0) {
-                RHSvalue = buildScalarInContext(right, Type::makeInteger(concatWidth, false), ctx);
-            } else {
-                RHSvalue = buildExprValue(right, ctx);
-            }
-            RHSexprNode = RHSvalue.scalar;
-        } else if (rhsNeedsAssignmentPatternContext) {
-            RHSvalue = buildExprValue(right, ctx);
-            RHSexprNode = RHSvalue.scalar;
-        }
-        auto& lhsConcat = left->as<ConcatenationExpressionSyntax>();
-
-        // Collect elements MSB-first, resolving each name and width from the
-        // pre-populated DFG nodes (types are set during pre-population).
-        struct LHSElem { std::string baseName; int width; };
-        std::vector<LHSElem> elements;
-        int totalWidth = 0;
-
-        for (const auto* elemExpr : lhsConcat.expressions) {
-            if (elemExpr->kind != SyntaxKind::IdentifierName) {
-                throw CompilerError(
-                    "LHS concat elements must be plain identifiers, got: " +
-                    std::string(toString(elemExpr->kind)),
-                    assignLoc);
-            }
-            std::string name(elemExpr->as<IdentifierNameSyntax>().identifier.valueText());
-
-            // Look up the pre-populated node to get declared width.
-            std::string lookupName = (ctx.is_sequential && isFlopName(name))
-                ? name + ".d" : name;
-            // Check local_nodes first, then module-level DFG
-            DFGNode* node = nullptr;
-            {
-                auto localIt = ctx.local_nodes.find(lookupName);
-                if (localIt != ctx.local_nodes.end()) node = localIt->second;
-            }
-            if (!node) {
-                node = lookupNamedNodeInModule(ctx, lookupName);
-            }
-            if (!node || !node->hasType()) {
-                throw CompilerError(
-                    "Cannot determine width of LHS concat element: " + name,
-                    assignLoc);
-            }
-            elements.push_back({name, node->type->width});
-            totalWidth += node->type->width;
-        }
-
-        // Assign each element its slice of the RHS (MSB-first iteration).
-        int bitOffset = totalWidth;
-        for (const auto& elem : elements) {
-            bitOffset -= elem.width;
-            int high = bitOffset + elem.width - 1;
-            int low  = bitOffset;
-
-            auto* highConst = ctx.graph.constant(high);
-            highConst->loc = assignLoc;
-            auto* lowConst = ctx.graph.constant(low);
-            lowConst->loc = assignLoc;
-            auto* sliceNode = ctx.graph.slice(RHSexprNode, highConst, lowConst);
-            sliceNode->loc = assignLoc;
-
-            writeTarget(seqWriteName(elem.baseName, ""), sliceNode);
-        }
-
-        if (ctx.is_sequential) {
-            for (const auto& elem : elements) {
-                recordFlopTriggerFact(ctx, flopTriggersKey(elem.baseName), assignLoc);
-            }
-        }
-        return;
-    }
-
-    const auto path = left ? parseAccessPath(*left, ctx) : AccessPath{};
-    const std::string baseName = left ? path.root.name : *netTarget;
-    if (left && (baseName.empty() || !path.root.package.empty())) {
-        throw CompilerError("Left can only be variable name: " + std::string(toString(left->kind)),
-                            assignLoc);
-    }
-    if (!path.root.interfaceBase.empty()) {
-        const auto& iface = path.root.interfaceBase;
-        const auto& member = path.root.interfaceMember;
+    // Validate the symbol's interface direction before publishing any write.
+    const auto checkInterfaceTarget = [&](const AccessRoot& root) {
+        if (root.interfaceBase.empty()) return;
+        const auto& iface = root.interfaceBase;
+        const auto& member = root.interfaceMember;
         if (ctx.is_sequential) {
             throw CompilerError(
                 "Assignment to interface member '" + iface + "." + member +
@@ -2767,7 +2775,118 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     "' of interface '" + port->interface_name + "'", assignLoc);
             }
         }
+    };
+
+    if (left && left->kind == SyntaxKind::ConcatenationExpression) {
+        struct Element {
+            std::string name;
+            WriteSelection selection;
+            bool plain;
+        };
+        std::vector<Element> elements;
+        int totalWidth = 0;
+        std::function<void(const ExpressionSyntax&)> collect = [&](const ExpressionSyntax& expr) {
+            if (expr.kind == SyntaxKind::ConcatenationExpression) {
+                for (const auto* operand : expr.as<ConcatenationExpressionSyntax>().expressions) collect(*operand);
+                return;
+            }
+            const auto path = parseAccessPath(expr, ctx);
+            if (path.root.name.empty() || !path.root.package.empty()) {
+                throw CompilerError("Invalid LHS concatenation element", resolveSourceLoc(expr, ctx.sm));
+            }
+            checkInterfaceTarget(path.root);
+            auto selection = resolveWriteSelection(path, path.root.name, assignLoc, ctx);
+            if (selection.staticSegments.empty() || !selection.currentSelectedType ||
+                !selection.currentSelectedType->unpacked_dims.empty() ||
+                selection.currentSelectedType->isUnpackedStruct()) {
+                throw CompilerError("LHS concatenation requires a static packed target",
+                                    resolveSourceLoc(expr, ctx.sm));
+            }
+            totalWidth += selection.currentSelectedType->width;
+            const bool plain = expr.kind == SyntaxKind::IdentifierName &&
+                               !selection.currentSelectedType->isAggregate();
+            elements.push_back({path.root.name, std::move(selection), plain});
+        };
+        collect(*left);
+        if (rhsChainNeedsTarget) {
+            RHSvalue = buildScalarInContext(right, Type::makeInteger(totalWidth, false), ctx);
+        } else if (rhsNeedsAssignmentPatternContext) {
+            RHSvalue = buildExprValue(right, ctx);
+        }
+        if (!RHSvalue.scalar && RHSvalue.type.isPackedStruct() && RHSvalue.type.unpacked_dims.empty()) {
+            RHSvalue.scalar = ctx.graph.concat(RHSvalue.leaves);
+            RHSvalue.scalar->type = dfgWidthType(RHSvalue.type.width);
+            RHSvalue.scalar->loc = assignLoc;
+            RHSvalue.type = Type::makeInteger(RHSvalue.type.width, false);
+        }
+        if (!RHSvalue.scalar) {
+            throw CompilerError("LHS concatenation requires a packed RHS", assignLoc);
+        }
+        if (RHSvalue.fill_literal || RHSvalue.type.width < totalWidth) {
+            RHSvalue = coerceAssignmentExprToWidth(
+                ctx, RHSvalue, Type::makeInteger(totalWidth, false), assignLoc);
+        }
+
+        // One statement is one driver, so write state cannot see a bit named twice.
+        struct Claim { int64_t low, high; bool plain; };
+        std::map<std::string, std::vector<Claim>> claimed;
+        for (const auto& elem : elements) {
+            for (const auto& [part, leaf] : elem.selection.staticSegments) {
+                const Claim bits{part.leafLow, part.leafLow + part.width - 1, elem.plain};
+                for (const auto& other : claimed[leaf.name]) {
+                    if (!(bits.plain && other.plain) &&
+                        bits.low <= other.high && other.low <= bits.high) {
+                        throw CompilerError("Concatenation target names a bit of '" + leaf.name +
+                                            "' more than once", assignLoc);
+                    }
+                }
+                claimed[leaf.name].push_back(bits);
+            }
+        }
+
+        const bool projectConcat = RHSvalue.scalar->kind() == DFGOp::CONCAT &&
+            std::ranges::any_of(elements, [](const Element& elem) { return !elem.plain; });
+        int64_t bitOffset = totalWidth;
+        for (const auto& elem : elements) {
+            bitOffset -= elem.selection.currentSelectedType->width;
+            for (const auto& [part, leaf] : elem.selection.staticSegments) {
+                const int64_t low = bitOffset + part.valueLow;
+                DFGNode* slice;
+                if (projectConcat) {
+                    slice = sliceWriteSegment(ctx, RHSvalue.scalar, low, part.width, assignLoc);
+                } else {
+                    auto* highConst = ctx.graph.constant(low + part.width - 1);
+                    highConst->loc = assignLoc;
+                    auto* lowConst = ctx.graph.constant(low);
+                    lowConst->loc = assignLoc;
+                    slice = ctx.graph.slice(RHSvalue.scalar, highConst, lowConst);
+                    slice->loc = assignLoc;
+                    if (elem.selection.hasRangeSelect) {
+                        slice->type = dfgWidthType(static_cast<int>(part.width));
+                    }
+                }
+                const auto name = seqWriteName(elem.name, leaf.name.substr(elem.name.size()));
+                if (elem.selection.hasRangeSelect) {
+                    writePartialTargetSlice(ctx, name, leaf.leaf_type,
+                                            part.leafLow + part.width - 1, part.leafLow, slice, assignLoc);
+                } else {
+                    writeTarget(name, slice);
+                }
+            }
+        }
+        if (ctx.is_sequential) {
+            for (const auto& elem : elements) recordFlopTriggerFact(ctx, flopTriggersKey(elem.name), assignLoc);
+        }
+        return;
     }
+
+    const auto path = left ? parseAccessPath(*left, ctx) : AccessPath{};
+    const std::string baseName = left ? path.root.name : *netTarget;
+    if (left && (baseName.empty() || !path.root.package.empty())) {
+        throw CompilerError("Left can only be variable name: " + std::string(toString(left->kind)),
+                            assignLoc);
+    }
+    checkInterfaceTarget(path.root);
 
     if (path.steps.empty()) {
         if (const auto* declaredType = lookupDeclaredType(baseName, ctx, assignLoc);
@@ -2783,7 +2902,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 RHSvalue = buildExprValue(right, ctx);
                 RHSexprNode = RHSvalue.scalar;
             }
-            if (RHSvalue.type.unpacked_dims != declaredType->unpacked_dims ||
+            if (!sameUnpackedShape(declaredType->unpacked_dims, RHSvalue.type.unpacked_dims,
+                                   RHSvalue.range_value) ||
                     RHSvalue.leaves.size() != aggregateValueLeafCount(*declaredType)) {
                 throw CompilerError("Whole-array assignment shape mismatch (dims/leaf count)", assignLoc);
             }
@@ -2847,7 +2967,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     auto selection = resolveWriteSelection(path, baseName, assignLoc, ctx);
     auto& [indexSuffix, hasRangeSelect, rangeHigh, rangeLow, currentSelectedType,
            indexedTargetType, inUnionView, hasDynamicBitSelect, hasDynamicRangeSelect,
-           dynamicStep, dynamicBeforeType, dynamicBase, dynamicTargetType, structArrayRange] = selection;
+           dynamicStep, dynamicBeforeType, dynamicBase, dynamicTargetType, structArrayRange,
+           staticSegments, unpackedArrayRange] = selection;
     DFGNode* dynamicIndexNode = nullptr;
     Type dynamicIndexType;
     if (hasDynamicBitSelect || hasDynamicRangeSelect) {
@@ -2880,7 +3001,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         };
         if ((!hasRangeSelect || inUnionView) && assignmentTargetType &&
             (typeContainsStructValue(*assignmentTargetType) || isPackedArrayTarget() ||
-             assignmentTargetType->isUnion())) {
+             unpackedArrayRange || assignmentTargetType->isUnion())) {
             RHSvalue = buildValueForTargetType(
                 right,
                 *assignmentTargetType,
@@ -2927,18 +3048,31 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
         std::vector<AggregateLeafBinding> lhsPlan;
         std::string lhsBase = baseName + indexSuffix;
-        collectAggregateLeafPlan(*assignmentTargetType, lhsBase, {}, lhsPlan);
+        if (staticSegments.empty()) {
+            collectAggregateLeafPlan(*assignmentTargetType, lhsBase, {}, lhsPlan);
+        } else {
+            for (const auto& segment : staticSegments) lhsPlan.push_back(segment.leaf);
+        }
 
-        const bool outerBySize = structArrayRange || RHSvalue.struct_array_range;
+        const bool outerBySize = structArrayRange || unpackedArrayRange || RHSvalue.range_value;
         bool matches = sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type, outerBySize);
         if (!assignmentTargetType->unpacked_dims.empty()) {
             const auto& lhsDims = assignmentTargetType->unpacked_dims;
             const auto& rhsDims = RHSvalue.type.unpacked_dims;
-            if (lhsDims != rhsDims || RHSvalue.leaves.size() != lhsPlan.size()) {
+            if (!sameUnpackedShape(lhsDims, rhsDims, outerBySize) ||
+                    RHSvalue.leaves.size() != lhsPlan.size()) {
                 throw CompilerError("Whole-array assignment shape mismatch (dims/leaf count)", assignLoc);
             }
             if (!typeContainsStructValue(*assignmentTargetType) &&
-                !typeContainsStructValue(RHSvalue.type)) matches = true;
+                !typeContainsStructValue(RHSvalue.type)) {
+                matches = true;
+                // A port or output argument needs equivalent element types (§7.6).
+                if (prebuiltRhs && assignmentTargetType->width != RHSvalue.type.width) {
+                    throw CompilerError(std::format(
+                        "Array element widths differ: {}-bit source, {}-bit target",
+                        RHSvalue.type.width, assignmentTargetType->width), assignLoc);
+                }
+            }
         }
         if (!matches || RHSvalue.leaves.empty()) {
             if (typeContainsStructValue(RHSvalue.type) &&
@@ -2970,6 +3104,13 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                         "Concatenation narrower than its packed struct-array target is not supported",
                         assignLoc);
                 }
+            }
+            // A port or output argument narrower than its target is extended as by any
+            // assignment (IEEE 1800-2023 23.3.3).
+            if (prebuiltRhs && assignmentTargetType->isPackedStruct() &&
+                    RHSvalue.type.width < assignmentTargetType->width) {
+                RHSvalue = coerceAssignmentExprToWidth(
+                    ctx, RHSvalue, Type::makeInteger(assignmentTargetType->width, false), assignLoc);
             }
             // Compute each leaf's LSB offset inside the scalar.
             int64_t cursor = 0; // accumulates from LSB end
@@ -3261,6 +3402,17 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         return;
     }
 
+    if (hasRangeSelect && staticSegments.size() > 1) {
+        for (const auto& [part, leaf] : staticSegments) {
+            auto* slice = sliceWriteSegment(ctx, RHSexprNode, part.valueLow, part.width, assignLoc);
+            writePartialTargetSlice(ctx, seqWriteName(baseName, leaf.name.substr(baseName.size())),
+                                    leaf.leaf_type, part.leafLow + part.width - 1, part.leafLow,
+                                    slice, assignLoc);
+        }
+        if (ctx.is_sequential) recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
+        return;
+    }
+
     // Range-select on LHS: canonical partial-write update
     if (hasRangeSelect) {
         const std::string outputName = seqWriteName(baseName, indexSuffix);
@@ -3328,10 +3480,12 @@ void resolveAssignInPlace(
 
     ctx.is_sequential = false;
     auto assignLoc = resolveSourceLoc(*syntax, ctx.sm);
-    ctx.current_write_origin = scopedWriteOrigin(
-        ctx, std::format("continuous-assign:{}", assignLoc.str()));
 
+    size_t position = 0;
     for (const auto* assignExpr : syntax->assignments) {
+        // Each assignment of a list is its own driver.
+        ctx.current_write_origin = scopedWriteOrigin(
+            ctx, std::format("continuous-assign:{}#{}", assignLoc.str(), position++));
         if (assignExpr->kind != SyntaxKind::AssignmentExpression) {
             throw CompilerError(
                 "Expected assignment expression, got: " +
@@ -4671,6 +4825,16 @@ private:
         if (!sym || !sym->typed) return;
         if (sym->kind != SymKind::Net && sym->kind != SymKind::Var && sym->kind != SymKind::Port) return;
         auto selection = resolveWriteSelection(path, root.name, loc, ctx, true);
+        if (!selection.staticSegments.empty()) {
+            for (const auto& [part, leaf] : selection.staticSegments) {
+                BlockWritePrefix prefix{leaf.name.substr(root.name.size()), std::nullopt};
+                if (part.leafLow || part.width != leaf.leaf_type.width) {
+                    prefix.bits = {{part.leafLow + part.width - 1, part.leafLow}};
+                }
+                prefixes[sym->id].push_back(std::move(prefix));
+            }
+            return;
+        }
         BlockWritePrefix prefix{std::move(selection.indexSuffix), std::nullopt};
         if (selection.hasRangeSelect) prefix.bits = {{selection.rangeHigh, selection.rangeLow}};
         if (selection.structArrayRange) {

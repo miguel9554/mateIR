@@ -1,6 +1,7 @@
 #include "frontends/systemverilog/elaboration/type_resolve.h"
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
+#include "frontends/systemverilog/elaboration/expr_build.h"
 #include "frontends/systemverilog/syntax_helpers.h"
 #include "util/source_loc_resolve.h"
 
@@ -418,9 +419,12 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
     // An aggregate override must have the declared struct type or unpacked array shape.
     if (value.isAggregate() && (declared.isStruct() || !declared.unpacked_dims.empty())) {
         const Type& given = value.type();
+        // A packed struct array of the same size is assignable whatever its numbering.
         bool same = given.isStruct() == declared.isStruct() &&
                     given.unpacked_dims.size() == declared.unpacked_dims.size() &&
-                    given.packed_dims == declared.packed_dims;
+                    (given.packed_dims == declared.packed_dims ||
+                     (given.isStruct() && given.unpacked_dims.empty() &&
+                      sameAggregateStructTypedefShape(given, declared, true)));
         for (size_t i = 0; same && i < given.unpacked_dims.size(); ++i) {
             same = given.unpacked_dims[i].size() == declared.unpacked_dims[i].size();
         }
@@ -428,6 +432,15 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
             same = given.structInfo().type_identity == declared.structInfo().type_identity;
         } else if (same) {
             same = given.kind == declared.kind && given.width == declared.width;
+            if (same && !declared.unpacked_dims.empty()) {
+                if (declared.kind == TypeKind::Enum) {
+                    same = given.enumInfo().type_name == declared.enumInfo().type_name;
+                } else if (declared.kind == TypeKind::Union) {
+                    same = given.unionInfo().type_identity == declared.unionInfo().type_identity;
+                } else {
+                    same = given.isSigned() == declared.isSigned();
+                }
+            }
         }
         if (!same) {
             throw CompilerError("Parameter '" + param.name + "': override value " +
@@ -437,10 +450,9 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
         }
     }
     try {
-        if (packed) {
+        if (packed || value.isAggregate()) {
             return convertConstantToType(value, declared, loc());
         }
-        if (value.isAggregate()) return value;
     } catch (const CompilerError& error) {
         if (error.loc) throw;
         throw CompilerError("Parameter '" + param.name + "': override value " +

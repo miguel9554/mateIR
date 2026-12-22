@@ -181,17 +181,11 @@ at `flat/0331_clint_reg_pkg.sv:69:28` with no new dimension diagnostics.
 - A packed array of a signed enum is treated as signed as a whole.
 - Found 2026-12-22 in the review of redesign step 1 (older bugs; probes in `build/snippets/rvidx1/`):
   - `localparam p_t [1:0] L = AG;` with `AG` a 4-element pattern constant keeps all 4 elements (`convertConstantToType`, `k05.sv`).
-  - **Flops with an async reset but no reset value do not hold during reset** (`if (!rst_n) a <= 0; else begin a <= d; b <= ~d; end`: `b` loads on clock
-    edges while reset is active). Cause: `passes/flop_resolve.cpp:340` and `:418` (slices: `:251`, `:281`) drop the mux and set `has_reset = false`, so MateIR
-    has no reset or guard. Affects `cordic` and `counter_top.done` in the regression (hidden by their stimulus), not ibex; in Cheshire `tc_sram.sv:130`
-    (`SimInit == "none"`: a write during reset changes the memory), `hwpf_stride.sv:155`. The standard probe drives inputs to 0 during reset and can hide it:
-    test with reset asserted again mid-run and inputs toggling.
-    User decision (2026-12-22): this is an invalid construct (no standard-cell flop has an async enable) and must be a located error. (Rejected alternative: keep `.reset` with an empty `reset_value`;
-    a prototype of it passed the regression.) Not implemented yet.
+  - Fixed in `89ca2af4`: an async-reset flop without a constant in its reset branch did not hold during reset. It is an invalid construct (user) and a located error. In Cheshire `tc_sram.sv:130` has it (external module in the probe
+    setup), `hwpf_stride.sv:155` (HPDcache, not used with `WB`) and `issue_read_operands.sv:1024` (`ZKN` off); `generic_fifo.sv:258` was not checked.
+  - With `--infer-top-domains`, `if (clk) b <= 0; else b <= d;` under `@(posedge clk or negedge rst_n)` compiles silently with `clk` as the reset.
   - `localparam int unsigned A[2] = G;` with a signed `G` keeps the sign of the source, so `A[0] > 1` is wrong for negative values (`rvidx2b/l1.sv`).
   - `logic [7:0] r[0:0]` gives a false "Undriven bits [7:1]", and unpacked arrays with different element widths can be assigned (IEEE 7.6 forbids it).
-  - Suspected, not probed: `isFlopQValue` (`flop_resolve.cpp:96`) accepts any slice of Q without checking indices, so `b[3:0] <= b[7:4]` in a reset
-    branch may be taken as a hold.
 
 Since redesign step 1 the struct-array formal and return cases above are located errors, not silent.
 

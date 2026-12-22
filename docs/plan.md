@@ -12,8 +12,8 @@ co-author lines. Previous plan (complete): `docs/plan_unnamed_types.md`. Backgro
 | 2b. Function-call and member cast widths | done, commit `dc88a2d1`; Codex session `01a29e79-8959-7950-b526-e08f79aca133`, job `step2b-cast-width-scope-acceptance`: 789/790 with only a wrong expectation in the new test, corrected and rerun alone; DFG identical; Opus review accepted (second round). Known gap: a struct-pattern key with the same name as a loop variable or formal is wrongly rejected in these forms (`pf(pk::in_t'{a:5})'(s)` inside `for (int a…)`, `constant_eval.cpp:823`); located error, parentheses avoid it. `$bits(sbcs_d.sbasize)'(..)` (`0548:556`) stays an error: survey row 29. Unsupported, found here: `localparam` in function bodies, named and default arguments in constant functions |
 | Redesign step 1: one parser | done, commit `7f55f5fa`; Codex session `01a29e8f-e9e8-7cf1-94fb-97c96c00c055`; jobs `indexing-step1-acceptance`, `indexing-step1-dfg-matrix-perf`, `indexing-range-pass-conversion`: 797/797, DFG identical, matrix 547 cells 0 worse 12 better, perf 13.03 s vs 12.90 s; full Opus review accepted (200+ probes). After the review the matrix tool was changed to count error -> MISMATCH as a regression |
 | Redesign step 2: static locations | done, commit `7160536e`; Codex session `01a29ec5-1b48-7581-bf77-f5b61da122d7`, middle part by the Sonnet `implementer`; job `indexing-step2-review-accept`: 821/821, matrix 1105 cells 0 worse, perf 12.93 s vs 12.88 s, DFG differences as approved (decision 7); Opus review accepted (second round) |
-| Async-reset flops without a reset value are an error | in progress with Codex, decision 8 |
-| Redesign step 3: runtime indices | approved, after step 2 |
+| Async-reset flops without a reset value are an error | done, commit `89ca2af4`; Codex session `01a29fbf-d1d4-7a02-8319-24bc3484ff91`; job `async-reset-final` 830/830; Opus review accepted. Known gap (message only): for slices the error prints flattened offsets, so the bits are wrong for `[11:4]` or `[0:7]` vectors (`flop_resolve.cpp:113`) |
+| Redesign step 3: runtime indices | approved (decision 4), NOT STARTED: this is the next step, brief below |
 | 3. Cheshire rerun | first run with the step 2 build stops at `flat/0583_cheshire_soc.sv:881:10`, "Range-select on a packed array of structs is not supported" (log `build/cheshire-probe/plan-step3-full.log`); survey of the following stops: `docs/cheshire/elaboration-survey.md` (36 rows, still inside CVA6 `ex_stage`; serial link confirmed as a design change) |
 
 Update this table and `HANDOFF.md` after every step.
@@ -127,6 +127,32 @@ Full `chs_top` compile with the `tc_clk_delay` stub. Record the next stops in `H
 Expected next blocker (inferred, not run): the serial link, on in `DefaultCfg`. `slink.sv:357` connects `ddr_rcv_clk_i[i]` as a
 child clock, and `clk_slow` (`slink_phys_layer.sv:78`) is a flop output that clocks other flops. Clock identity is stored by name, with
 no bit, and clocks must end at an input port or an external module's output, so supporting either is a design change: go to the user.
+
+## Redesign step 3: runtime indices (next)
+
+Implementer brief; code reference `89ca2af4`. Design: `docs/indexing-design.md`, the revision first (items 1, 3, 5, 6), then sections 2-3.
+
+Goal: a runtime index works for every type, for reads and writes, through `resolvePlace()`/`segments()` (`select_path.*`). A runtime index means "for each index value, static segments plus a condition". `DynTerm` carries direction and
+base (`+:`/`-:`, ascending dimensions); one mux per touched leaf. Delete `selectDynamicElement`, `selectDynamicPackedElement`, `lowerDynamicIndexedPart` and the old walker kept in `resolveWriteSelection`; no parallel path stays.
+
+Becomes legal: `mem[i] = x` on unpacked arrays and struct arrays, `v[i].a = x`, `v[i][3:0] = x`, `x[i][j]`, runtime bit and `+:`/`-:` selects on whole packed structs (read and write), runtime `+:`/`-:` on struct and unpacked arrays, runtime writes to
+multi-dimensional packed arrays with `+:` and to members below arrays. Cheshire: survey row 7 (about 50 statements), rows 8 and 10.
+
+Must hold:
+- `v[i].a = x` claims all of `v` for driver conflicts (IEEE longest static prefix), through a claim-only operation in write state, though it writes only the `.a` leaves.
+- Out of range at run time: a read is X or today's value, a write does nothing. Verilator wraps instead, so it is not the oracle there.
+- Latch, read-before-assigned, partial-reset and overlap checks stay right; flops hold unselected elements. An async-reset flop still needs a constant for every element (decision 8).
+- Existing designs: the DFG is identical to `89ca2af4` (reads keep today's muxes). Runtime packed writes that work today keep value and DFG.
+- What works stays, errors stay unless listed, silent wrong values become right or an error (decision 5). Element signs and struct-array formals and returns are step 4.
+- FAIL tests that become legal (likely `struct_array_member_dynamic_write_fail`, `struct_whole_dynamic_select_write_fail`, `union_dynamic_member_write_fail`) stay untouched until the user approves the exact list.
+
+Gates: full regression; `dfg_diff` on `ibex_core`, `ibex_top`, `apb_gpio`, `func_test`; `tools/indexing_matrix.py --baseline <mate of 89ca2af4>` with 0 regressed; `tools/fuzz/check.py`; `scripts/perf_ibex.sh` within 10%; compile time of a 1024-entry memory
+written under nested branches, and of the snippets `build/snippets/rvidx2/{b1mem,big1}.sv` (8.5 s and 112 s), reported. Full Opus review. Stop and report if WriteState needs more than the claim-only operation.
+
+Lessons for briefs: say that "errors stay errors" means only what is an error today; Codex stops on contradictions. If Codex is out of quota, switch to the Sonnet `implementer` right away (user, 2026-12-22).
+`scripts/ref_build.sh` cannot resolve a synced worktree's git metadata: build the reference from `git archive`.
+
+After step 3: Cheshire rerun and the other survey rows in batches; the user still has to decide decision 9's items.
 
 ## After this plan
 

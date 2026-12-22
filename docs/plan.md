@@ -1,0 +1,115 @@
+# Plan: casts, parenthesized clocks and struct constants for Cheshire
+
+Written 2026-12-18. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), local only: never push, no
+co-author lines. Previous plan (complete): `docs/plan_unnamed_types.md`. Background: `docs/cheshire/HANDOFF.md`.
+
+## Status
+
+| Step | State |
+|---|---|
+| 1. Casts to built-in types | done; job `c3`: regression 770/770, DFG identical, 217/217 config values with the original casts; Opus review accepted. Follow-up: step 2b |
+| 2. Event controls and struct constants | done, commit `28350c56`; job `step2-second-review-acceptance`: regression 781/781, DFG identical; Opus review accepted (third round). Codex session `01a28a94-3d77-7b91-b28e-de758453ed15`. Selects on whole packed structs are located errors (signals everywhere, constants in procedural code) until redesign step 2 |
+| 2b. Function-call and member cast widths | approved 2026-12-18; `CVA6Cfg.XLEN'(x)` added 2026-12-22; in progress with Codex |
+| Indexing redesign steps 1-3 | approved 2026-12-22, after 2b and before any other Cheshire construct; see `docs/indexing-design.md` |
+| 3. Cheshire rerun | first run with the step 2 build stops at `flat/0583_cheshire_soc.sv:881:10`, "Range-select on a packed array of structs is not supported" (log `build/cheshire-probe/plan-step3-full.log`); survey of the following stops: `docs/cheshire/elaboration-survey.md` (36 rows, still inside CVA6 `ex_stage`; serial link confirmed as a design change) |
+
+Update this table and `HANDOFF.md` after every step.
+
+## Scope
+
+The user approved all five constructs on 2026-12-18. The analysis done afterwards found that two are not reachable from `chs_top`:
+
+| Construct | Reachable | Plan |
+|---|---|---|
+| Built-in casts, `bit'(x)` (117) | yes, current stop | step 1 |
+| Parenthesized edges, `@(posedge (__clk))` | yes, through the `FF*` macros (`slink_phys_layer.sv:95`) | step 2 |
+| `{(N){pkg::CONST}}` into a packed struct array (`cheshire_soc.sv:604`) | yes | step 2 |
+| Bit-selected edges (3) | no: only the testbench instantiates `clk_mux_glitch_free` | deferred |
+| Bit selects in combinational lists (51) | no: `fpu_wrap.sv:539` selects `PULP`, not the T-Head dividers | deferred |
+
+Mate interprets event controls at elaboration, so modules that are not instantiated do not matter.
+
+## Decisions (user, 2026-12-18)
+
+1. Bit-selected edges and explicit combinational lists are deferred. They stay errors, with file and line.
+2. Parenthesized width casts, `(N)'(x)`, are included in step 1.
+3. `time'(x)` is rejected in step 1. Mate's `time` is signed (`type_resolve.cpp:309`), IEEE's is unsigned; the declaration fix goes in
+   the later silent-wrong-values plan.
+
+4. (2026-12-22) Indexing redesign steps 1-3 approved with these defaults: a select after a range stays accepted; a constant out-of-range index
+   stays an error; `v[i].a = x` claims all of `v`; no mux size limit, but measure the cost. FAIL tests that become legal: the user approves the
+   exact list before any is changed.
+5. (2026-12-22) Still open, not blocking: serial link clocks; undriven bits, real latches and blocking assignments in `always_ff`; enum arithmetic.
+
+## Rules for every step
+
+- Implementation: Codex `implementer`. Review: `reviewer` with `model: opus`. One commit per step.
+- Builds and tests only on the build server through `scripts/remote.sh`, one `--job` and one `--wait`, no polling; workspace
+  `cheshire-finish-49c9f2ab`; `export MATE_RSYNC=/home/miguel/dev/asic/compiler/build/tools-local/rsync`; touch edited sources
+  inside the job; `/usr/local/bin/wake-server` if unreachable.
+- Plain `tests/regression.py` once before each commit; no existing expected result may change. New tests follow skills
+  `add-testcase` and `testcase-rules`. FAIL tests check file and line.
+- `tools/dfg_diff.py --tests ibex_core,func_test` against the previous commit is identical.
+- A failure in an unrelated construct is reported, not fixed.
+
+## Step 1: casts to built-in types
+
+Files: `constant_eval.cpp` (`resolveCastTarget`, the throw at ~913), possibly `expr_build.cpp:2304`, tests.
+
+Do: send the integer keyword types (`bit logic reg byte shortint int integer longint`, with signing) through `resolveType`, so they
+share the named-type conversion. Do not add a second conversion. `real'`, `string'` and `time'` are located errors. A parenthesized
+target is a constant width expression, with the same positive-width and maximum checks as a literal width.
+
+Semantics (the rule `named_cast_conversion` already tests): the operand is evaluated at max(target width, own width) with its own
+sign, then truncated. The result's sign is the target type's. `bit'(2)` is 0.
+
+PASS tests, in constant and hardware contexts: `bit'(2)`, `bit'(3)`; `int'` of signed and unsigned narrow operands; the carry in
+`int'(a8 + b8)`; `shortint'` truncation; `logic'(a > b)`; `int'(x) < 0`; a `'1` operand; `$bits(int'(x))`; a package struct
+constant, a generate bound and an index. Also `(N)'(x)`, `(P.W)'(x)`, `(A+B)'(x)`.
+FAIL tests: `real'(x)`, `string'(x)`, `int'(2.5)`, `time'(x)`, `(0)'(x)`.
+
+Accept: new tests and full regression pass, DFG diff identical, and the config wrapper (`step4_config.sv`) compiles without rewritten
+casts with its 217 values equal to Verilator's.
+
+## Step 2: event controls and struct constants
+
+Files: `elaboration.cpp` (~4960-5015, 5053), `expr_build.cpp` (`scalarizeExprValue`, ~2695), tests.
+
+Do:
+- strip parentheses around an edge expression, at any depth;
+- give every event-control error a file and line, with specific messages for bit-selected edges and lists without edges;
+- make `iff` an error: no frontend code reads the clause, so `@(posedge clk iff en)` appears to lose its enable silently. Confirm
+  with the FAIL test before the fix;
+- in `scalarizeExprValue`, a packed struct that has a scalar and no leaves returns that scalar as an unsigned integer of its width.
+  Unpacked structs and arrays stay errors.
+
+PASS tests: parenthesized clock and reset, also through a macro; `{N{pkg::C}}`; `{pkg::A, pkg::B}` with distinct fields into
+ascending and descending targets (identical elements cannot expose an order bug); N=1; a different typedef with the same layout.
+FAIL tests: `iff`, a bit-selected edge, a mixed edge and level list, a combinational list, a package unpacked-array constant in a
+concatenation, a concatenation narrower than its struct-array target.
+
+Accept: new tests and full regression pass, DFG diff identical.
+
+## Step 2b: function-call cast widths
+
+Files: `constant_eval.cpp` (`resolveCastTarget`), tests.
+
+Do: accept a system or user function call as a cast width without parentheses (`$clog2(X)'(x)`, `$bits(x)'(y)`, `f(N)'(x)`), and a struct-constant member (`CVA6Cfg.XLEN'(x)`, `0355:624`, 60-73 uses), through the same
+`resolveWidth` as the parenthesized form. Fix the crash on `P.b.a'(x)`, a nested struct constant as a bare width. Cheshire uses the call form
+at `0546_debug_rom.sv:67`, `0547_debug_rom_one_scratch.sv:61`, `0548_dm_csrs.sv:297,556` and `0549_dm_mem.sv:313,314,319`.
+
+Not included: accepting a loop variable or constant-function argument as a width (too lenient, goes to the later plan), and `type(x)'(y)`.
+
+Accept: new tests and full regression pass, DFG diff identical.
+
+## Step 3: Cheshire rerun
+
+Full `chs_top` compile with the `tc_clk_delay` stub. Record the next stops in `HANDOFF.md`.
+
+Expected next blocker (inferred, not run): the serial link, on in `DefaultCfg`. `slink.sv:357` connects `ddr_rcv_clk_i[i]` as a
+child clock, and `clk_slow` (`slink_phys_layer.sv:78`) is a flop output that clocks other flops. Clock identity is stored by name, with
+no bit, and clocks must end at an input port or an external module's output, so supporting either is a design change: go to the user.
+
+## After this plan
+
+The known silent wrong values (`HANDOFF.md`) get their own plan once Cheshire compiles and before merging to `main`.

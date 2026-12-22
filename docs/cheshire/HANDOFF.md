@@ -1,6 +1,6 @@
 # Handoff: compile Cheshire with mate
 
-Updated 2026-12-18. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), based on `cheshire-frontend`,
+Updated 2026-12-22. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), based on `cheshire-frontend`,
 local only, not pushed.
 
 ## Goal
@@ -14,13 +14,22 @@ Extraction reports 0 errors and elaboration starts. `chs_top` does not compile y
 
 Casts to built-in integer types and parenthesized width casts work (`docs/plan.md`, step 1): regression 770/770, DFG of `ibex_core`
 and `func_test` identical, and the config wrapper compiles with its original casts, all 217 values equal to Verilator's
-(`build/cfgcheck/cfg3` on the server). Full `chs_top` has not been rerun since. Found in the review, not fixed:
+(`build/cfgcheck/cfg3` on the server). Found in the review, for step 2b:
 
 - `$clog2(X)'(x)` and `$bits(x)'(y)` without parentheses are still rejected. Cheshire uses them 7 times: `0546_debug_rom.sv:67`,
   `0547_debug_rom_one_scratch.sv:61`, `0548_dm_csrs.sv:297,556`, `0549_dm_mem.sv:313,314,319`.
 - `P.b.a'(x)`, a nested struct constant as a bare width, crashes mate (older bug); `(P.b.a)'(x)` works.
 - `pk::W'(x)`, `A[1]'(x)` and `type(x)'(y)` are located errors.
 - A loop variable or a constant-function argument is accepted as a cast width; it is not a constant expression.
+
+Parenthesized event controls, struct constants in concatenations and package selectors (`pkg::ARR[i]`) work (`docs/plan.md`, step 2,
+commit `28350c56`): regression 781/781, DFG identical. `@(posedge clk iff en)` used to lose its enable silently and is now an error.
+Selecting bits of a whole packed struct is a located error until indexing redesign step 2 (localparam initializers accept constants).
+Older gap: a localparam that selects a struct field through a union member of a package constant (`p::N.u.w.tag`) is a located error.
+
+The full `chs_top` compile with the step 2 build stops at `flat/0583_cheshire_soc.sv:881:10`, "Range-select on a packed array of structs is
+not supported". `docs/cheshire/elaboration-survey.md` lists 36 further blockers; the survey ended inside CVA6 `ex_stage` and the I2C block, so
+expect more. The user approved indexing redesign steps 1-3 (`docs/indexing-design.md`) before any other Cheshire construct.
 
 User decisions (2026-12-18):
 

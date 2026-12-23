@@ -157,6 +157,43 @@ The first field of a packed struct takes the most significant bits. Positions fo
 | Usable as one number | yes | no |
 | Can be signed | yes | no |
 
+## Enums
+
+An enum adds names to a base type. Its width, sign and range come from the base. With no base written, the base is `int`.
+
+```
+typedef enum logic [1:0] {IDLE, RUN, DONE} state_e;
+
+B   { PackedArray, signed: no, range: [1:0], element: → L }
+E   { Enum state_e, base: → B, width: 2,  members: IDLE = 2'b00, RUN = 2'b01, DONE = 2'b10 }
+```
+
+`state_e [3:0] v` is a `PackedArray [3:0]` of `state_e`, so `v[2]` is a `state_e`.
+
+## Unions
+
+Same form as a struct, but every member covers the same bits. Members must have equal widths.
+
+```
+typedef union packed { logic [7:0] raw; st s; } u8_t;     // st is a packed struct of 8 bits
+
+R   { PackedArray, signed: no, range: [7:0], element: → L }
+U   { Union u8_t, signed: no, width: 8,  members: raw → R, s → st }
+```
+
+## Coverage
+
+| SystemVerilog | Representation |
+|---|---|
+| `bit`, `logic`, `reg` | `Logic` |
+| `byte`, `shortint`, `int`, `longint`, `integer`, `time` | `PackedArray` of `Logic` |
+| `typedef`, `parameter type` | the type they name |
+| interfaces, modports | not data types: each signal inside has its own type |
+| `real`, `string`, `event`, `chandle`, classes, queues, dynamic and associative arrays | none: not synthesizable |
+| unpacked, tagged and `soft` unions | none: not supported |
+
+Integer types with a predefined width cannot have packed dimensions (7.4.1): `int [3:0] x` is an error.
+
 ## DFG nodes
 
 DFG nodes have no SystemVerilog type. They carry raw bits and store only a width. Signs live in the operations (signed compare,
@@ -174,12 +211,12 @@ packed or not, is split into one node per field.
 |---|---|
 | one flat list of packed ranges and one of unpacked ranges per type | one range per array, pointing to its element type |
 | a typedef's ranges are merged into the array around it, so `s8 [3:0]` loses the element sign | the named type stays intact |
-| `int`, `byte`, etc. store the placeholder `[0:0]` | their real range |
 | `logic a` and `logic [0:0] a` are stored the same | `Logic`, and `PackedArray [0:0]` of `Logic` |
 | a stored range on a struct means "several structs" | the kind tells them apart |
 | `width` is a public field, set separately | computed |
 | for an unpacked array, `width` is the width of one element | total bits. Every existing use has to be reviewed |
 | an enum stores only its base type's width and sign | it points to its base type |
+| `int [3:0] x` is accepted and the dimension is dropped | error |
 | each DFG node holds a full `Type` used only for its width | the node holds a width |
 
-Order of work: the predefined types' ranges; DFG nodes store a width; this `Type` class.
+Order of work: DFG nodes store a width; this `Type` class.

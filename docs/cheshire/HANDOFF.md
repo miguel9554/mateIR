@@ -1,6 +1,6 @@
 # Handoff: compile Cheshire with mate
 
-Updated 2026-12-22. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), based on `cheshire-frontend`,
+Updated 2026-12-23. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), based on `cheshire-frontend`,
 local only, not pushed.
 
 ## Goal
@@ -24,11 +24,12 @@ and `func_test` identical, and the config wrapper compiles with its original cas
 
 Parenthesized event controls, struct constants in concatenations and package selectors (`pkg::ARR[i]`) work (`docs/plan.md`, step 2,
 commit `28350c56`): regression 781/781, DFG identical. `@(posedge clk iff en)` used to lose its enable silently and is now an error.
-Selecting bits of a whole packed struct is a located error until indexing redesign step 2 (localparam initializers accept constants).
+Selecting bits of a whole packed struct works since the indexing redesign (constant index: step 2; runtime index: step 3).
 Older gap: a localparam that selects a struct field through a union member of a package constant (`p::N.u.w.tag`) is a located error.
 
-The full `chs_top` compile with the step 2 build stops at `flat/0583_cheshire_soc.sv:881:10`, "Range-select on a packed array of structs is
-not supported". `docs/cheshire/elaboration-survey.md` lists 36 further blockers; the survey ended inside CVA6 `ex_stage` and the I2C block, so
+Indexing redesign steps 1-3 are done (step 3: commit `80d1ae08`, 835/835). The full `chs_top` compile on that commit passes the struct-array range
+select at `0583:881` and stops at `flat/0582_cheshire_pkg.sv:281:12`, "DIV operation requires constant operands": `get_llc_size(Cfg)`, called in
+hardware at `0583:1083`, loses the constancy of its argument when inlined (survey row 2a). `docs/cheshire/elaboration-survey.md` lists 36 further blockers; the survey ended inside CVA6 `ex_stage` and the I2C block, so
 expect more. The user approved indexing redesign steps 1-3 (`docs/indexing-design.md`) before any other Cheshire construct.
 
 User decisions (2026-12-18):
@@ -325,7 +326,7 @@ analysis needs reviewed sidecars.
 
 ## Next steps
 
-1. The five constructs, following `docs/plan.md`. Rerun the Cheshire compile after each step and record the next stop here.
+1. The remaining survey rows in batches agreed with the user, starting with 2a and 2b. Rerun the Cheshire compile after each batch and record the next stop here.
 2. Deal with the elaboration errors that appear. Anything outside the approved scopes goes to the user.
 3. Once `chs_top` compiles: a separate plan for the known silent wrong values, then `regression.py --vcd` and the merge (ask first).
 4. The clock-domain analysis, with reviewed sidecars.

@@ -13,8 +13,8 @@ co-author lines. Previous plan (complete): `docs/plan_unnamed_types.md`. Backgro
 | Redesign step 1: one parser | done, commit `7f55f5fa`; Codex session `01a29e8f-e9e8-7cf1-94fb-97c96c00c055`; jobs `indexing-step1-acceptance`, `indexing-step1-dfg-matrix-perf`, `indexing-range-pass-conversion`: 797/797, DFG identical, matrix 547 cells 0 worse 12 better, perf 13.03 s vs 12.90 s; full Opus review accepted (200+ probes). After the review the matrix tool was changed to count error -> MISMATCH as a regression |
 | Redesign step 2: static locations | done, commit `7160536e`; Codex session `01a29ec5-1b48-7581-bf77-f5b61da122d7`, middle part by the Sonnet `implementer`; job `indexing-step2-review-accept`: 821/821, matrix 1105 cells 0 worse, perf 12.93 s vs 12.88 s, DFG differences as approved (decision 7); Opus review accepted (second round) |
 | Async-reset flops without a reset value are an error | done, commit `89ca2af4`; Codex session `01a29fbf-d1d4-7a02-8319-24bc3484ff91`; job `async-reset-final` 830/830; Opus review accepted. Known gap (message only): for slices the error prints flattened offsets, so the bits are wrong for `[11:4]` or `[0:7]` vectors (`flop_resolve.cpp:113`) |
-| Redesign step 3: runtime indices | approved (decision 4), NOT STARTED: this is the next step, brief below |
-| 3. Cheshire rerun | first run with the step 2 build stops at `flat/0583_cheshire_soc.sv:881:10`, "Range-select on a packed array of structs is not supported" (log `build/cheshire-probe/plan-step3-full.log`); survey of the following stops: `docs/cheshire/elaboration-survey.md` (36 rows, still inside CVA6 `ex_stage`; serial link confirmed as a design change) |
+| Redesign step 3: runtime indices | done, commit `80d1ae08`; Codex session `01a2a017-96eb-7f40-b228-ce48b1d4fb76`; job `indexing-step3-commit2`: 835/835, DFG identical, matrix 0 regressed 140 improved, fuzz 100/100 in both configurations, perf 12.93 s vs 12.87 s, mem1024 5.9 s, b1mem 8.7 s, big1 111.2 s; Opus full review and short re-review (partly out-of-range slices, converted tests; 400 random modules) accepted. User-approved rule: a runtime slice of an unpacked array that is partly out of range accesses its in-range elements, reads give X for the rest; IEEE 7.4.5/7.4.6 does not specify it. Known gaps, deferred: `v[f(0)]` with a constant function counts as runtime for overlap checks (located error); `v[i][j] <= bit` on a packed 128x128 takes 40 s; `[0:0]` and `[1]` unpacked arrays are treated as packed, so a one-element slice cannot be copied to or from one (old); `?:` on unpacked arrays of plain vectors is unsupported (error, old); `Flop must have single driver` has no file and line (old) |
+| 3. Cheshire rerun | rerun 2026-12-23 on `80d1ae08` (job `chs-redesign-step3`, script `build/snippets/chs-step3.sh`, log `build/cheshire-probe/redesign-step3-full.log`): the range select at `0583:881` passes; next stop `flat/0582_cheshire_pkg.sv:281:12`, "DIV operation requires constant operands", from `get_llc_size(Cfg)` called in hardware at `0583:1083`. It is survey row 2a: the inliner drops the constancy of actual arguments. Survey: `docs/cheshire/elaboration-survey.md` (36 rows, ends inside CVA6 `ex_stage`; serial link is a design change). NEXT: propose the first batch of survey rows to the user, starting with rows 2a and 2b (same cause) |
 
 Update this table and `HANDOFF.md` after every step.
 
@@ -128,7 +128,7 @@ Expected next blocker (inferred, not run): the serial link, on in `DefaultCfg`. 
 child clock, and `clk_slow` (`slink_phys_layer.sv:78`) is a flop output that clocks other flops. Clock identity is stored by name, with
 no bit, and clocks must end at an input port or an external module's output, so supporting either is a design change: go to the user.
 
-## Redesign step 3: runtime indices (next)
+## Redesign step 3: runtime indices (done)
 
 Implementer brief; code reference `89ca2af4`. Design: `docs/indexing-design.md`, the revision first (items 1, 3, 5, 6), then sections 2-3.
 
@@ -152,7 +152,7 @@ written under nested branches, and of the snippets `build/snippets/rvidx2/{b1mem
 Lessons for briefs: say that "errors stay errors" means only what is an error today; Codex stops on contradictions. If Codex is out of quota, switch to the Sonnet `implementer` right away (user, 2026-12-22).
 `scripts/ref_build.sh` cannot resolve a synced worktree's git metadata: build the reference from `git archive`.
 
-After step 3: Cheshire rerun and the other survey rows in batches; the user still has to decide decision 9's items.
+Step 3 and the Cheshire rerun are done. Next: the other survey rows in batches; the user still has to decide decision 9's items.
 
 ## After this plan
 

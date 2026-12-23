@@ -71,7 +71,7 @@ Fuzz seeds 0:100 in both configs (all features; `--disable dynamic,dynpart,struc
 `[config] seed N: OLD -> NEW`. Exit 1 if a seed that was PASS is not. Timeout CRASHes are re-run
 alone first. Needs a current `build/dev/mate`. `--update-ref` stores this run as the new reference:
 only after the change is accepted (the refs live in gitignored `build/`, so record meaningful
-changes in docs/plan.md).
+changes in docs/scratch/plan.md).
 
 `scripts/perf_ibex.sh [--mate BIN] [--runs 3]`
 Times the ibex_core frontend run (`mate --emit-ir`) plus `mate --ir ... --dpi-lib`, together, using the

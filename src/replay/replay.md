@@ -2,7 +2,7 @@
 
 Input: a recording (`src/abi/dpi_recording_format.md`) and the MateIR the model was generated from. Output: a VCD
 or an FST (`mate-replay fst`, see "FST output") that is a serialization of the MateIR (see "Names").
-Plan and rationale: `docs/plan_dpi_recording.md`, `docs/plan_vcd_canonical.md` (local).
+Plan and rationale: `docs/scratch/plan_dpi_recording.md`, `docs/scratch/plan_vcd_canonical.md`.
 
 ## Getting the model: one binary per design
 

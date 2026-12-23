@@ -3,7 +3,7 @@
 Written by a generated DPI model started with `+MATE_DPI_RECORD=<path>` (Verilator only; the
 recorder lives in `src/abi/dpi_recorder.{h,cpp}`, the hooks in `src/dpi_codegen/dpi_codegen.cpp`
 and `src/abi/abi_native.cpp`). Decoder: `tools/dpi_record_dump.py`. Plan and rationale:
-`docs/plan_dpi_recording.md` (local, not tracked).
+`docs/scratch/plan_dpi_recording.md`.
 
 A recording is ONE global stream: a header, then records in the order things happened in the
 model. Reading from the start gives the complete state (every input, every flop Q) at every

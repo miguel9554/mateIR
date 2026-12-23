@@ -319,7 +319,7 @@ and functions, which are not part of the synthesisable subset handled here).
 
 Scoping beyond the module level (package scope, compilation-unit scope, and the
 rules governing identifier resolution across scopes) is supported. See
-`docs/sv/sv_packages.md` for the full specification.
+`docs/scratch/sv/sv_packages.md` for the full specification.
 
 ---
 

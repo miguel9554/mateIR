@@ -1,7 +1,7 @@
 # Plan: casts, parenthesized clocks and struct constants for Cheshire
 
 Written 2026-12-18. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), local only: never push, no
-co-author lines. Previous plan (complete): `docs/plan_unnamed_types.md`. Background: `docs/cheshire/HANDOFF.md`.
+co-author lines. Previous plan (complete): `docs/scratch/plan_unnamed_types.md`. Background: `docs/scratch/cheshire/HANDOFF.md`.
 
 ## Status
 
@@ -14,7 +14,12 @@ co-author lines. Previous plan (complete): `docs/plan_unnamed_types.md`. Backgro
 | Redesign step 2: static locations | done, commit `7160536e`; Codex session `01a29ec5-1b48-7581-bf77-f5b61da122d7`, middle part by the Sonnet `implementer`; job `indexing-step2-review-accept`: 821/821, matrix 1105 cells 0 worse, perf 12.93 s vs 12.88 s, DFG differences as approved (decision 7); Opus review accepted (second round) |
 | Async-reset flops without a reset value are an error | done, commit `89ca2af4`; Codex session `01a29fbf-d1d4-7a02-8319-24bc3484ff91`; job `async-reset-final` 830/830; Opus review accepted. Known gap (message only): for slices the error prints flattened offsets, so the bits are wrong for `[11:4]` or `[0:7]` vectors (`flop_resolve.cpp:113`) |
 | Redesign step 3: runtime indices | done, commit `80d1ae08`; Codex session `01a2a017-96eb-7f40-b228-ce48b1d4fb76`; job `indexing-step3-commit2`: 835/835, DFG identical, matrix 0 regressed 140 improved, fuzz 100/100 in both configurations, perf 12.93 s vs 12.87 s, mem1024 5.9 s, b1mem 8.7 s, big1 111.2 s; Opus full review and short re-review (partly out-of-range slices, converted tests; 400 random modules) accepted. User-approved rule: a runtime slice of an unpacked array that is partly out of range accesses its in-range elements, reads give X for the rest; IEEE 7.4.5/7.4.6 does not specify it. Known gaps, deferred: `v[f(0)]` with a constant function counts as runtime for overlap checks (located error); `v[i][j] <= bit` on a packed 128x128 takes 40 s; `[0:0]` and `[1]` unpacked arrays are treated as packed, so a one-element slice cannot be copied to or from one (old); `?:` on unpacked arrays of plain vectors is unsupported (error, old); `Flop must have single driver` has no file and line (old) |
-| 3. Cheshire rerun | rerun 2026-12-23 on `80d1ae08` (job `chs-redesign-step3`, script `build/snippets/chs-step3.sh`, log `build/cheshire-probe/redesign-step3-full.log`): the range select at `0583:881` passes; next stop `flat/0582_cheshire_pkg.sv:281:12`, "DIV operation requires constant operands", from `get_llc_size(Cfg)` called in hardware at `0583:1083`. It is survey row 2a: the inliner drops the constancy of actual arguments. Survey: `docs/cheshire/elaboration-survey.md` (36 rows, ends inside CVA6 `ex_stage`; serial link is a design change). NEXT: propose the first batch of survey rows to the user, starting with rows 2a and 2b (same cause) |
+| 3. Cheshire rerun | rerun 2026-12-23 on `80d1ae08` (job `chs-redesign-step3`, script `build/snippets/chs-step3.sh`, log `build/cheshire-probe/redesign-step3-full.log`): the range select at `0583:881` passes; next stop `flat/0582_cheshire_pkg.sv:281:12`, "DIV operation requires constant operands", from `get_llc_size(Cfg)` called in hardware at `0583:1083`. It is survey row 2a: the inliner drops the constancy of actual arguments. Survey: `docs/scratch/cheshire/elaboration-survey.md` (36 rows, ends inside CVA6 `ex_stage`; serial link is a design change). Next: batch 1 |
+| Cheshire batch 1: survey rows 2a, 2b, 2c, 3, 4, 6 | approved 2026-12-23, UNCOMMITTED in the worktree; Codex session `01a2a3c5-80a8-71f1-9715-a927753120d6`; job `chs-batch1-fix-final` 846/846, DFG identical, fuzz clean. Opus rejected it twice: first a compound assignment to an inlined formal recorded the wrong constant (fixed, re-review found nothing wrong), then `$high` of `st [0:0] v` gives 7 instead of 0. The second is fixed at the root by type system step 1, then the batch is committed. With this batch Cheshire stops at `0294_axi_riscv_lrsc.sv:1047` (row 5). Known gaps, located errors: computed results of nested calls, `n *= -3`, partial constant writes and task outputs lose constancy |
+| Type system step 1: predefined types store their real range (`int` is `[31:0]`) | approved, in progress, same Codex session; commit together with batch 1 |
+| Type system step 2: DFG nodes store a width instead of a `Type` | approved, next; own commit, DFGs identical |
+| Type system step 3: closed `Type` class per `docs/type_system.md` | approved, after step 2; own commit, full gates, Opus review. OPEN, ask the user first: how to represent a sign per level (spec, "Signs") |
+| Blocking assignments in clocked blocks | approved, after the type system: (a) mate keeps rejecting them, with a clear message naming the register and `<=`; (b) `probe/flatten.py` changes `=` to `<=` for the 7 registers of `axi_riscv_lrsc` and for `ddr_rcv_clk_o` in `slink_phys_layer`. Then rerun Cheshire |
 
 Update this table and `HANDOFF.md` after every step.
 
@@ -53,10 +58,13 @@ Mate interprets event controls at elaboration, so modules that are not instantia
    the CONST nodes that fed them, never more). Any other difference is rejected. Later steps compare against the step 2 commit.
 8. (2026-12-22) A flop in an async-reset block that the reset branch does not set to a constant (left out, or `b <= b`) is an INVALID construct: no standard-cell
    flop has an async enable. Located error naming the flop and saying that; never modelled as an enable or a hold. Separate commit after redesign step 2, before
-   step 3. Cause: `docs/cheshire/HANDOFF.md`, silent wrong values. Approved: fix the RTL of `cordic` (`x`, `y`, `z`) and `counter_top` (`done`) by adding reset values;
+   step 3. Cause: `docs/scratch/cheshire/HANDOFF.md`, silent wrong values. Approved: fix the RTL of `cordic` (`x`, `y`, `z`) and `counter_top` (`done`) by adding reset values;
    add FAIL tests (left out, `b <= b`, active-high, a slice of a flop, no reset sibling).
    Behaviour changes in redesign step 2: two drivers in one `assign` list, an array output port with another element width, and an unpacked array override whose
    elements differ in sign are now errors; a narrow port or task output is extended to its packed struct target.
+10. (2026-12-23) Registers must use nonblocking assignments; blocking ones are only for combinational values read in the same or another block on the same clock edge. Mate does
+   not support them, because that needs tracking the readers. Audit of all 388 clocked blocks in Cheshire: all 11 synthesizable cases are registers.
+11. (2026-12-23) Type system: `docs/type_system.md`. Docs convention: specs in `docs/`, plans and notes in `docs/scratch/` (`docs/README.md`).
 9. (2026-12-22) Still open, not blocking: serial link clocks; undriven bits, real latches and blocking assignments in `always_ff`; enum arithmetic.
 
 ## Rules for every step
@@ -130,7 +138,7 @@ no bit, and clocks must end at an input port or an external module's output, so 
 
 ## Redesign step 3: runtime indices (done)
 
-Implementer brief; code reference `89ca2af4`. Design: `docs/indexing-design.md`, the revision first (items 1, 3, 5, 6), then sections 2-3.
+Implementer brief; code reference `89ca2af4`. Design: `docs/scratch/indexing-design.md`, the revision first (items 1, 3, 5, 6), then sections 2-3.
 
 Goal: a runtime index works for every type, for reads and writes, through `resolvePlace()`/`segments()` (`select_path.*`). A runtime index means "for each index value, static segments plus a condition". `DynTerm` carries direction and
 base (`+:`/`-:`, ascending dimensions); one mux per touched leaf. Delete `selectDynamicElement`, `selectDynamicPackedElement`, `lowerDynamicIndexedPart` and the old walker kept in `resolveWriteSelection`; no parallel path stays.

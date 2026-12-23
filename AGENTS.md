@@ -151,4 +151,4 @@ says SAME/DIFFERS), and still run your own targeted probes. ccache persists in
 - `tools/dfg_diff.py --a BIN --b BIN (--tests t1,t2 | --all-pass)`: per-pass DFG diff between two binaries, pointer names normalized. `--all-pass` is slow (~20 min); use it only for behaviour-neutral refactors or on request, otherwise `--tests <targeted>` / `--tests ibex_core`.
 - `tools/fuzz/check.py [--update-ref]`: fuzz seeds 0:100, both configs, vs the refs in `build/fuzz/ref_{all,restricted}.txt`; exits nonzero if a seed leaves PASS.
 - `scripts/perf_ibex.sh [--mate BIN] [--runs 3]`: ibex_core `--dpi-lib` compile time, median; accept within 10% of the baseline measured on the same machine (server baseline in
-  `docs/plan.md` Rules; laptop 13.34 s).
+  `docs/scratch/plan_frontend_semantics.md` Rules; laptop 13.34 s).

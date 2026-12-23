@@ -12,7 +12,7 @@ Cheshire yet, so the current work is closing the SystemVerilog frontend gaps tha
 
 Extraction reports 0 errors and elaboration starts. `chs_top` does not compile yet, so there is no MateIR.
 
-Casts to built-in integer types and parenthesized width casts work (`docs/plan.md`, step 1): regression 770/770, DFG of `ibex_core`
+Casts to built-in integer types and parenthesized width casts work (`docs/scratch/plan.md`, step 1): regression 770/770, DFG of `ibex_core`
 and `func_test` identical, and the config wrapper compiles with its original casts, all 217 values equal to Verilator's
 (`build/cfgcheck/cfg3` on the server). Found in the review, for step 2b:
 
@@ -22,15 +22,15 @@ and `func_test` identical, and the config wrapper compiles with its original cas
 - `pk::W'(x)`, `A[1]'(x)` and `type(x)'(y)` are located errors.
 - A loop variable or a constant-function argument is accepted as a cast width; it is not a constant expression.
 
-Parenthesized event controls, struct constants in concatenations and package selectors (`pkg::ARR[i]`) work (`docs/plan.md`, step 2,
+Parenthesized event controls, struct constants in concatenations and package selectors (`pkg::ARR[i]`) work (`docs/scratch/plan.md`, step 2,
 commit `28350c56`): regression 781/781, DFG identical. `@(posedge clk iff en)` used to lose its enable silently and is now an error.
 Selecting bits of a whole packed struct works since the indexing redesign (constant index: step 2; runtime index: step 3).
 Older gap: a localparam that selects a struct field through a union member of a package constant (`p::N.u.w.tag`) is a located error.
 
 Indexing redesign steps 1-3 are done (step 3: commit `80d1ae08`, 835/835). The full `chs_top` compile on that commit passes the struct-array range
 select at `0583:881` and stops at `flat/0582_cheshire_pkg.sv:281:12`, "DIV operation requires constant operands": `get_llc_size(Cfg)`, called in
-hardware at `0583:1083`, loses the constancy of its argument when inlined (survey row 2a). `docs/cheshire/elaboration-survey.md` lists 36 further blockers; the survey ended inside CVA6 `ex_stage` and the I2C block, so
-expect more. The user approved indexing redesign steps 1-3 (`docs/indexing-design.md`) before any other Cheshire construct.
+hardware at `0583:1083`, loses the constancy of its argument when inlined (survey row 2a). `docs/scratch/cheshire/elaboration-survey.md` lists 36 further blockers; the survey ended inside CVA6 `ex_stage` and the I2C block, so
+expect more. The user approved indexing redesign steps 1-3 (`docs/scratch/indexing-design.md`) before any other Cheshire construct.
 
 User decisions (2026-12-18):
 
@@ -93,7 +93,7 @@ Step 3 results so far: in a scratch copy (`build/cfgcheck/` on the server) where
 rewritten as equivalent casts to typedefs, all 217 values of AxiIn, AxiOut, RegOut, Cva6Cfg, AxiMap, RegMap and Cva6IdMap equal
 Verilator's; a control with one wrong value fails as it should.
 
-Next Cheshire stops, found by rewriting each one in the scratch copy (plan: `docs/plan.md`). Checked against the sources on
+Next Cheshire stops, found by rewriting each one in the scratch copy (plan: `docs/scratch/plan.md`). Checked against the sources on
 2026-12-18: the bit-selected edges and the combinational lists are in modules that `chs_top` does not instantiate
 (`clk_mux_glitch_free` only in its testbench; the T-Head dividers are off, `fpu_wrap.sv:539` selects `PULP`):
 - casts to built-in types: 117 of them, first at `flat/0335_...config_pkg.sv:100`;
@@ -190,7 +190,7 @@ at `flat/0331_clint_reg_pkg.sv:69:28` with no new dimension diagnostics.
 
 Since redesign step 1 the struct-array formal and return cases above are located errors, not silent.
 
-The saved subroutine patch in `docs/wip-subroutine-packed-types/` over-rejects `?:` with
+The saved subroutine patch in `docs/scratch/wip-subroutine-packed-types/` over-rejects `?:` with
 assignment-pattern arms.
 
 | Item | Regression | `--vcd` | Cheshire errors |
@@ -227,9 +227,9 @@ has the user's decisions. Order: interfaces; error on a trailing dimension after
 a separate interpreter over `ConstantValue` (`constant_function.cpp`), expressions through the existing evaluator; it runs only
 where a constant is required, hardware calls stay inlined; uninitialized locals and results are 0 in the interpreter (the inliner
 still rejects unassigned reads); recursion allowed, each call starts fresh (static functions too); out-of-range reads and writes
-are errors. `docs/plan.md` (git-ignored) has the full design.
+are errors. `docs/scratch/plan.md` (git-ignored) has the full design.
 
-**Constant functions (2026-12-17):** scope, design and steps are agreed and written in `docs/plan.md`, which also holds
+**Constant functions (2026-12-17):** scope, design and steps are agreed and written in `docs/scratch/plan.md`, which also holds
 the step status. This supersedes the earlier "deferred" decision above.
 
 ## Elaboration tasks: design notes (implemented in `2208952e`)

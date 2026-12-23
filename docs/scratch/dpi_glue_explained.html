@@ -1,0 +1,145 @@
+<!doctype html><html><head><meta charset="utf-8"><title>DPI model glue layer, explained</title>
+<style>
+body{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:1120px;margin:30px auto;padding:0 20px;color:#222;line-height:1.55}
+h1{margin-bottom:4px} h2{border-bottom:2px solid #eee;padding-bottom:4px;margin-top:40px}
+.sub{color:#666;margin-top:0}
+.code{margin:12px 0;border:1px solid #ddd;border-radius:6px;overflow:hidden}
+.code .hdr{background:#f3f4f6;font:12px monospace;padding:4px 10px;color:#555}
+pre{margin:0;padding:10px 12px;font-size:12.5px;overflow-x:auto;background:#fafafa}
+code{background:#f3f4f6;padding:1px 4px;border-radius:3px;font-size:90%}
+table{border-collapse:collapse;margin:10px 0} td,th{border:1px solid #ddd;padding:5px 10px;text-align:left;font-size:14px} th{background:#f3f4f6}
+.legend span{margin-right:18px;font-size:13px}.legend i{display:inline-block;width:12px;height:12px;margin-right:5px;vertical-align:-1px;border-radius:2px}
+.note{background:#fff8e6;border-left:4px solid #e8a33a;padding:8px 12px;margin:12px 0;font-size:14px}
+.fig{border:1px solid #eee;border-radius:6px;padding:10px;margin:12px 0}
+ol li,ul li{margin:3px 0}
+</style></head><body>
+<h1>The DPI model glue layer, explained</h1>
+<p class="sub">ibex_top, main @ 3d43935 · written 2026-12-09 · companion to <code>docs/dpi_perf_status.md</code></p>
+
+<h2>1. The big picture</h2>
+<p>The generated DPI model has two halves. Verilator runs a <b>generated SystemVerilog wrapper</b> (<code>&lt;top&gt;_dpi.sv</code>), which calls into a <b>generated native C++ model</b> through DPI. "Glue" is all the work on the C++ side that is not evaluating the design's logic. It covers unpacking inputs into the model, deciding whether anything needs evaluating, applying flop updates at the right time, and packing outputs back.</p>
+<table>
+<tr><th>Piece</th><th>Where</th><th>Role</th></tr>
+<tr><td>Wrapper emitter</td><td><code>src/dpi_codegen/dpi_codegen.cpp:2420-2720</code></td><td>emits the SV wrapper: group <code>always_comb</code> blocks and edge processes</td></tr>
+<tr><td>Per-design C++ glue</td><td><code>dpi_codegen.cpp:1686-2175</code></td><td>emits <code>apply_*</code> / <code>gather_*</code> lane code, plus the cone and edge DPI entry points</td></tr>
+<tr><td>Shared runtime</td><td><code>src/abi/abi_native_internal.h</code>, <code>abi_native.cpp</code></td><td><code>sync</code>, <code>syncApply</code>, <code>beginEdges</code>, <code>clockEdge</code>, <code>resetEdge</code>, dirty flags</td></tr>
+<tr><td>Instance state</td><td>one contiguous buffer</td><td><code>inputs | outputs | storage (flops) | spills</code>, all at constant word offsets baked into code</td></tr>
+</table>
+
+<h2>2. Where a cycle's time goes</h2>
+<div class="fig"><svg viewBox="0 0 920 90" width="100%"><rect x="0" y="10" width="297" height="44" fill="#9aa0a6"/><text x="148.5" y="37" text-anchor="middle" fill="#fff" font-size="13" font-weight="600">33%</text><text x="148.5" y="74" text-anchor="middle" font-size="12">Verilator TB + wrapper + DPI marshalling</text><rect x="297" y="10" width="324" height="44" fill="#e8833a"/><text x="459" y="37" text-anchor="middle" fill="#fff" font-size="13" font-weight="600">36%</text><text x="459" y="74" text-anchor="middle" font-size="12">Mate glue</text><rect x="621" y="10" width="171" height="44" fill="#2f6fb3"/><text x="706.5" y="37" text-anchor="middle" fill="#fff" font-size="13" font-weight="600">19%</text><text x="706.5" y="74" text-anchor="middle" font-size="12">evalD (D region)</text><rect x="792" y="10" width="108" height="44" fill="#5fa8e8"/><text x="846" y="37" text-anchor="middle" fill="#fff" font-size="13" font-weight="600">12%</text><text x="846" y="74" text-anchor="middle" font-size="12">evalOutputs (OUTPUT region)</text></svg></div>
+<p>Source: the post-E1 profile in <code>dpi_perf_status.md</code> (eval 31%, glue 36%, Verilator 33%). I split eval between the two regions in proportion to their generated cost: D region 5610 vs OUTPUT 2134 &times; 1.61 evals per cycle. That split is my estimate, not a measurement.</p>
+<div class="note"><b>Caveat:</b> the plan notes report a different E1 profile run with "non-eval mate 27.4%" instead of 36%. The two runs were never reconciled. Either way, glue is roughly a third of the time, and no per-function glue breakdown exists after E1. The last per-function profile (<code>build/c2prof/prof3.report</code>, 2026-12-06) predates C3a, D and E1.</div>
+
+<h2>3. The SV wrapper: what Verilator runs</h2>
+<p>The wrapper has five kinds of process:</p>
+<ul>
+<li><b>13 group <code>always_comb</code> blocks</b>, one per <i>output group</i>. A group is the set of output ports that share the same data-input support (<code>WrapperOutputGroup</code>, <code>dpi_codegen.cpp:1112</code>). Each block is the only writer of its outputs, and it reads only the inputs its outputs depend on, so no false comb loops appear.</li>
+<li><b>Edge processes</b>, one per (clock/reset signal, edge). ibex_top has 3 committing ones (<code>posedge clk_i</code>, <code>posedge core_clock_gate_i_clk_o</code>, <code>negedge rst_ni</code>) and some non-committing ones (for example <code>negedge clk_i</code>). They write no outputs.</li>
+<li><code>initial</code> / <code>final</code> blocks for context creation and teardown, and two trace-only blocks that do nothing unless tracing is on.</li>
+</ul>
+<div class="code"><div class="hdr">build/ibexperf/gen3/ibex_top_dpi.sv:379  (a group block, Verilator fast path)</div><pre>always_comb begin
+`ifdef VERILATOR
+    if (mate_dbg) mate_ibex_top_cone_0_full(ctx, $time, initialized, gen_0, gen_1, gen_2, {...}, mate_cone_0_out);
+    else mate_ibex_top_cone_0(ctx, initialized, gen_0, gen_1, gen_2,
+            {instr_rvalid_i, data_rvalid_i}, mate_cone_0_out);
+`endif
+    alert_major_bus_o = mate_cone_0_out[0:0];
+end</pre></div>
+<div class="code"><div class="hdr">build/ibexperf/gen3/ibex_top_dpi.sv:772  (a committing edge process, args abridged)</div><pre>always @(posedge clk_i) begin
+    if (initialized) begin
+        if (clk_i !== 1'b1) $fatal(...);
+        mate_ibex_top_edge_clk_i_posedge(ctx, gen_0, gen_1, gen_2, {&lt;567-bit data inputs&gt;});
+        gen_0 &lt;= gen_0 + 1;</pre></div>
+<div class="code"><div class="hdr">ibex_top_dpi_pkg.sv:68, :352  (DPI imports)</div><pre>import "DPI-C" function void mate_ibex_top_cone_0(
+    input chandle ctx, input bit initialized,
+    input int unsigned gen_0, gen_1, gen_2,
+    input bit [1:0] in_lanes, output bit [0:0] out_lanes);
+import "DPI-C" function void mate_ibex_top_edge_clk_i_posedge(
+    input chandle ctx, input int unsigned gen_0, gen_1, gen_2, input bit [566:0] in_lanes);</pre></div>
+<p>The <code>gen_k</code> counters are the key to the flop timing. Each committing edge process owns one counter and bumps it with a <b>non-blocking</b> assignment. Every DPI call passes all the gens in, so the C++ side can tell whether the NBA region of an edge has happened yet. Section 5 explains how.</p>
+
+<h2>4. Anatomy of one group call</h2>
+<p>Widths in these two diagrams are illustrative, because no post-E1 per-step profile exists. The order of the steps is exact.</p>
+<div class="fig"><svg viewBox="0 0 1000 70" width="100%" font-family="sans-serif"><rect x="10" y="10" width="128.66666666666666" height="50" rx="4" fill="#9aa0a6"/><text x="74.33333333333333" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">DPI marshal</text><text x="74.33333333333333" y="50" text-anchor="middle" fill="#fff" font-size="10.5">Verilator packs in/out vecs</text><rect x="140.66666666666666" y="10" width="82.93333333333334" height="50" rx="4" fill="#e8833a"/><text x="182.13333333333333" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">prologue</text><text x="182.13333333333333" y="50" text-anchor="middle" fill="#fff" font-size="10.5">init check, ctx, gens[]</text><rect x="225.6" y="10" width="128.66666666666666" height="50" rx="4" fill="#e8833a"/><text x="289.93333333333334" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">apply_kConeNIn</text><text x="289.93333333333334" y="50" text-anchor="middle" fill="#fff" font-size="10.5">unpack + XOR + store</text><rect x="356.26666666666665" y="10" width="43.733333333333334" height="50" rx="4" fill="#e8833a"/><text x="378.1333333333333" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">markDirty</text><text x="378.1333333333333" y="50" text-anchor="middle" fill="#fff" font-size="10.5">set flags</text><rect x="402" y="10" width="63.33333333333333" height="50" rx="4" fill="#e8833a"/><text x="433.6666666666667" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">sync</text><text x="433.6666666666667" y="50" text-anchor="middle" fill="#fff" font-size="10.5">3-word gens compare</text><rect x="467.3333333333333" y="10" width="259.3333333333333" height="50" rx="4" fill="#5fa8e8"/><text x="597" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">settleOutputs</text><text x="597" y="50" text-anchor="middle" fill="#fff" font-size="10.5">evalOutputs only if out_dirty</text><rect x="728.6666666666666" y="10" width="128.66666666666666" height="50" rx="4" fill="#e8833a"/><text x="793" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">gather_kConeNOut</text><text x="793" y="50" text-anchor="middle" fill="#fff" font-size="10.5">write every out word</text><rect x="859.3333333333333" y="10" width="128.66666666666666" height="50" rx="4" fill="#9aa0a6"/><text x="923.6666666666666" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">DPI unmarshal</text><text x="923.6666666666666" y="50" text-anchor="middle" fill="#fff" font-size="10.5">VL_SET_W_SVBV, slice to ports</text></svg></div>
+<div class="code"><div class="hdr">dpi_codegen.cpp:2056-2100  (emitted body of mate_&lt;top&gt;_cone_N)</div><pre>if (!initialized || !context_handle) { memset(out,0,...); return; }
+Context&amp; context = *static_cast&lt;Context*&gt;(context_handle);
+const uint32_t gens[kGens] = {gen_0, ...};
+detail::markDirty(m, apply_kCone&lt;N&gt;In(context.words, in));
+detail::sync(m, gens, kGens);
+detail::settleOutputs(m);
+gather_kCone&lt;N&gt;Out(context.words, out);</pre></div>
+<table>
+<tr><th>Step</th><th>What it does</th><th>Glue or eval</th></tr>
+<tr><td>prologue</td><td>early-out if not initialized, cast the context, build the <code>gens[]</code> array</td><td>glue</td></tr>
+<tr><td><code>apply_kConeNIn</code> (<code>:1686</code>)</td><td>generated straight-line code: unpacks each input leaf from the packed vector at constant bit offsets, XORs it against the stored value, and stores it. Returns dirty bits only for regions that read that leaf.</td><td>glue</td></tr>
+<tr><td><code>markDirty</code></td><td>ORs those bits into <code>out_dirty</code> / <code>d_dirty</code></td><td>glue</td></tr>
+<tr><td><code>sync</code></td><td>compares the gens against the last synced gens. If they are equal it returns; if not, it applies due pending flop updates (section 5).</td><td>glue (cheap when nothing is due)</td></tr>
+<tr><td><code>settleOutputs</code></td><td><code>if (out_dirty) evaluateOutputs(m);</code> leaves the D region dirty</td><td><b>eval</b>, only when dirty</td></tr>
+<tr><td><code>gather_kConeNOut</code> (<code>:1723</code>)</td><td>always rewrites <b>every</b> output word: it loads, masks, shifts and ORs into 32-bit DPI words, because Verilator may hand over an uninitialized output buffer</td><td>glue</td></tr>
+</table>
+<p><b>The important point:</b> when nothing changed, a call skips eval but still pays the prologue, the input compare and store, the gens compare, the full gather, and Verilator's own marshalling around the call. That is the "~10 ns fixed cost" in the status doc.</p>
+
+<h2>5. Anatomy of one edge call, and why commits are split into pend/apply</h2>
+<div class="fig"><svg viewBox="0 0 1000 70" width="100%" font-family="sans-serif"><rect x="10" y="10" width="130.43243243243242" height="50" rx="4" fill="#9aa0a6"/><text x="75.21621621621621" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">DPI marshal</text><text x="75.21621621621621" y="50" text-anchor="middle" fill="#fff" font-size="10.5">567-bit input vec</text><rect x="142.43243243243242" y="10" width="130.43243243243242" height="50" rx="4" fill="#e8833a"/><text x="207.64864864864865" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">apply_kDataIn</text><text x="207.64864864864865" y="50" text-anchor="middle" fill="#fff" font-size="10.5">record ALL data inputs</text><rect x="274.86486486486484" y="10" width="50.972972972972975" height="50" rx="4" fill="#e8833a"/><text x="300.35135135135135" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">sync</text><text x="300.35135135135135" y="50" text-anchor="middle" fill="#fff" font-size="10.5">no-op (gens unchanged)</text><rect x="327.8378378378378" y="10" width="368.81081081081084" height="50" rx="4" fill="#2f6fb3"/><text x="512.2432432432432" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">settleAll</text><text x="512.2432432432432" y="50" text-anchor="middle" fill="#fff" font-size="10.5">evalOutputs? + evalD</text><rect x="698.6486486486486" y="10" width="103.94594594594595" height="50" rx="4" fill="#e8833a"/><text x="750.6216216216217" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">beginEdges</text><text x="750.6216216216217" y="50" text-anchor="middle" fill="#fff" font-size="10.5">FlopD snapshot (1 copy)</text><rect x="804.5945945945946" y="10" width="103.94594594594595" height="50" rx="4" fill="#e8833a"/><text x="856.5675675675676" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">clockEdge</text><text x="856.5675675675676" y="50" text-anchor="middle" fill="#fff" font-size="10.5">pendClockDomainN + tag</text><rect x="910.5405405405405" y="10" width="77.45945945945945" height="50" rx="4" fill="#b5532a"/><text x="949.2702702702702" y="32" text-anchor="middle" fill="#fff" font-size="12" font-weight="600">gen_k &lt;= gen_k+1</text><text x="949.2702702702702" y="50" text-anchor="middle" fill="#fff" font-size="10.5">NBA in SV</text></svg></div>
+<div class="code"><div class="hdr">dpi_codegen.cpp:2110-2175  (emitted committing edge body)</div><pre>detail::markDirty(m, apply_kDataIn(context.words, in));  // record ALL data inputs
+const uint32_t gens[kGens] = {...};
+detail::sync(m, gens, kGens);        // release due pendings
+detail::settleAll(m);                // OUTPUT then D, if dirty
+detail::beginEdges(m, gens, kGens);  // pre-edge FlopD snapshot
+detail::clockEdge(m, &lt;clock&gt;, POSEDGE, &lt;gen_index&gt;);   // or resetEdge(...)</pre></div>
+<ol>
+<li><b>Record inputs.</b> The edge call gets <i>all</i> data inputs (567 bits on ibex_top), because the D logic may read any of them.</li>
+<li><b><code>settleAll</code></b> evaluates OUTPUT if dirty and then D if dirty. This is the <b>only place evalD runs</b>: once per cycle on ibex_top, at the committing posedge.</li>
+<li><b><code>beginEdges</code></b> (<code>abi_native.cpp:139</code>) throws if a region is still dirty, then takes one contiguous copy of every flop's D value (the snapshot). The copy is keyed by the gens, so several edges in the same timestep share one snapshot.</li>
+<li><b><code>clockEdge</code></b> (<code>:166</code>) runs the generated <code>pendClockDomainN</code>. It fills that clock domain's <b>pending</b> block from the snapshot and tags it with the owning gen index and its current value. <b>Live Q is not touched.</b></li>
+<li>Back in SV, <code>gen_0 &lt;= gen_0 + 1</code> is scheduled for the NBA region.</li>
+</ol>
+<div class="code"><div class="hdr">src/abi/abi_native_internal.h:14-40  (design comment)</div><pre>// A commit (clockEdge / resetEdge on the active edge) does NOT write live flop Q: it
+// fills a per-domain PENDING buffer owned by process gen_index and tagged with
+// gens[gen_index] ... The pending is DUE once the caller's gens[gen_index] differs from that tag,
+// i.e. after the process's own gen_k &lt;= gen_k + 1 has taken effect. Until then evaluations see the
+// pre-edge Q values, as a design observed in the Active region before the NBA region.</pre></div>
+<p><b>Why pend/apply exists:</b> it reproduces RTL non-blocking-assignment semantics from outside the simulator's scheduler. Anything that runs in the Active region of the same timestep must still see the <i>old</i> Q: other edge processes, and TB or external <code>always_ff</code> blocks. Writing Q directly at the edge would leak new values early (the stale/early-value races fixed in the post-NBA redesign). The gen counter gives the C++ side a cheap way to tell that the NBA region has happened.</p>
+
+<h3>sync: where pending updates become visible</h3>
+<div class="code"><div class="hdr">abi_native_internal.h  (inline)</div><pre>inline void sync(MateInstance&amp; instance, const uint32_t* gens, size_t ngens) {
+    if (instance.synced_valid) {
+        ... diff |= gens[i] ^ synced[i]; if (diff == 0) return;
+    }
+    syncApply(instance, gens, ngens);
+}</pre></div>
+<p><code>syncApply</code> (<code>abi_native.cpp:111</code>) runs only on the first call after a gen bump. For each clock domain whose pending is due, it runs the generated <code>applyClockDomainN</code>: XOR old against new, copy the block, and report whether any Q changed. It then applies due reset pendings, so reset wins over a same-time clock commit. If anything changed, it marks both regions dirty. On every other call, <code>sync</code> is just a 3-word compare.</p>
+
+<h2>6. One ibex_top clock cycle, end to end</h2>
+<div class="legend"><span><i style="background:#9aa0a6"></i>Verilator TB / wrapper / marshalling</span><span><i style="background:#e8833a"></i>Mate glue</span><span><i style="background:#b5532a"></i>edge process / commit</span><span><i style="background:#2f6fb3"></i>evalD</span><span><i style="background:#5fa8e8"></i>evalOutputs</span></div>
+<div class="fig"><svg viewBox="0 0 1100 270" width="100%" font-family="sans-serif"><text x="5" y="50" font-size="12" font-weight="600">clk_i</text><line x1="170" x2="1100" y1="68" y2="68" stroke="#eee"/><text x="5" y="96" font-size="12" font-weight="600">Verilator wake</text><line x1="170" x2="1100" y1="114" y2="114" stroke="#eee"/><text x="5" y="142" font-size="12" font-weight="600">edge process call</text><line x1="170" x2="1100" y1="160" y2="160" stroke="#eee"/><text x="5" y="188" font-size="12" font-weight="600">13 group calls</text><line x1="170" x2="1100" y1="206" y2="206" stroke="#eee"/><text x="5" y="234" font-size="12" font-weight="600">eval inside calls</text><line x1="170" x2="1100" y1="252" y2="252" stroke="#eee"/><rect x="198.39506172839506" y="130" width="6.00830527497194" height="26" fill="#b5532a" /><rect x="205.003367003367" y="222" width="195.58406285072948" height="26" fill="#2f6fb3" /><text x="302.79539842873174" y="239" text-anchor="middle" font-size="11" fill="#fff">evalD 1.0</text><rect x="404.2850729517396" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="410.89337822671155" y="222" width="82.00381593714926" height="26" fill="#5fa8e8" /><text x="451.8952861952862" y="239" text-anchor="middle" font-size="11" fill="#fff">evalOutputs 1.0</text><rect x="493.49719416386074" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="500.10549943883274" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="506.71380471380456" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="513.3221099887766" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="519.9304152637485" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="526.5387205387204" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="533.1470258136924" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="539.7553310886643" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="546.3636363636363" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="552.9719416386082" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="559.5802469135801" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="566.1885521885522" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="170" y="84" width="430.5919191919191" height="26" fill="#dfe3e8" stroke="#aab"/><text x="385.2959595959595" y="101" text-anchor="middle" font-size="11" fill="#333">posedge clk_i → NBA (gen bump)</text><rect x="629.5869809203141" y="130" width="6.00830527497194" height="26" fill="#b5532a" /><rect x="639.2929292929292" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="645.9012345679012" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="652.5095398428731" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="659.117845117845" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="665.726150392817" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="672.3344556677889" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="678.9427609427609" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="685.5510662177328" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="692.1593714927047" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="698.7676767676767" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="705.3759820426486" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="711.9842873176206" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="718.5925925925925" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="601.1919191919192" y="84" width="151.80404040404042" height="26" fill="#dfe3e8" stroke="#aab"/><text x="677.0939393939394" y="101" text-anchor="middle" font-size="11" fill="#333">posedge gated clk</text><rect x="781.9910213243546" y="130" width="6.00830527497194" height="26" fill="#b5532a" /><rect x="791.6969696969696" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="798.3052749719416" y="222" width="40.70190796857462" height="26" fill="#5fa8e8" /><text x="818.6562289562289" y="239" text-anchor="middle" font-size="11" fill="#fff">evalOutputs ~0.6</text><rect x="839.6071829405162" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="846.2154882154881" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="852.82379349046" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="859.432098765432" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="866.0404040404039" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="872.648709315376" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="879.2570145903478" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="885.8653198653197" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="892.4736251402918" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="899.0819304152637" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="905.6902356902357" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="912.2985409652075" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="753.5959595959596" y="84" width="193.10594837261505" height="26" fill="#dfe3e8" stroke="#aab"/><text x="850.1489337822671" y="101" text-anchor="middle" font-size="11" fill="#333">negedge clk_i + TB inputs</text><rect x="975.6969696969696" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="982.3052749719416" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="988.9135802469135" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="995.5218855218856" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1002.1301907968574" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1008.7384960718293" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1015.3468013468013" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1021.9551066217733" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1028.563411896745" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1035.171717171717" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1041.7800224466891" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1048.388327721661" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="1054.996632996633" y="176" width="6.00830527497194" height="26" fill="#e8833a" /><rect x="947.3019079685746" y="84" width="142.0980920314254" height="26" fill="#dfe3e8" stroke="#aab"/><text x="1018.3509539842873" y="101" text-anchor="middle" font-size="11" fill="#333">delay resume</text><polyline fill="none" stroke="#333" stroke-width="2" points="170,64 174.6,64 174.6,38 630,38 630,64 1090,64 1090,38"/></svg></div>
+<p>Widths are proportional to the <i>estimated</i> share of the cycle. Glue is ~36% spread over ~56 calls, so about 0.64% per call. evalD is ~19% and evalOutputs ~12%, split as in section 2. Verilator's share is spread evenly across wakes. The order of wakes is <b>inferred</b> from the emitter and plan notes. The exact interleaving would need Verilator's generated <code>_nba_comb</code> or a <code>+MATE_DPI_EVAL_LOG</code> trace.</p>
+<ol>
+<li><b>posedge clk_i, Active region.</b> The edge process makes its fused call: record inputs, <code>settleAll</code> (<b>evalD, 1.0 per cycle</b>), snapshot, pend. Then <code>gen_0 &lt;= gen_0+1</code>.</li>
+<li><b>NBA region.</b> The gens change, which wakes Verilator's merged comb function. <b>All 13 groups</b> are called. The first group's <code>sync</code> applies the pending Q, which dirties OUTPUT, and that group pays <b>evalOutputs (1.0)</b>. The other 12 find OUTPUT clean and pay glue only.</li>
+<li><b>posedge of the gated clock.</b> The clock is derived inside the model, so it rises in a later delta. Its edge process runs, and the merged comb function wakes again: <b>13 more glue-only calls</b>.</li>
+<li><b>negedge clk_i, with TB inputs changing</b> (gnt, rdata, rvalid). The non-committing edge call just records inputs. The groups whose inputs changed dirty OUTPUT, giving <b>~0.6 extra evalOutputs</b> per cycle. The rest are glue-only.</li>
+<li><b>delay resume.</b> Another wake of the merged function: <b>13 glue-only calls</b>.</li>
+</ol>
+<p>Total: about 13 &times; 4 + 4 &asymp; <b>56 DPI calls per cycle</b>. Only about 3.6 of them do any eval work (1 evalD + 1.61 evalOutputs).</p>
+
+<h2>7. Why glue is expensive: the root cause</h2>
+<p>None of the individual steps is slow. The cost is the <b>call count</b>. Verilator merges all 13 group <code>always_comb</code> blocks into a single function, sensitive to the union of their triggers (<code>docs/plan_dpi_wrapper.md:195-202</code>). Whenever <i>any</i> trigger fires, <i>every</i> group is called, whether its inputs changed or not. So about 52 of the ~56 calls per cycle find nothing to evaluate and pay only the fixed per-call cost:</p>
+<table>
+<tr><th>Per call, even when nothing changed</th><th>Who pays</th></tr>
+<tr><td>Pack inputs into an <code>svBitVecVal</code> vector and call through DPI</td><td>Verilator</td></tr>
+<tr><td>Prologue, then <code>apply_*</code> (unpack + compare + store every input leaf)</td><td>mate glue</td></tr>
+<tr><td><code>sync</code> gens compare</td><td>mate glue</td></tr>
+<tr><td><code>gather_*</code> (rewrite every output word)</td><td>mate glue</td></tr>
+<tr><td>Unpack the output vector into port variables (<code>VL_SET_W_SVBV</code>, 3.2% self time in the C2-era profile)</td><td>Verilator</td></tr>
+</table>
+<p>Things already tried, from the status doc: skipping calls on the SV side (C3b, which failed lint or behaved incorrectly), and per-group cones (E2: correct, but no wall-clock gain, because eval went down while glue went up). The open lever is fewer calls per cycle: merge groups where that cannot create false comb loops, or change the wrapper structure. Either one is a design decision.</p>
+
+<h2>8. Known gaps in this explanation</h2>
+<ul>
+<li>No per-function glue profile exists after E1. The step widths above are illustrative, and the eval split is estimated from node cost.</li>
+<li>The "merged into one function, woken ~4×" behaviour comes from a 2026-12-06 analysis and was not re-checked at HEAD.</li>
+<li>Glue's share is 36% in one profile and 27.4% in another; the two runs were never reconciled.</li>
+</ul>
+</body></html>

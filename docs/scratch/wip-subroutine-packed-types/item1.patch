@@ -1,0 +1,603 @@
+diff --git a/src/frontends/systemverilog/elaboration/elaboration.cpp b/src/frontends/systemverilog/elaboration/elaboration.cpp
+index 6d30155b..f6e66199 100644
+--- a/src/frontends/systemverilog/elaboration/elaboration.cpp
++++ b/src/frontends/systemverilog/elaboration/elaboration.cpp
+@@ -2190,7 +2190,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
+         const SourceLoc& assignLoc,
+         ResolutionContext& ctx,
+         const ExprValue* prebuiltRhs,
+-        const std::string* netTarget){
++        const std::string* netTarget,
++        bool copyOut = false){
+ 
+     // Helper: is this name a flop (module-level or generate-scope)?
+     auto isFlopName = [&](const std::string& name) -> bool {
+@@ -2960,7 +2961,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
+                    assignmentTargetType->unpacked_dims.empty() &&
+                    (right->kind != SyntaxKind::ConditionalExpression ||
+                     conditionalHasChainArm(right->as<ConditionalExpressionSyntax>()))) {
+-            // (a bare `c ? x : y` of leaves keeps the struct-conditional path below)
+             RHSvalue = buildValueForTargetType(right, *assignmentTargetType, ctx, assignLoc, false);
+         } else if (!assignmentTargetType) {
+             throw CompilerError("Cannot determine the assignment target type of '" + baseName +
+@@ -2982,6 +2982,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
+         std::string lhsBase = baseName + indexSuffix;
+         collectAggregateLeafPlan(*assignmentTargetType, lhsBase, {}, lhsPlan);
+ 
++        if (copyOut || usesSubroutineConversion(ctx, right)) {
++            RHSvalue = convertPackedStructAssignment(
++                std::move(RHSvalue), *assignmentTargetType, ctx, assignLoc);
++        }
++
+         if (!sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type) ||
+                 RHSvalue.leaves.empty()) {
+             if (typeContainsStructValue(RHSvalue.type) &&
+@@ -3418,8 +3423,7 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
+             declareLocalAggregateValue(ctx, localName, declaredType);
+         }
+         if (!d->initializer) continue;
+-        if (!declaredType.unpacked_dims.empty() || declaredType.width <= 0 ||
+-            (declaredType.isStruct() && !declaredType.isSingleStruct())) {
++        if (!declaredType.unpacked_dims.empty() || declaredType.width <= 0) {
+             throw CompilerError("Initializer on automatic variable declaration '" + localName +
+                                 "' is supported only for scalar and single-struct variables", declLoc);
+         }
+@@ -3543,39 +3547,19 @@ SubroutineResult inlineSubroutineCall(
+                 "Missing argument '" + formal.name + "' in call to function '" + funcName + "'",
+                 resolveSourceLoc(invoc, ctx.sm));
+         }
++        struct ArgumentScope {
++            bool& flag;
++            bool saved;
++            ~ArgumentScope() { flag = saved; }
++        } argumentScope{ctx.is_subroutine_argument, ctx.is_subroutine_argument};
++        ctx.is_subroutine_argument = true;
+ 
+         // Formals are innermost-scope names of the body; their value is the bound actual
+         // (a whole write of the formal's local state), typed by the formal's declared type.
+         if (formal.direction == slang::parsing::TokenKind::InputKeyword &&
+-            formal.type.isSingleStruct()) {
+-            // A struct formal is an aggregate local (leaf storage + leaf types). IEEE 1800-2023
+-            // §13.5: the actual is assigned to the formal, so it must be the same struct type or a
+-            // packed integral of the same width.
++            formal.type.isStruct() && formal.type.unpacked_dims.empty()) {
+             const auto actualLoc = resolveSourceLoc(*actual, ctx.sm);
+-            const bool needsTarget =
+-                expressionNeedsAssignmentPatternContext(actual) ||
+-                (isContextChainRoot(actual) && formal.type.isPackedStruct() &&
+-                 (actual->kind != SyntaxKind::ConditionalExpression ||
+-                  conditionalHasChainArm(actual->as<ConditionalExpressionSyntax>())));
+-            ExprValue actualValue = needsTarget
+-                ? buildValueForTargetType(actual, formal.type, ctx, actualLoc, false)
+-                : buildExprValue(actual, ctx);
+-            if (!actualValue.leaves.empty()) {
+-                if (!actualValue.type.isStruct()) {
+-                    throw CompilerError("Cannot pass an array to struct formal '" + formal.name +
+-                                        "' of function '" + funcName + "'", actualLoc);
+-                }
+-            } else if (!actualValue.scalar || !actualValue.type.unpacked_dims.empty() ||
+-                       actualValue.type.isStruct() || !formal.type.isPackedStruct() ||
+-                       actualValue.type.width != formal.type.width) {
+-                throw CompilerError(
+-                    "Argument for struct formal '" + formal.name + "' of function '" + funcName +
+-                    (formal.type.isUnpackedStruct()
+-                         ? "' must be a value of unpacked struct '" +
+-                               formal.type.structInfo().type_name + "'"
+-                         : "' must be the same struct type or a packed integral of the same width (" +
+-                               std::to_string(formal.type.width) + " bits)"), actualLoc);
+-            }
++            ExprValue actualValue = buildValueForTargetType(actual, formal.type, ctx, actualLoc);
+             sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
+                               formal.loc);
+             declareLocalAggregateValue(sub, formal.name, formal.type);
+@@ -3589,26 +3573,26 @@ SubroutineResult inlineSubroutineCall(
+             // A chain actual is evaluated at the formal's width (§11.6.1), so `f(ua8 + 8'd1)`
+             // into an 8-bit formal truncates the carry.
+             ExprValue actualValue =
+-                ((formal.type.kind == TypeKind::Integer || formal.type.kind == TypeKind::Union) &&
++                (!formal.type.isEnum() &&
+                  formal.type.unpacked_dims.empty() && formal.type.width > 0 &&
+                  isContextChainRoot(actual))
+                     ? buildScalarInContext(actual, formal.type, ctx)
+                     : buildScalarExprValue(actual, ctx);
+-            Type boundType = formal.type;
+-            const bool integralScalar =
+-                (formal.type.kind == TypeKind::Integer || formal.type.kind == TypeKind::Union) &&
+-                formal.type.unpacked_dims.empty() &&
+-                (actualValue.type.kind == TypeKind::Integer || actualValue.type.kind == TypeKind::Union) &&
+-                actualValue.type.unpacked_dims.empty();
+-            if (formal.type.isStruct()) {
+-                // Struct arrays are bound flattened: the formal takes the flattened actual's type.
+-                boundType = actualValue.type;
+-            } else if (integralScalar && actualValue.type.width != formal.type.width) {
++            if (!formal.type.unpacked_dims.empty()) {
++                throw CompilerError("Unpacked array formals are not supported",
++                                    resolveSourceLoc(*actual, ctx.sm));
++            }
++            if (actualValue.fill_literal) {
++                const Type target = formal.type.isEnum()
++                    ? Type::makeInteger(formal.type.width, formal.type.integralSigned()) : formal.type;
++                actualValue = coerceAssignmentExprToWidth(
++                    ctx, std::move(actualValue), target, resolveSourceLoc(*actual, ctx.sm));
++            } else if (actualValue.type.width != formal.type.width) {
+                 actualValue = convertScalarWidth(std::move(actualValue), formal.type.width,
+                                                  formal.type.isSigned(), ctx,
+                                                  resolveSourceLoc(*actual, ctx.sm));
+             }
+-            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{},
++            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
+                               formal.loc);
+             writeWholeTarget(sub, writeKey(sub, formal.name, std::nullopt), actualValue.scalar,
+                              resolveSourceLoc(*actual, ctx.sm));
+@@ -3617,7 +3601,7 @@ SubroutineResult inlineSubroutineCall(
+         sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
+                           formal.loc);
+         if (formal.direction == slang::parsing::TokenKind::OutputKeyword &&
+-            formal.type.isSingleStruct()) {
++            formal.type.isStruct() && formal.type.unpacked_dims.empty()) {
+             declareLocalAggregateValue(sub, formal.name, formal.type);
+         }
+         if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
+@@ -3636,15 +3620,10 @@ SubroutineResult inlineSubroutineCall(
+     // 5. Elaborate body items
+     std::string retName = getFuncName(*decl);
+     if (returnVarType) {
+-        // A single-struct return variable is an aggregate local (leaf storage + leaf types);
+-        // struct arrays stay the flattened unsigned integer.
+-        const Type retVarType = (returnVarType->isStruct() && !returnVarType->isSingleStruct())
+-                                    ? Type::makeInteger(returnVarType->width, false)
+-                                    : *returnVarType;
+-        sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{},
++        sub.declareSymbol(retName, SymKind::SubroutineLocal, *returnVarType, SymbolTarget{},
+                           resolveSourceLoc(*decl->prototype, sub.sm));
+-        if (returnVarType->isSingleStruct()) {
+-            declareLocalAggregateValue(sub, retName, retVarType);
++        if (returnVarType->isStruct()) {
++            declareLocalAggregateValue(sub, retName, *returnVarType);
+         }
+     }
+     sub.current_return_var = returnVarType ? retName : "";
+@@ -3684,7 +3663,7 @@ SubroutineResult inlineSubroutineCall(
+         }
+         DFGNode* placeholder = nullptr;
+         std::optional<ExprValue> aggregatePlaceholder;
+-        if (returnVarType && returnVarType->isSingleStruct()) {
++        if (returnVarType && returnVarType->isStruct()) {
+             std::vector<AggregateLeafBinding> plan;
+             collectAggregateLeafPlan(*returnVarType, "", {}, plan);
+             ExprValue value{.type = *returnVarType, .scalar = nullptr, .leaves = {},
+@@ -3725,7 +3704,7 @@ SubroutineResult inlineSubroutineCall(
+         }
+     });
+     DFGNode* result = nullptr;
+-    if (returnVarType && !returnVarType->isSingleStruct()) {
++    if (returnVarType && !returnVarType->isStruct()) {
+         const auto key = writeKey(sub, retName, callLoc);
+         result = readCurrent(sub, key);
+         if (auto unassigned = unassignedBits(sub, key, retName, &*returnVarType, false, true)) {
+@@ -3734,7 +3713,7 @@ SubroutineResult inlineSubroutineCall(
+     }
+     // A struct return was written into the return variable (by `return` or by assignment).
+     std::optional<ExprValue> aggregateResult;
+-    if (returnVarType && returnVarType->isSingleStruct()) {
++    if (returnVarType && returnVarType->isStruct()) {
+         aggregateResult = readLocalAggregate(sub, retName, *returnVarType,
+                                              resolveSourceLoc(invoc, ctx.sm), "return value");
+     }
+@@ -3755,12 +3734,10 @@ SubroutineResult inlineSubroutineCall(
+         }
+         if (!formalArg) throw CompilerError("[BUG] output formal not found: " + formalOut,
+                                             resolveSourceLoc(invoc, ctx.sm));
+-        if (formalArg->type.isSingleStruct()) {
+-            resolveAssignToTarget(actualExpr,
+-                                  readLocalAggregate(sub, formalOut, formalArg->type,
+-                                                     resolveSourceLoc(invoc, ctx.sm),
+-                                                     "output argument"),
+-                                  resolveSourceLoc(invoc, ctx.sm), ctx);
++        if (formalArg->type.isStruct() && formalArg->type.unpacked_dims.empty()) {
++            ExprValue value = readLocalAggregate(sub, formalOut, formalArg->type,
++                                                 callLoc, "output argument");
++            resolveAssignImpl(actualExpr, nullptr, callLoc, ctx, &value, nullptr, true);
+             continue;
+         }
+         DFGNode* outValue = readCurrent(sub, writeKey(sub, formalOut, std::nullopt));
+@@ -3771,14 +3748,9 @@ SubroutineResult inlineSubroutineCall(
+                                              nullptr, false, true)) {
+             throwReadBeforeAssigned(*unassigned, unassigned->ranges, resolveSourceLoc(invoc, ctx.sm));
+         }
+-        // A struct array formal is the flattened unsigned integer.
+-        const Type outType = formalArg->type.isStruct()
+-                                 ? Type::makeInteger(formalArg->type.width, false)
+-                                 : formalArg->type;
+-        resolveAssignToTarget(actualExpr,
+-                              ExprValue{.type = outType, .scalar = outValue, .leaves = {},
+-                                        .leaf_paths = {}},
+-                              resolveSourceLoc(invoc, ctx.sm), ctx);
++        const ExprValue value{.type = formalArg->type, .scalar = outValue, .leaves = {},
++                              .leaf_paths = {}};
++        resolveAssignImpl(actualExpr, nullptr, callLoc, ctx, &value, nullptr, true);
+     }
+     {
+         auto& env = *ctx.write_env;
+@@ -4530,7 +4502,7 @@ void resolveStatementInPlace(
+                 throw CompilerError("[BUG] missing implicit return variable", loc);
+             }
+             const Type* retType = resultSymbol ? &resultSymbol->type : nullptr;
+-            if (ret.returnValue && retType && retType->isSingleStruct()) {
++            if (ret.returnValue && retType && retType->isStruct()) {
+                 // `return x;` assigns the struct return variable (§13.4.1): the same coercion as
+                 // `f = x;`; inlineSubroutineCall reads the variable back as the call's value.
+                 const auto valueLoc = resolveSourceLoc(*ret.returnValue, ctx.sm);
+@@ -4563,7 +4535,7 @@ void resolveStatementInPlace(
+             // `return x;` assigns the function result (IEEE 1800-2023 §13.4.1), so an enum
+             // return type gets the same check as `f = x;` (§6.19.3: no integer→enum without a
+             // cast). Every scalar integral return type converts like an assignment (§10.7:
+-            // extended by the value's own sign); struct return variables stay flattened.
++            // extended by the value's own sign).
+             if (returnValue && retScalar) {
+                 returnValue = coerceAssignmentExprToWidth(ctx, std::move(*returnValue), *retType,
+                                                           resolveSourceLoc(*ret.returnValue, ctx.sm));
+diff --git a/src/frontends/systemverilog/elaboration/elaboration_internal.h b/src/frontends/systemverilog/elaboration/elaboration_internal.h
+index 913bcfe3..c10eafdb 100644
+--- a/src/frontends/systemverilog/elaboration/elaboration_internal.h
++++ b/src/frontends/systemverilog/elaboration/elaboration_internal.h
+@@ -253,6 +253,7 @@ struct ResolutionState {
+     const SubroutineInfo::DeclScope* module_decl_scope = nullptr;
+     std::set<std::string> currently_inlining = {};  // recursion guard
+     bool is_subroutine_scope = false;               // true when elaborating a function body
++    bool is_subroutine_argument = false;            // evaluating a copy-in expression in the caller
+     bool subroutine_is_static = false;              // that function is static (13.4.2); its keyword-less locals are static
+     // The implicit result variable, if any, and the call's internal control state.
+     std::string current_return_var = {};
+diff --git a/src/frontends/systemverilog/elaboration/expr_build.cpp b/src/frontends/systemverilog/elaboration/expr_build.cpp
+index cec32cff..e565c418 100644
+--- a/src/frontends/systemverilog/elaboration/expr_build.cpp
++++ b/src/frontends/systemverilog/elaboration/expr_build.cpp
+@@ -100,6 +100,38 @@ static Type mergeFrontendDataTypes(const ExprValue& lhs,
+                                    const ExprValue& rhs,
+                                    const std::optional<SourceLoc>& loc);
+ static bool aggregatePathElemEqual(const AggregatePathElem& lhs, const AggregatePathElem& rhs);
++static bool hasSubroutineValue(const ExpressionSyntax* expr) {
++    if (!expr) return false;
++    switch (expr->kind) {
++        case SyntaxKind::ParenthesizedExpression:
++            return hasSubroutineValue(expr->as<ParenthesizedExpressionSyntax>().expression);
++        case SyntaxKind::ConditionalExpression: {
++            const auto& cond = expr->as<ConditionalExpressionSyntax>();
++            return hasSubroutineValue(cond.left) || hasSubroutineValue(cond.right);
++        }
++        case SyntaxKind::InvocationExpression:
++            return expr->as<InvocationExpressionSyntax>().left->kind != SyntaxKind::SystemName;
++        default:
++            return false;
++    }
++}
++
++bool usesSubroutineConversion(const ResolutionContext& ctx, const ExpressionSyntax* expr) {
++    return ctx.is_subroutine_scope || ctx.is_subroutine_argument || hasSubroutineValue(expr);
++}
++
++static bool packedTypesNeedConversion(const Type& lhs, const Type& rhs) {
++    if (lhs.width <= 0 || rhs.width <= 0 || !lhs.unpacked_dims.empty() ||
++        !rhs.unpacked_dims.empty() || lhs.isUnpackedStruct() || rhs.isUnpackedStruct()) {
++        return false;
++    }
++    if (lhs.kind != rhs.kind) return true;
++    if (lhs.isEnum() && rhs.isEnum()) {
++        return lhs.enumInfo().type_name != rhs.enumInfo().type_name;
++    }
++    return !sameAggregateStructTypedefShape(lhs, rhs);
++}
++
+ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
+                                            ResolutionContext& ctx);
+ static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
+@@ -1036,8 +1068,15 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
+     ExprValue trueValue = buildExprValue(cond.left, ctx);
+     ExprValue falseValue = buildExprValue(cond.right, ctx);
+ 
+-    bool trueHasStruct = typeContainsStructValue(trueValue.type);
+-    bool falseHasStruct = typeContainsStructValue(falseValue.type);
++    if (usesSubroutineConversion(ctx, &cond) &&
++        packedTypesNeedConversion(trueValue.type, falseValue.type)) {
++        trueValue = scalarizeExprValue(std::move(trueValue), cond.left, ctx);
++        falseValue = scalarizeExprValue(std::move(falseValue), cond.right, ctx);
++        trueValue.type = Type::makeInteger(trueValue.type.width, trueValue.type.integralSigned());
++        falseValue.type = Type::makeInteger(falseValue.type.width, falseValue.type.integralSigned());
++    }
++    const bool trueHasStruct = typeContainsStructValue(trueValue.type);
++    const bool falseHasStruct = typeContainsStructValue(falseValue.type);
+     if (trueHasStruct != falseHasStruct) {
+         throw CompilerError("struct/vector assignment is not supported", loc);
+     }
+@@ -1276,15 +1315,11 @@ static bool isFoldedLeafKind(SyntaxKind kind) {
+            kind == SyntaxKind::PowerExpression;
+ }
+ 
+-// A conditional whose arms (through parentheses and nested conditionals) include an arithmetic,
+-// bitwise or shift operator, or a constant `/ % **`: its arms share one context width (§11.6.1). A conditional of plain
+-// leaves keeps the leaf path (also used for enum and whole-struct arms).
++// A nested conditional or an operator arm needs the shared width and sign of the entire chain.
++// A conditional of plain leaves can use the direct mux path.
+ bool conditionalHasChainArm(const ConditionalExpressionSyntax& cond) {
+     auto armHasChain = [](const ExpressionSyntax* arm) {
+         arm = stripParens(arm);
+-        if (arm->kind == SyntaxKind::ConditionalExpression) {
+-            return conditionalHasChainArm(arm->as<ConditionalExpressionSyntax>());
+-        }
+         return arm->kind != SyntaxKind::UnaryPlusExpression &&
+                (isContextChainKind(arm->kind) || isFoldedLeafKind(arm->kind));
+     };
+@@ -1352,6 +1387,11 @@ struct ContextChain {
+     // rejected as non-integral (emitAggregate). The operand's type is known only once it is built.
+     bool keepAggregates = false;
+     std::unordered_map<const ExpressionSyntax*, ExprValue> aggregates;
++    // Keep the original aggregate and enum types for conditional compatibility checks.
++    std::unordered_map<const ExpressionSyntax*, Type> conditionalTypes;
++    bool nestedConditional = false;
++    bool checkConditionalStructTypes = false;
++    bool keepEnumLeaves = false;
+     bool chainSigned = false;
+     bool hasRightShift = false;
+     // The leaves' combined self type (ieee::selfArithmetic over every leaf): its width is the
+@@ -1424,9 +1464,25 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
+             case ieee::OperatorForm::Conditional: {
+                 const auto& cond = expr->as<ConditionalExpressionSyntax>();
+                 const auto loc = resolveSourceLoc(cond, ctx.sm);
++                chain.nestedConditional |= stripParens(cond.left)->kind == SyntaxKind::ConditionalExpression ||
++                                           stripParens(cond.right)->kind == SyntaxKind::ConditionalExpression;
+                 chain.conditions[expr] = buildConditionalPredicate(cond, ctx, loc);
+                 collectContextChain(cond.left, chain, parentOp);
+                 collectContextChain(cond.right, chain, parentOp);
++                const auto lhs = chain.conditionalTypes.find(stripParens(cond.left));
++                const auto rhs = chain.conditionalTypes.find(stripParens(cond.right));
++                if (lhs != chain.conditionalTypes.end() && rhs != chain.conditionalTypes.end()) {
++                    if (lhs->second.isStruct() && rhs->second.isStruct()) {
++                        if (sameAggregateStructTypedefShape(lhs->second, rhs->second)) {
++                            chain.conditionalTypes.emplace(expr, lhs->second);
++                        } else if (chain.checkConditionalStructTypes && !usesSubroutineConversion(ctx, &cond)) {
++                            throw CompilerError("whole-struct conditional requires matching typedef names", loc);
++                        }
++                    } else if (lhs->second.isEnum() && rhs->second.isEnum() &&
++                               lhs->second.enumInfo().type_name == rhs->second.enumInfo().type_name) {
++                        chain.conditionalTypes.emplace(expr, lhs->second);
++                    }
++                }
+                 return;
+             }
+             default:
+@@ -1482,6 +1538,9 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
+         }
+         default: {
+             ExprValue leaf = buildExprValue(expr, ctx);
++            if (leaf.type.isStruct() || leaf.type.isEnum()) {
++                chain.conditionalTypes.emplace(expr, leaf.type);
++            }
+             if (chain.keepAggregates && !parentOp &&
+                 (leaf.type.isUnpackedStruct() || !leaf.type.unpacked_dims.empty())) {
+                 chain.aggregates.emplace(expr, std::move(leaf));
+@@ -1566,7 +1625,8 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
+                 const auto& cond = expr->as<ConditionalExpressionSyntax>();
+                 auto lit = chain.leaves.find(stripParens(cond.left));
+                 auto rit = chain.leaves.find(stripParens(cond.right));
+-                if (lit != chain.leaves.end() && rit != chain.leaves.end()) {
++                if (!usesSubroutineConversion(ctx, &cond) &&
++                    lit != chain.leaves.end() && rit != chain.leaves.end()) {
+                     // Arms of mismatched enum types are an error, as in the self-determined build.
+                     (void)mergeFrontendDataTypes(lit->second.value, rit->second.value, loc);
+                 }
+@@ -1602,6 +1662,9 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
+                 node->loc = loc;
+                 return node;
+             }
++            if (chain.keepEnumLeaves && it->second.value.type.isEnum()) {
++                return it->second.value.scalar;
++            }
+             return convertOperandToContext(it->second.value, chain.width, chain.chainSigned, ctx,
+                                            loc).scalar;
+         }
+@@ -1630,13 +1693,24 @@ ExprValue emitAggregate(const ExpressionSyntax* expr, ContextChain& chain) {
+ // `keepAggregates`: the context accepts an unpacked aggregate, returned as such.
+ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> contextWidth,
+                             ResolutionContext& ctx, bool operandsSigned,
+-                            bool keepAggregates = false) {
++                            bool keepAggregates = false,
++                            const Type* packedTarget = nullptr) {
+     const auto loc = resolveSourceLoc(*expr, ctx.sm);
+     ContextChain chain{.ctx = ctx, .width = 0};
+     chain.keepAggregates = keepAggregates;
++    chain.checkConditionalStructTypes = stripParens(expr)->kind == SyntaxKind::ConditionalExpression;
+     collectContextChain(expr, chain, nullptr);
+     if (!chain.aggregates.empty()) return emitAggregate(expr, chain);
++    const auto original = chain.conditionalTypes.find(stripParens(expr));
++    if (packedTarget && original != chain.conditionalTypes.end() &&
++        original->second.isStruct() &&
++        !sameAggregateStructTypedefShape(*packedTarget, original->second) &&
++        !usesSubroutineConversion(ctx, expr)) {
++        throw CompilerError("whole-struct assignment requires matching typedef names", loc);
++    }
+     chain.chainSigned = operandsSigned && chain.allSigned();
++    chain.keepEnumLeaves = !contextWidth && original != chain.conditionalTypes.end() &&
++                           original->second.isEnum();
+     const int resultWidth = contextWidth ? *contextWidth : chain.maxWidth();
+     if (resultWidth <= 0) {
+         throw CompilerError("context-determined expression has no width", loc);
+@@ -1644,7 +1718,8 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
+     // +-*&|^~ and left shifts are exact at the context width (their low bits depend only on low
+     // operand bits). A right shift needs the operand bits above it, so a chain with one is
+     // evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
+-    chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
++    chain.width = chain.hasRightShift || chain.nestedConditional
++        ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
+     DFGNode* root = emitContextChain(expr, chain);
+     const Type result = Type::makeInteger(resultWidth, chain.chainSigned);
+     if (!root->hasType() || root->type->width != result.width) {
+@@ -1655,7 +1730,14 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
+         if (root->loc) truncated->loc = root->loc;
+         root = truncated;
+     }
+-    return ExprValue{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
++    ExprValue value{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
++    if (!contextWidth && original != chain.conditionalTypes.end()) {
++        if (original->second.isStruct()) {
++            return buildAggregateLeavesFromScalar(value, original->second, ctx, loc);
++        }
++        value.type = original->second;
++    }
++    return value;
+ }
+ 
+ }  // namespace
+@@ -2068,7 +2150,7 @@ static DFGNode* emitAggregateEquality(const ExprValue* lhs, const ExprValue* rhs
+ ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
+                                ResolutionContext& ctx, bool operandsSigned) {
+     const auto loc = resolveSourceLoc(*expr, ctx.sm);
+-    if (W.width <= 0 || W.isStruct() || !W.unpacked_dims.empty()) {
++    if (W.width <= 0 || W.isUnpackedStruct() || !W.unpacked_dims.empty()) {
+         throw CompilerError("[BUG] buildScalarInContext needs a scalar integral context type",
+                             loc);
+     }
+@@ -2076,7 +2158,7 @@ ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
+         throw CompilerError("[BUG] buildScalarInContext on an expression that is not a "
+                             "context-determined chain", loc);
+     }
+-    return buildChain(expr, W.width, ctx, operandsSigned);
++    return buildChain(expr, W.width, ctx, operandsSigned, false, W.isPackedStruct() ? &W : nullptr);
+ }
+ 
+ ExprValue buildSelfDeterminedChain(const ExpressionSyntax* expr, ResolutionContext& ctx) {
+@@ -2084,7 +2166,8 @@ ExprValue buildSelfDeterminedChain(const ExpressionSyntax* expr, ResolutionConte
+         throw CompilerError("[BUG] buildSelfDeterminedChain on an expression that is not a "
+                             "context-determined chain", resolveSourceLoc(*expr, ctx.sm));
+     }
+-    return buildChain(expr, std::nullopt, ctx, true);
++    return buildChain(expr, std::nullopt, ctx, true,
++                      stripParens(expr)->kind == SyntaxKind::ConditionalExpression);
+ }
+ 
+ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
+@@ -2249,6 +2332,18 @@ static ExprValue structBits(const ExprValue& value, ResolutionContext& ctx,
+                      .leaf_paths = {}};
+ }
+ 
++ExprValue convertPackedStructAssignment(ExprValue value, const Type& target,
++                                        ResolutionContext& ctx,
++                                        const std::optional<SourceLoc>& loc) {
++    if (!target.isPackedStruct() || !packedTypesNeedConversion(target, value.type)) {
++        return value;
++    }
++    if (value.type.isStruct()) value = structBits(value, ctx, loc);
++    value = coerceAssignmentExprToWidth(
++        ctx, std::move(value), Type::makeInteger(target.width, false), loc);
++    return buildAggregateLeavesFromScalar(value, target, ctx, loc);
++}
++
+ // `S'(x)` for an unpacked struct S: the identity on a value of S itself, otherwise a bit-stream
+ // cast of an integral or struct value (IEEE 1800-2023 6.24.3), whose bit count must equal S's:
+ // the sum over its leaves (S has no packed width of its own).
+@@ -2278,7 +2373,16 @@ ExprValue buildExprValue(
+         ResolutionContext& ctx
+ ) {
+     ExprValue value = buildExprValueRaw(expr, ctx);
+-    if (expr) requireAssigned(ctx, value, resolveSourceLoc(*expr, ctx.sm));
++    if (expr) {
++        const auto loc = resolveSourceLoc(*expr, ctx.sm);
++        requireAssigned(ctx, value, loc);
++        // A select directly on the call uses its declared shape through buildExprValueRaw.
++        // A whole packed-array result is an integral value in the caller.
++        if (value.type.isPackedStruct() && !value.type.packed_dims.empty() &&
++            hasSubroutineValue(expr)) {
++            value = structBits(value, ctx, loc);
++        }
++    }
+     return value;
+ }
+ 
+@@ -2966,6 +3070,8 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
+                 expr->as<AssignmentPatternExpressionSyntax>(), targetType, ctx, loc);
+         }
+         if (targetType.isStruct() && expr->kind == SyntaxKind::ConditionalExpression &&
++            (!targetType.isPackedStruct() || !usesSubroutineConversion(ctx, expr) ||
++             expressionNeedsAssignmentPatternContext(expr)) &&
+             !(targetType.isPackedStruct() && targetType.unpacked_dims.empty() &&
+               conditionalHasChainArm(expr->as<ConditionalExpressionSyntax>()))) {
+             return buildConditionalExprValueForTarget(
+@@ -2979,13 +3085,15 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
+             isContextChainRoot(expr)) {
+             // An arithmetic / bitwise chain is an integral value: evaluated at the struct's
+             // width as an unsigned vector (§11.6.1), as the cast path does.
+-            ExprValue inContext = buildScalarInContext(
+-                expr, Type::makeInteger(targetType.width, false), ctx);
++            ExprValue inContext = buildScalarInContext(expr, targetType, ctx);
+             ExprValue coerced = coerceAssignmentExprToWidth(
+                 ctx, std::move(inContext), Type::makeInteger(targetType.width, false), loc);
+             return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
+         }
+         ExprValue value = buildExprValue(expr, ctx);
++        if (usesSubroutineConversion(ctx, expr)) {
++            value = convertPackedStructAssignment(std::move(value), targetType, ctx, loc);
++        }
+         if (!sameAggregateStructTypedefShape(value.type, targetType)) {
+             bool rhsStructAggregate = typeContainsStructValue(value.type);
+             if (rhsStructAggregate) {
+@@ -3603,9 +3711,9 @@ ExprValue buildExprScalarImpl(
+             if (!declaredReturn) {
+                 throw CompilerError("function call used as a value has no return type", callLoc);
+             }
+-            // Enum and struct returns are used as plain integers by operators.
+-            const Type callType = (declaredReturn->isEnum() || declaredReturn->isStruct())
+-                ? ieee::selfFlattened(*declaredReturn, callLoc) : *declaredReturn;
++            const Type callType = declaredReturn->isEnum()
++                ? Type::makeInteger(declaredReturn->width, declaredReturn->integralSigned())
++                : *declaredReturn;
+             return sharedScalarValue(callType, result);
+         }
+ 
+diff --git a/src/frontends/systemverilog/elaboration/expr_build.h b/src/frontends/systemverilog/elaboration/expr_build.h
+index 7610398e..c357c745 100644
+--- a/src/frontends/systemverilog/elaboration/expr_build.h
++++ b/src/frontends/systemverilog/elaboration/expr_build.h
+@@ -49,6 +49,11 @@ void rejectFrontendEnum(const ExprValue& value, const char* opName,
+                         const std::optional<SourceLoc>& loc);
+ 
+ bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs);
++bool usesSubroutineConversion(const ResolutionContext& ctx,
++                             const slang::syntax::ExpressionSyntax* expr);
++ExprValue convertPackedStructAssignment(ExprValue value, const Type& target,
++                                        ResolutionContext& ctx,
++                                        const std::optional<SourceLoc>& loc);
+ 
+ // Member views share their parent's packed storage.
+ std::pair<Type, int64_t> packedMemberView(const Type& type, const std::string& name,
+@@ -111,8 +116,7 @@ ExprValue convertOperandToContext(ExprValue value,
+                                   ResolutionContext& ctx,
+                                   const std::optional<SourceLoc>& loc);
+ 
+-// True for a conditional whose arms (through parentheses and nested conditionals) include an
+-// arithmetic, bitwise or shift operator: its arms share one context width.
++// True when an arm has an operator, including a nested conditional, through parentheses.
+ bool conditionalHasChainArm(const slang::syntax::ConditionalExpressionSyntax& cond);
+ 
+ // A chain root with no context: built at its own self-determined chain type (width = widest
+@@ -123,7 +127,8 @@ ExprValue buildSelfDeterminedChain(const slang::syntax::ExpressionSyntax* expr,
+ // Evaluates a context-determined chain (isContextChainRoot) at width W.width (IEEE 1800-2023
+ // §11.6.1, §11.8.2). Leaves are built once at their self width and converted by the chain sign
+ // (signed only if every leaf is signed); the chain's ops are emitted at W.width. The result is
+-// typed Integer(W.width, chain sign).
++// typed Integer(W.width, chain sign). Conditionals evaluate at the greater of W.width and the
++// widest arm before conversion to W.width.
+ // `operandsSigned` seeds the chain sign: false when an operand outside the expression (the
+ // target of `x op= expr`, §11.8.1) is unsigned.
+ ExprValue buildScalarInContext(const slang::syntax::ExpressionSyntax* expr,
+diff --git a/tests/regression_tests.txt b/tests/regression_tests.txt
+index e74a5fcf..5cf78ee3 100644
+--- a/tests/regression_tests.txt
++++ b/tests/regression_tests.txt
+@@ -43,6 +43,7 @@ enum_cast_truncate PASS
+ named_cast_conversion PASS
+ const_cast_stale_mux_arm_ext PASS
+ function_formal_types PASS
++function_formal_packed_dims PASS
+ function_actual_conversion PASS
+ function_early_return PASS
+ function_early_unassigned_read_fail FAIL function_early_unassigned_read_fail.v:10:9: Target 't' not assigned in all branches and has no default/fallback

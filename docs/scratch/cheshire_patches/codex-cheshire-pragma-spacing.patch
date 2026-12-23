@@ -1,0 +1,63 @@
+diff --git a/src/frontends/systemverilog/systemverilog_frontend.cpp b/src/frontends/systemverilog/systemverilog_frontend.cpp
+index a021f95..82bf6f2 100644
+--- a/src/frontends/systemverilog/systemverilog_frontend.cpp
++++ b/src/frontends/systemverilog/systemverilog_frontend.cpp
+@@ -31,16 +31,20 @@ std::string_view ltrim(std::string_view s) {
+     return s.substr(i);
+ }
+ 
+-// True when `trimmed` is a line comment that starts a translate_off region.
+-bool isTranslateOff(std::string_view trimmed) {
+-    return trimmed.starts_with("// pragma translate_off") &&
+-           (trimmed.size() == 23 || std::isspace(static_cast<unsigned char>(trimmed[23])));
+-}
+-
+-// True when `trimmed` is a line comment that ends a translate_on region.
+-bool isTranslateOn(std::string_view trimmed) {
+-    return trimmed.starts_with("// pragma translate_on") &&
+-           (trimmed.size() == 22 || std::isspace(static_cast<unsigned char>(trimmed[22])));
++bool isTranslatePragma(std::string_view line, std::string_view command) {
++    constexpr std::string_view comment = "//";
++    constexpr std::string_view pragma = "pragma";
++    if (!line.starts_with(comment)) {
++        return false;
++    }
++    line = ltrim(line.substr(comment.size()));
++    if (!line.starts_with(pragma) || line.size() == pragma.size() ||
++        !std::isspace(static_cast<unsigned char>(line[pragma.size()]))) {
++        return false;
++    }
++    line = ltrim(line.substr(pragma.size()));
++    return line.starts_with(command) &&
++           (line.size() == command.size() || std::isspace(static_cast<unsigned char>(line[command.size()])));
+ }
+ 
+ // Read the entire contents of a source file into a string.
+@@ -72,8 +76,8 @@ std::string stripTranslateOffRegions(const std::string& path, const std::string&
+     while (std::getline(in, line)) {
+         ++lineNo;
+         const std::string_view trimmed = ltrim(line);
+-        const bool off = isTranslateOff(trimmed);
+-        const bool on = isTranslateOn(trimmed);
++        const bool off = isTranslatePragma(trimmed, "translate_off");
++        const bool on = isTranslatePragma(trimmed, "translate_on");
+ 
+         if (off) {
+             if (inRegion) {
+diff --git a/tests/pragma_translate_off_pass/rtl/pragma_translate_off_pass.sv b/tests/pragma_translate_off_pass/rtl/pragma_translate_off_pass.sv
+index 3721b8f..e1a3a69 100644
+--- a/tests/pragma_translate_off_pass/rtl/pragma_translate_off_pass.sv
++++ b/tests/pragma_translate_off_pass/rtl/pragma_translate_off_pass.sv
+@@ -21,6 +21,12 @@ module pragma_translate_off_pass (
+     assert property (@(posedge clk) count !== 4'bx);
+     // pragma translate_on
+ 
++    //pragma translate_off
++    initial begin
++        $display("compact pragma");
++    end
++    //pragma   translate_on
++
+     always_comb begin
+         next_count = count + 4'd1;
+     end

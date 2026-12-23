@@ -1,7 +1,7 @@
 # DFG Mux Design Notes
 
 This note is historical context from before the mux unification. The current
-design is specified in `docs/dfg_mux_ir_spec.md`.
+design is specified in `docs/scratch/dfg_mux_ir_spec.md`.
 
 This note captures the current design discussion around `MUX` and `MUX_N` in
 the DFG so it can be resumed later without reconstructing the reasoning.

@@ -1,6 +1,6 @@
 # Design: one composable access path (2026-12-18)
 
-Status: steps 1-3 APPROVED by the user on 2026-12-22 (decisions in `docs/plan.md`); step 4 belongs to the silent-wrong-values plan. The user asked for indexing that works for every type instead of one implementation per type.
+Status: steps 1-3 APPROVED by the user on 2026-12-22 (decisions in `docs/scratch/plan.md`); step 4 belongs to the silent-wrong-values plan. The user asked for indexing that works for every type instead of one implementation per type.
 
 # Revision after the skeptic review (takes precedence over the study below)
 
@@ -219,7 +219,7 @@ Sizes are estimates.
 
 **Decisions for the owner**
 1. Approve steps 1 and 2 now, and decide step 4 only after step 3? I recommend this.
-2. Step 2 of the current plan: drop the flatten and commit the rest? I recommend this; it matches the option already in `docs/plan.md`.
+2. Step 2 of the current plan: drop the flatten and commit the rest? I recommend this; it matches the option already in `docs/scratch/plan.md`.
 3. Keep accepting a select after a range, which IEEE forbids? Keeping it avoids changing tests.
 4. Constant out-of-range index: keep the error, or follow IEEE (X, or no write)?
 5. Does `v[i].a` claim all of `v` for driver conflicts? IEEE says yes; this may reject code that a leaf-level check would accept.

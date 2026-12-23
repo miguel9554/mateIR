@@ -1,6 +1,6 @@
 #pragma once
 
-// Per-module symbol table for elaboration (design: docs/symbol_table_design.md).
+// Per-module symbol table for elaboration (design: docs/scratch/symbol_table_design.md).
 // lookupDeclaredType reads declared types from it (step 3c); it is populated as
 // declarations are collected.
 //

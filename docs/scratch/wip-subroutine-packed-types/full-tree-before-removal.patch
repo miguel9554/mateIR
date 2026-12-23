@@ -1,0 +1,1473 @@
+diff --git a/docs/cheshire/HANDOFF.md b/docs/cheshire/HANDOFF.md
+index 299bc440..63728024 100644
+--- a/docs/cheshire/HANDOFF.md
++++ b/docs/cheshire/HANDOFF.md
+@@ -103,6 +103,53 @@ The last seven have no guard around them in the source. User decisions (2026-12-
+ 
+ Server workspace `cheshire-finish-49c9f2ab`, Cheshire sources in `build/cheshire-probe/`. Baseline there: the same 29 errors.
+ 
++Unnamed aggregates (Step 1) pass the VGA register package in the full `chs_top` probe with
++`flat/tc_clk_delay.sv` supplying the stub. The first error is now
++`flat/0331_clint_reg_pkg.sv:69:28: struct fields cannot be unpacked arrays` on `msip[2]`.
++See `build/cheshire-probe/unnamed-full.log`. The 11 targeted checks passed in `unnamed-target-2`.
++Job `unnamed-accept-final` passed the dev build and all 746 regression cases. The DFGs for
++`ibex_core` and `func_test` were identical to HEAD (`87c3a7d0`). The two-stage DPI check
++reported the unnamed top-level port at its source location after loading the IR.
++
++The Step 1 review fixed declared packed types in function and task inlining, located the DPI
++error for a port typed by an unnamed default type parameter, and rejected dimensions after
++typedef enum bodies. The flattened Cheshire scan found no typedef enum with that form.
++`unnamed-review-target-3` passed 14/14, including the two-stage DPI check, and both DFGs
++matched HEAD. `unnamed-review-accept` passed 750/750 and confirmed the same CLINT stop.
++
++The compatibility review retained all 95 HEAD/Verilator matches in a 100-cell matrix of
++return and formal expressions. Mate now matches Verilator in 97 cells. The remaining three
++also failed on HEAD and use a declared enum formal in arithmetic, bitwise NOT, or an index.
++`unnamed-compat-verified` passed 12/12 targeted checks and 750/750 regression cases.
++The DFGs for `ibex_core` and `func_test` were identical to HEAD.
++An 8-bit signed output formal holding `8'hfc` widens to `12'hffc` in mate (IEEE 1800-2023
++13.5 and 10.7). Verilator produced `12'h0fc`.
++
++Two pre-existing signedness errors remain. With
++`typedef logic signed [7:0] s8; typedef s8 [3:0] sm_t;`, selecting `s[1]` loses the
++element's sign (7.4.1). A packed array of signed enum elements is treated as signed as a
++whole.
++
++The third review uses one packed-value conversion rule for subroutine assignments and
++conditional expressions. The named fixture covers the typed initializer, mixed-struct
++arms, and writes from subroutines into module variables and members. `unnamed-rule-matrix`
++retained all 137 HEAD/Verilator matches across 360 cells. The candidate matched Verilator
++in 354 cells. The six exceptions were signed-vector copy-out from a formal, local, module
++variable, call result, member, or conditional. Verilator zero-extended the output leg.
++`unnamed-rule-accept` verified all six against explicit sign extension, passed 11/11
++targeted tests and 750/750 regression cases, and matched both HEAD DFGs.
++
++Nested packed conditionals now share width and signedness across all arms. This fixes
++packed returns, function-name assignments, local initializers, module and member writes,
++continuous assignments, and self-determined concatenation operands. The 168-cell matrix
++retained all 96 HEAD matches and passed 164 cells against Verilator and the bit-level
++oracle. The four pre-existing errors are shallow mixed struct/vector conditionals in
++module-level assignments and concatenations, with either a single packed struct or a
++packed struct array as the struct arm. Those cases still report
++`struct/vector assignment is not supported`. The candidate corrected all 24 HEAD
++wrong-value cases in the matrix. The targeted tests passed 9/9 and both DFGs matched
++HEAD in `ternary-context-matrix`. `ternary-context-accept` passed 750/750.
++
+ | Item | Regression | `--vcd` | Cheshire errors |
+ |---|---|---|---|
+ | 1. `$bits` operand unevaluated | 531/531 | 273/273 | not rerun (no error of this kind in the 29) |
+diff --git a/src/dpi_codegen/dpi_codegen.cpp b/src/dpi_codegen/dpi_codegen.cpp
+index 77d9428d..8b09af5b 100644
+--- a/src/dpi_codegen/dpi_codegen.cpp
++++ b/src/dpi_codegen/dpi_codegen.cpp
+@@ -604,7 +604,7 @@ std::optional<std::string> svTypeNameForPort(const PortTypeNames& port_type_name
+     if (it == port_type_names.end()) {
+         throw CompilerError(std::format(
+             "mate-dpi-codegen: top port '{}' has no externally referenceable SystemVerilog type",
+-            node.name));
++            node.name), node.loc);
+     }
+     return it->second;
+ }
+diff --git a/src/frontends/systemverilog/elaboration/elaboration.cpp b/src/frontends/systemverilog/elaboration/elaboration.cpp
+index 6d30155b..f6e66199 100644
+--- a/src/frontends/systemverilog/elaboration/elaboration.cpp
++++ b/src/frontends/systemverilog/elaboration/elaboration.cpp
+@@ -2190,7 +2190,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
+         const SourceLoc& assignLoc,
+         ResolutionContext& ctx,
+         const ExprValue* prebuiltRhs,
+-        const std::string* netTarget){
++        const std::string* netTarget,
++        bool copyOut = false){
+ 
+     // Helper: is this name a flop (module-level or generate-scope)?
+     auto isFlopName = [&](const std::string& name) -> bool {
+@@ -2960,7 +2961,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
+                    assignmentTargetType->unpacked_dims.empty() &&
+                    (right->kind != SyntaxKind::ConditionalExpression ||
+                     conditionalHasChainArm(right->as<ConditionalExpressionSyntax>()))) {
+-            // (a bare `c ? x : y` of leaves keeps the struct-conditional path below)
+             RHSvalue = buildValueForTargetType(right, *assignmentTargetType, ctx, assignLoc, false);
+         } else if (!assignmentTargetType) {
+             throw CompilerError("Cannot determine the assignment target type of '" + baseName +
+@@ -2982,6 +2982,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
+         std::string lhsBase = baseName + indexSuffix;
+         collectAggregateLeafPlan(*assignmentTargetType, lhsBase, {}, lhsPlan);
+ 
++        if (copyOut || usesSubroutineConversion(ctx, right)) {
++            RHSvalue = convertPackedStructAssignment(
++                std::move(RHSvalue), *assignmentTargetType, ctx, assignLoc);
++        }
++
+         if (!sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type) ||
+                 RHSvalue.leaves.empty()) {
+             if (typeContainsStructValue(RHSvalue.type) &&
+@@ -3418,8 +3423,7 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
+             declareLocalAggregateValue(ctx, localName, declaredType);
+         }
+         if (!d->initializer) continue;
+-        if (!declaredType.unpacked_dims.empty() || declaredType.width <= 0 ||
+-            (declaredType.isStruct() && !declaredType.isSingleStruct())) {
++        if (!declaredType.unpacked_dims.empty() || declaredType.width <= 0) {
+             throw CompilerError("Initializer on automatic variable declaration '" + localName +
+                                 "' is supported only for scalar and single-struct variables", declLoc);
+         }
+@@ -3543,39 +3547,19 @@ SubroutineResult inlineSubroutineCall(
+                 "Missing argument '" + formal.name + "' in call to function '" + funcName + "'",
+                 resolveSourceLoc(invoc, ctx.sm));
+         }
++        struct ArgumentScope {
++            bool& flag;
++            bool saved;
++            ~ArgumentScope() { flag = saved; }
++        } argumentScope{ctx.is_subroutine_argument, ctx.is_subroutine_argument};
++        ctx.is_subroutine_argument = true;
+ 
+         // Formals are innermost-scope names of the body; their value is the bound actual
+         // (a whole write of the formal's local state), typed by the formal's declared type.
+         if (formal.direction == slang::parsing::TokenKind::InputKeyword &&
+-            formal.type.isSingleStruct()) {
+-            // A struct formal is an aggregate local (leaf storage + leaf types). IEEE 1800-2023
+-            // §13.5: the actual is assigned to the formal, so it must be the same struct type or a
+-            // packed integral of the same width.
++            formal.type.isStruct() && formal.type.unpacked_dims.empty()) {
+             const auto actualLoc = resolveSourceLoc(*actual, ctx.sm);
+-            const bool needsTarget =
+-                expressionNeedsAssignmentPatternContext(actual) ||
+-                (isContextChainRoot(actual) && formal.type.isPackedStruct() &&
+-                 (actual->kind != SyntaxKind::ConditionalExpression ||
+-                  conditionalHasChainArm(actual->as<ConditionalExpressionSyntax>())));
+-            ExprValue actualValue = needsTarget
+-                ? buildValueForTargetType(actual, formal.type, ctx, actualLoc, false)
+-                : buildExprValue(actual, ctx);
+-            if (!actualValue.leaves.empty()) {
+-                if (!actualValue.type.isStruct()) {
+-                    throw CompilerError("Cannot pass an array to struct formal '" + formal.name +
+-                                        "' of function '" + funcName + "'", actualLoc);
+-                }
+-            } else if (!actualValue.scalar || !actualValue.type.unpacked_dims.empty() ||
+-                       actualValue.type.isStruct() || !formal.type.isPackedStruct() ||
+-                       actualValue.type.width != formal.type.width) {
+-                throw CompilerError(
+-                    "Argument for struct formal '" + formal.name + "' of function '" + funcName +
+-                    (formal.type.isUnpackedStruct()
+-                         ? "' must be a value of unpacked struct '" +
+-                               formal.type.structInfo().type_name + "'"
+-                         : "' must be the same struct type or a packed integral of the same width (" +
+-                               std::to_string(formal.type.width) + " bits)"), actualLoc);
+-            }
++            ExprValue actualValue = buildValueForTargetType(actual, formal.type, ctx, actualLoc);
+             sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
+                               formal.loc);
+             declareLocalAggregateValue(sub, formal.name, formal.type);
+@@ -3589,26 +3573,26 @@ SubroutineResult inlineSubroutineCall(
+             // A chain actual is evaluated at the formal's width (§11.6.1), so `f(ua8 + 8'd1)`
+             // into an 8-bit formal truncates the carry.
+             ExprValue actualValue =
+-                ((formal.type.kind == TypeKind::Integer || formal.type.kind == TypeKind::Union) &&
++                (!formal.type.isEnum() &&
+                  formal.type.unpacked_dims.empty() && formal.type.width > 0 &&
+                  isContextChainRoot(actual))
+                     ? buildScalarInContext(actual, formal.type, ctx)
+                     : buildScalarExprValue(actual, ctx);
+-            Type boundType = formal.type;
+-            const bool integralScalar =
+-                (formal.type.kind == TypeKind::Integer || formal.type.kind == TypeKind::Union) &&
+-                formal.type.unpacked_dims.empty() &&
+-                (actualValue.type.kind == TypeKind::Integer || actualValue.type.kind == TypeKind::Union) &&
+-                actualValue.type.unpacked_dims.empty();
+-            if (formal.type.isStruct()) {
+-                // Struct arrays are bound flattened: the formal takes the flattened actual's type.
+-                boundType = actualValue.type;
+-            } else if (integralScalar && actualValue.type.width != formal.type.width) {
++            if (!formal.type.unpacked_dims.empty()) {
++                throw CompilerError("Unpacked array formals are not supported",
++                                    resolveSourceLoc(*actual, ctx.sm));
++            }
++            if (actualValue.fill_literal) {
++                const Type target = formal.type.isEnum()
++                    ? Type::makeInteger(formal.type.width, formal.type.integralSigned()) : formal.type;
++                actualValue = coerceAssignmentExprToWidth(
++                    ctx, std::move(actualValue), target, resolveSourceLoc(*actual, ctx.sm));
++            } else if (actualValue.type.width != formal.type.width) {
+                 actualValue = convertScalarWidth(std::move(actualValue), formal.type.width,
+                                                  formal.type.isSigned(), ctx,
+                                                  resolveSourceLoc(*actual, ctx.sm));
+             }
+-            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{},
++            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
+                               formal.loc);
+             writeWholeTarget(sub, writeKey(sub, formal.name, std::nullopt), actualValue.scalar,
+                              resolveSourceLoc(*actual, ctx.sm));
+@@ -3617,7 +3601,7 @@ SubroutineResult inlineSubroutineCall(
+         sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
+                           formal.loc);
+         if (formal.direction == slang::parsing::TokenKind::OutputKeyword &&
+-            formal.type.isSingleStruct()) {
++            formal.type.isStruct() && formal.type.unpacked_dims.empty()) {
+             declareLocalAggregateValue(sub, formal.name, formal.type);
+         }
+         if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
+@@ -3636,15 +3620,10 @@ SubroutineResult inlineSubroutineCall(
+     // 5. Elaborate body items
+     std::string retName = getFuncName(*decl);
+     if (returnVarType) {
+-        // A single-struct return variable is an aggregate local (leaf storage + leaf types);
+-        // struct arrays stay the flattened unsigned integer.
+-        const Type retVarType = (returnVarType->isStruct() && !returnVarType->isSingleStruct())
+-                                    ? Type::makeInteger(returnVarType->width, false)
+-                                    : *returnVarType;
+-        sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{},
++        sub.declareSymbol(retName, SymKind::SubroutineLocal, *returnVarType, SymbolTarget{},
+                           resolveSourceLoc(*decl->prototype, sub.sm));
+-        if (returnVarType->isSingleStruct()) {
+-            declareLocalAggregateValue(sub, retName, retVarType);
++        if (returnVarType->isStruct()) {
++            declareLocalAggregateValue(sub, retName, *returnVarType);
+         }
+     }
+     sub.current_return_var = returnVarType ? retName : "";
+@@ -3684,7 +3663,7 @@ SubroutineResult inlineSubroutineCall(
+         }
+         DFGNode* placeholder = nullptr;
+         std::optional<ExprValue> aggregatePlaceholder;
+-        if (returnVarType && returnVarType->isSingleStruct()) {
++        if (returnVarType && returnVarType->isStruct()) {
+             std::vector<AggregateLeafBinding> plan;
+             collectAggregateLeafPlan(*returnVarType, "", {}, plan);
+             ExprValue value{.type = *returnVarType, .scalar = nullptr, .leaves = {},
+@@ -3725,7 +3704,7 @@ SubroutineResult inlineSubroutineCall(
+         }
+     });
+     DFGNode* result = nullptr;
+-    if (returnVarType && !returnVarType->isSingleStruct()) {
++    if (returnVarType && !returnVarType->isStruct()) {
+         const auto key = writeKey(sub, retName, callLoc);
+         result = readCurrent(sub, key);
+         if (auto unassigned = unassignedBits(sub, key, retName, &*returnVarType, false, true)) {
+@@ -3734,7 +3713,7 @@ SubroutineResult inlineSubroutineCall(
+     }
+     // A struct return was written into the return variable (by `return` or by assignment).
+     std::optional<ExprValue> aggregateResult;
+-    if (returnVarType && returnVarType->isSingleStruct()) {
++    if (returnVarType && returnVarType->isStruct()) {
+         aggregateResult = readLocalAggregate(sub, retName, *returnVarType,
+                                              resolveSourceLoc(invoc, ctx.sm), "return value");
+     }
+@@ -3755,12 +3734,10 @@ SubroutineResult inlineSubroutineCall(
+         }
+         if (!formalArg) throw CompilerError("[BUG] output formal not found: " + formalOut,
+                                             resolveSourceLoc(invoc, ctx.sm));
+-        if (formalArg->type.isSingleStruct()) {
+-            resolveAssignToTarget(actualExpr,
+-                                  readLocalAggregate(sub, formalOut, formalArg->type,
+-                                                     resolveSourceLoc(invoc, ctx.sm),
+-                                                     "output argument"),
+-                                  resolveSourceLoc(invoc, ctx.sm), ctx);
++        if (formalArg->type.isStruct() && formalArg->type.unpacked_dims.empty()) {
++            ExprValue value = readLocalAggregate(sub, formalOut, formalArg->type,
++                                                 callLoc, "output argument");
++            resolveAssignImpl(actualExpr, nullptr, callLoc, ctx, &value, nullptr, true);
+             continue;
+         }
+         DFGNode* outValue = readCurrent(sub, writeKey(sub, formalOut, std::nullopt));
+@@ -3771,14 +3748,9 @@ SubroutineResult inlineSubroutineCall(
+                                              nullptr, false, true)) {
+             throwReadBeforeAssigned(*unassigned, unassigned->ranges, resolveSourceLoc(invoc, ctx.sm));
+         }
+-        // A struct array formal is the flattened unsigned integer.
+-        const Type outType = formalArg->type.isStruct()
+-                                 ? Type::makeInteger(formalArg->type.width, false)
+-                                 : formalArg->type;
+-        resolveAssignToTarget(actualExpr,
+-                              ExprValue{.type = outType, .scalar = outValue, .leaves = {},
+-                                        .leaf_paths = {}},
+-                              resolveSourceLoc(invoc, ctx.sm), ctx);
++        const ExprValue value{.type = formalArg->type, .scalar = outValue, .leaves = {},
++                              .leaf_paths = {}};
++        resolveAssignImpl(actualExpr, nullptr, callLoc, ctx, &value, nullptr, true);
+     }
+     {
+         auto& env = *ctx.write_env;
+@@ -4530,7 +4502,7 @@ void resolveStatementInPlace(
+                 throw CompilerError("[BUG] missing implicit return variable", loc);
+             }
+             const Type* retType = resultSymbol ? &resultSymbol->type : nullptr;
+-            if (ret.returnValue && retType && retType->isSingleStruct()) {
++            if (ret.returnValue && retType && retType->isStruct()) {
+                 // `return x;` assigns the struct return variable (§13.4.1): the same coercion as
+                 // `f = x;`; inlineSubroutineCall reads the variable back as the call's value.
+                 const auto valueLoc = resolveSourceLoc(*ret.returnValue, ctx.sm);
+@@ -4563,7 +4535,7 @@ void resolveStatementInPlace(
+             // `return x;` assigns the function result (IEEE 1800-2023 §13.4.1), so an enum
+             // return type gets the same check as `f = x;` (§6.19.3: no integer→enum without a
+             // cast). Every scalar integral return type converts like an assignment (§10.7:
+-            // extended by the value's own sign); struct return variables stay flattened.
++            // extended by the value's own sign).
+             if (returnValue && retScalar) {
+                 returnValue = coerceAssignmentExprToWidth(ctx, std::move(*returnValue), *retType,
+                                                           resolveSourceLoc(*ret.returnValue, ctx.sm));
+@@ -5406,7 +5378,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
+     };
+ 
+     const auto resolvePort = [&](const UnresolvedSignal& port) {
+-        return resolveModuleNode(port, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
++        auto node = resolveModuleNode(port, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
++        if (port.type.syntax->kind == SyntaxKind::StructType ||
++            port.type.syntax->kind == SyntaxKind::UnionType) {
++            node.loc = signalLoc(port);
++        }
++        return node;
+     };
+     const auto declarePort = [&](const UnresolvedSignal& port, const ModuleNode& node) {
+         symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
+diff --git a/src/frontends/systemverilog/elaboration/elaboration_internal.h b/src/frontends/systemverilog/elaboration/elaboration_internal.h
+index 913bcfe3..c10eafdb 100644
+--- a/src/frontends/systemverilog/elaboration/elaboration_internal.h
++++ b/src/frontends/systemverilog/elaboration/elaboration_internal.h
+@@ -253,6 +253,7 @@ struct ResolutionState {
+     const SubroutineInfo::DeclScope* module_decl_scope = nullptr;
+     std::set<std::string> currently_inlining = {};  // recursion guard
+     bool is_subroutine_scope = false;               // true when elaborating a function body
++    bool is_subroutine_argument = false;            // evaluating a copy-in expression in the caller
+     bool subroutine_is_static = false;              // that function is static (13.4.2); its keyword-less locals are static
+     // The implicit result variable, if any, and the call's internal control state.
+     std::string current_return_var = {};
+diff --git a/src/frontends/systemverilog/elaboration/expr_build.cpp b/src/frontends/systemverilog/elaboration/expr_build.cpp
+index cec32cff..e565c418 100644
+--- a/src/frontends/systemverilog/elaboration/expr_build.cpp
++++ b/src/frontends/systemverilog/elaboration/expr_build.cpp
+@@ -100,6 +100,38 @@ static Type mergeFrontendDataTypes(const ExprValue& lhs,
+                                    const ExprValue& rhs,
+                                    const std::optional<SourceLoc>& loc);
+ static bool aggregatePathElemEqual(const AggregatePathElem& lhs, const AggregatePathElem& rhs);
++static bool hasSubroutineValue(const ExpressionSyntax* expr) {
++    if (!expr) return false;
++    switch (expr->kind) {
++        case SyntaxKind::ParenthesizedExpression:
++            return hasSubroutineValue(expr->as<ParenthesizedExpressionSyntax>().expression);
++        case SyntaxKind::ConditionalExpression: {
++            const auto& cond = expr->as<ConditionalExpressionSyntax>();
++            return hasSubroutineValue(cond.left) || hasSubroutineValue(cond.right);
++        }
++        case SyntaxKind::InvocationExpression:
++            return expr->as<InvocationExpressionSyntax>().left->kind != SyntaxKind::SystemName;
++        default:
++            return false;
++    }
++}
++
++bool usesSubroutineConversion(const ResolutionContext& ctx, const ExpressionSyntax* expr) {
++    return ctx.is_subroutine_scope || ctx.is_subroutine_argument || hasSubroutineValue(expr);
++}
++
++static bool packedTypesNeedConversion(const Type& lhs, const Type& rhs) {
++    if (lhs.width <= 0 || rhs.width <= 0 || !lhs.unpacked_dims.empty() ||
++        !rhs.unpacked_dims.empty() || lhs.isUnpackedStruct() || rhs.isUnpackedStruct()) {
++        return false;
++    }
++    if (lhs.kind != rhs.kind) return true;
++    if (lhs.isEnum() && rhs.isEnum()) {
++        return lhs.enumInfo().type_name != rhs.enumInfo().type_name;
++    }
++    return !sameAggregateStructTypedefShape(lhs, rhs);
++}
++
+ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
+                                            ResolutionContext& ctx);
+ static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
+@@ -1036,8 +1068,15 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
+     ExprValue trueValue = buildExprValue(cond.left, ctx);
+     ExprValue falseValue = buildExprValue(cond.right, ctx);
+ 
+-    bool trueHasStruct = typeContainsStructValue(trueValue.type);
+-    bool falseHasStruct = typeContainsStructValue(falseValue.type);
++    if (usesSubroutineConversion(ctx, &cond) &&
++        packedTypesNeedConversion(trueValue.type, falseValue.type)) {
++        trueValue = scalarizeExprValue(std::move(trueValue), cond.left, ctx);
++        falseValue = scalarizeExprValue(std::move(falseValue), cond.right, ctx);
++        trueValue.type = Type::makeInteger(trueValue.type.width, trueValue.type.integralSigned());
++        falseValue.type = Type::makeInteger(falseValue.type.width, falseValue.type.integralSigned());
++    }
++    const bool trueHasStruct = typeContainsStructValue(trueValue.type);
++    const bool falseHasStruct = typeContainsStructValue(falseValue.type);
+     if (trueHasStruct != falseHasStruct) {
+         throw CompilerError("struct/vector assignment is not supported", loc);
+     }
+@@ -1276,15 +1315,11 @@ static bool isFoldedLeafKind(SyntaxKind kind) {
+            kind == SyntaxKind::PowerExpression;
+ }
+ 
+-// A conditional whose arms (through parentheses and nested conditionals) include an arithmetic,
+-// bitwise or shift operator, or a constant `/ % **`: its arms share one context width (§11.6.1). A conditional of plain
+-// leaves keeps the leaf path (also used for enum and whole-struct arms).
++// A nested conditional or an operator arm needs the shared width and sign of the entire chain.
++// A conditional of plain leaves can use the direct mux path.
+ bool conditionalHasChainArm(const ConditionalExpressionSyntax& cond) {
+     auto armHasChain = [](const ExpressionSyntax* arm) {
+         arm = stripParens(arm);
+-        if (arm->kind == SyntaxKind::ConditionalExpression) {
+-            return conditionalHasChainArm(arm->as<ConditionalExpressionSyntax>());
+-        }
+         return arm->kind != SyntaxKind::UnaryPlusExpression &&
+                (isContextChainKind(arm->kind) || isFoldedLeafKind(arm->kind));
+     };
+@@ -1352,6 +1387,11 @@ struct ContextChain {
+     // rejected as non-integral (emitAggregate). The operand's type is known only once it is built.
+     bool keepAggregates = false;
+     std::unordered_map<const ExpressionSyntax*, ExprValue> aggregates;
++    // Keep the original aggregate and enum types for conditional compatibility checks.
++    std::unordered_map<const ExpressionSyntax*, Type> conditionalTypes;
++    bool nestedConditional = false;
++    bool checkConditionalStructTypes = false;
++    bool keepEnumLeaves = false;
+     bool chainSigned = false;
+     bool hasRightShift = false;
+     // The leaves' combined self type (ieee::selfArithmetic over every leaf): its width is the
+@@ -1424,9 +1464,25 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
+             case ieee::OperatorForm::Conditional: {
+                 const auto& cond = expr->as<ConditionalExpressionSyntax>();
+                 const auto loc = resolveSourceLoc(cond, ctx.sm);
++                chain.nestedConditional |= stripParens(cond.left)->kind == SyntaxKind::ConditionalExpression ||
++                                           stripParens(cond.right)->kind == SyntaxKind::ConditionalExpression;
+                 chain.conditions[expr] = buildConditionalPredicate(cond, ctx, loc);
+                 collectContextChain(cond.left, chain, parentOp);
+                 collectContextChain(cond.right, chain, parentOp);
++                const auto lhs = chain.conditionalTypes.find(stripParens(cond.left));
++                const auto rhs = chain.conditionalTypes.find(stripParens(cond.right));
++                if (lhs != chain.conditionalTypes.end() && rhs != chain.conditionalTypes.end()) {
++                    if (lhs->second.isStruct() && rhs->second.isStruct()) {
++                        if (sameAggregateStructTypedefShape(lhs->second, rhs->second)) {
++                            chain.conditionalTypes.emplace(expr, lhs->second);
++                        } else if (chain.checkConditionalStructTypes && !usesSubroutineConversion(ctx, &cond)) {
++                            throw CompilerError("whole-struct conditional requires matching typedef names", loc);
++                        }
++                    } else if (lhs->second.isEnum() && rhs->second.isEnum() &&
++                               lhs->second.enumInfo().type_name == rhs->second.enumInfo().type_name) {
++                        chain.conditionalTypes.emplace(expr, lhs->second);
++                    }
++                }
+                 return;
+             }
+             default:
+@@ -1482,6 +1538,9 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
+         }
+         default: {
+             ExprValue leaf = buildExprValue(expr, ctx);
++            if (leaf.type.isStruct() || leaf.type.isEnum()) {
++                chain.conditionalTypes.emplace(expr, leaf.type);
++            }
+             if (chain.keepAggregates && !parentOp &&
+                 (leaf.type.isUnpackedStruct() || !leaf.type.unpacked_dims.empty())) {
+                 chain.aggregates.emplace(expr, std::move(leaf));
+@@ -1566,7 +1625,8 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
+                 const auto& cond = expr->as<ConditionalExpressionSyntax>();
+                 auto lit = chain.leaves.find(stripParens(cond.left));
+                 auto rit = chain.leaves.find(stripParens(cond.right));
+-                if (lit != chain.leaves.end() && rit != chain.leaves.end()) {
++                if (!usesSubroutineConversion(ctx, &cond) &&
++                    lit != chain.leaves.end() && rit != chain.leaves.end()) {
+                     // Arms of mismatched enum types are an error, as in the self-determined build.
+                     (void)mergeFrontendDataTypes(lit->second.value, rit->second.value, loc);
+                 }
+@@ -1602,6 +1662,9 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
+                 node->loc = loc;
+                 return node;
+             }
++            if (chain.keepEnumLeaves && it->second.value.type.isEnum()) {
++                return it->second.value.scalar;
++            }
+             return convertOperandToContext(it->second.value, chain.width, chain.chainSigned, ctx,
+                                            loc).scalar;
+         }
+@@ -1630,13 +1693,24 @@ ExprValue emitAggregate(const ExpressionSyntax* expr, ContextChain& chain) {
+ // `keepAggregates`: the context accepts an unpacked aggregate, returned as such.
+ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> contextWidth,
+                             ResolutionContext& ctx, bool operandsSigned,
+-                            bool keepAggregates = false) {
++                            bool keepAggregates = false,
++                            const Type* packedTarget = nullptr) {
+     const auto loc = resolveSourceLoc(*expr, ctx.sm);
+     ContextChain chain{.ctx = ctx, .width = 0};
+     chain.keepAggregates = keepAggregates;
++    chain.checkConditionalStructTypes = stripParens(expr)->kind == SyntaxKind::ConditionalExpression;
+     collectContextChain(expr, chain, nullptr);
+     if (!chain.aggregates.empty()) return emitAggregate(expr, chain);
++    const auto original = chain.conditionalTypes.find(stripParens(expr));
++    if (packedTarget && original != chain.conditionalTypes.end() &&
++        original->second.isStruct() &&
++        !sameAggregateStructTypedefShape(*packedTarget, original->second) &&
++        !usesSubroutineConversion(ctx, expr)) {
++        throw CompilerError("whole-struct assignment requires matching typedef names", loc);
++    }
+     chain.chainSigned = operandsSigned && chain.allSigned();
++    chain.keepEnumLeaves = !contextWidth && original != chain.conditionalTypes.end() &&
++                           original->second.isEnum();
+     const int resultWidth = contextWidth ? *contextWidth : chain.maxWidth();
+     if (resultWidth <= 0) {
+         throw CompilerError("context-determined expression has no width", loc);
+@@ -1644,7 +1718,8 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
+     // +-*&|^~ and left shifts are exact at the context width (their low bits depend only on low
+     // operand bits). A right shift needs the operand bits above it, so a chain with one is
+     // evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
+-    chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
++    chain.width = chain.hasRightShift || chain.nestedConditional
++        ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
+     DFGNode* root = emitContextChain(expr, chain);
+     const Type result = Type::makeInteger(resultWidth, chain.chainSigned);
+     if (!root->hasType() || root->type->width != result.width) {
+@@ -1655,7 +1730,14 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
+         if (root->loc) truncated->loc = root->loc;
+         root = truncated;
+     }
+-    return ExprValue{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
++    ExprValue value{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
++    if (!contextWidth && original != chain.conditionalTypes.end()) {
++        if (original->second.isStruct()) {
++            return buildAggregateLeavesFromScalar(value, original->second, ctx, loc);
++        }
++        value.type = original->second;
++    }
++    return value;
+ }
+ 
+ }  // namespace
+@@ -2068,7 +2150,7 @@ static DFGNode* emitAggregateEquality(const ExprValue* lhs, const ExprValue* rhs
+ ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
+                                ResolutionContext& ctx, bool operandsSigned) {
+     const auto loc = resolveSourceLoc(*expr, ctx.sm);
+-    if (W.width <= 0 || W.isStruct() || !W.unpacked_dims.empty()) {
++    if (W.width <= 0 || W.isUnpackedStruct() || !W.unpacked_dims.empty()) {
+         throw CompilerError("[BUG] buildScalarInContext needs a scalar integral context type",
+                             loc);
+     }
+@@ -2076,7 +2158,7 @@ ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
+         throw CompilerError("[BUG] buildScalarInContext on an expression that is not a "
+                             "context-determined chain", loc);
+     }
+-    return buildChain(expr, W.width, ctx, operandsSigned);
++    return buildChain(expr, W.width, ctx, operandsSigned, false, W.isPackedStruct() ? &W : nullptr);
+ }
+ 
+ ExprValue buildSelfDeterminedChain(const ExpressionSyntax* expr, ResolutionContext& ctx) {
+@@ -2084,7 +2166,8 @@ ExprValue buildSelfDeterminedChain(const ExpressionSyntax* expr, ResolutionConte
+         throw CompilerError("[BUG] buildSelfDeterminedChain on an expression that is not a "
+                             "context-determined chain", resolveSourceLoc(*expr, ctx.sm));
+     }
+-    return buildChain(expr, std::nullopt, ctx, true);
++    return buildChain(expr, std::nullopt, ctx, true,
++                      stripParens(expr)->kind == SyntaxKind::ConditionalExpression);
+ }
+ 
+ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
+@@ -2249,6 +2332,18 @@ static ExprValue structBits(const ExprValue& value, ResolutionContext& ctx,
+                      .leaf_paths = {}};
+ }
+ 
++ExprValue convertPackedStructAssignment(ExprValue value, const Type& target,
++                                        ResolutionContext& ctx,
++                                        const std::optional<SourceLoc>& loc) {
++    if (!target.isPackedStruct() || !packedTypesNeedConversion(target, value.type)) {
++        return value;
++    }
++    if (value.type.isStruct()) value = structBits(value, ctx, loc);
++    value = coerceAssignmentExprToWidth(
++        ctx, std::move(value), Type::makeInteger(target.width, false), loc);
++    return buildAggregateLeavesFromScalar(value, target, ctx, loc);
++}
++
+ // `S'(x)` for an unpacked struct S: the identity on a value of S itself, otherwise a bit-stream
+ // cast of an integral or struct value (IEEE 1800-2023 6.24.3), whose bit count must equal S's:
+ // the sum over its leaves (S has no packed width of its own).
+@@ -2278,7 +2373,16 @@ ExprValue buildExprValue(
+         ResolutionContext& ctx
+ ) {
+     ExprValue value = buildExprValueRaw(expr, ctx);
+-    if (expr) requireAssigned(ctx, value, resolveSourceLoc(*expr, ctx.sm));
++    if (expr) {
++        const auto loc = resolveSourceLoc(*expr, ctx.sm);
++        requireAssigned(ctx, value, loc);
++        // A select directly on the call uses its declared shape through buildExprValueRaw.
++        // A whole packed-array result is an integral value in the caller.
++        if (value.type.isPackedStruct() && !value.type.packed_dims.empty() &&
++            hasSubroutineValue(expr)) {
++            value = structBits(value, ctx, loc);
++        }
++    }
+     return value;
+ }
+ 
+@@ -2966,6 +3070,8 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
+                 expr->as<AssignmentPatternExpressionSyntax>(), targetType, ctx, loc);
+         }
+         if (targetType.isStruct() && expr->kind == SyntaxKind::ConditionalExpression &&
++            (!targetType.isPackedStruct() || !usesSubroutineConversion(ctx, expr) ||
++             expressionNeedsAssignmentPatternContext(expr)) &&
+             !(targetType.isPackedStruct() && targetType.unpacked_dims.empty() &&
+               conditionalHasChainArm(expr->as<ConditionalExpressionSyntax>()))) {
+             return buildConditionalExprValueForTarget(
+@@ -2979,13 +3085,15 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
+             isContextChainRoot(expr)) {
+             // An arithmetic / bitwise chain is an integral value: evaluated at the struct's
+             // width as an unsigned vector (§11.6.1), as the cast path does.
+-            ExprValue inContext = buildScalarInContext(
+-                expr, Type::makeInteger(targetType.width, false), ctx);
++            ExprValue inContext = buildScalarInContext(expr, targetType, ctx);
+             ExprValue coerced = coerceAssignmentExprToWidth(
+                 ctx, std::move(inContext), Type::makeInteger(targetType.width, false), loc);
+             return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
+         }
+         ExprValue value = buildExprValue(expr, ctx);
++        if (usesSubroutineConversion(ctx, expr)) {
++            value = convertPackedStructAssignment(std::move(value), targetType, ctx, loc);
++        }
+         if (!sameAggregateStructTypedefShape(value.type, targetType)) {
+             bool rhsStructAggregate = typeContainsStructValue(value.type);
+             if (rhsStructAggregate) {
+@@ -3603,9 +3711,9 @@ ExprValue buildExprScalarImpl(
+             if (!declaredReturn) {
+                 throw CompilerError("function call used as a value has no return type", callLoc);
+             }
+-            // Enum and struct returns are used as plain integers by operators.
+-            const Type callType = (declaredReturn->isEnum() || declaredReturn->isStruct())
+-                ? ieee::selfFlattened(*declaredReturn, callLoc) : *declaredReturn;
++            const Type callType = declaredReturn->isEnum()
++                ? Type::makeInteger(declaredReturn->width, declaredReturn->integralSigned())
++                : *declaredReturn;
+             return sharedScalarValue(callType, result);
+         }
+ 
+diff --git a/src/frontends/systemverilog/elaboration/expr_build.h b/src/frontends/systemverilog/elaboration/expr_build.h
+index 7610398e..c357c745 100644
+--- a/src/frontends/systemverilog/elaboration/expr_build.h
++++ b/src/frontends/systemverilog/elaboration/expr_build.h
+@@ -49,6 +49,11 @@ void rejectFrontendEnum(const ExprValue& value, const char* opName,
+                         const std::optional<SourceLoc>& loc);
+ 
+ bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs);
++bool usesSubroutineConversion(const ResolutionContext& ctx,
++                             const slang::syntax::ExpressionSyntax* expr);
++ExprValue convertPackedStructAssignment(ExprValue value, const Type& target,
++                                        ResolutionContext& ctx,
++                                        const std::optional<SourceLoc>& loc);
+ 
+ // Member views share their parent's packed storage.
+ std::pair<Type, int64_t> packedMemberView(const Type& type, const std::string& name,
+@@ -111,8 +116,7 @@ ExprValue convertOperandToContext(ExprValue value,
+                                   ResolutionContext& ctx,
+                                   const std::optional<SourceLoc>& loc);
+ 
+-// True for a conditional whose arms (through parentheses and nested conditionals) include an
+-// arithmetic, bitwise or shift operator: its arms share one context width.
++// True when an arm has an operator, including a nested conditional, through parentheses.
+ bool conditionalHasChainArm(const slang::syntax::ConditionalExpressionSyntax& cond);
+ 
+ // A chain root with no context: built at its own self-determined chain type (width = widest
+@@ -123,7 +127,8 @@ ExprValue buildSelfDeterminedChain(const slang::syntax::ExpressionSyntax* expr,
+ // Evaluates a context-determined chain (isContextChainRoot) at width W.width (IEEE 1800-2023
+ // §11.6.1, §11.8.2). Leaves are built once at their self width and converted by the chain sign
+ // (signed only if every leaf is signed); the chain's ops are emitted at W.width. The result is
+-// typed Integer(W.width, chain sign).
++// typed Integer(W.width, chain sign). Conditionals evaluate at the greater of W.width and the
++// widest arm before conversion to W.width.
+ // `operandsSigned` seeds the chain sign: false when an operand outside the expression (the
+ // target of `x op= expr`, §11.8.1) is unsigned.
+ ExprValue buildScalarInContext(const slang::syntax::ExpressionSyntax* expr,
+diff --git a/src/frontends/systemverilog/elaboration/generate_elaboration.cpp b/src/frontends/systemverilog/elaboration/generate_elaboration.cpp
+index aafefdb5..1c480d46 100644
+--- a/src/frontends/systemverilog/elaboration/generate_elaboration.cpp
++++ b/src/frontends/systemverilog/elaboration/generate_elaboration.cpp
+@@ -510,40 +510,16 @@ static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
+ 
+         if (syntax.type->kind == SyntaxKind::StructType) {
+             const auto& structSyntax = syntax.type->as<StructUnionTypeSyntax>();
+-            std::vector<StructField> fields;
+-            std::set<std::string> seenNames;
+-            for (const auto* fieldMember : structSyntax.members) {
+-                if (fieldMember->type->kind == SyntaxKind::StructType) {
+-                    throw CompilerError("anonymous struct declarations are not supported",
+-                                        resolveSourceLoc(*fieldMember, sm));
+-                }
+-                Type memberType = resolveType(
+-                    *fieldMember->type, scopeParams, constScope, &pkgRegistry, &sm);
+-                for (const auto* declarator : fieldMember->declarators) {
+-                    if (declarator->initializer) {
+-                        throw CompilerError("struct member initializers/defaults are not supported",
+-                                            resolveSourceLoc(*declarator, sm));
+-                    }
+-                    if (!declarator->dimensions.empty()) {
+-                        throw CompilerError("struct fields cannot be unpacked arrays",
+-                                            resolveSourceLoc(*declarator, sm));
+-                    }
+-                    std::string fieldName(declarator->name.valueText());
+-                    if (!seenNames.insert(fieldName).second) {
+-                        throw CompilerError(
+-                            "duplicate field name in struct typedef '" + typeName + "': " + fieldName,
+-                            resolveSourceLoc(*declarator, sm));
+-                    }
+-                    fields.push_back({.name = fieldName, .type = std::make_shared<Type>(memberType)});
+-                }
+-            }
++            const std::string typeIdentity = std::format("{}::{}", structScopeName, typeName);
++            auto fields = resolveStructFields(
++                structSyntax, typeName, typeIdentity, scopeParams, constScope, &pkgRegistry, &sm);
+ 
+             symbols.declareTypedef(
+                 scope, typeName,
+                 composeType(
+                     buildStructType(
+                         typeName,
+-                        std::format("{}::{}", structScopeName, typeName),
++                        typeIdentity,
+                         structSyntax,
+                         std::move(fields),
+                         typedefLoc),
+diff --git a/src/frontends/systemverilog/elaboration/type_resolve.cpp b/src/frontends/systemverilog/elaboration/type_resolve.cpp
+index a0c2d73a..6e4095de 100644
+--- a/src/frontends/systemverilog/elaboration/type_resolve.cpp
++++ b/src/frontends/systemverilog/elaboration/type_resolve.cpp
+@@ -221,12 +221,18 @@ Type resolveNamedType(const NameSyntax& syntax,
+     return composeType(std::move(base), packedDims, {}, typeLoc);
+ }
+ 
++static Type buildUnionType(const StructUnionTypeSyntax& syntax,
++                           const std::string& typeName, const std::string& typeIdentity,
++                           const ParameterContext& ctx, const ConstScope& scope,
++                           const PackageRegistry* pkgRegistry, const slang::SourceManager* sm);
++
+ Type resolveType(
+     const DataTypeSyntax& syntax,
+     const ParameterContext& ctx,
+     const ConstScope& scope,
+     const PackageRegistry* pkgRegistry,
+-    const slang::SourceManager* sm)
++    const slang::SourceManager* sm,
++    const std::string& memberIdentity)
+ {
+     if (syntax.kind == SyntaxKind::NamedType) {
+         return resolveNamedType(*syntax.as<NamedTypeSyntax>().name, ctx, scope, pkgRegistry, sm);
+@@ -241,14 +247,23 @@ Type resolveType(
+         return resolveEnumType(enumSyntax, std::move(typeName), ctx, scope, pkgRegistry, sm);
+     }
+ 
+-    if (syntax.kind == SyntaxKind::StructType) {
+-        throw CompilerError("anonymous struct declarations are not supported",
+-                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
+-    }
+-
+-    if (syntax.kind == SyntaxKind::UnionType) {
+-        throw CompilerError("anonymous union declarations are not supported",
+-                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
++    if (syntax.kind == SyntaxKind::StructType || syntax.kind == SyntaxKind::UnionType) {
++        const auto& aggregate = syntax.as<StructUnionTypeSyntax>();
++        const auto loc = sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt;
++        const auto keywordLoc = aggregate.keyword.location();
++        const bool isStruct = syntax.kind == SyntaxKind::StructType;
++        const std::string typeName = !memberIdentity.empty() ? memberIdentity : std::format(
++            "unnamed {} at {}", isStruct ? "struct" : "union",
++            loc ? loc->str() : std::to_string(keywordLoc.offset()));
++        // The raw token position distinguishes both macro expansions and tokens within one expansion.
++        const std::string identity = !memberIdentity.empty() ? memberIdentity : std::format(
++            "{} [buffer {}, offset {}]", typeName, keywordLoc.buffer().getId(), keywordLoc.offset());
++        Type type = isStruct
++            ? buildStructType(typeName, identity, aggregate,
++                              resolveStructFields(aggregate, typeName, identity, ctx, scope, pkgRegistry, sm), loc)
++            : buildUnionType(aggregate, typeName, identity, ctx, scope, pkgRegistry, sm);
++        return composeType(std::move(type),
++                           resolveOptionalDimensions(aggregate.dimensions, ctx, pkgRegistry, sm, scope), {}, loc);
+     }
+ 
+     SyntaxList<VariableDimensionSyntax> packedDimensionsSyntax = nullptr;
+@@ -486,6 +501,12 @@ std::string enumBaseTypeText(const EnumTypeSyntax& syntax) {
+ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
+                      const ParameterContext& ctx, const ConstScope& scope,
+                      const PackageRegistry* pkgRegistry, const slang::SourceManager* sm) {
++    if (!syntax.dimensions.empty()) {
++        const bool isTypedef = syntax.parent && syntax.parent->kind == SyntaxKind::TypedefDeclaration;
++        throw CompilerError(isTypedef ? "packed dimensions on a typedef enum are not supported"
++                                      : "packed dimensions on an unnamed enum are not supported",
++                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
++    }
+     int width = 32;
+     bool baseSigned = true;  // the default base type is int
+     if (syntax.baseType) {
+@@ -682,6 +703,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
+ std::vector<StructField> resolveStructFields(
+     const StructUnionTypeSyntax& structSyntax,
+     const std::string& typeName,
++    const std::string& typeIdentity,
+     const ParameterContext& ctx,
+     const ConstScope& scope,
+     const PackageRegistry* pkgRegistry,
+@@ -689,21 +711,20 @@ std::vector<StructField> resolveStructFields(
+     std::vector<StructField> fields;
+     std::set<std::string> seenNames;
+     for (const auto* member : structSyntax.members) {
+-        if (member->type->kind == SyntaxKind::StructType) {
+-            throw CompilerError("anonymous struct declarations are not supported",
+-                                sm ? std::optional(resolveSourceLoc(*member, *sm)) : std::nullopt);
+-        }
+-        Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry, sm);
++        const std::string memberIdentity =
++            typeIdentity + "." + std::string(member->declarators[0]->name.valueText());
++        Type memberType = resolveType(*member->type, ctx, scope, pkgRegistry, sm, memberIdentity);
+         for (const auto* declarator : member->declarators) {
++            const auto loc = sm ? std::optional(resolveSourceLoc(*declarator, *sm)) : std::nullopt;
+             if (declarator->initializer) {
+-                throw CompilerError("struct member initializers/defaults are not supported");
++                throw CompilerError("struct member initializers/defaults are not supported", loc);
+             }
+             if (!declarator->dimensions.empty()) {
+-                throw CompilerError("struct fields cannot be unpacked arrays");
++                throw CompilerError("struct fields cannot be unpacked arrays", loc);
+             }
+             std::string fieldName(declarator->name.valueText());
+             if (!seenNames.insert(fieldName).second) {
+-                throw CompilerError("duplicate field name in struct typedef '" + typeName + "': " + fieldName);
++                throw CompilerError("duplicate field name in struct typedef '" + typeName + "': " + fieldName, loc);
+             }
+             fields.push_back({.name = fieldName, .type = std::make_shared<Type>(memberType)});
+         }
+@@ -740,7 +761,7 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
+         throw CompilerError("Expected struct typedef syntax");
+     }
+     const auto& structSyntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
+-    auto fields = resolveStructFields(structSyntax, typedefDecl.name, ctx, scope, pkgRegistry, sm);
++    auto fields = resolveStructFields(structSyntax, typedefDecl.name, typeIdentity, ctx, scope, pkgRegistry, sm);
+     return buildStructType(typedefDecl.name, typeIdentity, structSyntax, std::move(fields),
+                            sm ? std::optional<SourceLoc>(resolveSourceLoc(*typedefDecl.syntax, *sm))
+                               : std::nullopt);
+@@ -750,14 +771,23 @@ Type resolveUnionTypedef(const UnresolvedTypedef& typedefDecl,
+                          const ParameterContext& ctx, const ConstScope& scope,
+                          const std::string& typeIdentity, const PackageRegistry* pkgRegistry,
+                          const slang::SourceManager& sm) {
+-    const auto& syntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
+-    UnionInfo info{.type_name = typedefDecl.name, .type_identity = typeIdentity};
++    return buildUnionType(typedefDecl.syntax->as<StructUnionTypeSyntax>(), typedefDecl.name,
++                          typeIdentity, ctx, scope, pkgRegistry, &sm);
++}
++
++static Type buildUnionType(const StructUnionTypeSyntax& syntax,
++                           const std::string& typeName, const std::string& typeIdentity,
++                           const ParameterContext& ctx, const ConstScope& scope,
++                           const PackageRegistry* pkgRegistry, const slang::SourceManager* sm) {
++    UnionInfo info{.type_name = typeName, .type_identity = typeIdentity};
+     std::set<std::string> names;
+     int width = 0;
+     for (const auto* member : syntax.members) {
+-        Type type = resolveType(*member->type, ctx, scope, pkgRegistry, &sm);
++        const std::string memberIdentity =
++            typeIdentity + "." + std::string(member->declarators[0]->name.valueText());
++        Type type = resolveType(*member->type, ctx, scope, pkgRegistry, sm, memberIdentity);
+         for (const auto* declarator : member->declarators) {
+-            const auto loc = resolveSourceLoc(*declarator, sm);
++            const auto loc = sm ? std::optional(resolveSourceLoc(*declarator, *sm)) : std::nullopt;
+             const std::string name(declarator->name.valueText());
+             if (!names.insert(name).second) {
+                 throw CompilerError("duplicate union member '" + name + "'", loc);
+@@ -779,7 +809,8 @@ Type resolveUnionTypedef(const UnresolvedTypedef& typedefDecl,
+         }
+     }
+     if (width <= 0) {
+-        throw CompilerError("packed union must have a positive width", resolveSourceLoc(syntax, sm));
++        throw CompilerError("packed union must have a positive width",
++                            sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
+     }
+     return Type{.kind = TypeKind::Union, .width = width, .metadata = std::move(info)};
+ }
+diff --git a/src/frontends/systemverilog/elaboration/type_resolve.h b/src/frontends/systemverilog/elaboration/type_resolve.h
+index 44ac65ce..4a57adc0 100644
+--- a/src/frontends/systemverilog/elaboration/type_resolve.h
++++ b/src/frontends/systemverilog/elaboration/type_resolve.h
+@@ -46,7 +46,8 @@ Type resolveType(
+     const ParameterContext& ctx,
+     const ConstScope& scope,
+     const PackageRegistry* pkgRegistry,
+-    const slang::SourceManager* sm);
++    const slang::SourceManager* sm,
++    const std::string& memberIdentity = {});
+ 
+ NamedTypeRegistry declareFileScopeTypedefs(
+     const std::vector<UnresolvedFileScopeTypedef>& typedefs, std::span<const ImportSpec> imports,
+@@ -95,6 +96,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
+ std::vector<StructField> resolveStructFields(
+     const slang::syntax::StructUnionTypeSyntax& structSyntax,
+     const std::string& typeName,
++    const std::string& typeIdentity,
+     const ParameterContext& ctx,
+     const ConstScope& scope,
+     const PackageRegistry* pkgRegistry,
+diff --git a/src/frontends/systemverilog/passes/extractor.cpp b/src/frontends/systemverilog/passes/extractor.cpp
+index 07f663a3..15a83bd1 100644
+--- a/src/frontends/systemverilog/passes/extractor.cpp
++++ b/src/frontends/systemverilog/passes/extractor.cpp
+@@ -163,22 +163,19 @@ public:
+ 
+     void handle(const StructUnionTypeSyntax& node) {
+         using slang::parsing::TokenKind;
++        const auto* parent = node.parent;
++        while (parent && (parent->kind == SyntaxKind::EqualsTypeClause ||
++                          parent->kind == SyntaxKind::TypeAssignment)) {
++            parent = parent->parent;
++        }
++        const bool localparam = parent && parent->kind == SyntaxKind::TypeParameterDeclaration &&
++            parent->as<TypeParameterDeclarationSyntax>().keyword.kind == TokenKind::LocalParamKeyword;
++        const bool named = localparam || (parent && parent->kind == SyntaxKind::TypedefDeclaration);
+         if (node.kind == SyntaxKind::StructType) {
+-            const auto* declaration = node.parent;
+-            // Cheshire's TLB declares module-scope arrays of anonymous structs.
+-            const bool moduleSignal = declaration && declaration->kind == SyntaxKind::DataDeclaration &&
+-                declaration->parent && declaration->parent->kind == SyntaxKind::ModuleDeclaration;
+-            if (!node.dimensions.empty() && !moduleSignal) {
++            if (!node.dimensions.empty() && named) {
+                 errors.emplace_back("packed dimensions on a struct declaration are not supported",
+                                     resolveSourceLoc(node, sm));
+             } else if (node.signing.kind == TokenKind::SignedKeyword) {
+-                const auto* parent = node.parent;
+-                while (parent && (parent->kind == SyntaxKind::EqualsTypeClause ||
+-                                  parent->kind == SyntaxKind::TypeAssignment)) {
+-                    parent = parent->parent;
+-                }
+-                const bool localparam = parent && parent->kind == SyntaxKind::TypeParameterDeclaration &&
+-                    parent->as<TypeParameterDeclarationSyntax>().keyword.kind == TokenKind::LocalParamKeyword;
+                 errors.emplace_back(localparam
+                                         ? "Explicit struct signing in type localparams is not supported"
+                                         : "signed struct declarations are not supported",
+@@ -187,9 +184,10 @@ public:
+         } else if (node.kind == SyntaxKind::UnionType) {
+             const char* message = nullptr;
+             if (node.taggedOrSoft.kind == TokenKind::TaggedKeyword) message = "tagged unions are not supported";
++            else if (node.taggedOrSoft.kind == TokenKind::SoftKeyword) message = "soft unions are not supported";
+             else if (node.packed.kind != TokenKind::PackedKeyword) message = "unpacked unions are not supported";
+             else if (node.signing.kind == TokenKind::SignedKeyword) message = "signed unions are not supported";
+-            else if (!node.dimensions.empty()) message = "packed dimensions on a union declaration are not supported";
++            else if (!node.dimensions.empty() && named) message = "packed dimensions on a union declaration are not supported";
+             if (message) errors.emplace_back(message, resolveSourceLoc(node, sm));
+         }
+         visitDefault(node);
+diff --git a/src/frontends/systemverilog/systemverilog_pipeline.cpp b/src/frontends/systemverilog/systemverilog_pipeline.cpp
+index fae66c84..81cef2e4 100644
+--- a/src/frontends/systemverilog/systemverilog_pipeline.cpp
++++ b/src/frontends/systemverilog/systemverilog_pipeline.cpp
+@@ -25,6 +25,7 @@
+ #include "mateir/ir_json.h"
+ #include "mateir/lang_metadata.h"
+ #include "util/debug.h"
++#include "util/source_loc_resolve.h"
+ 
+ #include "yaml-cpp/yaml.h"
+ #include "slang/diagnostics/DiagnosticEngine.h"
+@@ -698,7 +699,15 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
+                 auto qualified = externalPortTypeName(
+                     signal, *topUnresolved, topUnresolved->unitImports,
+                     extracted.packages);
+-                if (!qualified) continue;
++                if (!qualified) {
++                    auto* port = findNode(ir.top, signal.name);
++                    if (port && !port->loc && signal.type.syntax &&
++                        (port->type.isStruct() || port->type.kind == TypeKind::Union ||
++                         port->type.kind == TypeKind::Enum)) {
++                        port->loc = resolveSourceLoc(*signal.type.syntax, sourceManager);
++                    }
++                    continue;
++                }
+                 LangMetaRecord record;
+                 record.kind = "sv.port_type";
+                 record.name = signal.name;
+diff --git a/src/mateir/ir_json.cpp b/src/mateir/ir_json.cpp
+index 52655e9f..fdee921b 100644
+--- a/src/mateir/ir_json.cpp
++++ b/src/mateir/ir_json.cpp
+@@ -466,6 +466,7 @@ private:
+             default: fail("unknown ModuleNodeRole");
+         }
+         j["sync_type"] = syncTypeToJson(n.sync_type);
++        if (n.role != ModuleNodeRole::Internal && n.loc) j["loc"] = locToJson(*n.loc);
+         const std::string owner = "module node '" + n.name + "'";
+         j["aggregate_leaves"] = leafBindingsToJson(ctx, n.binding.aggregate_leaves, owner, false);
+         j["leaves"] = nodeListToJson(ctx, n.binding.leaves, owner + " leaves");
+@@ -1193,7 +1194,7 @@ struct MateIRJsonReader {
+     }
+ 
+     ModuleNode readModuleNode(const json& j) const {
+-        checkKeys(j, "module node", {"name", "type", "role", "sync_type", "aggregate_leaves", "leaves"});
++        checkKeys(j, "module node", {"name", "type", "role", "sync_type", "aggregate_leaves", "leaves"}, {"loc"});
+         ModuleNode n;
+         n.name = getStr(j, "name");
+         CtxScope scope("node '" + n.name + "'");
+@@ -1204,6 +1205,7 @@ struct MateIRJsonReader {
+         else if (role == "internal") n.role = ModuleNodeRole::Internal;
+         else readFail(std::format("unknown role '{}'", role));
+         n.sync_type = readSyncType(needKey(j, "sync_type"));
++        if (const json* loc = findKey(j, "loc")) n.loc = readLoc(*loc);
+         n.binding.aggregate_leaves = readLeafBindings(needKey(j, "aggregate_leaves"), "aggregate_leaves", false);
+         n.binding.leaves = readNodeList(needKey(j, "leaves"), "leaves");
+         return n;
+diff --git a/src/mateir/ir_json.h b/src/mateir/ir_json.h
+index b16d665a..d7519cba 100644
+--- a/src/mateir/ir_json.h
++++ b/src/mateir/ir_json.h
+@@ -24,6 +24,7 @@
+ //  - SourceLoc {"file": <index into top-level loc_files>, "line", "column", "member_path"
+ //    (omitted when empty)}.
+ //  - DFG node "name", "instance_path", "loc" and "type" are omitted when empty / unset.
++//  - Module port nodes can carry an optional "loc" with the port's source location.
+ //  - The DFG name maps (inputs, outputs, constants) are written explicitly as key -> node index:
+ //    they are not rebuildable from the nodes (a key can point at a replacement node whose own
+ //    instance_path/name differ, and unnamed or pruned entries have no marker on the node).
+diff --git a/tests/anonymous_nested_struct_location_fail/rtl/anonymous_nested_struct_location_fail.sv b/tests/anonymous_nested_struct_location_fail/rtl/anonymous_nested_struct_location_fail.sv
+deleted file mode 100644
+index d563c393..00000000
+--- a/tests/anonymous_nested_struct_location_fail/rtl/anonymous_nested_struct_location_fail.sv
++++ /dev/null
+@@ -1,8 +0,0 @@
+-package anonymous_nested_struct_location_pkg;
+-    typedef struct packed {
+-        struct packed { logic bit_value; } inner;
+-    } outer_t;
+-endpackage
+-
+-module anonymous_nested_struct_location_fail;
+-endmodule
+diff --git a/tests/regression_tests.txt b/tests/regression_tests.txt
+index e74a5fcf..5cf78ee3 100644
+--- a/tests/regression_tests.txt
++++ b/tests/regression_tests.txt
+@@ -43,6 +43,8 @@ enum_cast_truncate PASS
+ named_cast_conversion PASS
+ const_cast_stale_mux_arm_ext PASS
+ function_formal_types PASS
++function_formal_packed_dims PASS
++function_formal_unnamed_packed_dims PASS
+ function_actual_conversion PASS
+ function_early_return PASS
+ function_early_unassigned_read_fail FAIL function_early_unassigned_read_fail.v:10:9: Target 't' not assigned in all branches and has no default/fallback
+@@ -184,9 +186,9 @@ struct_literal_missing_field_fail FAIL does not cover field
+ struct_literal_type_keyed_fail FAIL Type-keyed struct literals are not supported
+ struct_literal_replicated_fail FAIL Replicated struct literals are not supported
+ struct_literal_context_required_fail FAIL Struct literal requires assignment context or explicit typedef prefix
+-struct_port_decl_phase2_fail FAIL anonymous struct declarations are not supported
+-struct_anonymous_decl_fail FAIL anonymous struct declarations are not supported
+-struct_unpacked_field_fail FAIL struct fields cannot be unpacked arrays
++struct_port_decl_phase2_fail FAIL struct_port_decl_phase2_fail.v: && mate-dpi-codegen: top port 'in_s' has no externally referenceable SystemVerilog type
++struct_anonymous_decl PASS
++struct_unpacked_field_fail FAIL struct_unpacked_field_fail.v: && struct fields cannot be unpacked arrays
+ struct_member_default_fail FAIL struct member initializers/defaults are not supported
+ unpacked_struct_ops PASS
+ unpacked_struct_ops2 PASS
+@@ -296,7 +298,11 @@ const_function_module_signal_fail FAIL const_function_module_signal_fail.sv:4: &
+ const_function_interface_internal_call_fail FAIL const_function_interface_internal_call_fail.sv:6: && Interface functions can only be called in constant expressions
+ const_function_interface_external_call_fail FAIL const_function_interface_external_call_fail.sv:9: && including interface method calls
+ const_function_interface_generate_fail FAIL const_function_interface_generate_fail.sv:5: && unsupported interface member: IfGenerate
+-anonymous_nested_struct_location_fail FAIL anonymous_nested_struct_location_fail.sv:3: && anonymous struct declarations are not supported
++anonymous_nested_struct PASS
++anonymous_struct_identity_fail FAIL anonymous_struct_identity_fail.sv:8: && whole-struct assignment requires matching typedef names
++anonymous_enum_dimensions_fail FAIL anonymous_enum_dimensions_fail.sv:2: && packed dimensions on an unnamed enum are not supported
++enum_typedef_dimensions_fail FAIL enum_typedef_dimensions_fail.sv:2: && packed dimensions on a typedef enum are not supported
++struct_type_param_port_dpi_fail FAIL struct_type_param_port_dpi_fail.sv:5: && mate-dpi-codegen: top port 'i' has no externally referenceable SystemVerilog type
+ const_function_foreach_fail FAIL const_function_foreach_fail.sv:4: && Unsupported constant function statement: ForeachLoopStatement && in call to f at rtl/const_function_foreach_fail.sv:7:
+ const_function_named_fail FAIL const_function_named_fail.sv:5: && Named arguments in constant functions are not supported && in call to f at rtl/const_function_named_fail.sv:5:
+ const_function_default_argument_fail FAIL const_function_default_argument_fail.sv:2: && Default arguments in constant functions are not supported && in call to f at rtl/const_function_default_argument_fail.sv:5:
+@@ -697,9 +703,9 @@ struct_dims_unit_fail FAIL struct_dims_unit_fail.sv:1:9: packed dimensions on a
+ struct_dims_module_fail FAIL struct_dims_module_fail.sv:2:13: packed dimensions on a struct declaration are not supported
+ struct_dims_generate_fail FAIL struct_dims_generate_fail.sv:3:17: packed dimensions on a struct declaration are not supported
+ struct_dims_interface_fail FAIL struct_dims_interface_fail.sv:2:13: packed dimensions on a struct declaration are not supported
+-struct_dims_signal_fail FAIL struct_dims_signal_fail.sv:3:9: packed dimensions on a struct declaration are not supported
+-struct_dims_port_fail FAIL struct_dims_port_fail.sv:2:11: packed dimensions on a struct declaration are not supported
+-struct_dims_member_fail FAIL struct_dims_member_fail.sv:3:9: packed dimensions on a struct declaration are not supported
++struct_dims_signal PASS
++struct_dims_port PASS
++struct_dims_member PASS
+ struct_dims_localparam_fail FAIL struct_dims_localparam_fail.sv:2:25: packed dimensions on a struct declaration are not supported
+ struct_signed_typedef_fail FAIL struct_signed_typedef_fail.sv:2:13: signed struct declarations are not supported
+ 
+@@ -715,7 +721,7 @@ union_tagged_fail FAIL union_tagged_fail.sv:8:13: tagged unions are not supporte
+ union_unpacked_fail FAIL union_unpacked_fail.sv:8:13: unpacked unions are not supported
+ union_signed_fail FAIL union_signed_fail.sv:8:13: signed unions are not supported
+ union_dims_fail FAIL union_dims_fail.sv:8:13: packed dimensions on a union declaration are not supported
+-union_anonymous_member_fail FAIL union_anonymous_member_fail.sv:8:29: anonymous union declarations are not supported
++union_anonymous_member PASS
+ union_unpacked_member_fail FAIL union_unpacked_member_fail.sv:9:32: union member 'bad' has an unpacked type
+ union_pattern_fail FAIL union_pattern_fail.sv:11:12: assignment patterns for unions are not supported; assign a member
+ union_unknown_member_fail FAIL union_unknown_member_fail.sv:12:28: Unknown member 'nope'
+diff --git a/tests/struct_anonymous_decl_fail/rtl/struct_anonymous_decl_fail.domains.yaml b/tests/struct_anonymous_decl_fail/rtl/struct_anonymous_decl_fail.domains.yaml
+deleted file mode 100644
+index a5b11a3f..00000000
+--- a/tests/struct_anonymous_decl_fail/rtl/struct_anonymous_decl_fail.domains.yaml
++++ /dev/null
+@@ -1,11 +0,0 @@
+-module_name: struct_anonymous_decl_fail
+-
+-resets:
+-  rst_n:
+-    polarity: negative
+-
+-clock_domains:
+-  clk:
+-    source: clk
+-    polarity: posedge
+-    inputs_outputs: []
+diff --git a/tests/struct_anonymous_decl_fail/rtl/struct_anonymous_decl_fail.v b/tests/struct_anonymous_decl_fail/rtl/struct_anonymous_decl_fail.v
+deleted file mode 100644
+index b306a79c..00000000
+--- a/tests/struct_anonymous_decl_fail/rtl/struct_anonymous_decl_fail.v
++++ /dev/null
+@@ -1,8 +0,0 @@
+-module struct_anonymous_decl_fail (
+-    input wire clk,
+-    input wire rst_n
+-);
+-    struct packed {
+-        logic [3:0] a;
+-    } bad_decl;
+-endmodule
+diff --git a/tests/struct_anonymous_decl_fail/tb/common b/tests/struct_anonymous_decl_fail/tb/common
+deleted file mode 120000
+index 9bdcc8cf..00000000
+--- a/tests/struct_anonymous_decl_fail/tb/common
++++ /dev/null
+@@ -1 +0,0 @@
+-../../common/tb
+\ No newline at end of file
+diff --git a/tests/struct_anonymous_decl_fail/tb/uut_tb.sv b/tests/struct_anonymous_decl_fail/tb/uut_tb.sv
+deleted file mode 100644
+index 991266d6..00000000
+--- a/tests/struct_anonymous_decl_fail/tb/uut_tb.sv
++++ /dev/null
+@@ -1,4 +0,0 @@
+-module uut_tb(
+-    uut_if.master _if
+-);
+-endmodule
+diff --git a/tests/struct_anonymous_decl_fail/work/static/Makefile b/tests/struct_anonymous_decl_fail/work/static/Makefile
+deleted file mode 120000
+index ce7a3c0b..00000000
+--- a/tests/struct_anonymous_decl_fail/work/static/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/static.mk
+\ No newline at end of file
+diff --git a/tests/struct_anonymous_decl_fail/work/verilator/Makefile b/tests/struct_anonymous_decl_fail/work/verilator/Makefile
+deleted file mode 120000
+index 2a5fc699..00000000
+--- a/tests/struct_anonymous_decl_fail/work/verilator/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/verilator.mk
+\ No newline at end of file
+diff --git a/tests/struct_dims_member_fail/rtl/struct_dims_member_fail.domains.yaml b/tests/struct_dims_member_fail/rtl/struct_dims_member_fail.domains.yaml
+deleted file mode 100644
+index 12eb2aaa..00000000
+--- a/tests/struct_dims_member_fail/rtl/struct_dims_member_fail.domains.yaml
++++ /dev/null
+@@ -1,9 +0,0 @@
+-module_name: struct_dims_member_fail
+-resets:
+-  rst_n:
+-    polarity: negative
+-clock_domains:
+-  clk:
+-    source: clk
+-    polarity: posedge
+-    inputs_outputs: [d, q, q_plain]
+diff --git a/tests/struct_dims_member_fail/rtl/struct_dims_member_fail.sv b/tests/struct_dims_member_fail/rtl/struct_dims_member_fail.sv
+deleted file mode 100644
+index d7dd7e62..00000000
+--- a/tests/struct_dims_member_fail/rtl/struct_dims_member_fail.sv
++++ /dev/null
+@@ -1,9 +0,0 @@
+-module struct_dims_member_fail(input logic clk, rst_n, d, output logic q, q_plain);
+-    typedef struct packed {
+-        struct packed { logic [7:0] data; } [1:0] value;
+-    } t;
+-    always_ff @(posedge clk or negedge rst_n)
+-        if (!rst_n) q <= 1'b0;
+-        else q <= d;
+-    always_ff @(posedge clk) q_plain <= d;
+-endmodule
+diff --git a/tests/struct_dims_member_fail/tb/common b/tests/struct_dims_member_fail/tb/common
+deleted file mode 120000
+index 9bdcc8cf..00000000
+--- a/tests/struct_dims_member_fail/tb/common
++++ /dev/null
+@@ -1 +0,0 @@
+-../../common/tb
+\ No newline at end of file
+diff --git a/tests/struct_dims_member_fail/tb/uut_tb.sv b/tests/struct_dims_member_fail/tb/uut_tb.sv
+deleted file mode 100644
+index 991266d6..00000000
+--- a/tests/struct_dims_member_fail/tb/uut_tb.sv
++++ /dev/null
+@@ -1,4 +0,0 @@
+-module uut_tb(
+-    uut_if.master _if
+-);
+-endmodule
+diff --git a/tests/struct_dims_member_fail/work/static/Makefile b/tests/struct_dims_member_fail/work/static/Makefile
+deleted file mode 120000
+index ce7a3c0b..00000000
+--- a/tests/struct_dims_member_fail/work/static/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/static.mk
+\ No newline at end of file
+diff --git a/tests/struct_dims_member_fail/work/verilator/Makefile b/tests/struct_dims_member_fail/work/verilator/Makefile
+deleted file mode 120000
+index 2a5fc699..00000000
+--- a/tests/struct_dims_member_fail/work/verilator/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/verilator.mk
+\ No newline at end of file
+diff --git a/tests/struct_dims_port_fail/rtl/struct_dims_port_fail.domains.yaml b/tests/struct_dims_port_fail/rtl/struct_dims_port_fail.domains.yaml
+deleted file mode 100644
+index d5228b91..00000000
+--- a/tests/struct_dims_port_fail/rtl/struct_dims_port_fail.domains.yaml
++++ /dev/null
+@@ -1,9 +0,0 @@
+-module_name: struct_dims_port_fail
+-resets:
+-  rst_n:
+-    polarity: negative
+-clock_domains:
+-  clk:
+-    source: clk
+-    polarity: posedge
+-    inputs_outputs: [d, q, q_plain]
+diff --git a/tests/struct_dims_port_fail/rtl/struct_dims_port_fail.sv b/tests/struct_dims_port_fail/rtl/struct_dims_port_fail.sv
+deleted file mode 100644
+index 360256c7..00000000
+--- a/tests/struct_dims_port_fail/rtl/struct_dims_port_fail.sv
++++ /dev/null
+@@ -1,7 +0,0 @@
+-module struct_dims_port_fail(input logic clk, rst_n, d, output logic q, q_plain,
+-    input struct packed { logic [7:0] data; } [1:0] value);
+-    always_ff @(posedge clk or negedge rst_n)
+-        if (!rst_n) q <= 1'b0;
+-        else q <= d;
+-    always_ff @(posedge clk) q_plain <= d;
+-endmodule
+diff --git a/tests/struct_dims_port_fail/tb/common b/tests/struct_dims_port_fail/tb/common
+deleted file mode 120000
+index 9bdcc8cf..00000000
+--- a/tests/struct_dims_port_fail/tb/common
++++ /dev/null
+@@ -1 +0,0 @@
+-../../common/tb
+\ No newline at end of file
+diff --git a/tests/struct_dims_port_fail/tb/uut_tb.sv b/tests/struct_dims_port_fail/tb/uut_tb.sv
+deleted file mode 100644
+index 991266d6..00000000
+--- a/tests/struct_dims_port_fail/tb/uut_tb.sv
++++ /dev/null
+@@ -1,4 +0,0 @@
+-module uut_tb(
+-    uut_if.master _if
+-);
+-endmodule
+diff --git a/tests/struct_dims_port_fail/work/static/Makefile b/tests/struct_dims_port_fail/work/static/Makefile
+deleted file mode 120000
+index ce7a3c0b..00000000
+--- a/tests/struct_dims_port_fail/work/static/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/static.mk
+\ No newline at end of file
+diff --git a/tests/struct_dims_port_fail/work/verilator/Makefile b/tests/struct_dims_port_fail/work/verilator/Makefile
+deleted file mode 120000
+index 2a5fc699..00000000
+--- a/tests/struct_dims_port_fail/work/verilator/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/verilator.mk
+\ No newline at end of file
+diff --git a/tests/struct_dims_signal_fail/rtl/struct_dims_signal_fail.domains.yaml b/tests/struct_dims_signal_fail/rtl/struct_dims_signal_fail.domains.yaml
+deleted file mode 100644
+index 6fe02e2e..00000000
+--- a/tests/struct_dims_signal_fail/rtl/struct_dims_signal_fail.domains.yaml
++++ /dev/null
+@@ -1,9 +0,0 @@
+-module_name: struct_dims_signal_fail
+-resets:
+-  rst_n:
+-    polarity: negative
+-clock_domains:
+-  clk:
+-    source: clk
+-    polarity: posedge
+-    inputs_outputs: [d, q, q_plain]
+diff --git a/tests/struct_dims_signal_fail/rtl/struct_dims_signal_fail.sv b/tests/struct_dims_signal_fail/rtl/struct_dims_signal_fail.sv
+deleted file mode 100644
+index 8616d9fe..00000000
+--- a/tests/struct_dims_signal_fail/rtl/struct_dims_signal_fail.sv
++++ /dev/null
+@@ -1,10 +0,0 @@
+-module struct_dims_signal_fail(input logic clk, rst_n, d, output logic q, q_plain);
+-    always_comb begin
+-        struct packed { logic [7:0] data; } [1:0] value;
+-        value = '0;
+-    end
+-    always_ff @(posedge clk or negedge rst_n)
+-        if (!rst_n) q <= 1'b0;
+-        else q <= d;
+-    always_ff @(posedge clk) q_plain <= d;
+-endmodule
+diff --git a/tests/struct_dims_signal_fail/tb/common b/tests/struct_dims_signal_fail/tb/common
+deleted file mode 120000
+index 9bdcc8cf..00000000
+--- a/tests/struct_dims_signal_fail/tb/common
++++ /dev/null
+@@ -1 +0,0 @@
+-../../common/tb
+\ No newline at end of file
+diff --git a/tests/struct_dims_signal_fail/tb/uut_tb.sv b/tests/struct_dims_signal_fail/tb/uut_tb.sv
+deleted file mode 100644
+index 991266d6..00000000
+--- a/tests/struct_dims_signal_fail/tb/uut_tb.sv
++++ /dev/null
+@@ -1,4 +0,0 @@
+-module uut_tb(
+-    uut_if.master _if
+-);
+-endmodule
+diff --git a/tests/struct_dims_signal_fail/work/static/Makefile b/tests/struct_dims_signal_fail/work/static/Makefile
+deleted file mode 120000
+index ce7a3c0b..00000000
+--- a/tests/struct_dims_signal_fail/work/static/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/static.mk
+\ No newline at end of file
+diff --git a/tests/struct_dims_signal_fail/work/verilator/Makefile b/tests/struct_dims_signal_fail/work/verilator/Makefile
+deleted file mode 120000
+index 2a5fc699..00000000
+--- a/tests/struct_dims_signal_fail/work/verilator/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/verilator.mk
+\ No newline at end of file
+diff --git a/tests/struct_port_decl_phase2_fail/rtl/struct_port_decl_phase2_fail.domains.yaml b/tests/struct_port_decl_phase2_fail/rtl/struct_port_decl_phase2_fail.domains.yaml
+index 20575ecd..89d49a49 100644
+--- a/tests/struct_port_decl_phase2_fail/rtl/struct_port_decl_phase2_fail.domains.yaml
++++ b/tests/struct_port_decl_phase2_fail/rtl/struct_port_decl_phase2_fail.domains.yaml
+@@ -8,4 +8,4 @@ clock_domains:
+   clk:
+     source: clk
+     polarity: posedge
+-    inputs_outputs: []
++    inputs_outputs: [in_s, q, q_plain]
+diff --git a/tests/struct_port_decl_phase2_fail/rtl/struct_port_decl_phase2_fail.v b/tests/struct_port_decl_phase2_fail/rtl/struct_port_decl_phase2_fail.v
+index 95a76be5..7688ba7d 100644
+--- a/tests/struct_port_decl_phase2_fail/rtl/struct_port_decl_phase2_fail.v
++++ b/tests/struct_port_decl_phase2_fail/rtl/struct_port_decl_phase2_fail.v
+@@ -2,7 +2,10 @@ module struct_port_decl_phase2_fail (
+     input wire clk,
+     input wire rst_n,
+     input struct packed { logic [7:0] data; } in_s,
+-    output struct packed { logic [7:0] data; } out_s
++    output logic [7:0] q, q_plain
+ );
+-    always @(*) out_s = in_s;
++    always_ff @(posedge clk or negedge rst_n)
++        if (!rst_n) q <= '0;
++        else q <= in_s.data;
++    always_ff @(posedge clk) q_plain <= in_s.data;
+ endmodule
+diff --git a/tests/union_anonymous_member_fail/rtl/union_anonymous_member_fail.domains.yaml b/tests/union_anonymous_member_fail/rtl/union_anonymous_member_fail.domains.yaml
+deleted file mode 100644
+index aa511b7f..00000000
+--- a/tests/union_anonymous_member_fail/rtl/union_anonymous_member_fail.domains.yaml
++++ /dev/null
+@@ -1,9 +0,0 @@
+-module_name: union_anonymous_member_fail
+-resets:
+-  rst_n:
+-    polarity: negative
+-clock_domains:
+-  clk:
+-    source: clk
+-    polarity: posedge
+-    inputs_outputs: [d, i, q, q_plain]
+diff --git a/tests/union_anonymous_member_fail/rtl/union_anonymous_member_fail.sv b/tests/union_anonymous_member_fail/rtl/union_anonymous_member_fail.sv
+deleted file mode 100644
+index 423b2999..00000000
+--- a/tests/union_anonymous_member_fail/rtl/union_anonymous_member_fail.sv
++++ /dev/null
+@@ -1,13 +0,0 @@
+-module union_anonymous_member_fail(
+-    input logic clk, rst_n,
+-    input logic [7:0] d,
+-    input logic [1:0] i,
+-    output logic [15:0] q, q_plain
+-);
+-    logic [15:0] result;
+-    typedef struct packed { union packed { logic [7:0] raw; } u; } bad_t;
+-    always_ff @(posedge clk or negedge rst_n)
+-        if (!rst_n) q <= '0;
+-        else q <= result;
+-    always_ff @(posedge clk) q_plain <= result;
+-endmodule
+diff --git a/tests/union_anonymous_member_fail/tb/common b/tests/union_anonymous_member_fail/tb/common
+deleted file mode 120000
+index 9bdcc8cf..00000000
+--- a/tests/union_anonymous_member_fail/tb/common
++++ /dev/null
+@@ -1 +0,0 @@
+-../../common/tb
+\ No newline at end of file
+diff --git a/tests/union_anonymous_member_fail/tb/uut_tb.sv b/tests/union_anonymous_member_fail/tb/uut_tb.sv
+deleted file mode 100644
+index f42a281d..00000000
+--- a/tests/union_anonymous_member_fail/tb/uut_tb.sv
++++ /dev/null
+@@ -1,33 +0,0 @@
+-module uut_tb(
+-    uut_if.master _if
+-);
+-    logic [31:0] lfsr;
+-
+-    initial begin
+-        _if.clk = 1'b0;
+-        forever #5ns _if.clk = ~_if.clk;
+-    end
+-
+-    initial begin
+-        _if.rst_n = 1'b1;
+-        #1ns _if.rst_n = 1'b0;
+-        #12ns _if.rst_n = 1'b1;
+-    end
+-
+-    initial begin
+-        repeat (200) @(posedge _if.clk);
+-        $finish;
+-    end
+-
+-    always @(posedge _if.clk) begin
+-        if (!_if.rst_n) begin
+-            lfsr <= 32'h1BAD_C0DE;
+-            _if.d <= 8'h0;
+-            _if.i <= '0;
+-        end else begin
+-            lfsr <= tb_pkg::next_lfsr(tb_pkg::next_lfsr(tb_pkg::next_lfsr(lfsr)));
+-            _if.d <= lfsr[7:0];
+-            _if.i <= lfsr[9:8];
+-        end
+-    end
+-endmodule
+diff --git a/tests/union_anonymous_member_fail/work/static/Makefile b/tests/union_anonymous_member_fail/work/static/Makefile
+deleted file mode 120000
+index ce7a3c0b..00000000
+--- a/tests/union_anonymous_member_fail/work/static/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/static.mk
+\ No newline at end of file
+diff --git a/tests/union_anonymous_member_fail/work/verilator/Makefile b/tests/union_anonymous_member_fail/work/verilator/Makefile
+deleted file mode 120000
+index 2a5fc699..00000000
+--- a/tests/union_anonymous_member_fail/work/verilator/Makefile
++++ /dev/null
+@@ -1 +0,0 @@
+-../../../common/verilator.mk
+\ No newline at end of file

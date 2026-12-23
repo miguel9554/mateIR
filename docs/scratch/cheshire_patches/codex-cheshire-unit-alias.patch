@@ -1,0 +1,335 @@
+diff --git a/src/frontends/systemverilog/elaboration/elaboration.cpp b/src/frontends/systemverilog/elaboration/elaboration.cpp
+index 5daa5e4..e0847fe 100644
+--- a/src/frontends/systemverilog/elaboration/elaboration.cpp
++++ b/src/frontends/systemverilog/elaboration/elaboration.cpp
+@@ -4779,32 +4779,32 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
+     // Compilation-unit scope typedefs are visible to header parameters and
+     // ports; register them before either resolves. They can only reference
+     // package imports and earlier file-scope typedefs, never module state.
+-    for (const auto& td : unresolved.fileScopeEnumTypedefs) {
++    for (const auto& td : unresolved.fileScopeTypedefs) {
++        const auto loc = resolveSourceLoc(*td.syntax, sourceManager);
+         if (symbolTable.findInScope(unitScope, td.name)) {
+-            throw CompilerError(
+-                "Duplicate compilation-unit typedef: " + td.name);
++            throw CompilerError("Duplicate compilation-unit typedef: " + td.name, loc);
++        }
++        Type baseType;
++        if (td.syntax->kind == SyntaxKind::EnumType) {
++            baseType = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, *localCtx,
++                                       unitConstScope, &pkgRegistry, &sourceManager);
++        } else if (td.syntax->kind == SyntaxKind::StructType) {
++            baseType = resolveStructTypedef(td, *localCtx, unitConstScope,
++                                           "$unit::" + td.name, &pkgRegistry);
++        } else {
++            baseType = resolveType(*td.syntax, *localCtx, unitConstScope,
++                                   &pkgRegistry, &sourceManager);
+         }
+-        const Type enumType = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, *localCtx,
+-                                              unitConstScope, &pkgRegistry, &sourceManager);
+         namedTypeRegistry[td.name] = composeType(
+-            enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
+-        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
+-        for (const auto& member : enumType.enumInfo().members) {
+-            localCtx->values[member.name] = enumMemberConstant(enumType, member);
+-            symbolTable.declare(unitScope, member.name, SymKind::EnumMember, enumType,
+-                                ParamRef{member.name});
+-        }
+-    }
+-    for (const auto& td : unresolved.fileScopeStructTypedefs) {
+-        if (symbolTable.findInScope(unitScope, td.name)) {
+-            throw CompilerError(
+-                "Duplicate compilation-unit typedef: " + td.name);
++            baseType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope), loc);
++        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name], loc);
++        if (td.syntax->kind == SyntaxKind::EnumType) {
++            for (const auto& member : baseType.enumInfo().members) {
++                localCtx->values[member.name] = enumMemberConstant(baseType, member);
++                symbolTable.declare(unitScope, member.name, SymKind::EnumMember, baseType,
++                                    ParamRef{member.name});
++            }
+         }
+-        namedTypeRegistry[td.name] = composeType(
+-            resolveStructTypedef(
+-                td, *localCtx, unitConstScope, "$unit::" + td.name, &pkgRegistry),
+-            {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, unitConstScope));
+-        symbolTable.declareTypedef(unitScope, td.name, namedTypeRegistry[td.name]);
+     }
+ 
+     // Where a parameter is declared, for errors reported at its declaration.
+diff --git a/src/frontends/systemverilog/passes/extractor.cpp b/src/frontends/systemverilog/passes/extractor.cpp
+index a23a9d3..ab10d28 100644
+--- a/src/frontends/systemverilog/passes/extractor.cpp
++++ b/src/frontends/systemverilog/passes/extractor.cpp
+@@ -256,8 +256,7 @@ public:
+     std::vector<ImportSpec> globalImports;
+     // Compilation-unit scope typedefs, visible in every module declared after
+     // them.
+-    std::vector<UnresolvedTypedef> fileScopeEnumTypedefs;
+-    std::vector<UnresolvedTypedef> fileScopeStructTypedefs;
++    std::vector<UnresolvedTypedef> fileScopeTypedefs;
+     UnresolvedModule* currentModule = nullptr;
+     UnresolvedPackage* currentPackage = nullptr;
+ 
+@@ -393,8 +392,7 @@ public:
+         auto module = std::make_unique<UnresolvedModule>();
+         module->name = std::move(headerInfo.name);
+         module->hasNonAnsiPorts = headerInfo.hasNonAnsiPorts;
+-        module->fileScopeEnumTypedefs = fileScopeEnumTypedefs;
+-        module->fileScopeStructTypedefs = fileScopeStructTypedefs;
++        module->fileScopeTypedefs = fileScopeTypedefs;
+         module->parameters = std::move(headerInfo.parameters);
+         module->localparams = std::move(headerInfo.localparams);
+         module->inputs = std::move(headerInfo.inputs);
+@@ -603,48 +601,44 @@ public:
+     }
+ 
+     void handle(const TypedefDeclarationSyntax& node) {
+-        // Typedefs outside any module or package have compilation-unit scope:
+-        // they are collected here and seeded into every subsequently declared
+-        // module (see module creation in handle(ModuleDeclarationSyntax)).
++        // Only direct compilation-unit members seed subsequently declared
++        // modules. In particular, walking a class must not export its typedefs.
+         const bool fileScope = !currentModule && !currentPackage;
++        if (fileScope && (!node.parent || node.parent->kind != SyntaxKind::CompilationUnit)) {
++            return;
++        }
+         const std::string typeName(node.name.valueText());
++        const UnresolvedTypedef td{.name = typeName, .syntax = node.type,
++                                   .dimensions = &node.dimensions};
++        if (node.type->kind == SyntaxKind::UnionType) {
++            throw CompilerError("union types are not supported", resolveSourceLoc(node, sm));
++        }
++        if (fileScope) {
++            fileScopeTypedefs.push_back(td);
++            return;
++        }
+         if (node.type->kind == SyntaxKind::EnumType) {
+-            UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
+             if (currentPackage) {
+                 currentPackage->enumTypedefs.push_back(td);
+-            } else if (currentModule) {
+-                currentModule->enumTypedefs.push_back(td);
+             } else {
+-                fileScopeEnumTypedefs.push_back(td);
++                currentModule->enumTypedefs.push_back(td);
+             }
+             return;
+         }
+         if (node.type->kind == SyntaxKind::StructType) {
+-            UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
+             if (currentPackage) {
+                 currentPackage->structTypedefs.push_back(td);
+-            } else if (currentModule) {
+-                currentModule->structTypedefs.push_back(td);
+             } else {
+-                fileScopeStructTypedefs.push_back(td);
++                currentModule->structTypedefs.push_back(td);
+             }
+             return;
+         }
+-        if (fileScope) throw CompilerError(
+-            "Only enum and struct typedefs are supported at compilation-unit scope.",
+-            resolveSourceLoc(node, sm));
+-        if (node.type->kind == SyntaxKind::UnionType) {
+-            throw CompilerError(
+-                "union types are not supported",
+-                resolveSourceLoc(node, sm));
+-        }
+         // Package members are elaborated in source order from their retained
+         // syntax nodes; resolvePackages handles general typedefs there.
+         if (currentPackage) return;
+ 
+         // General module-scope typedef: resolve it during elaboration so
+         // parameter-dependent dimensions are known.
+-        UnresolvedTypedef td{.name = typeName, .syntax = node.type, .dimensions = &node.dimensions};
+         currentModule->typedefs.push_back(td);
+     }
+ 
+@@ -823,11 +817,8 @@ std::optional<std::string> externalPortTypeName(
+     if (imported) return imported;
+     // Compilation-unit ($unit) scope typedefs are referenceable by their bare
+     // name from any file compiled in the same compilation unit.
+-    auto inList = [&](const std::vector<UnresolvedTypedef>& tds) {
+-        return std::any_of(tds.begin(), tds.end(),
+-                           [&](const auto& td) { return td.name == type_name; });
+-    };
+-    if (inList(module.fileScopeEnumTypedefs) || inList(module.fileScopeStructTypedefs)) {
++    if (std::any_of(module.fileScopeTypedefs.begin(), module.fileScopeTypedefs.end(),
++                    [&](const auto& td) { return td.name == type_name; })) {
+         return type_name;
+     }
+     return std::nullopt;
+diff --git a/src/frontends/systemverilog/unresolved.h b/src/frontends/systemverilog/unresolved.h
+index 5b55106..2fdc80e 100644
+--- a/src/frontends/systemverilog/unresolved.h
++++ b/src/frontends/systemverilog/unresolved.h
+@@ -190,8 +190,6 @@ struct UnresolvedModule {
+ 
+     // Compilation-unit scope typedefs declared before this module. Registered
+     // ahead of header parameters and ports, which may use them as types.
+-    std::vector<UnresolvedTypedef> fileScopeEnumTypedefs;
+-    std::vector<UnresolvedTypedef> fileScopeStructTypedefs;
+     std::vector<UnresolvedTypedef> fileScopeTypedefs;
+ 
+     // Package imports are separated because body imports must not affect the
+diff --git a/tests/regression_tests.txt b/tests/regression_tests.txt
+index f286184..0a0ee4d 100644
+--- a/tests/regression_tests.txt
++++ b/tests/regression_tests.txt
+@@ -511,3 +511,4 @@ always_latch_fail FAIL Disallowed module member: AlwaysLatchBlock
+ lifetime_static_override_module_auto_fail FAIL Initializer on static variable declaration 'x'
+ pragma_translate_off_pass PASS
+ pragma_translate_off_mismatch_fail FAIL Unmatched '// pragma translate_off'
++typedef_unit_alias_ok PASS
+diff --git a/tests/typedef_unit_alias_ok/rtl/typedef_unit_alias_ok.domains.yaml b/tests/typedef_unit_alias_ok/rtl/typedef_unit_alias_ok.domains.yaml
+new file mode 100644
+index 0000000..af9ac04
+--- /dev/null
++++ b/tests/typedef_unit_alias_ok/rtl/typedef_unit_alias_ok.domains.yaml
+@@ -0,0 +1,9 @@
++module_name: typedef_unit_alias_ok
++resets:
++  rst_n:
++    polarity: negative
++clock_domains:
++  clk:
++    source: clk
++    polarity: posedge
++    inputs_outputs: [a, b, q_1, q_2]
+diff --git a/tests/typedef_unit_alias_ok/rtl/typedef_unit_alias_ok.sv b/tests/typedef_unit_alias_ok/rtl/typedef_unit_alias_ok.sv
+new file mode 100644
+index 0000000..28de489
+--- /dev/null
++++ b/tests/typedef_unit_alias_ok/rtl/typedef_unit_alias_ok.sv
+@@ -0,0 +1,53 @@
++typedef logic [7:0] unit_byte_t;
++typedef unit_byte_t unit_alias_t;
++typedef enum logic {UnitOff, UnitOn} unit_state_t;
++typedef unit_state_t unit_state_alias_t;
++typedef struct packed {
++    unit_alias_t data;
++    unit_state_alias_t state;
++} unit_word_t;
++typedef unit_word_t unit_word_alias_t;
++
++module typedef_unit_alias_ok (
++    input logic clk,
++    input logic rst_n,
++    input unit_alias_t a,
++    input unit_alias_t b,
++    output logic [7:0] q_1,
++    output logic [7:0] q_2
++);
++    logic [3:0] narrow;
++    logic [7:0] wide;
++    unit_word_alias_t word_value;
++
++    typedef_unit_alias_child #(.Width(4)) u_narrow (.data(a[3:0]), .result(narrow));
++    typedef_unit_alias_child #(.Width(8)) u_wide (.data(b), .result(wide));
++
++    always_comb begin
++        word_value.data = wide;
++        word_value.state = UnitOn;
++    end
++
++    always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++            q_1 <= '0;
++            q_2 <= '0;
++        end else begin
++            q_1 <= {4'b0, narrow};
++            q_2 <= word_value.state == UnitOn ? word_value.data : '0;
++        end
++    end
++endmodule
++
++module typedef_unit_alias_child #(
++    parameter int Width = 8
++) (
++    input logic [Width-1:0] data,
++    output logic [Width-1:0] result
++);
++    typedef logic [Width-1:0] vector_t;
++    typedef vector_t alias_t;
++    alias_t value;
++    assign value = data;
++    assign result = ~value;
++endmodule
+diff --git a/tests/typedef_unit_alias_ok/tb/common b/tests/typedef_unit_alias_ok/tb/common
+new file mode 120000
+index 0000000..9bdcc8c
+--- /dev/null
++++ b/tests/typedef_unit_alias_ok/tb/common
+@@ -0,0 +1 @@
++../../common/tb
+\ No newline at end of file
+diff --git a/tests/typedef_unit_alias_ok/tb/uut_tb.sv b/tests/typedef_unit_alias_ok/tb/uut_tb.sv
+new file mode 100644
+index 0000000..c74c751
+--- /dev/null
++++ b/tests/typedef_unit_alias_ok/tb/uut_tb.sv
+@@ -0,0 +1,47 @@
++module uut_tb(
++    uut_if.master _if
++);
++    function automatic logic [31:0] next_lfsr(input logic [31:0] value);
++        next_lfsr = {value[30:0], value[31] ^ value[21] ^ value[1] ^ value[0]};
++    endfunction
++
++    initial begin
++        _if.clk = 1'b0;
++        forever #5 _if.clk = ~_if.clk;
++    end
++
++    initial begin
++        _if.rst_n = 1'b1;
++        #1  _if.rst_n = 1'b0;
++        #20 _if.rst_n = 1'b1;
++    end
++
++    initial begin
++        repeat (300) @(posedge _if.clk);
++        $finish;
++    end
++
++    always @(posedge _if.clk) begin : drive_sync
++        logic [31:0] lfsr;
++        logic [8:0]  cycle;
++
++        lfsr = 32'hDEAD_BEEF;
++
++        @(posedge _if.clk) begin
++            _if.a <= '0;
++            _if.b <= '0;
++        end
++
++        wait (_if.rst_n == 1'b0);
++        wait (_if.rst_n == 1'b1);
++
++        for (cycle = 0; cycle < 250; cycle = cycle + 1) begin
++            lfsr = next_lfsr(next_lfsr(lfsr ^ {cycle, 8'hA5, cycle[6:0], 8'h3C}));
++            @(posedge _if.clk) begin
++                _if.a <= lfsr[7:0];
++                _if.b <= lfsr[15:8];
++            end
++        end
++    end
++
++endmodule
+diff --git a/tests/typedef_unit_alias_ok/work/static/Makefile b/tests/typedef_unit_alias_ok/work/static/Makefile
+new file mode 120000
+index 0000000..ce7a3c0
+--- /dev/null
++++ b/tests/typedef_unit_alias_ok/work/static/Makefile
+@@ -0,0 +1 @@
++../../../common/static.mk
+\ No newline at end of file
+diff --git a/tests/typedef_unit_alias_ok/work/verilator/Makefile b/tests/typedef_unit_alias_ok/work/verilator/Makefile
+new file mode 120000
+index 0000000..2a5fc69
+--- /dev/null
++++ b/tests/typedef_unit_alias_ok/work/verilator/Makefile
+@@ -0,0 +1 @@
++../../../common/verilator.mk
+\ No newline at end of file

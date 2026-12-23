@@ -1,0 +1,391 @@
+diff --git a/src/frontends/systemverilog/elaboration/elaboration.cpp b/src/frontends/systemverilog/elaboration/elaboration.cpp
+index e0847fe..5e15e01 100644
+--- a/src/frontends/systemverilog/elaboration/elaboration.cpp
++++ b/src/frontends/systemverilog/elaboration/elaboration.cpp
+@@ -5111,6 +5111,17 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
+     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
+     for (const auto& param : unresolved.localparams) {
+         if (param.header_order >= 0) continue;  // resolved with the header parameters
++        if (param.kind == UnresolvedParam::Kind::Type) {
++            bodyItems.push_back({param.typeParamLoc.value(), [&]() {
++                requireFreshTypeName(param.name);
++                namedTypeRegistry[param.name] = resolveLocalparamType(
++                    param, *localCtx, modScope, unresolved.name + "::" + param.name,
++                    pkgRegistry, sourceManager);
++                symbolTable.declareTypedef(moduleScope, param.name, namedTypeRegistry[param.name],
++                                           param.typeParamLoc);
++            }});
++            continue;
++        }
+         if (!param.defaultValue) {
+             throw CompilerError("localparam '" + param.name + "' has no value");
+         }
+diff --git a/src/frontends/systemverilog/elaboration/type_resolve.cpp b/src/frontends/systemverilog/elaboration/type_resolve.cpp
+index a4d7bd0..e05c345 100644
+--- a/src/frontends/systemverilog/elaboration/type_resolve.cpp
++++ b/src/frontends/systemverilog/elaboration/type_resolve.cpp
+@@ -700,6 +700,40 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
+         typedefDecl.name, typeIdentity, !structSyntax.packed.isMissing(), std::move(fields));
+ }
+ 
++Type resolveLocalparamType(const UnresolvedParam& param,
++                           const ParameterContext& ctx,
++                           const ConstScope& scope,
++                           const std::string& typeIdentity,
++                           const PackageRegistry& pkgRegistry,
++                           const slang::SourceManager& sourceManager) {
++    if (!param.defaultType) {
++        throw CompilerError("Type localparam '" + param.name + "' requires a default type",
++                            param.typeParamLoc);
++    }
++    if (param.defaultType->kind == SyntaxKind::StructType) {
++        const auto& syntax = param.defaultType->as<StructUnionTypeSyntax>();
++        if (syntax.packed.isMissing()) {
++            throw CompilerError("Unpacked structs in type localparams are not supported",
++                                param.typeParamLoc);
++        }
++        if (!syntax.signing.isMissing()) {
++            throw CompilerError("Explicit struct signing in type localparams is not supported",
++                                param.typeParamLoc);
++        }
++        if (!syntax.dimensions.empty()) {
++            throw CompilerError("Trailing struct dimensions in type localparams are not supported",
++                                param.typeParamLoc);
++        }
++        return resolveStructTypedef({.name = param.name, .syntax = param.defaultType},
++                                    ctx, scope, typeIdentity, &pkgRegistry);
++    }
++    if (param.defaultType->kind == SyntaxKind::EnumType) {
++        throw CompilerError("Inline enums in type localparams are not supported",
++                            param.typeParamLoc);
++    }
++    return resolveType(*param.defaultType, ctx, scope, &pkgRegistry, &sourceManager);
++}
++
+ // Resolve all packages into a PackageRegistry
+ PackageRegistry resolvePackages(
+     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
+@@ -719,8 +753,22 @@ PackageRegistry resolvePackages(
+         for (const auto* member : pkg->members) {
+             if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
+                 const auto& statement = member->as<ParameterDeclarationStatementSyntax>();
+-                auto params = extractParameter(statement.parameter, {}, sourceManager);
++                const bool allowType =
++                    statement.parameter->keyword.kind == slang::parsing::TokenKind::LocalParamKeyword;
++                auto params = extractParameter(statement.parameter, {}, sourceManager, allowType);
+                 for (const auto& param : params) {
++                    if (param.kind == UnresolvedParam::Kind::Type) {
++                        if (entry.namedTypes.contains(param.name)) {
++                            throw CompilerError("Duplicate typedef in package '" + pkg->name +
++                                                "': " + param.name, param.typeParamLoc);
++                        }
++                        const Type type = resolveLocalparamType(
++                            param, packageCtx, scope, pkg->name + "::" + param.name,
++                            registry, sourceManager);
++                        table.declareTypedef(pkgScope, param.name, type, param.typeParamLoc);
++                        entry.namedTypes.emplace(param.name, type);
++                        continue;
++                    }
+                     if (!param.defaultValue) {
+                         throw CompilerError(
+                             "Package constant '" + pkg->name + "::" + param.name +
+diff --git a/src/frontends/systemverilog/elaboration/type_resolve.h b/src/frontends/systemverilog/elaboration/type_resolve.h
+index 16ca3d2..09fb6f2 100644
+--- a/src/frontends/systemverilog/elaboration/type_resolve.h
++++ b/src/frontends/systemverilog/elaboration/type_resolve.h
+@@ -99,6 +99,13 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
+                           const std::string& typeIdentity,
+                           const PackageRegistry* pkgRegistry);
+ 
++Type resolveLocalparamType(const UnresolvedParam& param,
++                           const ParameterContext& ctx,
++                           const ConstScope& scope,
++                           const std::string& typeIdentity,
++                           const PackageRegistry& pkgRegistry,
++                           const slang::SourceManager& sourceManager);
++
+ // Resolve all packages into a PackageRegistry
+ PackageRegistry resolvePackages(
+     const std::vector<std::unique_ptr<UnresolvedPackage>>& packages,
+diff --git a/src/frontends/systemverilog/passes/extractor.cpp b/src/frontends/systemverilog/passes/extractor.cpp
+index ab10d28..bc28639 100644
+--- a/src/frontends/systemverilog/passes/extractor.cpp
++++ b/src/frontends/systemverilog/passes/extractor.cpp
+@@ -536,7 +536,9 @@ public:
+         if (currentPackage) return;
+         if (!currentModule) throw CompilerError(
+             "Parameter declaration must be inside module or package.", resolveSourceLoc(node, sm));
+-        currentModule->localparams = extractParameter(node.parameter, currentModule->localparams, sm);
++        const bool allowType = node.parameter->keyword.kind == slang::parsing::TokenKind::LocalParamKeyword;
++        currentModule->localparams = extractParameter(
++            node.parameter, currentModule->localparams, sm, allowType);
+     }
+ 
+     void handle(const DataDeclarationSyntax& node) {
+diff --git a/src/frontends/systemverilog/syntax_helpers.cpp b/src/frontends/systemverilog/syntax_helpers.cpp
+index 0c7ce4f..74a2aa6 100644
+--- a/src/frontends/systemverilog/syntax_helpers.cpp
++++ b/src/frontends/systemverilog/syntax_helpers.cpp
+@@ -23,10 +23,29 @@ UnresolvedType extractDataType(const DataTypeSyntax& syntax) {
+ 
+ std::vector<UnresolvedParam> extractParameter(const ParameterDeclarationBaseSyntax* declaration,
+                                              std::vector<UnresolvedParam> params,
+-                                             const slang::SourceManager& sm) {
++                                             const slang::SourceManager& sm,
++                                             bool allowTypeParameters) {
+     if (declaration->kind == SyntaxKind::TypeParameterDeclaration) {
+-        throw CompilerError("Type parameters are only supported in module headers",
+-                            resolveSourceLoc(*declaration, sm));
++        if (!allowTypeParameters) {
++            throw CompilerError("Type parameters are only supported in module headers",
++                                resolveSourceLoc(*declaration, sm));
++        }
++        const auto& typeDecl = declaration->as<TypeParameterDeclarationSyntax>();
++        if (typeDecl.typeRestriction) {
++            throw CompilerError("Type parameter restrictions are not supported",
++                                resolveSourceLoc(*typeDecl.typeRestriction, sm));
++        }
++        for (const auto* declarator : typeDecl.declarators) {
++            params.push_back(UnresolvedParam{
++                .name = std::string(declarator->name.valueText()),
++                .kind = UnresolvedParam::Kind::Type,
++                .type = {},
++                .dimensions = {},
++                .defaultType = declarator->assignment ? declarator->assignment->type.get() : nullptr,
++                .typeParamLoc = resolveSourceLoc(*declarator, sm),
++            });
++        }
++        return params;
+     }
+     auto& paramDeclaration = declaration->as<ParameterDeclarationSyntax>();
+     UnresolvedType typeInfo = extractDataType(*paramDeclaration.type);
+@@ -210,27 +229,8 @@ UnresolvedModule extractModuleHeader(const ModuleHeaderSyntax& header,
+             if (kw == TokenKind::LocalParamKeyword) lastLocal = true;
+             else if (kw == TokenKind::ParameterKeyword) lastLocal = false;
+             auto& target = lastLocal ? info.localparams : info.parameters;
+-            if (allowTypeParameters && declaration->kind == SyntaxKind::TypeParameterDeclaration) {
+-                const auto& typeDecl = declaration->as<TypeParameterDeclarationSyntax>();
+-                if (typeDecl.typeRestriction) {
+-                    throw CompilerError("Type parameter restrictions are not supported",
+-                                        resolveSourceLoc(*typeDecl.typeRestriction, sm));
+-                }
+-                for (const auto* declarator : typeDecl.declarators) {
+-                    target.push_back(UnresolvedParam{
+-                        .name = std::string(declarator->name.valueText()),
+-                        .kind = UnresolvedParam::Kind::Type,
+-                        .type = {},
+-                        .dimensions = {},
+-                        .defaultType = declarator->assignment ? declarator->assignment->type.get() : nullptr,
+-                        .typeParamLoc = resolveSourceLoc(*declarator, sm),
+-                        .header_order = order++,
+-                    });
+-                }
+-                continue;
+-            }
+             const size_t before = target.size();
+-            target = extractParameter(declaration, std::move(target), sm);
++            target = extractParameter(declaration, std::move(target), sm, allowTypeParameters);
+             for (size_t i = before; i < target.size(); ++i) target[i].header_order = order++;
+         }
+     }
+diff --git a/src/frontends/systemverilog/syntax_helpers.h b/src/frontends/systemverilog/syntax_helpers.h
+index 9e06b64..e2ef214 100644
+--- a/src/frontends/systemverilog/syntax_helpers.h
++++ b/src/frontends/systemverilog/syntax_helpers.h
+@@ -36,6 +36,7 @@ UnresolvedModule extractModuleHeader(
+ 
+ std::vector<UnresolvedParam> extractParameter(
+     const slang::syntax::ParameterDeclarationBaseSyntax* declaration,
+-    std::vector<UnresolvedParam> params, const slang::SourceManager& sm);
++    std::vector<UnresolvedParam> params, const slang::SourceManager& sm,
++    bool allowTypeParameters = false);
+ 
+ } // namespace mate
+diff --git a/tests/localparam_type_ok/rtl/localparam_type_ok.domains.yaml b/tests/localparam_type_ok/rtl/localparam_type_ok.domains.yaml
+new file mode 100644
+index 0000000..7928ad9
+--- /dev/null
++++ b/tests/localparam_type_ok/rtl/localparam_type_ok.domains.yaml
+@@ -0,0 +1,9 @@
++module_name: localparam_type_ok
++resets:
++  rst_n:
++    polarity: negative
++clock_domains:
++  clk:
++    source: clk
++    polarity: posedge
++    inputs_outputs: [a, b, q_1, q_2]
+diff --git a/tests/localparam_type_ok/rtl/localparam_type_ok.sv b/tests/localparam_type_ok/rtl/localparam_type_ok.sv
+new file mode 100644
+index 0000000..0fa948c
+--- /dev/null
++++ b/tests/localparam_type_ok/rtl/localparam_type_ok.sv
+@@ -0,0 +1,51 @@
++package localparam_type_test_pkg;
++    localparam int N = 8;
++    localparam type byte_t = logic [N-1:0];
++    localparam int ByteBits = $bits(byte_t);
++    localparam type packet_t = struct packed {
++        logic [ByteBits-1:0] data;
++    };
++    localparam type packet_alias_t = packet_t;
++endpackage
++
++module localparam_type_child #(
++    parameter int Width = 8
++) (
++    input logic [Width-1:0] data,
++    output logic [Width-1:0] result
++);
++    localparam type payload_t = logic [Width-1:0], payload_alias_t = payload_t;
++    localparam int PayloadBits = $bits(payload_alias_t);
++    localparam type bundle_t = struct packed {
++        logic [PayloadBits-1:0] data;
++    };
++    bundle_t value;
++    assign value.data = ~data;
++    assign result = value.data;
++endmodule
++
++module localparam_type_ok (
++    input logic clk,
++    input logic rst_n,
++    input logic [7:0] a,
++    input logic [7:0] b,
++    output logic [7:0] q_1,
++    output logic [7:0] q_2
++);
++    localparam_type_test_pkg::packet_alias_t packet_value;
++    logic [3:0] narrow;
++    logic [7:0] wide;
++    localparam_type_child #(.Width(4)) u_narrow (.data(a[3:0]), .result(narrow));
++    localparam_type_child #(.Width(8)) u_wide (.data(b), .result(wide));
++    assign packet_value.data = wide;
++
++    always_ff @(posedge clk or negedge rst_n) begin
++        if (!rst_n) begin
++            q_1 <= '0;
++            q_2 <= '0;
++        end else begin
++            q_1 <= {a[7:4], narrow};
++            q_2 <= packet_value.data;
++        end
++    end
++endmodule
+diff --git a/tests/localparam_type_ok/tb/common b/tests/localparam_type_ok/tb/common
+new file mode 120000
+index 0000000..9bdcc8c
+--- /dev/null
++++ b/tests/localparam_type_ok/tb/common
+@@ -0,0 +1 @@
++../../common/tb
+\ No newline at end of file
+diff --git a/tests/localparam_type_ok/tb/uut_tb.sv b/tests/localparam_type_ok/tb/uut_tb.sv
+new file mode 100644
+index 0000000..c74c751
+--- /dev/null
++++ b/tests/localparam_type_ok/tb/uut_tb.sv
+@@ -0,0 +1,47 @@
++module uut_tb(
++    uut_if.master _if
++);
++    function automatic logic [31:0] next_lfsr(input logic [31:0] value);
++        next_lfsr = {value[30:0], value[31] ^ value[21] ^ value[1] ^ value[0]};
++    endfunction
++
++    initial begin
++        _if.clk = 1'b0;
++        forever #5 _if.clk = ~_if.clk;
++    end
++
++    initial begin
++        _if.rst_n = 1'b1;
++        #1  _if.rst_n = 1'b0;
++        #20 _if.rst_n = 1'b1;
++    end
++
++    initial begin
++        repeat (300) @(posedge _if.clk);
++        $finish;
++    end
++
++    always @(posedge _if.clk) begin : drive_sync
++        logic [31:0] lfsr;
++        logic [8:0]  cycle;
++
++        lfsr = 32'hDEAD_BEEF;
++
++        @(posedge _if.clk) begin
++            _if.a <= '0;
++            _if.b <= '0;
++        end
++
++        wait (_if.rst_n == 1'b0);
++        wait (_if.rst_n == 1'b1);
++
++        for (cycle = 0; cycle < 250; cycle = cycle + 1) begin
++            lfsr = next_lfsr(next_lfsr(lfsr ^ {cycle, 8'hA5, cycle[6:0], 8'h3C}));
++            @(posedge _if.clk) begin
++                _if.a <= lfsr[7:0];
++                _if.b <= lfsr[15:8];
++            end
++        end
++    end
++
++endmodule
+diff --git a/tests/localparam_type_ok/work/static/Makefile b/tests/localparam_type_ok/work/static/Makefile
+new file mode 120000
+index 0000000..ce7a3c0
+--- /dev/null
++++ b/tests/localparam_type_ok/work/static/Makefile
+@@ -0,0 +1 @@
++../../../common/static.mk
+\ No newline at end of file
+diff --git a/tests/localparam_type_ok/work/verilator/Makefile b/tests/localparam_type_ok/work/verilator/Makefile
+new file mode 120000
+index 0000000..2a5fc69
+--- /dev/null
++++ b/tests/localparam_type_ok/work/verilator/Makefile
+@@ -0,0 +1 @@
++../../../common/verilator.mk
+\ No newline at end of file
+diff --git a/tests/localparam_type_override_fail/rtl/localparam_type_override_fail.sv b/tests/localparam_type_override_fail/rtl/localparam_type_override_fail.sv
+new file mode 100644
+index 0000000..e3532c4
+--- /dev/null
++++ b/tests/localparam_type_override_fail/rtl/localparam_type_override_fail.sv
+@@ -0,0 +1,10 @@
++module localparam_type_override_child(input logic d, output logic q);
++    localparam type T = logic;
++    T value;
++    assign value = d;
++    assign q = value;
++endmodule
++
++module localparam_type_override_fail(input logic d, output logic q);
++    localparam_type_override_child #(.T(bit)) u_child (.d, .q);
++endmodule
+diff --git a/tests/localparam_type_struct_sign_fail/rtl/localparam_type_struct_sign_fail.sv b/tests/localparam_type_struct_sign_fail/rtl/localparam_type_struct_sign_fail.sv
+new file mode 100644
+index 0000000..dbbab85
+--- /dev/null
++++ b/tests/localparam_type_struct_sign_fail/rtl/localparam_type_struct_sign_fail.sv
+@@ -0,0 +1,6 @@
++module localparam_type_struct_sign_fail(input logic [7:0] d, output logic [7:0] q);
++    localparam type T = struct packed signed { logic [7:0] data; };
++    T value;
++    assign value.data = d;
++    assign q = value.data;
++endmodule
+diff --git a/tests/regression_tests.txt b/tests/regression_tests.txt
+index 0a0ee4d..60df2c5 100644
+--- a/tests/regression_tests.txt
++++ b/tests/regression_tests.txt
+@@ -512,3 +512,6 @@ lifetime_static_override_module_auto_fail FAIL Initializer on static variable de
+ pragma_translate_off_pass PASS
+ pragma_translate_off_mismatch_fail FAIL Unmatched '// pragma translate_off'
+ typedef_unit_alias_ok PASS
++localparam_type_ok PASS
++localparam_type_override_fail FAIL it is a localparam, which cannot be overridden
++localparam_type_struct_sign_fail FAIL Explicit struct signing in type localparams is not supported

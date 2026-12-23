@@ -134,6 +134,8 @@ struct WriteState {
     // Slices written by finished sequential blocks (the target's owned bits), stamped with each
     // block's origin. Only bits actually written; holds are not recorded.
     std::vector<PartialSliceDriver> committed_slices;
+    // Longest static prefixes own these bits independently of assignment runs.
+    std::vector<PartialSliceDriver> claimed_slices;
 };
 
 // The write environment of one module: shared by every ResolutionContext of the module's

@@ -78,15 +78,6 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const ConstantValue& cv,
                                             const std::optional<SourceLoc>& loc,
                                             DFG& graph);
-static ExprValue selectDynamicElement(const ExprValue& value,
-                                       const ExprValue& selector,
-                                       ResolutionContext& ctx,
-                                       const std::optional<SourceLoc>& loc);
-static ExprValue selectDynamicPackedElement(const ExprValue& value,
-                                              const SelectStep& step,
-                                              const ExprValue& selector,
-                                              ResolutionContext& ctx,
-                                              const std::optional<SourceLoc>& loc);
 static std::string frontendTypeName(const Type& type);
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
                                    const ExprValue& rhs,
@@ -549,95 +540,6 @@ static DFGNode* buildDynamicReadMux(ResolutionContext& ctx, const DynamicReadSel
     return mux;
 }
 
-static ExprValue selectDynamicElement(const ExprValue& value,
-                                       const ExprValue& selector,
-                                       ResolutionContext& ctx,
-                                       const std::optional<SourceLoc>& loc) {
-    if (!value.type.hasElementLeaves()) {
-        throw CompilerError("Dynamic element index on non-array expression", loc);
-    }
-    requireAssigned(ctx, value, loc);  // any element can be read
-
-    const Dimension dim = value.type.outerDim();
-    int64_t lo = std::min<int64_t>(dim.left, dim.right);
-    int64_t hi = std::max<int64_t>(dim.left, dim.right);
-    Type childType = value.type.elementType();
-    size_t groupSize = aggregateValueLeafCount(childType);
-    const DynamicReadSelector sel = dynamicReadSelector(selector, loc);
-
-    std::vector<AggregateLeafBinding> childPlan;
-    collectAggregateLeafPlan(childType, "", {}, childPlan);
-
-    std::vector<DFGNode*> resultLeaves;
-    resultLeaves.reserve(groupSize);
-    for (size_t leafOffset = 0; leafOffset < groupSize; ++leafOffset) {
-        std::vector<std::pair<int64_t, DFGNode*>> reads;
-        for (int64_t idx = lo; idx <= hi; ++idx) {
-            if (!sel.representable(idx)) continue;
-            size_t pos = linearUnpackedIndex({dim}, {idx});
-            reads.emplace_back(idx, value.leaves[pos * groupSize + leafOffset]);
-        }
-        resultLeaves.push_back(
-            buildDynamicReadMux(ctx, sel, reads, childPlan.at(leafOffset).leaf_type, loc));
-    }
-
-    if (childType.unpacked_dims.empty() && !childType.isStruct()) {
-        return ExprValue{.type = childType, .scalar = resultLeaves.at(0), .leaves = {}, .leaf_paths = {}};
-    }
-    std::vector<AggregatePath> childPaths;
-    childPaths.reserve(groupSize);
-    for (size_t i = 0; i < groupSize; ++i) {
-        AggregatePath path = value.leaf_paths[i];
-        if (!path.empty()) path.erase(path.begin());
-        childPaths.push_back(std::move(path));
-    }
-    std::vector<Type> childLeafTypes;
-    childLeafTypes.reserve(groupSize);
-    for (const auto& leaf : childPlan) childLeafTypes.push_back(leaf.leaf_type);
-    return ExprValue{.type = childType, .scalar = nullptr, .leaves = std::move(resultLeaves),
-                     .leaf_paths = std::move(childPaths), .leaf_types = std::move(childLeafTypes)};
-}
-
-// Dynamic packed element/bit select: one exact key per valid index indexLo..indexHi that the
-// selector can represent (key = the index's raw bits); any other selector value yields X.
-static ExprValue selectDynamicPackedElement(const ExprValue& value,
-                                              const SelectStep& step,
-                                              const ExprValue& selector,
-                                              ResolutionContext& ctx,
-                                              const std::optional<SourceLoc>& loc) {
-    if (!value.scalar) {
-        throw CompilerError("Dynamic packed index on non-packed scalar expression", loc);
-    }
-    requireAssigned(ctx, value, loc);  // any element can be read
-
-    // The selector is self-determined (IEEE 1800-2023 §11.6.1): its width and sign are the
-    // IEEE type of the index expression.
-    const Type selType = selector.type;
-    const int selectorWidth = selType.width;
-    if (selectorWidth <= 0 || selectorWidth > 64) {
-        throw CompilerError(
-            std::format("Dynamic packed bit-select selector width {} is unsupported", selectorWidth),
-            loc);
-    }
-    if (selType.isEnum() || selType.isStruct() || !selType.unpacked_dims.empty()) {
-        throw CompilerError("Dynamic packed bit-select selector must be an integer expression", loc);
-    }
-    const DynamicReadSelector sel = dynamicReadSelector(selector, loc);
-    const Type& narrowed = step.after;
-
-    std::vector<std::pair<int64_t, DFGNode*>> reads;
-    for (int64_t idx = step.indexLo; idx <= step.indexHi; ++idx) {
-        if (!sel.representable(idx)) continue;
-        const int64_t low = dynamicElementOffset(step, idx) * step.stride;
-        auto* bit = ctx.graph.slice(value.scalar, ctx.graph.constant(low + step.stride - 1), ctx.graph.constant(low));
-        bit->type = dfgWidthType(narrowed);
-        if (loc) bit->loc = *loc;
-        reads.emplace_back(idx, bit);
-    }
-    DFGNode* result = buildDynamicReadMux(ctx, sel, reads, narrowed, loc);
-    return ExprValue{.type = narrowed, .scalar = result, .leaves = {}, .leaf_paths = {}};
-}
-
 std::pair<Type, int64_t> packedMemberView(const Type& type, const std::string& name,
                                          const std::optional<SourceLoc>& loc) {
     if (type.isUnion()) {
@@ -675,14 +577,37 @@ static std::shared_ptr<const UnassignedRead> sliceUnassigned(
     return narrowed;
 }
 
+// A later selector can discard gaps, but it must see the gaps of every
+// possible runtime arm in coordinates of the mux result.
+static void mergeReadGaps(std::shared_ptr<UnassignedRead>& result,
+                          const std::shared_ptr<const UnassignedRead>& input,
+                          const Type& type, int64_t valueLow) {
+    if (!input) return;
+    if (!result) {
+        result = std::make_shared<UnassignedRead>();
+        result->name = input->name;
+        result->type = type;
+    } else if (result->name != input->name) {
+        result->name = "dynamic selection";
+    }
+    for (const auto& [high, low] : input->ranges) {
+        result->ranges.emplace_back(high + valueLow, low + valueLow);
+    }
+    for (const auto& gap : input->branch_gaps) {
+        const int64_t offset = valueLow - input->offset;
+        result->branch_gaps.push_back({gap.low + offset, gap.high + offset, gap.error});
+    }
+}
+
 static ExprValue readStaticPlace(const ExprValue& value, const Place& place,
                                  ResolutionContext& ctx, const std::optional<SourceLoc>& loc,
-                                 bool rangeRead) {
+                                 bool rangeRead, bool deferGaps = false) {
     const bool aggregate = place.type.isAggregate();
     ExprValue result{.type = place.type, .scalar = nullptr, .leaves = {}, .leaf_paths = {}};
     std::vector<AggregateLeafBinding> selectedPlan;
     if (aggregate) collectAggregateLeafPlan(place.type, "", {}, selectedPlan);
     const auto layout = segments(value.type, place);
+    std::shared_ptr<UnassignedRead> joinedGaps;
     for (const auto& segment : layout) {
         DFGNode* node = value.scalar ? value.scalar : value.leaves.at(segment.leaf);
         const Type& sourceType = value.scalar ? value.type : value.leaf_types.at(segment.leaf);
@@ -706,7 +631,8 @@ static ExprValue readStaticPlace(const ExprValue& value, const Place& place,
             result.scalar = node;
             result.unassigned = std::move(marker);
         } else {
-            if (marker && !ctx.in_unevaluated_operand) throwReadBeforeAssigned(*marker, marker->ranges, loc);
+            if (deferGaps) mergeReadGaps(joinedGaps, marker, place.type, segment.valueLow);
+            else if (marker && !ctx.in_unevaluated_operand) throwReadBeforeAssigned(*marker, marker->ranges, loc);
             result.leaves.push_back(node);
         }
     }
@@ -715,6 +641,7 @@ static ExprValue readStaticPlace(const ExprValue& value, const Place& place,
         result.scalar->type = dfgWidthType(place.type);
         result.scalar->loc = loc;
         result.leaves.clear();
+        result.unassigned = std::move(joinedGaps);
     }
     result.range_value = rangeRead && aggregate &&
                          (!place.type.unpacked_dims.empty() ||
@@ -723,83 +650,102 @@ static ExprValue readStaticPlace(const ExprValue& value, const Place& place,
 }
 
 
-// Lowers one dynamic indexed part-select ([i +: w] / [i -: w]) over `value`: one exact key per
-// start index the selector can represent whose window intersects the dimension. A partly
-// out-of-range window keeps its in-range bits; the rest read X (IEEE 1800-2023 §11.5.1).
-static DFGNode* lowerDynamicIndexedPart(const ExprValue& value, const SelectStep& step,
-                                        ResolutionContext& ctx,
-                                        const std::optional<SourceLoc>& loc) {
-    requireAssigned(ctx, value, loc);  // the window moves over the whole value
-    const int64_t count = step.count;
-    const int64_t elems = step.elems;
-    const DynamicReadSelector sel = dynamicReadSelector(buildScalarExprValue(step.index, ctx), loc);
-    const Type flat = step.after;
-
-    auto xBits = [&](int64_t bits) {
-        return ctx.sharedX(ctx.graph, static_cast<int>(bits));
-    };
-    std::vector<std::pair<int64_t, DFGNode*>> reads;
-    // lowElem: element offset (from the LSB end) of the window's low element.
-    for (int64_t lowElem = -(count - 1); lowElem <= elems - 1; ++lowElem) {
-        const int64_t startOffset = step.offsetGrows ? lowElem : lowElem + count - 1;
-        const int64_t idx = step.indexDescending ? step.indexBase + startOffset
-                                                 : step.indexBase - startOffset;
-        if (!sel.representable(idx)) continue;
-        const int64_t highElem = lowElem + count - 1;
-        const int64_t inLo = std::max<int64_t>(lowElem, 0);
-        const int64_t inHi = std::min<int64_t>(highElem, elems - 1);
-        auto* slice = ctx.graph.slice(value.scalar,
-                                      ctx.graph.constant((inHi + 1) * step.stride - 1),
-                                      ctx.graph.constant(inLo * step.stride));
-        slice->loc = loc;
-        DFGNode* data = slice;
-        if (inLo == lowElem && inHi == highElem) {
-            slice->type = dfgWidthType(flat);
-        } else {
-            slice->type = Type::makeInteger(static_cast<int>((inHi - inLo + 1) * step.stride), false);
-            std::vector<DFGNode*> parts;
-            if (inHi < highElem) parts.push_back(xBits((highElem - inHi) * step.stride));
-            parts.push_back(slice);
-            if (inLo > lowElem) parts.push_back(xBits((inLo - lowElem) * step.stride));
-            data = ctx.graph.concat(parts);
-            data->type = dfgWidthType(flat);
-            data->loc = loc;
-        }
-        reads.emplace_back(idx, data);
-    }
-    return buildDynamicReadMux(ctx, sel, reads, flat, loc);
-}
-
-static ExprValue applyRuntimeSelector(const ExprValue& value,
-                                      const AccessStep& access,
+// Lower one runtime step using a static place per representable selector key.
+// A partly out-of-range window keeps its in-range bits and reads X for the rest.
+static ExprValue applyRuntimeSelector(ExprValue value, const AccessStep& access,
                                       ResolutionContext& ctx,
-                                      const std::optional<SourceLoc>& loc) {
-    if (access.kind == AccessStep::Kind::Index && value.type.hasElementLeaves()) {
-        return selectDynamicElement(value, buildScalarExprValue(access.first, ctx), ctx, loc);
+                                      const std::optional<SourceLoc>& loc,
+                                      bool followedBySelect) {
+    const auto place = resolvePlace(value.type, {&access, 1},
+        [&](const ExpressionSyntax* operand, bool required) -> std::optional<int64_t> {
+            if (!required) return std::nullopt;
+            return evaluateConstantExpr(operand, ctx.params, ctx.sm, *operand,
+                                        &ctx.pkgRegistry, ctx.constScope());
+        }, nullptr, false, true).value();
+    const auto& term = place.dynamic.front();
+    const auto selector = buildScalarExprValue(term.index, ctx);
+    if (term.op == SelectOp::Element && value.scalar &&
+            !value.type.isStruct() &&
+            (selector.type.width <= 0 || selector.type.width > 64 || selector.type.isEnum())) {
+        throw CompilerError("Dynamic packed bit-select selector must be an integer of 1 to 64 bits", loc);
     }
-    if (value.type.isUnpackedStruct() && access.kind != AccessStep::Kind::Index) {
-        throw CompilerError("Range-select of an unpacked struct is not allowed", loc);
+    const auto sel = dynamicReadSelector(selector, loc);
+    if (!followedBySelect || value.scalar) requireAssigned(ctx, value, loc);
+    if (value.scalar && value.type.isStruct()) {
+        value = buildAggregateLeavesFromScalar(value, value.type, ctx, loc);
     }
-    if (access.kind != AccessStep::Kind::Index && value.type.isStruct() &&
-        !value.type.packed_dims.empty() && value.type.unpacked_dims.empty()) {
-        throw CompilerError("Range-select on a packed array of structs is not supported", loc);
+
+    const bool aggregate = place.type.isAggregate();
+    std::vector<AggregateLeafBinding> plan;
+    if (aggregate) collectAggregateLeafPlan(place.type, "", {}, plan);
+    std::vector<std::vector<std::pair<int64_t, DFGNode*>>> arms(aggregate ? plan.size() : 1);
+    std::vector<std::shared_ptr<UnassignedRead>> missing(arms.size());
+    const int64_t elements = term.dimension.size();
+    const int64_t lowStart = 1 - term.count;
+    const int64_t lowEnd = elements - 1;
+    for (int64_t n = lowStart; n <= lowEnd; ++n) {
+        // Element muxes historically enumerate keys in numeric index order.
+        const int64_t low = term.op == SelectOp::Element && !term.descending()
+            ? lowEnd - (n - lowStart) : n;
+        const int64_t index = term.indexAt(low);
+        if (!sel.representable(index)) continue;
+        const int64_t inLow = std::max<int64_t>(low, 0);
+        const int64_t inEnd = std::min(low + term.count, elements);
+        Place arm = place;
+        arm.dynamic.clear();
+        arm.lowBit = inLow * term.stride;
+        arm.width = (inEnd - inLow) * term.stride;
+        if (arm.width != place.width) {
+            // A clipped unpacked slice stays an array, so it is read leaf by leaf.
+            if (term.unpacked) {
+                arm.type.unpacked_dims.front() = {0, static_cast<int>(inEnd - inLow - 1)};
+            } else {
+                arm.type = dfgWidthType(static_cast<int>(arm.width));
+            }
+        }
+        auto selected = readStaticPlace(value, arm, ctx, loc, false, followedBySelect);
+        if (aggregate) {
+            // Leaves are in declaration order: the window's top elements come first.
+            const size_t skipped = (low + term.count - inEnd) * (arms.size() / term.count);
+            for (size_t i = 0; i < arms.size(); ++i) {
+                if (i < skipped || i - skipped >= selected.leaves.size()) {
+                    arms[i].emplace_back(index, ctx.sharedX(ctx.graph, plan[i].leaf_type.width));
+                    continue;
+                }
+                arms[i].emplace_back(index, selected.leaves[i - skipped]);
+                mergeReadGaps(missing[i], leafUnassigned(selected, i - skipped), plan[i].leaf_type, 0);
+            }
+        } else {
+            DFGNode* data = selected.scalar;
+            if (arm.width != place.width) {
+                std::vector<DFGNode*> parts;
+                if (inEnd < low + term.count) {
+                    parts.push_back(ctx.sharedX(ctx.graph, (low + term.count - inEnd) * term.stride));
+                }
+                parts.push_back(data);
+                if (inLow > low) parts.push_back(ctx.sharedX(ctx.graph, (inLow - low) * term.stride));
+                data = ctx.graph.concat(parts);
+                data->type = dfgWidthType(place.type);
+                data->loc = loc;
+            }
+            mergeReadGaps(missing[0], selected.unassigned, place.type, (inLow - low) * term.stride);
+            arms[0].emplace_back(index, data);
+        }
     }
-    if (!value.scalar) {
-        throw CompilerError(access.kind == AccessStep::Kind::Index
-            ? "Packed bit-select on aggregate-valued expression"
-            : "Range-select on unpacked array is not supported", loc);
+    if (!aggregate) {
+        auto result = sharedScalarValue(place.type, buildDynamicReadMux(ctx, sel, arms[0], place.type, loc));
+        result.unassigned = std::move(missing[0]);
+        return result;
     }
-    const SelectPath path = resolveSelectPath(value.type, {access.selector}, ctx, loc);
-    const SelectStep& step = path.steps.front();
-    if (step.kind != SelectStep::Kind::Dynamic) {
-        throw CompilerError("Static selector reached runtime read lowering", loc);
+    ExprValue result{.type = place.type, .scalar = nullptr, .leaves = {}, .leaf_paths = {}};
+    for (size_t i = 0; i < plan.size(); ++i) {
+        result.leaves.push_back(buildDynamicReadMux(ctx, sel, arms[i], plan[i].leaf_type, loc));
+        result.leaf_paths.push_back(std::move(plan[i].path));
+        result.leaf_types.push_back(std::move(plan[i].leaf_type));
+        result.leaf_unassigned.push_back(std::move(missing[i]));
     }
-    if (step.op == SelectOp::Element) {
-        return selectDynamicPackedElement(value, step, buildScalarExprValue(step.index, ctx), ctx, loc);
-    }
-    DFGNode* node = lowerDynamicIndexedPart(value, step, ctx, loc);
-    node->type = dfgWidthType(step.after);
-    return ExprValue{.type = step.after, .scalar = node, .leaves = {}, .leaf_paths = {}};
+    result.range_value = term.unpacked && term.op != SelectOp::Element;
+    return result;
 }
 
 
@@ -2474,7 +2420,8 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                 if (firstStep < path.steps.size()) {
                     const auto& runtime = path.steps[firstStep++];
                     value = applyRuntimeSelector(value, runtime, ctx,
-                                                 resolveSourceLoc(*runtime.owner, ctx.sm));
+                                                 resolveSourceLoc(*runtime.owner, ctx.sm),
+                                                 firstStep < path.steps.size());
                 }
             }
             if (!root.package.empty() && ieee::checkEnabled() && value.scalar) {

@@ -509,7 +509,7 @@ lhs_struct_member_select PASS
 dyn_elem_write_multi PASS
 int_atom_select PASS
 struct_whole_part_select_write PASS
-struct_whole_dynamic_select_write_fail FAIL Bit/part-select write to packed struct 'sp' is not supported yet
+struct_whole_dynamic_select_write PASS
 output_port_select_targets PASS
 output_port_select_dynamic_fail FAIL requires constant select indices
 output_port_select_oob_fail FAIL Packed index 9 out of bounds
@@ -747,7 +747,7 @@ union_anonymous_member PASS
 union_unpacked_member_fail FAIL union_unpacked_member_fail.sv:9:32: union member 'bad' has an unpacked type
 union_pattern_fail FAIL union_pattern_fail.sv:11:12: assignment patterns for unions are not supported; assign a member
 union_unknown_member_fail FAIL union_unknown_member_fail.sv:12:30: Unknown member 'nope'
-union_dynamic_member_write_fail FAIL union_dynamic_member_write_fail.sv:13:9: A dynamic select on LHS must be the last selector
+union_dynamic_member_write PASS
 union_constant_member_fail FAIL union_constant_member_fail.sv:11:28: member select of a union constant is not supported
 union_offsets PASS
 union_unpacked_array_ports PASS
@@ -842,3 +842,8 @@ port_select_targets PASS
 port_unpacked_element_width_fail FAIL port_unpacked_element_width_fail.sv:7: && Array element widths differ: 4-bit source, 8-bit target
 struct_array_range_values PASS
 const_select_paths PASS
+runtime_index_places PASS
+runtime_index_prefix_conflict_fail FAIL runtime_index_prefix_conflict_fail.sv:8: && Multiple drivers for target 'v[0].b.d'
+runtime_index_async_reset_fail FAIL runtime_index_async_reset_fail.sv:8: && flop 'v[1]' is not assigned a constant in its async reset branch
+runtime_index_oob PASS
+runtime_index_comb_unassigned_fail FAIL runtime_index_comb_unassigned_fail.sv:8: && Dynamic write has no prior value for v[1]

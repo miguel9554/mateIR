@@ -1,30 +1,14 @@
 #include "frontends/systemverilog/elaboration/select_path.h"
 
-#include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
-#include "util/source_loc_resolve.h"
-
-#include "slang/syntax/AllSyntax.h"
-#include "slang/syntax/SyntaxKind.h"
 
 #include <algorithm>
 #include <format>
+#include <limits>
 
 using namespace slang::syntax;
 
 namespace mate {
-
-static std::optional<int64_t> tryConstant(const ExpressionSyntax* expr, ResolutionContext& ctx) {
-    try {
-        return evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
-    } catch (const NotConstant&) {
-        return std::nullopt;
-    }
-}
-
-static int64_t requireConstant(const ExpressionSyntax* expr, ResolutionContext& ctx) {
-    return evaluateConstantExpr(expr, ctx.params, ctx.sm, *expr, &ctx.pkgRegistry, ctx.constScope());
-}
 
 // IEEE 1800-2023 §11.8.1: bit-select and part-select results are unsigned. Type carries one
 // signedness flag for the whole packed array, so an element select cannot see a signed
@@ -32,15 +16,6 @@ static int64_t requireConstant(const ExpressionSyntax* expr, ResolutionContext& 
 static Type asUnsigned(Type type) {
     if (type.kind == TypeKind::Integer) type.metadata = IntegerInfo{false};
     return type;
-}
-
-// Fills the dynamic-index fields of `step` from the dimension being indexed.
-static void setDynamicDim(SelectStep& step, const Dimension& dim) {
-    step.elems = dim.size();
-    step.indexLo = std::min(dim.left, dim.right);
-    step.indexHi = std::max(dim.left, dim.right);
-    step.indexBase = dim.right;
-    step.indexDescending = dim.left >= dim.right;
 }
 
 // Element offset (from the dimension's LSB end) of in-bounds index `idx`.
@@ -98,14 +73,6 @@ void validateRangeDirection(const Dimension& dim, int64_t left, int64_t right,
     }
 }
 
-void validateArraySliceDirection(const Dimension& dim, const SelectorSyntax& selector,
-                                 ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
-    if (selector.kind != SyntaxKind::SimpleRangeSelect) return;
-    const auto& range = selector.as<RangeSelectSyntax>();
-    const auto left = tryConstant(range.left, ctx);
-    const auto right = tryConstant(range.right, ctx);
-    if (left && right) validateRangeDirection(dim, *left, *right, loc);
-}
 
 SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t a, int64_t b,
                                   const std::optional<SourceLoc>& loc) {
@@ -161,53 +128,6 @@ SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t
     return step;
 }
 
-static SelectStep resolveStep(const Type& cur, const SelectorSyntax& selector,
-                              ResolutionContext& ctx, const std::optional<SourceLoc>& loc) {
-    if (selector.kind == SyntaxKind::BitSelect) {
-        const auto& bitSelect = selector.as<BitSelectSyntax>();
-        if (auto idx = tryConstant(bitSelect.expr, ctx)) {
-            return packedStepFromConstant(cur, ConstSelectKind::Element, *idx, 0, loc);
-        }
-        const IndexedDim base = indexedDim(cur, loc);
-        SelectStep step;
-        step.after = elementAfter(cur, base);
-        step.kind = SelectStep::Kind::Dynamic;
-        step.op = SelectOp::Element;
-        step.index = bitSelect.expr;
-        setDynamicDim(step, base.dim);
-        step.stride = base.stride;
-        step.count = 1;
-        return step;
-    }
-
-    const auto& rangeSelect = selector.as<RangeSelectSyntax>();
-    if (selector.kind == SyntaxKind::SimpleRangeSelect) {
-        const int64_t left = requireConstant(rangeSelect.left, ctx);
-        const int64_t right = requireConstant(rangeSelect.right, ctx);
-        return packedStepFromConstant(cur, ConstSelectKind::Range, left, right,
-                                      loc ? *loc : resolveSourceLoc(selector, ctx.sm));
-    }
-
-    const bool up = selector.kind == SyntaxKind::AscendingRangeSelect;
-    const int64_t width = requireConstant(rangeSelect.right, ctx);
-    if (width <= 0) throw CompilerError("Indexed part-select width must be positive", loc);
-    const ConstSelectKind kind = up ? ConstSelectKind::IndexedUp : ConstSelectKind::IndexedDown;
-    if (auto base = tryConstant(rangeSelect.left, ctx)) {
-        return packedStepFromConstant(cur, kind, *base, width, loc);
-    }
-    const IndexedDim idim = indexedDim(cur, loc);
-    SelectStep step;
-    step.kind = SelectStep::Kind::Dynamic;
-    step.op = up ? SelectOp::IndexedUp : SelectOp::IndexedDown;
-    step.index = rangeSelect.left;
-    setDynamicDim(step, idim.dim);
-    step.offsetGrows = up == step.indexDescending;
-    step.stride = idim.stride;
-    step.count = width;
-    step.width = width * idim.stride;
-    step.after = Type::makeInteger(static_cast<int>(width * idim.stride), false);
-    return step;
-}
 
 static int64_t storageWidth(const Type& type) {
     if (!type.unpacked_dims.empty()) {
@@ -221,9 +141,10 @@ static int64_t storageWidth(const Type& type) {
 
 std::optional<Place> resolvePlace(const Type& root, std::span<const AccessStep> steps,
                                   const IndexEval& evaluate, std::vector<Place>* prefixes,
-                                  bool writeTarget) {
+                                  bool writeTarget, bool runtime) {
     Place place{root, 0, storageWidth(root)};
     const auto update = [&](Place selected) {
+        selected.dynamic = std::move(place.dynamic);
         place = std::move(selected);
         if (prefixes) prefixes->push_back(place);
     };
@@ -255,7 +176,42 @@ std::optional<Place> resolvePlace(const Type& root, std::span<const AccessStep> 
 
         const auto a = evaluate(step.first, step.kind == Kind::Range);
         const auto b = step.second ? evaluate(step.second, true) : std::optional<int64_t>(0);
-        if (!a || !b) return std::nullopt;
+        if (!b || (!a && (!runtime || step.kind == Kind::Range))) return std::nullopt;
+        if (!a) {
+            const bool unpacked = !type.unpacked_dims.empty();
+            if (!unpacked && type.isUnpackedStruct()) {
+                throw CompilerError(step.kind == Kind::Index
+                    ? "Packed bit-select on aggregate-valued expression"
+                    : "Range-select of an unpacked struct is not allowed", step.loc);
+            }
+            const auto base = unpacked
+                ? IndexedDim{false, type.outerDim(), storageWidth(type.elementType())}
+                : indexedDim(type, step.loc);
+            const auto op = step.kind == Kind::Index ? SelectOp::Element
+                          : step.kind == Kind::IndexedUp ? SelectOp::IndexedUp
+                                                        : SelectOp::IndexedDown;
+            const int64_t count = op == SelectOp::Element ? 1 : *b;
+            if (count <= 0) throw CompilerError("Indexed part-select width must be positive", step.loc);
+            if (base.stride <= 0 || count > std::numeric_limits<int>::max() / base.stride ||
+                ((writeTarget || unpacked) && count > base.dim.size())) {
+                throw CompilerError("Dynamic indexed part-select has invalid width", step.loc);
+            }
+            const int64_t width = count * base.stride;
+            Type after = type;
+            if (op == SelectOp::Element) {
+                after = unpacked ? type.elementType() : elementAfter(type, base);
+            } else if (unpacked) {
+                const int last = static_cast<int>(count - 1);
+                after.unpacked_dims.front() = base.dim.left <= base.dim.right
+                    ? Dimension{0, last} : Dimension{last, 0};
+            } else {
+                after = Type::makeInteger(static_cast<int>(width), false);
+            }
+            place.dynamic.push_back({step.first, op, base.dim, base.stride, count,
+                                     place.lowBit, unpacked});
+            update({std::move(after), place.lowBit, width, !unpacked});
+            continue;
+        }
 
         if (!type.unpacked_dims.empty()) {
             const auto dim = type.outerDim();
@@ -370,17 +326,5 @@ std::vector<LeafSegment> segments(const Type& root, const Place& place,
     return out;
 }
 
-SelectPath resolveSelectPath(const Type& baseType,
-                             const std::vector<const SelectorSyntax*>& selectors,
-                             ResolutionContext& ctx,
-                             const std::optional<SourceLoc>& loc) {
-    SelectPath path;
-    const Type* cur = &baseType;
-    for (const SelectorSyntax* selector : selectors) {
-        path.steps.push_back(resolveStep(*cur, *selector, ctx, loc));
-        cur = &path.steps.back().after;
-    }
-    return path;
-}
 
 }  // namespace mate

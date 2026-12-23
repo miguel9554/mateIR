@@ -239,6 +239,35 @@ def source(shape, form, consumer):
         logic = (f"{shape.declaration} sub u(.x(d[{width - 1}:0]), .y({target}));"
                  f" {' '.join(outside)} assign result = {observe};")
     index = f"{shape.index(2 if 'down' in name else 1)} + int'(idx)"
+    if unpacked_slice and runtime and consumer in ("read", "write", "flop_write", "input_port"):
+        # Verilator 5.046 rejects unpacked slices of nonconstant bounds. Both
+        # driven base values have an in-bounds window. A constant slice with
+        # endpoints in declaration order has the same positional assignment.
+        direction = -1 if name == "runtime_indexed_down" else 1
+        first_base = shape.index(2 if direction < 0 else 1)
+        reads = consumer in ("read", "input_port")
+        arms = []
+        for base in range(first_base, first_base + 2):
+            end = base + direction * (count - 1)
+            left, right = sorted((base, end), reverse=not shape.ascending)
+            selected = f"{shape.value}[{left}:{right}]"
+            if reads:
+                statement = f"part = {selected};"
+            else:
+                op = "<=" if consumer == "flop_write" else "="
+                statement = f"{selected} {op} {replacement};"
+            arms.append(f"32'd{base}: {statement}")
+        default = "part = '{default: 'x};" if reads else ";"
+        case = f"case (i) {' '.join(arms)} default: {default} endcase"
+        if consumer == "read":
+            reference = logic.replace(init_copy, " " + case, 1)
+        elif consumer == "input_port":
+            reference = (f"{shape.declaration} {slice_copy} always_comb begin {init} {case} end "
+                         "sub u(.x(part), .y(result));")
+        else:
+            op = "<=" if consumer == "flop_write" else "="
+            reference = logic.replace(f"{target} {op} {replacement};", case, 1)
+        logic = f"`ifdef VERILATOR\n{reference}\n`else\n{logic}\n`endif"
     return TYPEDEFS + f"""
 module matrix import matrix_types::*; (
     input logic clk, input logic [31:0] d, input logic idx, output logic [{result_width - 1}:0] q

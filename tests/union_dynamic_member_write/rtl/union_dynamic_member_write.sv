@@ -1,4 +1,4 @@
-module union_dynamic_member_write_fail(
+module union_dynamic_member_write(
     input logic clk, rst_n,
     input logic [7:0] d,
     input logic [1:0] i,
@@ -11,6 +11,7 @@ module union_dynamic_member_write_fail(
     always_comb begin
         ua = '0;
         ua[i[0]].raw = d;
+        result = ua;
     end
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) q <= '0;

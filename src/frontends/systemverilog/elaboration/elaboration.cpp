@@ -424,6 +424,9 @@ static void recordFullWriteKey(ResolutionContext& ctx,
     if (state.full_origin && *state.full_origin != origin) {
         throwWriteConflict(targetName, "Multiple drivers", writeLoc, state.full_loc);
     }
+    for (const auto& claim : state.claimed_slices) {
+        if (claim.origin != origin) throwWriteConflict(targetName, "Multiple drivers", writeLoc, claim.loc);
+    }
     for (const auto& slice : state.committed_slices) {
         if (slice.origin && *slice.origin != origin) {
             throwWriteConflict(targetName, "Multiple drivers", writeLoc, slice.loc);
@@ -1912,6 +1915,11 @@ static void setPartialSlice(ResolutionContext& ctx,
     requireRunWidth(targetName, {low, high, expr, std::nullopt, std::nullopt}, loc);
     auto& writeState = ctx.write_env->targets[key];
     PartialTargetState& state = writeState.runs;
+    for (const auto& claim : writeState.claimed_slices) {
+        if (claim.low <= high && low <= claim.high && claim.origin != ctx.current_write_origin) {
+            throwWriteConflict(targetName, "Overlapping partial writes", loc, claim.loc);
+        }
+    }
     for (const auto& committed : writeState.committed_slices) {
         if (committed.high < low || committed.low > high) continue;
         if (committed.origin && *committed.origin != ctx.current_write_origin) {
@@ -2194,6 +2202,38 @@ static DFGNode* constantAtWidth(ResolutionContext& ctx, int64_t value, int width
     return c;
 }
 
+// Keep the shift-based muxes for an unsigned index with a provable base
+// offset, such as `{lane, 2'b0} + 8`. The add must also be unable to wrap.
+static int64_t runtimeIndexLowerBound(const ExprValue& index) {
+    const int width = index.type.width;
+    if (index.type.isSigned() && width > 0) {
+        return width >= 64 ? std::numeric_limits<int64_t>::min()
+                           : -(int64_t{1} << (width - 1));
+    }
+    if (width <= 0 || width >= 64 || index.scalar->kind() != DFGOp::ADD) return 0;
+    const auto operands = index.scalar->binaryInputs();
+    const auto lowerBound = [&](const DFGOutput& literal, const DFGOutput& variable) -> int64_t {
+        if (literal.port || variable.port || literal.node->kind() != DFGOp::CONST ||
+            !literal.node->type || literal.node->type->width >= 64 || !variable.node->type) {
+            return 0;
+        }
+        const uint64_t base = literal.node->constValue().toInt64("unsigned index offset");
+        int variableBits = variable.node->type->width;
+        if (variable.node->kind() == DFGOp::CONCAT) {
+            for (const auto& part : variable.node->concatParts()) {
+                if (part.port || part.node->kind() != DFGOp::CONST || !part.node->type ||
+                    !part.node->constValue().isZero()) break;
+                variableBits -= part.node->type->width;
+            }
+        }
+        if (variableBits < 0 || variableBits > width) return 0;
+        const uint64_t limit = (uint64_t{1} << width) - 1;
+        const uint64_t maxVariable = (uint64_t{1} << variableBits) - 1;
+        return base <= limit - maxVariable ? static_cast<int64_t>(base) : 0;
+    };
+    return std::max(lowerBound(operands.lhs, operands.rhs), lowerBound(operands.rhs, operands.lhs));
+}
+
 struct StaticWriteSegment {
     LeafSegment part;
     AggregateLeafBinding leaf;
@@ -2248,278 +2288,346 @@ struct WriteSelection {
     bool inUnionView = false;
     bool hasDynamicBitSelect = false;
     bool hasDynamicRangeSelect = false;
-    SelectStep dynamicStep{};
+    DynTerm dynamicStep{};
     Type dynamicBeforeType;
     int64_t dynamicBase = 0;
     Type dynamicTargetType;
     bool structArrayRange = false;
     std::vector<StaticWriteSegment> staticSegments;
     bool unpackedArrayRange = false;
+    std::vector<StaticWriteSegment> claimSegments;
+    std::optional<Place> dynamicPlace;
+    const Type* dynamicRoot = nullptr;
 };
+
+static void claimWriteSlice(ResolutionContext& ctx, const TargetKey& key, int64_t low, int64_t high,
+                            const SourceLoc& loc) {
+    if (isLocalKey(ctx, key)) return;
+    auto& state = ctx.write_env->targets[key];
+    const auto& origin = ctx.current_write_origin;
+    const std::string name = targetLabel(ctx, key);
+    if (state.full_origin && state.full_origin != origin) {
+        throwWriteConflict(name, "Multiple drivers", loc, state.full_loc);
+    }
+    const auto check = [&](const auto& slices) {
+        for (const auto& slice : slices) {
+            if (slice.low <= high && low <= slice.high && slice.origin && slice.origin != origin) {
+                throwWriteConflict(name, "Overlapping partial writes", loc, slice.loc);
+            }
+        }
+    };
+    check(state.runs.slices);
+    check(state.committed_slices);
+    check(state.claimed_slices);
+    for (const auto& claim : state.claimed_slices) {
+        if (claim.low <= low && high <= claim.high && claim.origin == origin) return;
+    }
+    state.claimed_slices.push_back({low, high, nullptr, origin, loc});
+}
 
 static WriteSelection resolveWriteSelection(const AccessPath& access, const std::string& baseName,
                                             const SourceLoc& assignLoc, ResolutionContext& ctx,
                                             bool prefixOnly = false) {
-    // Build the full element name for LHS by evaluating selectors statically.
-    // Range selects (e.g. word_out[3:0]) are handled via canonical partial-write state.
     WriteSelection result;
-    auto& [indexSuffix, hasRangeSelect, rangeHigh, rangeLow, currentSelectedType,
-           indexedTargetType, inUnionView, hasDynamicBitSelect, hasDynamicRangeSelect,
-           dynamicStep, dynamicBeforeType, dynamicBase, dynamicTargetType, structArrayRange,
-           staticSegments, unpackedArrayRange] = result;
-    int64_t viewLow = 0;
-    const Type* targetDeclaredType = lookupDeclaredType(baseName, ctx, assignLoc);
-    if (targetDeclaredType) {
-        std::vector<Place> prefixes;
-        const auto location = [&]() -> std::optional<Place> {
-            try {
-                return resolvePlace(*targetDeclaredType, access.steps,
-                    [&](const ExpressionSyntax* index, bool required) -> std::optional<int64_t> {
-                        try {
-                            return evaluateConstantExpr(index, ctx.params, ctx.sm, *index, &ctx.pkgRegistry,
-                                required ? ctx.constScope() : ctx.constScope().withoutFunctionCalls());
-                        } catch (const NotConstant&) {
-                            if (required) throw;
-                            return std::nullopt;
-                        }
-                    }, &prefixes, /*writeTarget=*/true);
-            } catch (const CompilerError&) {
-                if (!prefixOnly) throw;
-                return std::nullopt;
-            }
-        }();
-        if (location) {
-            currentSelectedType = location->type;
-            for (size_t i = 0; i < prefixes.size(); ++i) {
-                const Type& before = i == 0 ? *targetDeclaredType : prefixes[i - 1].type;
-                if (before.isUnion() && access.steps[i].kind == AccessStep::Kind::Member) inUnionView = true;
-            }
-            if (!access.steps.empty() && access.steps.back().kind != AccessStep::Kind::Index &&
-                    access.steps.back().kind != AccessStep::Kind::Member) {
-                structArrayRange = location->type.isStruct() && !location->type.packed_dims.empty();
-                unpackedArrayRange = !location->type.unpacked_dims.empty();
-            }
-            std::vector<AggregateLeafBinding> plan;
-            const auto parts = segments(*targetDeclaredType, *location, &plan, baseName);
-            for (size_t i = 0; i < parts.size(); ++i) {
-                staticSegments.push_back({parts[i], std::move(plan[i])});
-            }
-            if (staticSegments.size() == 1) {
-                const auto& [part, leaf] = staticSegments.front();
-                indexSuffix = leaf.name.substr(baseName.size());
-                indexedTargetType = leaf.leaf_type;
-                rangeLow = part.leafLow;
-                rangeHigh = rangeLow + part.width - 1;
-                const bool partialLeaf = rangeLow || part.width != leaf.leaf_type.width;
-                hasRangeSelect = partialLeaf ||
-                    (!location->type.isAggregate() && location->packedSelection && !inUnionView);
-            } else {
-                hasRangeSelect = !location->type.isAggregate();
-            }
-            return result;
+    const Type* root = lookupDeclaredType(baseName, ctx, assignLoc);
+    if (!root) {
+        if (!access.steps.empty() && !prefixOnly) {
+            throw CompilerError("Cannot resolve the declared type for a select on LHS: " + baseName,
+                                assignLoc);
         }
-        currentSelectedType = *targetDeclaredType;
-        indexedTargetType = *targetDeclaredType;
+        return result;
     }
-
-    // Packed selects form one run that resolveSelectPath types and offsets; every offset,
-    // width and index map below comes from its steps. Unpacked-array and packed-struct-array
-    // element selects are routed by name suffix here.
-    std::vector<const SelectorSyntax*> packedRun;
-    auto flushPackedRun = [&]() {
-        if (packedRun.empty()) return;
-        // currentSelectedType is the type the run starts from (unchanged while collecting).
-        const Type runBaseType = *currentSelectedType;
-        // Struct targets are stored per field leaf, so a select over the whole struct has no
-        // single value to update.
-        if (runBaseType.isStruct() && !inUnionView) {
-            throw CompilerError(
-                "Bit/part-select write to packed struct '" + baseName + indexSuffix +
-                    "' is not supported yet; assign its fields or the whole struct",
-                assignLoc);
+    const auto evaluate = [&](const ExpressionSyntax* index, bool required) -> std::optional<int64_t> {
+        try {
+            return evaluateConstantExpr(index, ctx.params, ctx.sm, *index, &ctx.pkgRegistry,
+                required ? ctx.constScope() : ctx.constScope().withoutFunctionCalls());
+        } catch (const NotConstant&) {
+            if (required) throw;
+            return std::nullopt;
         }
-        const SelectPath path = resolveSelectPath(runBaseType, packedRun, ctx, assignLoc);
-        int64_t staticLow = viewLow;
-        for (size_t i = 0; i < path.steps.size(); ++i) {
-            const SelectStep& step = path.steps[i];
-            if (step.kind == SelectStep::Kind::Static) {
-                staticLow += step.lowOffset;
-                continue;
-            }
-            if (i + 1 != path.steps.size()) {
-                throw CompilerError(
-                    "A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
-            }
-            dynamicStep = step;
-            dynamicBase = staticLow;
-            dynamicBeforeType = i == 0 ? runBaseType : path.steps[i - 1].after;
-            dynamicTargetType = indexedTargetType ? *indexedTargetType : runBaseType;
-            break;
-        }
-        const SelectStep& last = path.steps.back();
-        if (prefixOnly && last.kind != SelectStep::Kind::Static) return;
-        if (last.kind == SelectStep::Kind::Static) {
-            hasRangeSelect = true;
-            rangeLow = staticLow;
-            rangeHigh = staticLow + last.width - 1;
-            viewLow = staticLow;
-        } else if (dynamicStep.op == SelectOp::Element) {
-            hasDynamicBitSelect = true;
-        } else {
-            hasDynamicRangeSelect = true;
-            if (dynamicStep.stride != 1) {
-                throw CompilerError(
-                    "Dynamic range on LHS only supported for single-bit elements: " + baseName,
-                    assignLoc);
-            }
-            if (path.steps.size() != 1) {
-                throw CompilerError(
-                    "Dynamic range on LHS after a static select is not supported: " + baseName,
-                    assignLoc);
-            }
-            if (dynamicStep.count > dynamicBeforeType.width) {
-                throw CompilerError(
-                    std::format("Dynamic range on LHS has invalid width {} for {}-bit target: {}",
-                                dynamicStep.count, dynamicBeforeType.width, baseName),
-                    assignLoc);
-            }
-            if (!dynamicStep.indexDescending) {
-                throw CompilerError(
-                    "Dynamic range on LHS not supported for ascending packed dimensions: " + baseName,
-                    assignLoc);
-            }
-        }
-        currentSelectedType = last.after;
-        packedRun.clear();
     };
-
-    auto applyMember = [&](const std::string& field) {
-        flushPackedRun();
-        if (hasDynamicBitSelect || hasDynamicRangeSelect) {
-            throw CompilerError("A dynamic select on LHS must be the last selector: " + baseName, assignLoc);
-        }
-        if (currentSelectedType && (inUnionView || currentSelectedType->isUnion())) {
-            const auto [type, offset] = packedMemberView(*currentSelectedType, field, assignLoc);
-            inUnionView = true;
-            viewLow += offset;
-            currentSelectedType = type;
-            return;
-        }
-        if (!currentSelectedType || !currentSelectedType->isStruct()) {
-            throw CompilerError("Member access on non-struct LHS", assignLoc);
-        }
-        const Type* fieldType = nullptr;
-        for (const auto& member : currentSelectedType->structInfo().fields) {
-            if (member.name == field) {
-                fieldType = member.type.get();
-                break;
-            }
-        }
-        if (!fieldType) {
-            throw CompilerError(
-                std::format("Unknown field '{}' on struct type '{}'", field, currentSelectedType->structInfo().type_name),
-                assignLoc);
-        }
-        indexSuffix += "." + field;
-        currentSelectedType = *fieldType;
-        indexedTargetType = *fieldType;
-    };
-
+    std::vector<Place> prefixes;
+    std::optional<Place> location;
     try {
-        size_t membersApplied = 0;
-        for (const auto& step : access.steps) {
-            if (step.kind == AccessStep::Kind::Member) {
-                applyMember(step.member);
-                ++membersApplied;
-                continue;
-            }
-            const SelectorSyntax& selector = *step.selector;
-            const bool isBitSelect = step.kind == AccessStep::Kind::Index;
-            if (packedRun.empty() && currentSelectedType && currentSelectedType->hasElementLeaves() &&
-                !inUnionView) {
-                if (!isBitSelect) {
-                    if (step.kind == AccessStep::Kind::Range && currentSelectedType->isStruct() &&
-                        currentSelectedType->unpacked_dims.empty()) {
-                        const auto range = resolveSelectPath(*currentSelectedType, {&selector}, ctx, step.loc);
-                        currentSelectedType = range.steps.front().after;
-                        indexedTargetType = currentSelectedType;
-                        structArrayRange = true;
-                        continue;
-                    }
-                    validateArraySliceDirection(currentSelectedType->outerDim(), selector, ctx, assignLoc);
-                    throw CompilerError(
-                        (currentSelectedType->isStruct() && currentSelectedType->unpacked_dims.empty())
-                            ? "Range-select on a packed array of structs is not supported"
-                            : "Range-select on unpacked array is not supported",
-                        assignLoc);
-                }
-                const auto* selectorExpr = step.first;
-                std::optional<int64_t> staticIdx;
-                try {
-                    staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
-                } catch (const NotConstant&) {
-                }
-                if (!staticIdx) {
-                    if (prefixOnly) break;
-                    throw CompilerError(
-                        "Dynamic index on an unpacked array element on LHS is not supported: " + baseName,
-                        assignLoc);
-                }
-                if (membersApplied != 0 || structArrayRange) {
-                    const Dimension& dim = currentSelectedType->outerDim();
-                    if (*staticIdx < std::min(dim.left, dim.right) ||
-                        *staticIdx > std::max(dim.left, dim.right)) {
-                        throw CompilerError(
-                            std::format("Unpacked index {} out of bounds [{}:{}]",
-                                        *staticIdx, dim.left, dim.right), assignLoc);
-                    }
-                }
-                indexSuffix += "[" + std::to_string(*staticIdx) + "]";
-                currentSelectedType = currentSelectedType->elementType();
-                indexedTargetType = currentSelectedType;
-                structArrayRange = false;
-                continue;
-            }
-            if (packedRun.empty() && !currentSelectedType) {
-                // No declared type: only a constant index can still route by name suffix.
-                std::optional<int64_t> staticIdx;
-                if (isBitSelect) {
-                    const auto* selectorExpr = step.first;
-                    try {
-                        staticIdx = evaluateConstantExpr(selectorExpr, ctx.params, ctx.sm, *selectorExpr, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls());
-                    } catch (const NotConstant&) {
-                    }
-                }
-                if (!staticIdx) {
-                    throw CompilerError(
-                        "Cannot resolve the declared type for a select on LHS: " + baseName,
-                        assignLoc);
-                }
-                indexSuffix += "[" + std::to_string(*staticIdx) + "]";
-                if (const auto* indexedType = lookupDeclaredTypeWithSuffix(baseName, indexSuffix, ctx, assignLoc)) {
-                    currentSelectedType = *indexedType;
-                    indexedTargetType = *indexedType;
-                } else {
-                    indexedTargetType.reset();
-                }
-                continue;
-            }
-            packedRun.push_back(&selector);
-            if (prefixOnly) {
-                flushPackedRun();
-                if (dynamicStep.kind != SelectStep::Kind::Static) break;
-            }
-        }
-        if (!prefixOnly) flushPackedRun();
+        location = resolvePlace(*root, access.steps, evaluate, &prefixes, true, !prefixOnly);
     } catch (const CompilerError&) {
         if (!prefixOnly) throw;
     }
-    if (inUnionView && !hasDynamicBitSelect && !hasDynamicRangeSelect) {
-        rangeLow = viewLow;
-        rangeHigh = viewLow + currentSelectedType->width - 1;
-        hasRangeSelect = viewLow != 0 || currentSelectedType->width != indexedTargetType->width;
+    const auto collect = [&](const Place& place, std::vector<StaticWriteSegment>& out) {
+        std::vector<AggregateLeafBinding> plan;
+        const auto parts = segments(*root, place, &plan, baseName);
+        for (size_t i = 0; i < parts.size(); ++i) out.push_back({parts[i], std::move(plan[i])});
+    };
+    if (prefixOnly) {
+        if (prefixes.empty()) {
+            collect(resolvePlace(*root, {}, evaluate).value(), result.staticSegments);
+        } else {
+            collect(prefixes.back(), result.staticSegments);
+        }
+        return result;
+    }
+    if (!location) throw CompilerError("Cannot resolve assignment selection for " + baseName, assignLoc);
+    result.currentSelectedType = location->type;
+    for (size_t i = 0; i < prefixes.size(); ++i) {
+        const Type& before = i == 0 ? *root : prefixes[i - 1].type;
+        if (before.isUnion() && access.steps[i].kind == AccessStep::Kind::Member) {
+            result.inUnionView = true;
+        }
+    }
+    if (!access.steps.empty() && access.steps.back().kind != AccessStep::Kind::Index &&
+            access.steps.back().kind != AccessStep::Kind::Member) {
+        result.structArrayRange = location->type.isStruct() && !location->type.packed_dims.empty();
+        result.unpackedArrayRange = !location->type.unpacked_dims.empty();
+    }
+    if (!location->dynamic.empty()) {
+        result.dynamicRoot = root;
+        const auto first = std::ranges::find_if(prefixes, [](const Place& p) { return !p.dynamic.empty(); });
+        const Place prefix = first == prefixes.begin()
+            ? resolvePlace(*root, {}, evaluate).value() : *std::prev(first);
+        collect(prefix, result.claimSegments);
+        const auto& term = location->dynamic.front();
+        // Reuse the scalar mux shape for previously supported writes. Its geometry
+        // comes from the same Place as the general segmented write.
+        const bool element = term.op == SelectOp::Element;
+        if (location->dynamic.size() == 1 && first == std::prev(prefixes.end()) &&
+                (!prefix.type.isAggregate() || (element && result.inUnionView)) &&
+                !term.unpacked && result.claimSegments.size() == 1 &&
+                (element || (term.stride == 1 && term.descending() &&
+                             !prefix.packedSelection))) {
+            const auto& [part, leaf] = result.claimSegments.front();
+            result.indexSuffix = leaf.name.substr(baseName.size());
+            result.dynamicTargetType = leaf.leaf_type;
+            result.dynamicBeforeType = prefix.type;
+            result.dynamicBase = part.leafLow;
+            result.hasDynamicBitSelect = element;
+            result.hasDynamicRangeSelect = !element;
+            result.dynamicStep = term;
+        }
+        result.dynamicPlace = std::move(location);
+        return result;
+    }
+    collect(*location, result.staticSegments);
+    if (result.staticSegments.size() == 1) {
+        const auto& [part, leaf] = result.staticSegments.front();
+        result.indexSuffix = leaf.name.substr(baseName.size());
+        result.indexedTargetType = leaf.leaf_type;
+        result.rangeLow = part.leafLow;
+        result.rangeHigh = part.leafLow + part.width - 1;
+        result.hasRangeSelect = part.leafLow || part.width != leaf.leaf_type.width ||
+            (!location->type.isAggregate() && location->packedSelection && !result.inUnionView);
+    } else {
+        result.hasRangeSelect = !location->type.isAggregate();
     }
     return result;
+}
+
+static void writeRuntimePlace(const Type& root, const Place& place, const std::string& base,
+                              const ExprValue& rhs, bool outerBySize, bool inUnionView,
+                              const ExprValue* firstIndex,
+                              const SourceLoc& loc, ResolutionContext& ctx) {
+    std::vector<AggregateLeafBinding> plan;
+    Place valuePlace = place;
+    valuePlace.lowBit = 0;
+    valuePlace.dynamic.clear();
+    const bool aggregate = place.type.isAggregate() && !inUnionView;
+    const auto rhsLayout = inUnionView ? std::vector<LeafSegment>{{0, 0, place.width, 0}}
+                                      : segments(place.type, valuePlace, &plan);
+    std::vector<DFGNode*> values;
+    if (aggregate && !rhs.leaves.empty()) {
+        const bool bySize = rhs.range_value || outerBySize;
+        bool compatible = sameAggregateStructTypedefShape(place.type, rhs.type, bySize);
+        if (!typeContainsStructValue(place.type) && !typeContainsStructValue(rhs.type)) {
+            compatible = sameUnpackedShape(place.type.unpacked_dims, rhs.type.unpacked_dims, bySize);
+        }
+        if (!compatible || rhs.leaves.size() != plan.size() || rhs.leaf_types.size() != plan.size()) {
+            throw CompilerError("Dynamic assignment shape mismatch", loc);
+        }
+        for (size_t i = 0; i < plan.size(); ++i) {
+            ExprValue value{.type = rhs.leaf_types[i], .scalar = rhs.leaves[i], .leaves = {}, .leaf_paths = {}};
+            values.push_back(coerceAssignmentExprToWidth(ctx, value, plan[i].leaf_type, loc).scalar);
+        }
+    } else {
+        ExprValue value = rhs;
+        if (!value.scalar && rhs.type.isPackedStruct() && rhs.type.unpacked_dims.empty() &&
+            !rhs.leaves.empty()) {
+            value.scalar = ctx.graph.concat(rhs.leaves);
+            value.scalar->type = dfgWidthType(rhs.type.width);
+            value.scalar->loc = loc;
+            value.type = *value.scalar->type;
+        }
+        if (!value.scalar || !place.type.unpacked_dims.empty() || place.type.isUnpackedStruct()) {
+            throw CompilerError("Dynamic assignment requires a compatible value", loc);
+        }
+        const Type target = place.type.isStruct() ? dfgWidthType(place.type.width) : place.type;
+        value = coerceAssignmentExprToWidth(ctx, value, target, loc);
+        for (const auto& part : rhsLayout) {
+            values.push_back(sliceWriteSegment(ctx, value.scalar, part.valueLow, part.width, loc));
+        }
+    }
+
+    std::vector<ExprValue> indices;
+    std::vector<DFGNode*> selectors;
+    int selectorWidth = 0;
+    for (const auto& term : place.dynamic) {
+        auto index = firstIndex && indices.empty() ? *firstIndex : buildScalarExprValue(term.index, ctx);
+        if (!index.scalar || index.type.width <= 0 || index.type.isAggregate()) {
+            throw CompilerError("Dynamic select index must be a scalar integral expression", loc);
+        }
+        if (__builtin_add_overflow(selectorWidth, index.type.width, &selectorWidth)) {
+            throw CompilerError("Dynamic index width exceeds the supported limit", loc);
+        }
+        selectors.push_back(index.scalar);
+        indices.push_back(std::move(index));
+    }
+    auto* selector = selectors.front();
+    if (selectors.size() > 1) {
+        selector = ctx.graph.concat(selectors);
+        selector->type = dfgWidthType(selectorWidth);
+        selector->loc = loc;
+    }
+    struct Arm {
+        int64_t low;
+        int64_t end;
+        int64_t rhsLow;
+        DFGNode* value;
+        DFGMuxKey key;
+    };
+    struct LeafWrite {
+        Type type;
+        std::vector<Arm> arms;
+        std::optional<LeafSegment> unreachable;
+    };
+    std::map<std::string, LeafWrite> writes;
+    std::vector<BitVectorValue> keyParts;
+    auto visit = [&](auto&& self, size_t at, int64_t offset, int64_t lower,
+                     int64_t upper, bool reachable) -> void {
+        if (at != place.dynamic.size()) {
+            const auto& term = place.dynamic[at];
+            const auto& type = indices[at].type;
+            const int64_t elems = term.dimension.size();
+            const int64_t start = 1 - term.count;
+            const int64_t end = elems;
+            const int64_t domain = offset + term.domainLow;
+            lower = std::max(lower, domain);
+            upper = std::min(upper, domain + elems * term.stride);
+            if (lower >= upper) return;
+            for (int64_t low = start; low < end; ++low) {
+                const int64_t index = term.indexAt(low);
+                bool representable = true;
+                if (type.isSigned() && type.width < 64) {
+                    const int64_t half = int64_t{1} << (type.width - 1);
+                    representable = index >= -half && index < half;
+                } else if (!type.isSigned()) {
+                    representable = index >= 0 && (type.width >= 63 || index < (int64_t{1} << type.width));
+                }
+                const bool keyed = reachable && representable;
+                if (!keyed && !ctx.is_sequential) continue;
+                if (keyed) {
+                    keyParts.push_back(BitVectorValue::fromI64(index, 64, true).resized(type.width, true));
+                }
+                self(self, at + 1, offset + low * term.stride, lower, upper, keyed);
+                if (keyed) keyParts.pop_back();
+            }
+            return;
+        }
+        const int64_t start = place.lowBit + offset;
+        const int64_t lo = std::max(lower, start);
+        const int64_t hi = std::min(upper, start + place.width);
+        if (lo >= hi) return;
+        Place armPlace{place.type, lo, hi - lo};
+        std::vector<AggregateLeafBinding> leaves;
+        const auto parts = segments(root, armPlace, &leaves, base);
+        const auto key = reachable ? std::optional(DFGMuxKey::exact(BitVectorValue::concat(keyParts)))
+                                   : std::nullopt;
+        size_t rhsIndex = 0;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const auto& part = parts[i];
+            auto name = leaves[i].name + (ctx.is_sequential ? ".d" : "");
+            auto& write = writes.try_emplace(name, LeafWrite{leaves[i].leaf_type, {}, std::nullopt}).first->second;
+            if (!key) {
+                write.unreachable = part;
+                continue;
+            }
+            const int64_t valueLow = part.valueLow + lo - start;
+            while (rhsIndex + 1 < rhsLayout.size() && valueLow < rhsLayout[rhsIndex].valueLow) ++rhsIndex;
+            const auto& source = rhsLayout[rhsIndex];
+            if (valueLow < source.valueLow || valueLow + part.width > source.valueLow + source.width) {
+                throw CompilerError("Dynamic assignment segment does not align with its value", loc);
+            }
+            write.arms.push_back({part.leafLow, part.leafLow + part.width,
+                                  valueLow - source.valueLow, values[rhsIndex], *key});
+        }
+    };
+    visit(visit, 0, 0, 0, std::numeric_limits<int64_t>::max(), true);
+    for (const auto& [name, write] : writes) {
+        const auto key = writeKey(ctx, name, loc);
+        if (write.arms.empty()) {
+            // A leaf outside the selector's representable range still needs
+            // a D driver. Preserve any earlier run in this block.
+            if (hasRuns(ctx, key)) continue;
+            auto* q = lookupSequentialQNode(ctx, key);
+            if (!q || !write.unreachable) throw CompilerError("Cannot hold flop leaf " + name, loc);
+            const auto& part = *write.unreachable;
+            auto* held = sliceWriteSegment(ctx, q, part.leafLow, part.width, loc);
+            writePartialTargetSlice(ctx, name, write.type, part.leafLow + part.width - 1,
+                                    part.leafLow, held, loc);
+            continue;
+        }
+        auto* previous = envDriver(ctx, key);
+        if (!previous && ctx.is_sequential) previous = lookupSequentialQNode(ctx, key);
+        if (!previous) {
+            if (!ctx.in_procedural_block &&
+                std::ranges::any_of(place.dynamic, [](const DynTerm& term) {
+                    return term.unpacked && term.op == SelectOp::Element;
+                })) {
+                throw CompilerError("Dynamic index on an unpacked array element on LHS is not supported "
+                                    "without a prior value for " + name, loc);
+            }
+            throw CompilerError("Dynamic write has no prior value for " + name, loc);
+        }
+        const auto missing = isSequentialFlopWrite(ctx, key) ? nullptr
+            : unassignedBits(ctx, key, name, &write.type, true);
+        std::vector<std::pair<int64_t, int64_t>> intervals;
+        for (const auto& arm : write.arms) intervals.emplace_back(arm.low, arm.end);
+        std::ranges::sort(intervals);
+        std::vector<std::pair<int64_t, int64_t>> touched;
+        for (const auto& [low, end] : intervals) {
+            if (touched.empty() || touched.back().second < low) touched.emplace_back(low, end);
+            else touched.back().second = std::max(touched.back().second, end);
+        }
+        const int64_t low = touched.front().first;
+        const int64_t end = touched.back().second;
+        const auto slice = [&](DFGNode* node, int64_t offset, int64_t width) {
+            if (offset == 0 && node->type && node->type->width == width) return node;
+            return sliceWriteSegment(ctx, node, offset, width, loc);
+        };
+        std::vector<DFGMuxArm> arms;
+        for (const auto& arm : write.arms) {
+            auto* data = slice(arm.value, arm.rhsLow, arm.end - arm.low);
+            if (arm.low != low || arm.end != end) {
+                std::vector<DFGNode*> parts;
+                if (arm.end < end) parts.push_back(slice(previous, arm.end, end - arm.end));
+                parts.push_back(data);
+                if (arm.low > low) parts.push_back(slice(previous, low, arm.low - low));
+                data = ctx.graph.concat(parts);
+                data->type = dfgWidthType(static_cast<int>(end - low));
+                data->loc = loc;
+            }
+            arms.push_back({{arm.key}, DFGOutput(data)});
+        }
+        auto* mux = ctx.graph.mux(selector, std::move(arms), DFGOutput(slice(previous, low, end - low)), "", loc);
+        mux->type = dfgWidthType(static_cast<int>(end - low));
+        mux->loc = loc;
+        for (const auto& [first, last] : touched) {
+            if (missing) {
+                for (const auto& [high, lo] : missing->ranges) {
+                    if (lo < last && first <= high) throwReadBeforeAssigned(*missing, {{high, lo}}, loc);
+                }
+            }
+            writePartialTargetSlice(ctx, name, write.type, last - 1, first,
+                                    slice(mux, first - low, last - first), loc);
+        }
+    }
 }
 
 static void resolveAssignImpl(const ExpressionSyntax* left,
@@ -2976,31 +3084,44 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     auto& [indexSuffix, hasRangeSelect, rangeHigh, rangeLow, currentSelectedType,
            indexedTargetType, inUnionView, hasDynamicBitSelect, hasDynamicRangeSelect,
            dynamicStep, dynamicBeforeType, dynamicBase, dynamicTargetType, structArrayRange,
-           staticSegments, unpackedArrayRange] = selection;
+           staticSegments, unpackedArrayRange, claimSegments, dynamicPlace, dynamicRoot] = selection;
+    for (const auto& [part, leaf] : claimSegments) {
+        const auto name = seqWriteName(baseName, leaf.name.substr(baseName.size()));
+        claimWriteSlice(ctx, writeKey(ctx, name, assignLoc), part.leafLow,
+                        part.leafLow + part.width - 1, assignLoc);
+    }
     DFGNode* dynamicIndexNode = nullptr;
     Type dynamicIndexType;
+    std::optional<ExprValue> firstRuntimeIndex;
     if (hasDynamicBitSelect || hasDynamicRangeSelect) {
         ExprValue indexValue = buildScalarExprValue(dynamicStep.index, ctx);
         dynamicIndexNode = indexValue.scalar;
         dynamicIndexType = indexValue.type;
-        if (hasDynamicRangeSelect && dynamicStep.indexBase != 0) {
+        // The shift-based form cannot transfer the in-range lanes of an
+        // upward window whose low endpoint is below the declared range.
+        const bool clipsLow = dynamicStep.op == SelectOp::IndexedUp && dynamicStep.count > 1 &&
+                              runtimeIndexLowerBound(indexValue) < dynamicStep.dimension.right;
+        const bool mayWrap = dynamicStep.dimension.right < 0 &&
+                             !dynamicIndexType.isSigned() && dynamicIndexType.width >= 32;
+        if (hasDynamicRangeSelect && (clipsLow || mayWrap)) {
+            firstRuntimeIndex = std::move(indexValue);
+            hasDynamicRangeSelect = false;
+        }
+        if (hasDynamicRangeSelect && dynamicStep.dimension.right != 0) {
             // Subtract at (at least) 32 bits, result signed so the base may go negative.
             DFGNode* wideIndex = indexAtCompareWidth(ctx, dynamicIndexNode, dynamicIndexType,
-                                                     std::abs(dynamicStep.indexBase), 32, assignLoc);
+                                                     std::abs(static_cast<int64_t>(dynamicStep.dimension.right)),
+                                                     32, assignLoc);
             const int subWidth = wideIndex->type->width;
             dynamicIndexNode = ctx.graph.sub(
-                wideIndex, constantAtWidth(ctx, dynamicStep.indexBase, subWidth, assignLoc));
+                wideIndex, constantAtWidth(ctx, dynamicStep.dimension.right, subWidth, assignLoc));
             dynamicIndexNode->type = dfgWidthType(subWidth);
             dynamicIndexType = Type::makeInteger(subWidth, true);
             dynamicIndexNode->loc = assignLoc;
         }
     }
 
-    std::optional<Type> assignmentTargetType;
-    if (currentSelectedType) {
-        // After a packed select this is the SelectPath's result type.
-        assignmentTargetType = *currentSelectedType;
-    }
+    const auto& assignmentTargetType = currentSelectedType;
     if (rhsNeedsAssignmentPatternContext) {
         auto isPackedArrayTarget = [&]() {
             return assignmentTargetType && !assignmentTargetType->isStruct() &&
@@ -3045,6 +3166,13 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             RHSvalue = buildExprValue(right, ctx);
         }
         RHSexprNode = RHSvalue.scalar;
+    }
+    if (dynamicPlace && !hasDynamicBitSelect && !hasDynamicRangeSelect) {
+        writeRuntimePlace(*dynamicRoot, *dynamicPlace, baseName, RHSvalue,
+                          structArrayRange || unpackedArrayRange, inUnionView,
+                          firstRuntimeIndex ? &*firstRuntimeIndex : nullptr, assignLoc, ctx);
+        if (ctx.is_sequential) recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
+        return;
     }
     if (!hasRangeSelect && !hasDynamicBitSelect && !hasDynamicRangeSelect &&
             !inUnionView && assignmentTargetType &&
@@ -3237,11 +3365,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         // Per-element MUX nodes keyed by the element's LSB offset.
         std::map<int64_t, DFGNode*> elementDrivers;
+        const int64_t lowIndex = dynamicIndexType.isSigned()
+            ? dynamicStep.lowIndex() : std::max<int64_t>(dynamicStep.lowIndex(), 0);
+        const int64_t maxMagnitude = std::max({dynamicStep.highIndex(), -lowIndex - 1, int64_t{0}});
         DFGNode* eqIndexNode = indexAtCompareWidth(ctx, dynamicBitSelectorNode, dynamicIndexType,
-                                                   std::max<int64_t>(dynamicStep.indexHi, 0), 1, assignLoc);
+                                                   maxMagnitude, 1, assignLoc);
         const int eqWidth = eqIndexNode->type->width;
-        for (int64_t k = dynamicStep.indexLo; k <= dynamicStep.indexHi; ++k) {
-            const int64_t offset = dynamicBase + dynamicElementOffset(dynamicStep, k) * stride;
+        for (int64_t k = lowIndex; k <= dynamicStep.highIndex(); ++k) {
+            const int64_t offset = dynamicBase + std::llabs(k - dynamicStep.dimension.right) * stride;
 
             auto* condNode = ctx.graph.eq(eqIndexNode, constantAtWidth(ctx, k, eqWidth, assignLoc));
             condNode->type = Type::makeInteger(1, false);

@@ -1,0 +1,7 @@
+module_name: runtime_index_comb_unassigned_fail
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [i, d, q]

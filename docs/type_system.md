@@ -39,12 +39,12 @@ using Shape = std::variant<Array<E>, Struct<E>, Union<E>, Extra...>;
 struct PackedType {
     Shape<PT, Scalar, Enum> shape;
     bool is_signed;
-    int  width;
+    int64_t width;
 };
 
 struct UnpackedType {
     Shape<T> shape;
-    int width;
+    int64_t width;
 };
 ```
 
@@ -68,7 +68,8 @@ differences are rules: only a packed type has a sign, and only a packed type can
    declared with a typedef can point to the same type.
 2. **Packed types contain only packed types** (7.4.1, 7.2.1). The C++ types enforce this: `Array<PT>` cannot hold a `UT`.
 3. **An array has exactly one range.** More dimensions are arrays of arrays.
-4. **The width is computed, never set.** It is the value of `$bits` (20.6.2):
+4. **The width is computed, never set.** It is the value of `$bits` (20.6.2), kept in 64 bits because an unpacked array can exceed
+   32. A width that does not fit is an error:
    - `Scalar`: 1;
    - `Array`: range size × element width;
    - `Enum`: its base type's width;

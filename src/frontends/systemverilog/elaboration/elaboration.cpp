@@ -15,6 +15,7 @@
 #include "mateir/constant_value.h"
 #include "frontends/systemverilog/syntax_helpers.h"
 #include "mateir/dfg.h"
+#include "mateir/dfg_eval.h"
 #include "mateir/module.h"
 #include "frontends/systemverilog/passes/type_propagation.h"
 #include "frontends/systemverilog/unresolved.h"
@@ -1814,10 +1815,12 @@ static void mergeCaseBranches(ResolutionContext& ctx,
 
 // A constant expression's value at its self-determined type, of any width (no int64 step).
 // Errors are located at the expression.
-static BitVectorValue evaluateConstantBits(const ExpressionSyntax* expr, ResolutionContext& ctx) {
+static BitVectorValue evaluateConstantBits(const ExpressionSyntax* expr, ResolutionContext& ctx,
+                                           bool readInlineValues = false) {
     try {
+        const auto scope = readInlineValues ? ctx.inlineValueScope() : ctx.constScope();
         return evaluateConstant(expr, std::nullopt, ctx.params, &ctx.pkgRegistry,
-                                ctx.constScope().withoutFunctionCalls(), &ctx.sm)
+                                scope.withoutFunctionCalls(), &ctx.sm)
             .toBitVectorValue();
     } catch (const NotConstant& error) {
         if (error.loc) throw;
@@ -2630,12 +2633,51 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
     }
 }
 
+static void rememberInlineConstant(InlineFormalValues& values, const TargetKey& key,
+                                   const DFGNode* node, const ExpressionSyntax* expr,
+                                   const Type& type, const ResolutionContext& ctx) {
+    if (!expr || ctx.in_unevaluated_operand || node->kind() == DFGOp::CONST) return;
+    try {
+        auto value = evaluateConstant(expr, type, ctx.params, &ctx.pkgRegistry,
+                                      ctx.inlineValueScope().withoutFunctionCalls(), &ctx.sm);
+        values.constants.emplace(std::pair{key, node}, std::move(value));
+    } catch (const NotConstant&) {
+        // The expression is already lowered as a runtime value.
+    }
+}
+
+// Use the lowered operands, including their actual widths and conversions. The syntax on
+// the right of a compound assignment only describes one operand of the value being written.
+static void rememberInlineCompound(InlineFormalValues& values, const TargetKey& key,
+                                   const DFGNode* node, const Type& type) {
+    const auto knownBits = [&](const DFGNode* operand) -> std::optional<BitVectorValue> {
+        if (!operand->hasType() || !isEvaluableBitVectorType(*operand->type)) return std::nullopt;
+        if (operand->kind() == DFGOp::CONST) return operand->constValue();
+        for (const auto& [version, value] : values.constants) {
+            if (version.second == operand && value.type().width == operand->type->width) {
+                return value.toBitVectorValue();
+            }
+        }
+        return std::nullopt;
+    };
+    const auto inputs = node->binaryInputs();
+    const auto lhs = knownBits(inputs.lhs.node);
+    const auto rhs = knownBits(inputs.rhs.node);
+    if (!lhs || !rhs) return;
+    const auto result = evaluateDFGNode(*node, [&](const DFGNode* operand) {
+        return operand == inputs.lhs.node ? *lhs : *rhs;
+    });
+    values.constants.emplace(std::pair{key, node},
+        ConstantValue::bitWords(type, {result.words().begin(), result.words().end()}));
+}
+
 static void resolveAssignImpl(const ExpressionSyntax* left,
         const ExpressionSyntax* right,
         const SourceLoc& assignLoc,
         ResolutionContext& ctx,
         const ExprValue* prebuiltRhs,
-        const std::string* netTarget){
+        const std::string* netTarget,
+        bool compound = false){
 
     // Helper: is this name a flop (module-level or generate-scope)?
     auto isFlopName = [&](const std::string& name) -> bool {
@@ -2929,13 +2971,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         } else if (rhsNeedsAssignmentPatternContext) {
             RHSvalue = buildExprValue(right, ctx);
         }
-        if (!RHSvalue.scalar && RHSvalue.type.isPackedStruct() && RHSvalue.type.unpacked_dims.empty()) {
-            RHSvalue.scalar = ctx.graph.concat(RHSvalue.leaves);
-            RHSvalue.scalar->type = dfgWidthType(RHSvalue.type.width);
-            RHSvalue.scalar->loc = assignLoc;
-            RHSvalue.type = Type::makeInteger(RHSvalue.type.width, false);
+        if (RHSvalue.type.isPackedStruct() && RHSvalue.type.unpacked_dims.empty()) {
+            RHSvalue = scalarizeExprValue(std::move(RHSvalue), assignLoc, ctx);
         }
-        if (!RHSvalue.scalar) {
+        if (!RHSvalue.scalar || RHSvalue.type.isUnpackedStruct() ||
+            !RHSvalue.type.unpacked_dims.empty()) {
             throw CompilerError("LHS concatenation requires a packed RHS", assignLoc);
         }
         if (RHSvalue.fill_literal || RHSvalue.type.width < totalWidth) {
@@ -3564,7 +3604,21 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         writePartialTargetSlice(ctx, outputName, *indexedTargetType, rangeHigh, rangeLow, RHSexprNode, assignLoc);
     } else {
         // Normal (non-range) assign path
-        writeTarget(seqWriteName(baseName, indexSuffix), RHSexprNode);
+        const auto name = seqWriteName(baseName, indexSuffix);
+        if (ctx.inlineFormals && (right || compound) && assignmentTargetType && !inUnionView &&
+            assignmentTargetType->kind == TypeKind::Integer) {
+            const auto key = writeKey(ctx, name, assignLoc);
+            if (ctx.inlineFormals->formalIds.contains(key.sym)) {
+                if (!prebuiltRhs) {
+                    rememberInlineConstant(*ctx.inlineFormals, key, RHSexprNode, right,
+                                           *assignmentTargetType, ctx);
+                } else if (compound && RHSexprNode == prebuiltRhs->scalar &&
+                           RHSexprNode->type->width == assignmentTargetType->width) {
+                    rememberInlineCompound(*ctx.inlineFormals, key, RHSexprNode, *assignmentTargetType);
+                }
+            }
+        }
+        writeTarget(name, RHSexprNode);
     }
 
     // If the assign is sequential, set the triggers of the signal
@@ -3574,10 +3628,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 }
 
 void resolveAssignExpression(const BinaryExpressionSyntax& assignExpr,
-        ResolutionContext& ctx,
-        const ExprValue* prebuiltRhs = nullptr){
+        ResolutionContext& ctx){
     resolveAssignImpl(assignExpr.left, assignExpr.right,
-                      resolveSourceLoc(assignExpr, ctx.sm), ctx, prebuiltRhs, nullptr);
+                      resolveSourceLoc(assignExpr, ctx.sm), ctx, nullptr, nullptr);
 }
 
 void resolveAssignToTarget(const ExpressionSyntax* left, const ExprValue& value,
@@ -3768,6 +3821,8 @@ SubroutineResult inlineSubroutineCall(
     // Symbols declared from here on are the call's own (formals, return variable, body locals).
     const SymbolId callSymbolMark = static_cast<SymbolId>(ctx.symbols->symbolCount());
     ResolutionContext sub = ctx.child(*info.decl_scope.params);
+    InlineFormalValues inlineFormals;
+    sub.inlineFormals = &inlineFormals;
     sub.current_scope = info.decl_scope.scope;
     sub.instance_path = sub.symbols->scope(info.decl_scope.scope).path;
     sub.local_aggregate_bindings.clear();
@@ -3842,10 +3897,33 @@ SubroutineResult inlineSubroutineCall(
                          : "' must be the same struct type or a packed integral of the same width (" +
                                std::to_string(formal.type.width) + " bits)"), actualLoc);
             }
-            sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
-                              formal.loc);
+            const auto id = sub.declareSymbol(
+                formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{}, formal.loc);
+            inlineFormals.formalIds.insert(id);
             declareLocalAggregateValue(sub, formal.name, formal.type);
             resolveAssignImpl(nullptr, nullptr, actualLoc, sub, &actualValue, &formal.name);
+            if (!ctx.in_unevaluated_operand &&
+                (actualValue.leaves.empty() ||
+                 std::ranges::any_of(actualValue.leaves,
+                     [](const DFGNode* node) { return node->kind() != DFGOp::CONST; }))) {
+                try {
+                    const auto value = evaluateConstantValue(actual, formal.type, ctx.params,
+                        ctx.pkgRegistry, ctx.inlineValueScope().withoutFunctionCalls(), ctx.sm);
+                    const auto leaves = flattenConstantToLeaves(value, formal.type, actualLoc);
+                    std::vector<AggregateLeafBinding> plan;
+                    collectAggregateLeafPlan(formal.type, "", {}, plan);
+                    for (size_t leaf = 0; leaf < plan.size(); ++leaf) {
+                        const TargetKey key{.sym = id, .leaf = plan[leaf].name};
+                        const auto* node = readCurrent(sub, key);
+                        if (!node) throw CompilerError("Missing bound struct formal leaf", actualLoc);
+                        const auto words = leaves.at(leaf).words();
+                        inlineFormals.constants.emplace(std::pair{key, node},
+                            ConstantValue::bitWords(plan[leaf].leaf_type, {words.begin(), words.end()}));
+                    }
+                } catch (const NotConstant&) {
+                    // A runtime aggregate already has its per-leaf drivers.
+                }
+            }
             continue;
         }
         if (formal.direction == slang::parsing::TokenKind::InputKeyword) {
@@ -3877,8 +3955,12 @@ SubroutineResult inlineSubroutineCall(
             const auto id = sub.declareSymbol(
                 formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{}, formal.loc);
             if (formal.type.isStruct()) sub.flattened_struct_array_symbols.insert(id);
-            writeWholeTarget(sub, writeKey(sub, formal.name, std::nullopt), actualValue.scalar,
-                             resolveSourceLoc(*actual, ctx.sm));
+            const auto key = writeKey(sub, formal.name, std::nullopt);
+            if (integralScalar) {
+                inlineFormals.formalIds.insert(id);
+                rememberInlineConstant(inlineFormals, key, actualValue.scalar, actual, boundType, ctx);
+            }
+            writeWholeTarget(sub, key, actualValue.scalar, resolveSourceLoc(*actual, ctx.sm));
             continue;
         }
         sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
@@ -4201,7 +4283,8 @@ void resolveExpressionStatementInPlace(
         combined->loc = loc;
         const ExprValue combinedValue{.type = combinedType, .scalar = combined,
                                       .leaves = {}, .leaf_paths = {}};
-        resolveAssignExpression(assignExpr, ctx, &combinedValue);
+        resolveAssignImpl(assignExpr.left, nullptr, resolveSourceLoc(assignExpr, ctx.sm),
+                          ctx, &combinedValue, nullptr, /*compound=*/true);
         return;
     }
 
@@ -4237,7 +4320,7 @@ void resolveConditionalStatementInPlace(
     // only elaborate the reachable branch.
     std::optional<BitVectorValue> staticPredicate;
     try {
-        staticPredicate = evaluateConstantBits(predicateExpr, ctx);
+        staticPredicate = evaluateConstantBits(predicateExpr, ctx, true);
     } catch (const NotConstant&) {
         // Non-constant predicate; fall through to structural branch merging.
     }
@@ -4694,8 +4777,10 @@ void resolveForLoopStatementInPlace(
     }
     ConstantValue initVal;
     try {
-        initVal = evaluateConstant(decl.declarator->initializer->expr.get(), loopVarType,
-                                   ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
+        initVal = ConstantValue::resizedBits(
+            evaluateConstant(decl.declarator->initializer->expr.get(), loopVarType,
+                             ctx.params, &ctx.pkgRegistry, ctx.inlineValueScope(), &ctx.sm),
+            loopVarType);
     } catch (const CompilerError& error) {
         if (error.loc) throw;
         throw CompilerError(error.what(), resolveSourceLoc(*forLoop, ctx.sm));
@@ -4707,7 +4792,8 @@ void resolveForLoopStatementInPlace(
     const SourceLoc loopVarLoc = resolveSourceLoc(*decl.declarator, ctx.sm);
     ctx.symbols->declare(loopScope, loopVar, SymKind::LoopVar, loopVarType, ParamRef{loopVar},
                          loopVarLoc);
-    const ConstScope loopConst{ctx.symbols, loopScope};
+    auto loopConst = ctx.inlineValueScope();
+    loopConst.scope = loopScope;
 
     ParameterContext iterCtx = ctx.params;
     iterCtx.values[loopVar] = std::move(initVal);

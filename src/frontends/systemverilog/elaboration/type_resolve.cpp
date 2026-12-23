@@ -318,6 +318,9 @@ Type resolveType(
                 sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
 
+    if (scalarWidth > 1) {
+        return Type::makeInteger(scalarWidth, is_signed, {{scalarWidth - 1, 0}});
+    }
     const auto packedDimensions = ResolveDimensions(packedDimensionsSyntax, ctx, pkgRegistry, sm, scope);
 
     // Compute total width as product of all dimension sizes
@@ -380,9 +383,11 @@ static Type resolveImplicitParamType(const UnresolvedParam& param,
             }
         }
     }
-    if (!valueType) return Type::makeInteger(32, declaredSigned);
-    return Type::makeInteger(valueType->width,
-                             hasSigning ? declaredSigned : valueType->integralSigned());
+    if (!valueType) return Type::makeInteger(32, declaredSigned, {{31, 0}});
+    const int width = valueType->width;
+    return Type::makeInteger(width, hasSigning ? declaredSigned : valueType->integralSigned(),
+                             width > 1 ? std::vector<Dimension>{{width - 1, 0}}
+                                       : std::vector<Dimension>{});
 }
 
 // An override value converted to the parameter's declared type, as an assignment (IEEE 1800-2023

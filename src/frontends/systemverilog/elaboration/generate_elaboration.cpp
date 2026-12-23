@@ -29,7 +29,7 @@ using namespace slang::syntax;
 namespace mate {
 
 // A genvar is a 32-bit signed integer (IEEE 1800-2023 27.4, 6.20.2).
-static const Type genvarType = Type::makeInteger(32, true);
+static const Type genvarType = Type::makeInteger(32, true, {{31, 0}});
 
 // A generate loop's initial genvar value: its initializer converted to the genvar type in
 // assignment context.
@@ -39,7 +39,9 @@ static ConstantValue genvarInitialValue(const LoopGenerateSyntax& loopGen,
                                         const ConstScope& scope,
                                         const slang::SourceManager& sm) {
     try {
-        return evaluateConstant(loopGen.initialExpr, genvarType, ctx, &pkgRegistry, scope, &sm);
+        return ConstantValue::resizedBits(
+            evaluateConstant(loopGen.initialExpr, genvarType, ctx, &pkgRegistry, scope, &sm),
+            genvarType);
     } catch (const CompilerError& error) {
         if (error.loc) throw;
         throw CompilerError(error.what(), resolveSourceLoc(loopGen, sm));

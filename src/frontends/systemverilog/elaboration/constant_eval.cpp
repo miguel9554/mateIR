@@ -283,9 +283,10 @@ int64_t multipleConcatenationRepeatCount(const MultipleConcatenationExpressionSy
                                          const PackageRegistry* pkgRegistry,
                                          const ConstScope& scope,
                                          const slang::SourceManager* sm) {
+    const auto countScope = scope.withoutInlineValues();
     const int64_t repeatCount = evaluateConstantExpr(
         multiConcat.expression, ctx, pkgRegistry,
-        scope.frame ? scope.withoutFunctionCalls() : scope, sm);
+        scope.frame ? countScope.withoutFunctionCalls() : countScope, sm);
     if (repeatCount < 0) {
         throwConstantError(
             "Constant multiple concatenation repeat count cannot be negative",
@@ -551,9 +552,13 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
                              std::string(toString(selector->kind)), loc);
     }
     const auto& range = selector->as<RangeSelectSyntax>();
+    const auto constantScope = scope.withoutInlineValues();
+    const auto widthScope = scope.frame ? constantScope.withoutFunctionCalls() : constantScope;
+    const auto& baseScope = kind == ConstSelectKind::Range ? widthScope : scope;
     if (type.hasElementLeaves() && !type.unpacked_dims.empty()) {
-        const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry, scope, sm);
-        const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, scope, sm);
+        const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry,
+            kind == ConstSelectKind::Range ? constantScope : scope, sm);
+        const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, constantScope, sm);
         const AccessStep access{
             kind == ConstSelectKind::Range ? AccessStep::Kind::Range
                 : kind == ConstSelectKind::IndexedUp ? AccessStep::Kind::IndexedUp
@@ -570,9 +575,7 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
                              static_cast<size_t>(place->lowBit) / stride;
         return {place->type, std::nullopt, 0, first, count};
     }
-    const auto widthScope = scope.frame ? scope.withoutFunctionCalls() : scope;
-    const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry,
-                                         kind == ConstSelectKind::Range ? widthScope : scope, sm);
+    const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry, baseScope, sm);
     const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, widthScope, sm);
     const auto step = packedStepFromConstant(type, kind, a, b, loc);
     return {step.after, std::nullopt, static_cast<int>(step.lowOffset)};
@@ -707,16 +710,16 @@ void requireBitstreamCastSize(const Type& from, int64_t fromBits, const Type& to
 
 const ExpressionSyntax* singleOrderedSystemFunctionArg(
     const InvocationExpressionSyntax& invocation,
-    std::string_view functionName) {
+    std::string_view functionName, const std::optional<SourceLoc>& loc) {
     if (!invocation.arguments || invocation.arguments->parameters.size() != 1 ||
         invocation.arguments->parameters[0]->kind != SyntaxKind::OrderedArgument) {
-        throwConstantError(std::string(functionName) + " requires exactly one ordered argument");
+        throwConstantError(std::string(functionName) + " requires exactly one ordered argument", loc);
     }
     return extractPortExpr(
         *invocation.arguments->parameters[0]->as<OrderedArgumentSyntax>().expr);
 }
 
-std::optional<int64_t> staticBitsWidth(
+std::optional<Type> staticSystemOperandType(
     const ExpressionSyntax* expr,
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,
@@ -727,8 +730,8 @@ std::optional<int64_t> staticBitsWidth(
         std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
         const ConstName resolved =
             resolveConstName(scope, &ctx, pkgRegistry, name, constantExprLoc(expr, sm), false);
-        if (resolved.type) return bitstreamWidth(*resolved.type);
-        if (resolved.value()) return bitstreamWidth(resolved.value()->type());
+        if (resolved.type) return *resolved.type;
+        if (resolved.value()) return resolved.value()->type();
         return std::nullopt;
     }
     if (expr->kind == SyntaxKind::ScopedName) {
@@ -742,11 +745,23 @@ std::optional<int64_t> staticBitsWidth(
         auto pkgIt = pkgRegistry->find(pkgName);
         if (pkgIt == pkgRegistry->end()) return std::nullopt;
         auto typeIt = pkgIt->second.namedTypes.find(itemName);
-        if (typeIt != pkgIt->second.namedTypes.end()) return bitstreamWidth(typeIt->second);
+        if (typeIt != pkgIt->second.namedTypes.end()) return typeIt->second;
         auto constantIt = pkgIt->second.constants.find(itemName);
-        if (constantIt != pkgIt->second.constants.end()) return bitstreamWidth(constantIt->second.type());
+        if (constantIt != pkgIt->second.constants.end()) return constantIt->second.type();
         auto enumIt = pkgIt->second.enumMembers.find(itemName);
-        if (enumIt != pkgIt->second.enumMembers.end()) return bitstreamWidth(enumIt->second.type());
+        if (enumIt != pkgIt->second.enumMembers.end()) return enumIt->second.type();
+    }
+    return std::nullopt;
+}
+
+std::optional<int64_t> staticBitsWidth(
+    const ExpressionSyntax* expr,
+    const ParameterContext& ctx,
+    const PackageRegistry* pkgRegistry,
+    const ConstScope& scope,
+    const slang::SourceManager* sm) {
+    if (auto type = staticSystemOperandType(expr, ctx, pkgRegistry, scope, sm)) {
+        return bitstreamWidth(*type);
     }
     return std::nullopt;
 }
@@ -801,8 +816,9 @@ static void requireConstantWidthNames(const SyntaxNode& node, const ConstScope& 
 CastTargetResolution resolveCastTarget(const SyntaxNode& targetSyntax,
                                        const ParameterContext& ctx,
                                        const PackageRegistry* pkgRegistry,
-                                       const ConstScope& scope,
+                                       const ConstScope& callerScope,
                                        const slang::SourceManager* sm) {
+    const auto scope = callerScope.withoutInlineValues();
     auto loc = sm ? std::optional<SourceLoc>(resolveSourceLoc(targetSyntax, *sm)) : std::nullopt;
     // Slang can wrap an ambiguous name in a NamedType, including dotted member names.
     const SyntaxNode& castTargetSyntax = targetSyntax.kind == SyntaxKind::NamedType
@@ -1105,19 +1121,42 @@ Type ConstEvaluator::selfType(const ExpressionSyntax* expr) const {
             return ieee::selfUnary(op, selfType(expr->as<PrefixUnaryExpressionSyntax>().operand),
                                    loc(expr));
         case ieee::OperatorForm::Shift:
+            if (scope_.checkSelfDeterminedOperands) {
+                (void)selfType(expr->as<BinaryExpressionSyntax>().right);
+            }
             return ieee::selfShift(op, selfType(expr->as<BinaryExpressionSyntax>().left),
                                    loc(expr));
         case ieee::OperatorForm::Power:
+            if (scope_.checkSelfDeterminedOperands) {
+                (void)selfType(expr->as<BinaryExpressionSyntax>().right);
+            }
             return ieee::selfPower(op, selfType(expr->as<BinaryExpressionSyntax>().left),
                                    loc(expr));
         case ieee::OperatorForm::Conditional: {
             const auto& cond = expr->as<ConditionalExpressionSyntax>();
-            (void)conditionOf(cond);
+            const auto* predicate = conditionOf(cond);
+            if (scope_.checkSelfDeterminedOperands) (void)selfType(predicate);
             return ieee::selfArithmetic(op, selfType(cond.left), selfType(cond.right), loc(expr));
         }
         case ieee::OperatorForm::Compare:
-        case ieee::OperatorForm::Logical:
+        case ieee::OperatorForm::Logical: {
+            if (scope_.checkSelfDeterminedOperands) {
+                if (expr->kind == SyntaxKind::UnaryLogicalNotExpression ||
+                    expr->kind == SyntaxKind::UnaryBitwiseAndExpression ||
+                    expr->kind == SyntaxKind::UnaryBitwiseNandExpression ||
+                    expr->kind == SyntaxKind::UnaryBitwiseOrExpression ||
+                    expr->kind == SyntaxKind::UnaryBitwiseNorExpression ||
+                    expr->kind == SyntaxKind::UnaryBitwiseXorExpression ||
+                    expr->kind == SyntaxKind::UnaryBitwiseXnorExpression) {
+                    (void)selfType(expr->as<PrefixUnaryExpressionSyntax>().operand);
+                } else {
+                    const auto& binary = expr->as<BinaryExpressionSyntax>();
+                    (void)selfType(binary.left);
+                    (void)selfType(binary.right);
+                }
+            }
             return ieee::selfOneBit();
+        }
         case ieee::OperatorForm::Concat:
             return ieee::selfConcat(concatWidth(expr), loc(expr));
     }
@@ -1550,6 +1589,44 @@ ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool type
                                    {bits.words().begin(), bits.words().end()});
 }
 
+// Read the same version of an inlined input formal as the hardware builder. In particular a
+// merged conditional write is a MUX, and a write to a sibling field cannot change this field.
+static std::optional<ConstantValue> readInlineValue(const ResolutionContext& ctx, SymbolId id,
+                                                     const Type& type, const std::string& leaf) {
+    if (type.hasElementLeaves()) {
+        const auto& dim = type.outerDim();
+        const int step = dim.left <= dim.right ? 1 : -1;
+        std::vector<ConstantValue> elements;
+        for (int64_t index = dim.left;; index += step) {
+            auto value = readInlineValue(ctx, id, type.elementType(),
+                                         leaf + "[" + std::to_string(index) + "]");
+            if (!value) return std::nullopt;
+            elements.push_back(std::move(*value));
+            if (index == dim.right) break;
+        }
+        return ConstantValue::array(type, std::move(elements));
+    }
+    if (type.isSingleStruct()) {
+        std::vector<ConstantValue> fields;
+        for (const auto& field : type.structInfo().fields) {
+            auto value = readInlineValue(ctx, id, *field.type, leaf + "." + field.name);
+            if (!value) return std::nullopt;
+            fields.push_back(std::move(*value));
+        }
+        return ConstantValue::orderedStruct(type, std::move(fields));
+    }
+    const TargetKey key{.sym = id, .leaf = leaf};
+    const auto* node = readCurrent(ctx, key);
+    if (!node) return std::nullopt;
+    if (node->kind() == DFGOp::CONST) {
+        const auto bits = node->constValue();
+        return ConstantValue::bitWords(type, {bits.words().begin(), bits.words().end()});
+    }
+    const auto it = ctx.inlineFormals->constants.find({key, node});
+    if (it != ctx.inlineFormals->constants.end()) return it->second;
+    return std::nullopt;
+}
+
 ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::string& what,
                                           bool typeOnly) const {
     const auto access = parseAccessPath(*expr, sm_);
@@ -1581,6 +1658,21 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
     } else if (root.name.empty()) {
         if (access.steps.empty()) throwConstantError("[BUG] namedConstant on a non-name expression", loc(expr));
         value = memberBase(root.expression, typeOnly);
+    } else if (const auto* symbol = scope_.inlineContext
+                   ? scope_.symbols->lookup(scope_.scope, root.name, root.loc) : nullptr;
+               symbol && scope_.inlineContext->inlineFormals->formalIds.contains(symbol->id)) {
+        Type selected = symbol->type;
+        std::string leaf;
+        while (selected.isSingleStruct() && firstStep < access.steps.size() &&
+               access.steps[firstStep].kind == AccessStep::Kind::Member) {
+            const auto& member = access.steps[firstStep++];
+            selected = constantMemberStep(selected, member.member, loc(member.owner)).type;
+            leaf += "." + member.member;
+        }
+        auto current = readInlineValue(*scope_.inlineContext, symbol->id, selected, leaf);
+        if (!current) throwUnsupported("'" + root.name + leaf + "' is not a constant", root.loc);
+        what = "Inlined formal '" + root.name + leaf + "'";
+        value = std::move(*current);
     } else {
         const auto* first = access.steps.empty() ? nullptr : &access.steps.front();
         if (first && first->kind == AccessStep::Kind::Member &&
@@ -1745,6 +1837,9 @@ Type ConstEvaluator::primaryType(const ExpressionSyntax* expr) const {
                 throwUnsupported(
                     "Only $clog2 and $bits are supported in constant system-function calls",
                     loc(expr));
+            }
+            if (scope_.checkSelfDeterminedOperands && systemName == "$clog2") {
+                (void)selfType(singleOrderedSystemFunctionArg(invocation, systemName));
             }
             return Type::makeInteger(32, true);  // both return an integer
         }

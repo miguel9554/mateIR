@@ -28,6 +28,7 @@
 #include <utility>
 
 namespace slang::syntax {
+struct DataTypeSyntax;
 struct FunctionDeclarationSyntax;
 }
 
@@ -37,6 +38,7 @@ namespace mate {
 using NamedTypeRegistry  = std::map<std::string, Type>;
 // Map from enum member name → its value, typed as its enum
 using EnumMemberMap = std::map<std::string, ConstantValue>;
+struct ResolutionContext;
 
 // The scope constant evaluation and type resolution resolve names in. Every name (constant,
 // enum member, genvar, typedef) is looked up through the symbol table from `scope`: own
@@ -50,10 +52,18 @@ struct ConstScope {
     struct ConstantBudget* budget = nullptr;
     bool allowFunctionCalls = true;
     const SourceLoc* moduleConstantCall = nullptr;
+    bool checkSelfDeterminedOperands = false;
+    const ResolutionContext* inlineContext = nullptr;
 
     ConstScope withoutFunctionCalls() const {
         ConstScope result = *this;
         result.allowFunctionCalls = false;
+        return result;
+    }
+
+    ConstScope withoutInlineValues() const {
+        ConstScope result = *this;
+        result.inlineContext = nullptr;
         return result;
     }
 };
@@ -146,6 +156,13 @@ struct WriteEnv {
     WrittenRanges arm_written;
 };
 
+struct InlineFormalValues {
+    std::set<SymbolId> formalIds;
+    // Constant expressions whose value has a non-CONST DFG driver before optimization.
+    // Key by the driver as well as the leaf so a write or branch merge cannot reuse old bits.
+    std::map<std::pair<TargetKey, const DFGNode*>, ConstantValue> constants;
+};
+
 // Elaboration-time view of an interface-typed module port after lowering.
 // Members become ModuleNodes named "<port>.<member>"; directions come from the
 // declaration-site modport. Interface parameters become qualified module
@@ -208,6 +225,7 @@ struct ResolutionState {
     SymbolTable* symbols = nullptr;
     ScopeId current_scope = InvalidScope;
     std::set<SymbolId> flattened_struct_array_symbols;
+    InlineFormalValues* inlineFormals = nullptr;
 
     // The scope constant evaluation and type resolution resolve names in.
     ConstScope constScope() const {
@@ -316,6 +334,12 @@ struct ResolutionContext : ResolutionState {
     const PackageRegistry& pkgRegistry;
     // Module lookup and global imports (needed for hierarchy instantiation in generate)
     const ModuleLookup& moduleLookup;
+
+    ConstScope inlineValueScope() const {
+        auto scope = constScope();
+        if (inlineFormals) scope.inlineContext = this;
+        return scope;
+    }
 
     // Root context (module level). Everything not listed is default-initialized.
     ResolutionContext(DFG& graph_, Module* thisModule_,
@@ -431,6 +455,12 @@ struct ExprValue {
     // one-element range of a struct array is also a single struct.
     bool range_value = false;
 };
+
+ExprValue scalarizeExprValue(ExprValue value, const std::optional<SourceLoc>& loc,
+                             ResolutionContext& ctx);
+
+const slang::syntax::DataTypeSyntax* expressionDataType(
+    const slang::syntax::ExpressionSyntax& expr);
 
 // The leaf types of aggregate `type`, in collectAggregateLeafPlan order.
 std::vector<Type> aggregateLeafTypes(const Type& type);

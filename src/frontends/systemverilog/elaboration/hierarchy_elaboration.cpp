@@ -225,7 +225,7 @@ static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
 }
 
 // Slang uses the expression slot for an explicit data type or an ambiguous name.
-static const DataTypeSyntax* parameterActualDataType(const ExpressionSyntax& expr) {
+const DataTypeSyntax* expressionDataType(const ExpressionSyntax& expr) {
     switch (expr.kind) {
         case SyntaxKind::BitType:
         case SyntaxKind::LogicType:
@@ -262,7 +262,7 @@ static const DataTypeSyntax* parameterActualDataType(const ExpressionSyntax& exp
 static Type resolveTypeParamOverride(const ExpressionSyntax& expr, const std::string& paramName,
                                      const ParameterContext& evalCtx, const PackageRegistry& pkgRegistry,
                                      const slang::SourceManager& sm, const ConstScope& scope) {
-    if (const auto* dataType = parameterActualDataType(expr)) {
+    if (const auto* dataType = expressionDataType(expr)) {
         return resolveType(*dataType, evalCtx, scope, &pkgRegistry, &sm);
     }
     switch (expr.kind) {
@@ -322,7 +322,7 @@ InstanceParamOverrides parseParameterValueAssignment(
                 throw CompilerError(
                     "Named parameter '" + paramName + "' has no value", loc);
             }
-            if (parameterActualDataType(*named.expr)) {
+            if (expressionDataType(*named.expr)) {
                 throw CompilerError("Value parameter '" + paramName + "' requires a value",
                                     resolveSourceLoc(*named.expr, sm));
             }
@@ -844,18 +844,16 @@ void resolveNamedPortConnection(
 
     // Check if input
     if (subInputNames.contains(portName)) {
-        if (!named.expr) {
-            if (named.openParen.kind != slang::parsing::TokenKind::Unknown)
-                throw CompilerError(
-                    "Input port '" + portName + "' requires a connection expression",
-                    resolveSourceLoc(named, ctx.sm));
+        const auto* port = findInputNode(resolvedSub, portName);
+        if (!port) throw CompilerError("Input port '" + portName + "' not found");
+        const bool aggregate = port->type.isStruct() || !port->type.unpacked_dims.empty();
+        if (!named.expr && named.openParen.kind != slang::parsing::TokenKind::Unknown) {
+            throw CompilerError(
+                "Input port '" + portName + "' requires a connection expression",
+                resolveSourceLoc(named, ctx.sm));
+        }
+        if (!named.expr && !aggregate) {
             // .portName (no parens) = implicit connection to same-named signal
-            auto* port = findInputNode(resolvedSub, portName);
-            if (!port) throw CompilerError("Input port '" + portName + "' not found");
-            if (port->type.isStruct() || !port->type.unpacked_dims.empty())
-                throw CompilerError(
-                    "Implicit port connection for aggregate input port '" + portName + "' not supported",
-                    resolveSourceLoc(named, ctx.sm));
             auto* driver = lookupNamedNodeInModule(ctx, portName);
             if (!driver) throw CompilerError(
                 "Cannot find signal '" + portName + "' for implicit port connection",
@@ -882,11 +880,10 @@ void resolveNamedPortConnection(
             }
             return;
         }
-        auto* expr = extractPortExpr(*named.expr);
-        auto* port = findInputNode(resolvedSub, portName);
-        if (!port) throw CompilerError("Input port '" + portName + "' not found");
+        const IdentifierNameSyntax implicitExpr(named.name);
+        const ExpressionSyntax* expr = named.expr ? extractPortExpr(*named.expr) : &implicitExpr;
 
-        if (port->type.isStruct() || !port->type.unpacked_dims.empty()) {
+        if (aggregate) {
             ExprValue value = buildValueForTargetType(
                 expr, port->type, ctx, resolveSourceLoc(*expr, ctx.sm));
             bindInputPortLeaves(binding, *port, value, resolveSourceLoc(*expr, ctx.sm));

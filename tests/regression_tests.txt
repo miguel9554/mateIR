@@ -847,3 +847,16 @@ runtime_index_prefix_conflict_fail FAIL runtime_index_prefix_conflict_fail.sv:8:
 runtime_index_async_reset_fail FAIL runtime_index_async_reset_fail.sv:8: && flop 'v[1]' is not assigned a constant in its async reset branch
 runtime_index_oob PASS
 runtime_index_comb_unassigned_fail FAIL runtime_index_comb_unassigned_fail.sv:8: && Dynamic write has no prior value for v[1]
+
+chs_inline_formals PASS
+chs_power_of_two PASS
+chs_hw_queries PASS
+chs_implicit_aggregate PASS
+chs_struct_destructure PASS
+chs_div_nonpower_fail FAIL chs_div_nonpower_fail.sv:2: && Runtime division and modulo require a positive power-of-two divisor
+chs_div_zero_fail FAIL chs_div_zero_fail.sv:2: && Division by zero
+chs_clog2_signal_fail FAIL chs_clog2_signal_fail.sv:2: && $clog2 requires a constant argument
+chs_formal_dimension_fail FAIL chs_formal_dimension_fail.sv:3: && 'n' is not a constant
+chs_unpacked_destructure_fail FAIL chs_unpacked_destructure_fail.sv:6: && LHS concatenation requires a packed RHS
+chs_compound_runtime_divisor_fail FAIL chs_compound_runtime_divisor_fail.sv:5: && DIV operation requires constant operands
+chs_predefined_int_selects PASS

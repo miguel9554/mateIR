@@ -101,8 +101,6 @@ static ExprValue buildStructLiteralExprValue(const AssignmentPatternExpressionSy
                                              ResolutionContext& ctx,
                                              const std::optional<SourceLoc>& loc,
                                              const ExpressionSyntax* forcedDefault = nullptr);
-static ExprValue scalarizeExprValue(ExprValue value, const std::optional<SourceLoc>& loc,
-                                    ResolutionContext& ctx);
 static ExprValue buildPackedArrayPatternExprValue(
     const AssignmentPatternExpressionSyntax& patternExpr,
     const Type& targetType,
@@ -1206,6 +1204,7 @@ struct ContextChain {
     std::unordered_map<const ExpressionSyntax*, Leaf> leaves;
     std::unordered_map<const ExpressionSyntax*, DFGNode*> conditions;
     std::unordered_map<const ExpressionSyntax*, DFGNode*> shiftCounts;  // self-determined
+    std::set<const ExpressionSyntax*> runtimeDivisions;
     // The context accepts an unpacked aggregate operand (== / !=, a type cast): such a leaf, the
     // root itself or an arm of a root `?:`, is kept whole in `aggregates` instead of being
     // rejected as non-integral (emitAggregate). The operand's type is known only once it is built.
@@ -1322,17 +1321,35 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
         case SyntaxKind::DivideExpression:
         case SyntaxKind::ModExpression:
         case SyntaxKind::PowerExpression: {
-            // Constant only: a leaf typed by its self type, valued at the chain's context.
+            // Preserve the constant path. A runtime quotient or remainder needs its
+            // operands in the same chain so the enclosing context determines their sign.
+            auto scope = ctx.inlineValueScope().withoutFunctionCalls();
+            scope.checkSelfDeterminedOperands = expr->kind != SyntaxKind::PowerExpression;
             Type self;
             try {
-                self = constantSelfType(expr, ctx.params, &ctx.pkgRegistry, ctx.constScope().withoutFunctionCalls(),
-                                        &ctx.sm);
+                self = constantSelfType(expr, ctx.params, &ctx.pkgRegistry, scope, &ctx.sm);
             } catch (const NotConstant&) {
-                const char* op = expr->kind == SyntaxKind::DivideExpression ? "DIV"
-                                 : expr->kind == SyntaxKind::ModExpression  ? "MOD"
-                                                                            : "POWER";
-                throw CompilerError(std::format("{} operation requires constant operands", op),
-                                    resolveSourceLoc(*expr, ctx.sm));
+                const auto loc = resolveSourceLoc(*expr, ctx.sm);
+                if (expr->kind == SyntaxKind::PowerExpression) {
+                    throw CompilerError("POWER operation requires constant operands", loc);
+                }
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                const bool divide = expr->kind == SyntaxKind::DivideExpression;
+                Type divisor;
+                try {
+                    auto divisorScope = ctx.inlineValueScope();
+                    divisorScope.checkSelfDeterminedOperands = true;
+                    divisor = constantSelfType(binary.right, ctx.params, &ctx.pkgRegistry,
+                                               divisorScope, &ctx.sm);
+                } catch (const NotConstant&) {
+                    throw CompilerError(divide ? "DIV operation requires constant operands"
+                                               : "MOD operation requires constant operands", loc);
+                }
+                chain.addLeaf(stripParens(binary.right), ContextChain::Leaf{}, divisor);
+                collectContextChain(binary.left, chain, divide ? "DIV" : "MOD");
+                chain.runtimeDivisions.insert(expr);
+                chain.hasRightShift = true;
+                return;
             }
             ExprValue value;
             value.type = self;
@@ -1361,7 +1378,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
 BitVectorValue foldedLeafValue(const ExpressionSyntax* expr, const ContextChain& chain) {
     auto& ctx = chain.ctx;
     return evaluateConstantAt(expr, std::max(chain.width, chain.maxWidth()), chain.chainSigned,
-                              ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm)
+                              ctx.params, &ctx.pkgRegistry, ctx.inlineValueScope(), &ctx.sm)
         .resized(chain.width, chain.chainSigned);
 }
 
@@ -1375,6 +1392,51 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
         node->loc = loc;
         return node;
     };
+    if (chain.runtimeDivisions.contains(expr)) {
+        const auto& binary = expr->as<BinaryExpressionSyntax>();
+        const bool divide = expr->kind == SyntaxKind::DivideExpression;
+        BitVectorValue divisor;
+        try {
+            divisor = evaluateConstantAt(binary.right, chain.width, chain.chainSigned,
+                                         ctx.params, &ctx.pkgRegistry,
+                                         ctx.inlineValueScope(), &ctx.sm);
+        } catch (const NotConstant&) {
+            throw CompilerError(divide ? "DIV operation requires constant operands"
+                                       : "MOD operation requires constant operands", loc);
+        }
+        if (divisor.isZero()) {
+            throw CompilerError(divide ? "Division by zero" : "Modulo by zero", loc);
+        }
+        const auto mask = divisor.sub(BitVectorValue::fromU64(1, chain.width, chain.chainSigned));
+        if (!divisor.bitwiseAnd(mask).isZero() ||
+            (chain.chainSigned && divisor.getBit(chain.width - 1))) {
+            throw CompilerError("Runtime division and modulo require a positive power-of-two divisor",
+                                loc);
+        }
+        int shift = 0;
+        while (!divisor.getBit(shift)) ++shift;
+        DFGNode* lhs = emitContextChain(binary.left, chain);
+        if (shift == 0) {
+            return divide ? lhs : finish(ctx.graph.constant(mask));
+        }
+        auto* maskNode = finish(ctx.graph.constant(mask));
+        auto* count = ctx.graph.constant(shift);
+        if (!chain.chainSigned) {
+            return finish(divide ? ctx.graph.shr(lhs, count)
+                                 : ctx.graph.bitwiseAnd(lhs, maskNode));
+        }
+        // Arithmetic shift rounds down. Bias negative dividends by 2**shift - 1
+        // before shifting to truncate toward zero, then recover the signed remainder.
+        auto* negative = ctx.graph.slice(lhs, chain.width - 1, chain.width - 1);
+        negative->type = dfgWidthType(1);
+        negative->loc = loc;
+        auto* zero = finish(ctx.graph.constant(BitVectorValue::zero(chain.width, true)));
+        auto* bias = finish(ctx.graph.mux(negative, maskNode, zero));
+        auto* adjusted = finish(ctx.graph.add(lhs, bias));
+        auto* quotient = finish(ctx.graph.asr(adjusted, count));
+        if (divide) return quotient;
+        return finish(ctx.graph.sub(lhs, finish(ctx.graph.shl(quotient, count))));
+    }
     if (isContextChainKind(expr->kind)) {
         switch (*ieee::operatorForm(expr->kind)) {
             case ieee::OperatorForm::Arithmetic: {
@@ -2457,8 +2519,8 @@ ExprValue buildScalarExprValue(
 }
 
 // A packed struct used as an integral operand is flattened.
-static ExprValue scalarizeExprValue(ExprValue value, const std::optional<SourceLoc>& loc,
-                                    ResolutionContext& ctx) {
+ExprValue scalarizeExprValue(ExprValue value, const std::optional<SourceLoc>& loc,
+                             ResolutionContext& ctx) {
     if (value.type.isUnpackedStruct()) {
         throw CompilerError("unpacked struct '" + value.type.structInfo().type_name +
                                 "' cannot be used as an integral operand (IEEE 1800-2023 7.2.1)",
@@ -3237,13 +3299,7 @@ ExprValue buildExprScalarImpl(
             return buildSelfDeterminedChain(expr, ctx);
 
         case SyntaxKind::DivideExpression:
-            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
-            // located error).
-            return buildSelfDeterminedChain(expr, ctx);
-
         case SyntaxKind::ModExpression:
-            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
-            // located error).
             return buildSelfDeterminedChain(expr, ctx);
 
         case SyntaxKind::EqualityExpression:
@@ -3328,28 +3384,51 @@ ExprValue buildExprScalarImpl(
             if (invocation.left->kind == SyntaxKind::SystemName) {
                 const std::string sysName(
                     invocation.left->as<SystemNameSyntax>().systemIdentifier.valueText());
-                if (sysName == "$bits") {
-                    const auto* argument = singleOrderedSystemFunctionArg(invocation, "$bits");
-                    int64_t width = 0;
-                    if (auto staticWidth = staticBitsWidth(
+                if (sysName == "$clog2") {
+                    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+                    try {
+                        const auto bits = evaluateConstantAt(expr, 32, true, ctx.params,
+                            &ctx.pkgRegistry, ctx.inlineValueScope(), &ctx.sm);
+                        auto* node = ctx.graph.constant(bits);
+                        node->type = dfgWidthType(32);
+                        node->loc = loc;
+                        return scalarValue(Type::makeInteger(32, true), node);
+                    } catch (const NotConstant&) {
+                        throw CompilerError("$clog2 requires a constant argument", loc);
+                    }
+                }
+                if (sysName == "$bits" || sysName == "$high") {
+                    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+                    const auto* argument = singleOrderedSystemFunctionArg(invocation, sysName, loc);
+                    Type type;
+                    if (auto staticType = staticSystemOperandType(
                             argument, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm)) {
-                        width = *staticWidth;
+                        type = std::move(*staticType);
+                    } else if (sysName == "$high" && expressionDataType(*argument)) {
+                        type = resolveType(argument->as<DataTypeSyntax>(), ctx.params,
+                                           ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
                     } else {
                         // Only the argument's type is used; it is never evaluated, so reading
                         // not-yet-assigned bits of it is legal.
                         const bool saved = ctx.in_unevaluated_operand;
                         ctx.in_unevaluated_operand = true;
                         try {
-                            width = bitstreamWidth(buildExprValue(argument, ctx).type);
+                            type = buildExprValue(argument, ctx).type;
                         } catch (...) {
                             ctx.in_unevaluated_operand = saved;
                             throw;
                         }
                         ctx.in_unevaluated_operand = saved;
                     }
-                    auto* node = ctx.graph.constant(width);
+                    if (sysName == "$high" && type.width <= 0 && type.unpacked_dims.empty()) {
+                        throw CompilerError("$high requires an integral or array argument", loc);
+                    }
+                    const int64_t result = sysName == "$bits" ? bitstreamWidth(type)
+                        : type.unpacked_dims.empty() && type.packed_dims.empty()
+                            ? type.width - 1 : std::max(type.outerDim().left, type.outerDim().right);
+                    auto* node = ctx.graph.constant(result);
                     node->type = dfgWidthType(32);
-                    node->loc = resolveSourceLoc(*expr, ctx.sm);
+                    node->loc = loc;
                     return scalarValue(Type::makeInteger(32, true), node);
                 }
                 if (sysName == "$signed" || sysName == "$unsigned") {

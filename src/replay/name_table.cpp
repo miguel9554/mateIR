@@ -53,7 +53,6 @@ std::vector<Dimension> parseDims(const std::string& s, const std::string& what) 
 // width keeps its declared range; a scalar has none; every other packed value (several dimensions, struct,
 // enum, an atom type) is one vector and is written [W-1:0].
 std::string rangeOf(const Type& t) {
-    // (the atom types byte / int / longint carry a one-element placeholder dimension that does not describe their width)
     if (t.kind == TypeKind::Integer && t.packed_dims.size() == 1 && t.packed_dims[0].size() == t.width) {
         return std::format("[{}:{}]", t.packed_dims[0].left, t.packed_dims[0].right);
     }

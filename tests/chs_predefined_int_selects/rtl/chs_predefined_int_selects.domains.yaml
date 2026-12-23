@@ -1,0 +1,15 @@
+module_name: chs_predefined_int_selects
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a
+    - index
+    - y
+    - z

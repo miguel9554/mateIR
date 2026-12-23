@@ -112,7 +112,15 @@ void requireBitstreamCastSize(const Type& from, int64_t fromBits, const Type& to
 
 const slang::syntax::ExpressionSyntax* singleOrderedSystemFunctionArg(
     const slang::syntax::InvocationExpressionSyntax& invocation,
-    std::string_view functionName);
+    std::string_view functionName,
+    const std::optional<SourceLoc>& loc = std::nullopt);
+
+std::optional<Type> staticSystemOperandType(
+    const slang::syntax::ExpressionSyntax* expr,
+    const ParameterContext& ctx,
+    const PackageRegistry* pkgRegistry,
+    const ConstScope& scope,
+    const slang::SourceManager* sm);
 
 std::optional<int64_t> staticBitsWidth(
     const slang::syntax::ExpressionSyntax* expr,

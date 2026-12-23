@@ -154,12 +154,12 @@ void recordExpr(std::string_view syntaxKind, const DFGNode& node, const Type& ie
 void compareRecorded(const DFG& graph, std::string_view passName) {
     for (const auto& nodePtr : graph.nodes) {
         const DFGNode& n = *nodePtr;
-        if (!n.loc || !n.hasType()) continue;
+        if (!n.loc || !n.hasWidth()) continue;
         auto it = g_recorded.find({n.loc->str(), to_string(n.kind())});
         if (it == g_recorded.end()) continue;
         bool matched = false;
         for (const auto& r : it->second) {
-            if (r.type.width == n.type->width) {  // node types are width-only
+            if (r.type.width == n.width()) {  // node types are width-only
                 matched = true;
                 break;
             }
@@ -168,7 +168,7 @@ void compareRecorded(const DFG& graph, std::string_view passName) {
         const Recorded& r = it->second.front();
         std::cerr << "[ieee-type-check] " << passName << " " << r.syntaxKind
                   << " node=" << to_string(n.kind()) << " ieee=" << describe(r.type)
-                  << " node_width=" << n.type->width << " candidates=" << it->second.size()
+                  << " node_width=" << n.width() << " candidates=" << it->second.size()
                   << " at " << n.loc->str() << "\n";
     }
 }

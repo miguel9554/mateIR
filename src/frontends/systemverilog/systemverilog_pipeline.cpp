@@ -361,7 +361,6 @@ void runMateIRPipeline(MateIR& ir,
             }
 
             if (checkDfgTypesMode == DfgTypeCheckMode::Check) {
-                assertDfgNodeTypeShape(*module.dfg, std::format("{:02}_{}", number, passName));
                 assertDfgContracts(*module.dfg, std::format("{:02}_{}", number, passName),
                                    module.name,
                                    passName == "type_propagation" ? &typesBefore : nullptr);

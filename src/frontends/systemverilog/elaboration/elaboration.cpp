@@ -867,7 +867,7 @@ static DFGNode* buildRelativeSliceExpr(ResolutionContext& ctx,
         relLow->loc = *loc;
     }
     auto* idx = ctx.graph.slice(slice.expr, relHigh, relLow);
-    idx->type = dfgWidthType(static_cast<int>(subHigh - subLow + 1));
+    idx->value_width = static_cast<int>(subHigh - subLow + 1);
     if (loc) idx->loc = *loc;
     return idx;
 }
@@ -909,9 +909,9 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
         if (holdNode && !placeholder) {
             held = ctx.graph.slice(holdNode, ctx.graph.constant(high), ctx.graph.constant(low));
         } else {
-            held = ctx.graph.x(Type::makeInteger(static_cast<int>(high - low + 1), state.type.isSigned()));
+            held = ctx.graph.x(static_cast<int>(high - low + 1));
         }
-        held->type = dfgWidthType(static_cast<int>(high - low + 1));
+        held->value_width = static_cast<int>(high - low + 1);
         if (loc) held->loc = *loc;
         return held;
     };
@@ -928,7 +928,7 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
         }
         if (pieces.size() == 1) return pieces.front();
         auto* concat = ctx.graph.concat(pieces);
-        concat->type = dfgWidthType(static_cast<int>(high - low + 1));
+        concat->value_width = static_cast<int>(high - low + 1);
         if (loc) concat->loc = *loc;
         return concat;
     };
@@ -948,7 +948,7 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
         parts.push_back(makeHold(0, nextHigh));
     }
     auto* driver = ctx.graph.concat(parts);
-    driver->type = dfgWidthType(state.type);
+    driver->value_width = state.type.width;
     if (loc) driver->loc = *loc;
     return driver;
 }
@@ -1102,7 +1102,7 @@ static DFGNode* baseValueSlice(ResolutionContext& ctx, DFGNode* base, int64_t wi
                                int64_t low, int64_t high, const std::optional<SourceLoc>& loc) {
     if (low == 0 && high == width - 1) return base;
     auto* held = ctx.graph.slice(base, ctx.graph.constant(high), ctx.graph.constant(low));
-    held->type = dfgWidthType(static_cast<int>(high - low + 1));
+    held->value_width = static_cast<int>(high - low + 1);
     if (loc) held->loc = *loc;
     return held;
 }
@@ -1124,7 +1124,7 @@ static bool collectRangeParts(ResolutionContext& ctx,
     if (si == sources.size()) {
         if (!base) {
             if (allowUnknown) {
-                parts.push_back(ctx.graph.x(dfgWidthType(static_cast<int>(high - low + 1))));
+                parts.push_back(ctx.graph.x(static_cast<int>(high - low + 1)));
                 return true;
             }
             undriven = {high, low};
@@ -1182,7 +1182,7 @@ static DFGNode* fillRange(ResolutionContext& ctx,
     }
     if (parts.size() == 1) return parts.front();
     auto* concat = ctx.graph.concat(parts);
-    concat->type = dfgWidthType(static_cast<int>(high - low + 1));
+    concat->value_width = static_cast<int>(high - low + 1);
     if (loc) concat->loc = *loc;
     return concat;
 }
@@ -1237,8 +1237,7 @@ static std::optional<PartialTargetState> buildXPartialState(
     PartialTargetState state{targetType, {}};
     for (const auto& [lo, hi] : merged) {
         const bool whole = lo == 0 && hi == targetType.width - 1;
-        auto* x = ctx.graph.x(whole ? targetType
-                                    : Type::makeInteger(static_cast<int>(hi - lo + 1), targetType.isSigned()));
+        auto* x = ctx.graph.x(whole ? targetType.width : static_cast<int>(hi - lo + 1));
         if (loc) x->loc = *loc;
         state.slices.push_back({lo, hi, x, std::nullopt, std::nullopt});
     }
@@ -1393,7 +1392,7 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
             }
             if (selected == result) continue;
             auto* mux = ctx.graph.mux(branches[i].condition, selected, result);
-            mux->type = dfgWidthType(static_cast<int>(high - low + 1));
+            mux->value_width = static_cast<int>(high - low + 1);
             mux->loc = loc;
             result = mux;
         }
@@ -1772,7 +1771,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
         PartialTargetState merged;
         merged.type = targetType;
         const Built built = build(stateData);
-        if (built.isMux) built.node->type = dfgWidthType(static_cast<int>(high - low + 1));
+        if (built.isMux) built.node->value_width = static_cast<int>(high - low + 1);
         merged.slices.push_back({low, high, built.node, std::nullopt, std::nullopt});
         if (ctx.returned_key && isLocalKey(ctx, signalName) && signalName != *ctx.returned_key) {
             std::vector<AssignmentArm> assignmentArms;
@@ -1892,11 +1891,11 @@ static DFGNode* normalizeCaseMatchExpr(ResolutionContext& ctx,
 static void requireRunWidth(const std::string& targetName, const PartialSliceDriver& run,
                             const std::optional<SourceLoc>& loc) {
     const int64_t width = run.high - run.low + 1;
-    if (!run.expr || !run.expr->hasType() || run.expr->type->width != width) {
+    if (!run.expr || !run.expr->hasWidth() || run.expr->width() != width) {
         throw CompilerError(
             std::format("Write to bits [{}:{}] of '{}' needs a {}-bit value, got {}", run.high, run.low,
                         targetName, width,
-                        run.expr && run.expr->hasType() ? std::to_string(run.expr->type->width)
+                        run.expr && run.expr->hasWidth() ? std::to_string(run.expr->width())
                                                         : std::string("an untyped expression")),
             loc);
     }
@@ -2174,15 +2173,15 @@ static DFGNode* indexAtCompareWidth(ResolutionContext& ctx, DFGNode* idxNode, co
         for (int b = 0; b < idxWidth; ++b) indices.push_back(b);
         for (int b = 0; b < extra; ++b) indices.push_back(idxWidth - 1);
         auto* ext = ctx.graph.slice(idxNode, std::move(indices));
-        ext->type = dfgWidthType(target);
+        ext->value_width = target;
         ext->loc = loc;
         return ext;
     }
     auto* pad = ctx.graph.constant(BitVectorValue::fromU64(0, extra, false));
-    pad->type = Type::makeInteger(extra, false);
+    pad->value_width = extra;
     pad->loc = loc;
     auto* ext = ctx.graph.concat(std::vector<DFGNode*>{pad, idxNode});
-    ext->type = Type::makeInteger(target, false);
+    ext->value_width = target;
     ext->loc = loc;
     return ext;
 }
@@ -2200,7 +2199,7 @@ static DFGNode* constantAtWidth(ResolutionContext& ctx, int64_t value, int width
     uint64_t raw = static_cast<uint64_t>(value);
     if (width < 64) raw &= (uint64_t(1) << width) - 1;
     auto* c = ctx.graph.constant(BitVectorValue::fromU64(raw, width, false));
-    c->type = dfgWidthType(width);
+    c->value_width = width;
     c->loc = loc;
     return c;
 }
@@ -2217,16 +2216,16 @@ static int64_t runtimeIndexLowerBound(const ExprValue& index) {
     const auto operands = index.scalar->binaryInputs();
     const auto lowerBound = [&](const DFGOutput& literal, const DFGOutput& variable) -> int64_t {
         if (literal.port || variable.port || literal.node->kind() != DFGOp::CONST ||
-            !literal.node->type || literal.node->type->width >= 64 || !variable.node->type) {
+            !literal.node->hasWidth() || literal.node->width() >= 64 || !variable.node->hasWidth()) {
             return 0;
         }
         const uint64_t base = literal.node->constValue().toInt64("unsigned index offset");
-        int variableBits = variable.node->type->width;
+        int variableBits = variable.node->width();
         if (variable.node->kind() == DFGOp::CONCAT) {
             for (const auto& part : variable.node->concatParts()) {
-                if (part.port || part.node->kind() != DFGOp::CONST || !part.node->type ||
+                if (part.port || part.node->kind() != DFGOp::CONST || !part.node->hasWidth() ||
                     !part.node->constValue().isZero()) break;
-                variableBits -= part.node->type->width;
+                variableBits -= part.node->width();
             }
         }
         if (variableBits < 0 || variableBits > width) return 0;
@@ -2249,16 +2248,16 @@ static DFGNode* sliceWriteSegment(ResolutionContext& ctx, DFGNode* source, int64
     if (source->kind() == DFGOp::CONCAT) {
         int64_t end = 0;
         for (const auto& input : source->concatParts()) {
-            if (input.port != 0 || !input.node->type || input.node->type->width <= 0) {
+            if (input.port != 0 || !input.node->hasWidth() || input.node->width() <= 0) {
                 end = 0;
                 break;
             }
-            end += input.node->type->width;
+            end += input.node->width();
         }
         if (low + width <= end) {
             std::vector<DFGNode*> parts;
             for (const auto& input : source->concatParts()) {
-                const int64_t start = end - input.node->type->width;
+                const int64_t start = end - input.node->width();
                 const int64_t a = std::max(start, low);
                 const int64_t b = std::min(end, low + width);
                 if (a < b) {
@@ -2269,14 +2268,14 @@ static DFGNode* sliceWriteSegment(ResolutionContext& ctx, DFGNode* source, int64
             }
             if (parts.size() == 1) return parts.front();
             auto* concat = ctx.graph.concat(parts);
-            concat->type = dfgWidthType(static_cast<int>(width));
+            concat->value_width = static_cast<int>(width);
             concat->loc = loc;
             return concat;
         }
     }
     auto* slice = ctx.graph.slice(source, ctx.graph.constant(low + width - 1),
                                   ctx.graph.constant(low));
-    slice->type = dfgWidthType(static_cast<int>(width));
+    slice->value_width = static_cast<int>(width);
     slice->loc = loc;
     return slice;
 }
@@ -2454,14 +2453,14 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
         if (!value.scalar && rhs.type.isPackedStruct() && rhs.type.unpacked_dims.empty() &&
             !rhs.leaves.empty()) {
             value.scalar = ctx.graph.concat(rhs.leaves);
-            value.scalar->type = dfgWidthType(rhs.type.width);
+            value.scalar->value_width = rhs.type.width;
             value.scalar->loc = loc;
-            value.type = *value.scalar->type;
+            value.type = Type::makeInteger(rhs.type.width, false);
         }
         if (!value.scalar || !place.type.unpacked_dims.empty() || place.type.isUnpackedStruct()) {
             throw CompilerError("Dynamic assignment requires a compatible value", loc);
         }
-        const Type target = place.type.isStruct() ? dfgWidthType(place.type.width) : place.type;
+        const Type target = place.type.isStruct() ? Type::makeInteger(place.type.width, false) : place.type;
         value = coerceAssignmentExprToWidth(ctx, value, target, loc);
         for (const auto& part : rhsLayout) {
             values.push_back(sliceWriteSegment(ctx, value.scalar, part.valueLow, part.width, loc));
@@ -2485,7 +2484,7 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
     auto* selector = selectors.front();
     if (selectors.size() > 1) {
         selector = ctx.graph.concat(selectors);
-        selector->type = dfgWidthType(selectorWidth);
+        selector->value_width = selectorWidth;
         selector->loc = loc;
     }
     struct Arm {
@@ -2601,7 +2600,7 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
         const int64_t low = touched.front().first;
         const int64_t end = touched.back().second;
         const auto slice = [&](DFGNode* node, int64_t offset, int64_t width) {
-            if (offset == 0 && node->type && node->type->width == width) return node;
+            if (offset == 0 && node->hasWidth() && node->width() == width) return node;
             return sliceWriteSegment(ctx, node, offset, width, loc);
         };
         std::vector<DFGMuxArm> arms;
@@ -2613,13 +2612,13 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
                 parts.push_back(data);
                 if (arm.low > low) parts.push_back(slice(previous, low, arm.low - low));
                 data = ctx.graph.concat(parts);
-                data->type = dfgWidthType(static_cast<int>(end - low));
+                data->value_width = static_cast<int>(end - low);
                 data->loc = loc;
             }
             arms.push_back({{arm.key}, DFGOutput(data)});
         }
         auto* mux = ctx.graph.mux(selector, std::move(arms), DFGOutput(slice(previous, low, end - low)), "", loc);
-        mux->type = dfgWidthType(static_cast<int>(end - low));
+        mux->value_width = static_cast<int>(end - low);
         mux->loc = loc;
         for (const auto& [first, last] : touched) {
             if (missing) {
@@ -2651,10 +2650,10 @@ static void rememberInlineConstant(InlineFormalValues& values, const TargetKey& 
 static void rememberInlineCompound(InlineFormalValues& values, const TargetKey& key,
                                    const DFGNode* node, const Type& type) {
     const auto knownBits = [&](const DFGNode* operand) -> std::optional<BitVectorValue> {
-        if (!operand->hasType() || !isEvaluableBitVectorType(*operand->type)) return std::nullopt;
+        if (!operand->hasWidth() || operand->width() <= 0) return std::nullopt;
         if (operand->kind() == DFGOp::CONST) return operand->constValue();
         for (const auto& [version, value] : values.constants) {
-            if (version.second == operand && value.type().width == operand->type->width) {
+            if (version.second == operand && value.type().width == operand->width()) {
                 return value.toBitVectorValue();
             }
         }
@@ -3018,7 +3017,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     slice = ctx.graph.slice(RHSvalue.scalar, highConst, lowConst);
                     slice->loc = assignLoc;
                     if (elem.selection.hasRangeSelect) {
-                        slice->type = dfgWidthType(static_cast<int>(part.width));
+                        slice->value_width = static_cast<int>(part.width);
                     }
                 }
                 const auto name = seqWriteName(elem.name, leaf.name.substr(elem.name.size()));
@@ -3152,10 +3151,10 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             DFGNode* wideIndex = indexAtCompareWidth(ctx, dynamicIndexNode, dynamicIndexType,
                                                      std::abs(static_cast<int64_t>(dynamicStep.dimension.right)),
                                                      32, assignLoc);
-            const int subWidth = wideIndex->type->width;
+            const int subWidth = wideIndex->width();
             dynamicIndexNode = ctx.graph.sub(
                 wideIndex, constantAtWidth(ctx, dynamicStep.dimension.right, subWidth, assignLoc));
-            dynamicIndexNode->type = dfgWidthType(subWidth);
+            dynamicIndexNode->value_width = subWidth;
             dynamicIndexType = Type::makeInteger(subWidth, true);
             dynamicIndexNode->loc = assignLoc;
         }
@@ -3303,7 +3302,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 auto* loNode = ctx.graph.constant(lo);
                 auto* hiNode = ctx.graph.constant(hi);
                 auto* sliceNode = ctx.graph.slice(RHSvalue.scalar, hiNode, loNode);
-                sliceNode->type = dfgWidthType(lhsPlan[i].leaf_type);
+                sliceNode->value_width = lhsPlan[i].leaf_type.width;
                 sliceNode->loc = assignLoc;
                 RHSvalue.leaves[i] = sliceNode;
                 RHSvalue.leaf_types.push_back(lhsPlan[i].leaf_type);
@@ -3350,7 +3349,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             throw CompilerError("struct/vector assignment is not supported", assignLoc);
         }
         RHSexprNode = ctx.graph.concat(RHSvalue.leaves);
-        RHSexprNode->type = Type::makeInteger(RHSvalue.type.width, false);
+        RHSexprNode->value_width = RHSvalue.type.width;
         RHSexprNode->loc = assignLoc;
     }
 
@@ -3398,7 +3397,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         auto sliceOf = [&](DFGNode* source, int64_t low, int64_t width) {
             auto* node = ctx.graph.slice(
                 source, ctx.graph.constant(low + width - 1), ctx.graph.constant(low));
-            node->type = Type::makeInteger(static_cast<int>(width), false);
+            node->value_width = static_cast<int>(width);
             node->loc = assignLoc;
             return node;
         };
@@ -3410,16 +3409,16 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         const int64_t maxMagnitude = std::max({dynamicStep.highIndex(), -lowIndex - 1, int64_t{0}});
         DFGNode* eqIndexNode = indexAtCompareWidth(ctx, dynamicBitSelectorNode, dynamicIndexType,
                                                    maxMagnitude, 1, assignLoc);
-        const int eqWidth = eqIndexNode->type->width;
+        const int eqWidth = eqIndexNode->width();
         for (int64_t k = lowIndex; k <= dynamicStep.highIndex(); ++k) {
             const int64_t offset = dynamicBase + std::llabs(k - dynamicStep.dimension.right) * stride;
 
             auto* condNode = ctx.graph.eq(eqIndexNode, constantAtWidth(ctx, k, eqWidth, assignLoc));
-            condNode->type = Type::makeInteger(1, false);
+            condNode->value_width = 1;
             condNode->loc = assignLoc;
 
             auto* newElem = ctx.graph.mux(condNode, RHSexprNode, sliceOf(currentDriver, offset, stride));
-            newElem->type = Type::makeInteger(static_cast<int>(stride), false);
+            newElem->value_width = static_cast<int>(stride);
             newElem->loc = assignLoc;
             elementDrivers[offset] = newElem;
         }
@@ -3437,7 +3436,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
         if (next > 0) parts.push_back(sliceOf(currentDriver, 0, next));
         DFGNode* result = ctx.graph.concat(parts);
-        result->type = dfgWidthType(dynamicBitTargetType);
+        result->value_width = dynamicBitTargetType.width;
         result->loc = assignLoc;
 
         // The result covers the whole target: commit through the single write path so live
@@ -3487,19 +3486,18 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         DFGNode* wideValue = RHSexprNode;
         if (dynamicRangeWidth < extWidth) {
             auto* padNode = ctx.graph.constant(0);
-            padNode->type = Type::makeInteger(
-                static_cast<int>(extWidth - dynamicRangeWidth), false);
+            padNode->value_width = static_cast<int>(extWidth - dynamicRangeWidth);
             padNode->loc = assignLoc;
             wideValue = ctx.graph.concat(std::vector<DFGNode*>{padNode, RHSexprNode});
-            wideValue->type = Type::makeInteger(static_cast<int>(extWidth), false);
+            wideValue->value_width = static_cast<int>(extWidth);
             wideValue->loc = assignLoc;
         }
         DFGNode* shifted = ctx.graph.shl(wideValue, dynamicRangeBaseNode);
-        shifted->type = Type::makeInteger(static_cast<int>(extWidth), false);
+        shifted->value_width = static_cast<int>(extWidth);
         shifted->loc = assignLoc;
         if (!dynamicRangeIsAscending && dynamicRangeWidth > 1) {
             shifted = ctx.graph.shr(shifted, ctx.graph.constant(dynamicRangeWidth - 1));
-            shifted->type = Type::makeInteger(static_cast<int>(extWidth), false);
+            shifted->value_width = static_cast<int>(extWidth);
             shifted->loc = assignLoc;
         }
 
@@ -3510,12 +3508,12 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             ctx, dynamicRangeBaseNode, dynamicIndexType, rangeMaxConst,
             dynamicIndexType.width < 32 ? dynamicIndexType.width + 1 : 1,
             assignLoc);
-        const int rangeWidth = rangeBase->type->width;
+        const int rangeWidth = rangeBase->width();
         DFGNode* windowEnd = nullptr;
         if (dynamicRangeIsAscending) {
             windowEnd = ctx.graph.add(
                 rangeBase, constantAtWidth(ctx, dynamicRangeWidth, rangeWidth, assignLoc));
-            windowEnd->type = Type::makeInteger(rangeWidth, false);
+            windowEnd->value_width = rangeWidth;
             windowEnd->loc = assignLoc;
         }
 
@@ -3539,29 +3537,29 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 condB = ctx.graph.lt(rangeBase,
                                      constantAtWidth(ctx, i + dynamicRangeWidth, rangeWidth, assignLoc));
             }
-            condA->type = dfgWidthType(bitType);
+            condA->value_width = bitType.width;
             condA->loc = assignLoc;
-            condB->type = dfgWidthType(bitType);
+            condB->value_width = bitType.width;
             condB->loc = assignLoc;
             auto* selected = ctx.graph.binaryOp(DFGOp::BITWISE_AND, condA, condB);
-            selected->type = dfgWidthType(bitType);
+            selected->value_width = bitType.width;
             selected->loc = assignLoc;
 
             auto* newBit = ctx.graph.slice(shifted, idxConst, idxConst);
-            newBit->type = dfgWidthType(bitType);
+            newBit->value_width = bitType.width;
             newBit->loc = assignLoc;
             auto* storageIndex = ctx.graph.constant(dynamicBase + i);
             auto* prevBit = ctx.graph.slice(currentDriver, storageIndex, storageIndex);
-            prevBit->type = dfgWidthType(bitType);
+            prevBit->value_width = bitType.width;
             prevBit->loc = assignLoc;
 
             auto* bitMux = ctx.graph.mux(selected, newBit, prevBit);
-            bitMux->type = dfgWidthType(bitType);
+            bitMux->value_width = bitType.width;
             bitMux->loc = assignLoc;
             parts.push_back(bitMux);
         }
         DFGNode* result = ctx.graph.concat(parts);
-        result->type = dfgWidthType(dynamicRangeTargetType);
+        result->value_width = dynamicRangeTargetType.width;
         result->loc = assignLoc;
 
         // The result covers every bit of the target, so it is a whole-target
@@ -3613,7 +3611,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     rememberInlineConstant(*ctx.inlineFormals, key, RHSexprNode, right,
                                            *assignmentTargetType, ctx);
                 } else if (compound && RHSexprNode == prebuiltRhs->scalar &&
-                           RHSexprNode->type->width == assignmentTargetType->width) {
+                           RHSexprNode->width() == assignmentTargetType->width) {
                     rememberInlineCompound(*ctx.inlineFormals, key, RHSexprNode, *assignmentTargetType);
                 }
             }
@@ -4042,7 +4040,7 @@ SubroutineResult inlineSubroutineCall(
             ExprValue value{.type = *returnVarType, .scalar = nullptr, .leaves = {},
                             .leaf_paths = {}};
             for (const auto& leaf : plan) {
-                DFGNode* leafX = ctx.graph.x(dfgWidthType(leaf.leaf_type.width));
+                DFGNode* leafX = ctx.graph.x(leaf.leaf_type.width);
                 leafX->loc = callLoc;
                 value.leaves.push_back(leafX);
                 value.leaf_paths.push_back(leaf.path);
@@ -4050,7 +4048,7 @@ SubroutineResult inlineSubroutineCall(
             value.leaf_types = aggregateLeafTypes(*returnVarType);
             aggregatePlaceholder = std::move(value);
         } else if (returnVarType) {
-            placeholder = ctx.graph.x(dfgWidthType(returnVarType->width));
+            placeholder = ctx.graph.x(returnVarType->width);
             placeholder->loc = callLoc;
         }
         auto& env = *ctx.write_env;
@@ -4067,7 +4065,7 @@ SubroutineResult inlineSubroutineCall(
         SymKind::SubroutineLocal, Type::makeInteger(1, false), SymbolTarget{}, callLoc), .leaf = ""};
     sub.not_returned = ctx.graph.constant(BitVectorValue::fromI64(0, 1, false));
     sub.returned = ctx.graph.constant(BitVectorValue::fromI64(1, 1, false));
-    sub.not_returned->type = sub.returned->type = dfgWidthType(1);
+    sub.not_returned->value_width = sub.returned->value_width = 1;
     writeWholeTarget(sub, *sub.returned_key, sub.not_returned, callLoc);
     resolveStatementSequence(decl->items.begin(), decl->items.end(), sub, [&](const SyntaxNode* item) {
         if (item->kind == SyntaxKind::DataDeclaration) {
@@ -4262,7 +4260,7 @@ void resolveExpressionStatementInPlace(
             rejectFrontendEnum(lhsValue, to_string(combined->kind()), loc);
             // A shift result takes the left operand's type (§11.4.10).
             combinedType = lhsValue.type;
-            combined->type = dfgWidthType(combinedType);
+            combined->value_width = combinedType.width;
         } else {
             // `x op= y` is `x = x op y`: the operation runs at x's width, both operands
             // converted by the chain sign (§11.8.2, signed only if x and y are both signed).
@@ -4278,7 +4276,7 @@ void resolveExpressionStatementInPlace(
             rejectFrontendEnum(lhsOperand, to_string(combined->kind()), loc);
             rejectFrontendEnum(rhsOperand, to_string(combined->kind()), loc);
             combinedType = Type::makeInteger(width, chainSigned);
-            combined->type = dfgWidthType(combinedType);
+            combined->value_width = combinedType.width;
         }
         combined->loc = loc;
         const ExprValue combinedValue{.type = combinedType, .scalar = combined,
@@ -4576,7 +4574,7 @@ void resolveCaseStatementInPlace(
             } else {
                 selectorNode = ctx.graph.concat(
                     std::vector<DFGNode*>(branchBits.rbegin(), branchBits.rend()));
-                selectorNode->type = Type::makeInteger(n, false);
+                selectorNode->value_width = n;
                 selectorNode->loc = caseLoc;
             }
             claims.emplace(n, kMuxKeyBudget, caseLoc, "case statement");
@@ -5334,7 +5332,7 @@ static void declareLocalAggregateValue(ResolutionContext& ctx,
     collectAggregateLeafPlan(type, name, {}, localLeafPlan);
     for (auto& leaf : localLeafPlan) {
         auto* node = ctx.graph.signal("", leaf.name);
-        node->type = dfgWidthType(leaf.leaf_type);
+        node->value_width = leaf.leaf_type.width;
         leaf.leaf = node;
         ctx.local_nodes[leaf.name] = node;
     }
@@ -6024,7 +6022,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         if (!parameter.value.isBits()) continue;  // e.g. real-valued
         parameter.dfg_node =
             graph.named_constant(parameter.value.toBitVectorValue(), "", parameter.name);
-        parameter.dfg_node->type = dfgWidthType(parameter.type);
+        parameter.dfg_node->value_width = parameter.type.width;
     }
 
     // Pre-populate module LOCALPARAMS
@@ -6038,7 +6036,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         auto* node =
             graph.named_constant(parameter.value.toBitVectorValue(), "", parameter.name);
         parameter.dfg_node = node;
-        node->type = dfgWidthType(parameter.type);
+        node->value_width = parameter.type.width;
     }
 
     // Pre-populate module INPUTS (ports only)

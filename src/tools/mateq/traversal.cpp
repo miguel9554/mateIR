@@ -78,9 +78,9 @@ Graph::Graph(const Index& index) : ix(index) {
 }
 
 int Graph::width(int n) const {
-    const auto& t = ix.nodes[n]->type;
+    const auto& t = ix.nodes[n]->value_width;
     if (!t) throw IRError(std::format("node {} has no width", n));
-    return t->width;
+    return *t;
 }
 
 bool Graph::isSource(int n) const {

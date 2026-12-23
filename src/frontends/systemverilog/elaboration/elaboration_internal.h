@@ -309,7 +309,7 @@ struct ResolutionState {
 
     DFGNode* sharedX(DFG& graph, int width) {
         auto [it, inserted] = shared_x->try_emplace(width, nullptr);
-        if (inserted) it->second = graph.x(dfgWidthType(width));
+        if (inserted) it->second = graph.x(width);
         return it->second;
     }
 };

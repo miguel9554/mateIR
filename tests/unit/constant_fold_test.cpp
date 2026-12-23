@@ -36,7 +36,7 @@ void require(bool condition, const std::string& message) {
 // DFG node types are width-only; `is_signed` documents the SystemVerilog intent of the test
 // (the signedness lives in the ops, e.g. slt / asr) and is not stored on the node.
 DFGNode* typed(DFGNode* node, int width, bool /*is_signed*/) {
-    node->type = dfgWidthType(width);
+    node->value_width = width;
     return node;
 }
 
@@ -56,7 +56,7 @@ DFGNode* output(DFG& graph, const std::string& name, DFGNode* driver,
 }
 
 DFGNode* output(DFG& graph, const std::string& name, DFGNode* driver) {
-    return output(graph, name, driver, driver->type->width, false);
+    return output(graph, name, driver, driver->width(), false);
 }
 
 using InputValues = std::map<const DFGNode*, BitVectorValue>;
@@ -111,8 +111,8 @@ void requirePreserved(DFG& graph, DFGNode* out, const std::vector<InputValues>& 
 
 std::vector<InputValues> allValues(const DFGNode* in) {
     std::vector<InputValues> result;
-    for (uint64_t v = 0; v < (uint64_t{1} << in->type->width); ++v) {
-        result.push_back({{in, BitVectorValue::fromU64(v, in->type->width, in->type->isSigned())}});
+    for (uint64_t v = 0; v < (uint64_t{1} << in->width()); ++v) {
+        result.push_back({{in, BitVectorValue::fromU64(v, in->width(), false)}});
     }
     return result;
 }
@@ -480,8 +480,8 @@ void muxCanonDoesNotMergeXArms() {
     DFG g;
     auto* sel = input(g, "s", 2, false);
     auto* a = input(g, "a", 8, false);
-    auto* x1 = typed(g.x(Type::makeInteger(8, false)), 8, false);
-    auto* x2 = typed(g.x(Type::makeInteger(8, false)), 8, false);
+    auto* x1 = typed(g.x(8), 8, false);
+    auto* x2 = typed(g.x(8), 8, false);
     auto* m = typed(g.mux(sel, {{{exactKey(0, 2)}, DFGOutput(a)},
                                 {{exactKey(1, 2)}, DFGOutput(x1)},
                                 {{exactKey(2, 2)}, DFGOutput(x2)}},
@@ -498,8 +498,8 @@ void muxCanonXArmNotDroppedAgainstDefault() {
     DFG g;
     auto* sel = input(g, "s", 1, false);
     auto* a = input(g, "a", 8, false);
-    auto* x1 = typed(g.x(Type::makeInteger(8, false)), 8, false);
-    auto* x2 = typed(g.x(Type::makeInteger(8, false)), 8, false);
+    auto* x1 = typed(g.x(8), 8, false);
+    auto* x2 = typed(g.x(8), 8, false);
     auto* m1 = typed(g.mux(sel, {{{exactKey(0, 1)}, DFGOutput(x1)}}, DFGOutput(a)), 8, false);
     auto* m2 = typed(g.mux(sel, {{{exactKey(0, 1)}, DFGOutput(a)}}, DFGOutput(x2)), 8, false);
     auto* o1 = output(g, "y1", m1);
@@ -780,7 +780,7 @@ struct RandomGraphBuilder {
     // A pool node of exactly `width` bits (equal-width contract), made when none exists.
     DFGNode* operandOfWidth(int width) {
         std::vector<DFGNode*> same;
-        for (auto* n : pool) if (n->type->width == width) same.push_back(n);
+        for (auto* n : pool) if (n->width() == width) same.push_back(n);
         if (!same.empty() && coin(75)) return same[rng() % same.size()];
         DFGNode* c = constant(g, randomPayload(), width, coin(50));
         pool.push_back(c);
@@ -807,24 +807,24 @@ struct RandomGraphBuilder {
             case 0: case 1: {
                 DFGOp op = kEqualWidth[rng() % std::size(kEqualWidth)];
                 DFGNode* lhs = pickOperand();
-                DFGNode* rhs = coin(15) ? lhs : operandOfWidth(lhs->type->width);
-                return typed(g.binaryOp(op, lhs, rhs), lhs->type->width, coin(50));
+                DFGNode* rhs = coin(15) ? lhs : operandOfWidth(lhs->width());
+                return typed(g.binaryOp(op, lhs, rhs), lhs->width(), coin(50));
             }
             case 2: {
                 DFGOp op = kCompare[rng() % std::size(kCompare)];
                 DFGNode* lhs = pickOperand();
-                DFGNode* rhs = coin(15) ? lhs : operandOfWidth(lhs->type->width);
+                DFGNode* rhs = coin(15) ? lhs : operandOfWidth(lhs->width());
                 return typed(g.binaryOp(op, lhs, rhs), 1, false);
             }
             case 3: {
                 DFGOp op = kShift[rng() % std::size(kShift)];
                 DFGNode* lhs = pickOperand();
-                return typed(g.binaryOp(op, lhs, pickOperand()), lhs->type->width, coin(50));
+                return typed(g.binaryOp(op, lhs, pickOperand()), lhs->width(), coin(50));
             }
             case 4: {
                 DFGOp op = kUnary[rng() % std::size(kUnary)];
                 DFGNode* operand = pickOperand();
-                const int width = operand->type->width;
+                const int width = operand->width();
                 // Exercise -(-x) and ~(~x).
                 if (coin(20)) {
                     DFGNode* inner = typed(g.unaryOp(op, operand), width, coin(50));
@@ -838,7 +838,7 @@ struct RandomGraphBuilder {
             }
             case 6: {
                 DFGNode* source = pickOperand();
-                const int width = source->type->width;
+                const int width = source->width();
                 const size_t count = 1 + rng() % std::min(width, 70);
                 std::vector<int64_t> indices;
                 const bool contiguous = coin(60) && static_cast<int>(count) <= width;
@@ -856,13 +856,13 @@ struct RandomGraphBuilder {
                 int total = 0;
                 for (size_t i = 0; i < n; ++i) {
                     DFGNode* part = pickOperand();
-                    if (total + part->type->width > 200) break;
-                    total += part->type->width;
+                    if (total + part->width() > 200) break;
+                    total += part->width();
                     parts.push_back(part);
                 }
                 if (parts.empty()) {
                     parts.push_back(pickOperand());
-                    total = parts.front()->type->width;
+                    total = parts.front()->width();
                 }
                 return typed(g.concat(parts), total, false);
             }
@@ -872,11 +872,11 @@ struct RandomGraphBuilder {
                 DFGNode* selSource = pickOperand();
                 std::vector<int64_t> bitsOfSel;
                 for (int j = 0; j < selWidth; ++j) {
-                    bitsOfSel.push_back(static_cast<int64_t>(rng() % selSource->type->width));
+                    bitsOfSel.push_back(static_cast<int64_t>(rng() % selSource->width()));
                 }
                 DFGNode* sel = typed(g.slice(selSource, bitsOfSel), selWidth, coin(30));
                 DFGNode* shared = pickOperand();
-                const int armWidth = shared->type->width;
+                const int armWidth = shared->width();
                 std::vector<DFGNode*> arms;
                 for (int64_t code = 0; code < (int64_t{1} << selWidth); ++code) {
                     arms.push_back(coin(40) ? shared : operandOfWidth(armWidth));
@@ -907,21 +907,21 @@ struct RandomGraphBuilder {
         for (int i = 0; i < outputCount; ++i) {
             DFGNode* driver = pool[pool.size() - 1 - (rng() % std::min<size_t>(pool.size(), 6))];
             outputs.push_back(output(g, "out" + std::to_string(i), driver,
-                                     driver->type->width, coin(50)));
+                                     driver->width(), coin(50)));
         }
         return outputs;
     }
 };
 
-BitVectorValue randomValue(std::mt19937_64& rng, const Type& type) {
-    BitVectorValue v = BitVectorValue::random(type.width, type.isSigned(), rng);
+BitVectorValue randomValue(std::mt19937_64& rng, int width) {
+    BitVectorValue v = BitVectorValue::random(width, false, rng);
     // Mix in edge values: zero, all ones, only the top bit.
     switch (rng() % 5) {
-        case 0: return BitVectorValue::zero(type.width, type.isSigned());
-        case 1: return BitVectorValue::ones(type.width, type.isSigned());
+        case 0: return BitVectorValue::zero(width, false);
+        case 1: return BitVectorValue::ones(width, false);
         case 2: {
-            BitVectorValue top = BitVectorValue::zero(type.width, type.isSigned());
-            top.setBit(type.width - 1, true);
+            BitVectorValue top = BitVectorValue::zero(width, false);
+            top.setBit(width - 1, true);
             return top;
         }
         default: return v;
@@ -942,7 +942,7 @@ void randomGraphsPreserveSemantics() {
         std::vector<InputValues> assignments;
         for (int a = 0; a < kAssignments; ++a) {
             InputValues values;
-            for (auto* in : builder.inputs) values.emplace(in, randomValue(rng, *in->type));
+            for (auto* in : builder.inputs) values.emplace(in, randomValue(rng, in->width()));
             assignments.push_back(std::move(values));
         }
         std::vector<std::vector<BitVectorValue>> before;

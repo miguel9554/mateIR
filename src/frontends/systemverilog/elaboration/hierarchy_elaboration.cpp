@@ -78,7 +78,7 @@ static DFGNode* createAggregateLeafNode(DFG& graph,
             node = graph.signal("", name);
             break;
     }
-    node->type = dfgWidthType(type);
+    node->value_width = type.width;
     return node;
 }
 
@@ -142,11 +142,11 @@ void prePopulateFlopNodes(DFG& graph, FlopInfo& flop) {
     collectAggregateLeafPlan(type, name, {}, flop.binding.aggregate_leaves);
     for (auto& leaf : flop.binding.aggregate_leaves) {
         auto* dElem = graph.createGraphOutput("", leaf.name + ".d");
-        dElem->type = dfgWidthType(leaf.leaf_type);
+        dElem->value_width = leaf.leaf_type.width;
         flop.binding.d_leaves.push_back(dElem);
 
         auto* qElem = graph.createGraphInput("", leaf.name + ".q");
-        qElem->type = dfgWidthType(leaf.leaf_type);
+        qElem->value_width = leaf.leaf_type.width;
         flop.binding.q_leaves.push_back(qElem);
     }
 }
@@ -353,7 +353,7 @@ static DFGNode* getOrCreateOutputPlaceholder(DFG& graph,
         }
     }
     auto* placeholder = graph.placeholderSignal("");
-    placeholder->type = dfgWidthType(leafType);
+    placeholder->value_width = leafType.width;
     binding.output_bindings.push_back(ModuleInstanceOutputBinding{
         .port_name = portName,
         .leaf_name = leafName,
@@ -722,11 +722,11 @@ static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* im
     if (!expr) {
         if (!implicitDriver)
             throw CompilerError("[BUG] implicit input connection '" + portName + "' has no driver", loc);
-        if (implicitDriver->hasType() && implicitDriver->type->width != port.type.width)
+        if (implicitDriver->hasWidth() && implicitDriver->width() != port.type.width)
             throw CompilerError(
                 "Implicit port connection of input port '" + portName + "' (width " +
                 std::to_string(port.type.width) + ") to a signal of width " +
-                std::to_string(implicitDriver->type->width) +
+                std::to_string(implicitDriver->width()) +
                 ": implicit .name / .* connections require equivalent types (IEEE 1800-2023 "
                 "23.3.2.3); use an explicit connection", loc);
         return implicitDriver;
@@ -743,7 +743,7 @@ static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* im
     } else {
         value = buildValueForTargetType(expr, port.type, ctx, loc);
     }
-    if (!value.scalar || value.scalar->type->width != port.type.width)
+    if (!value.scalar || value.scalar->width() != port.type.width)
         throw CompilerError(
             "Input port '" + portName + "' connection could not be converted to the "
             "port width " + std::to_string(port.type.width), loc);

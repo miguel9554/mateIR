@@ -307,6 +307,13 @@ std::string fixedValueType(const Type& type) {
                        type.isSigned() ? "true" : "false");
 }
 
+std::string fixedValueType(int width) {
+    if (width <= 0) {
+        throw CompilerError("mate-dpi-codegen: generated FixedValue has invalid width");
+    }
+    return std::format("mate::FixedValue<{}, false>", width);
+}
+
 // Lowering of a SLICE whose indices are not affine (sliceAffinePattern
 // failed). Returns the member call to apply to the source FixedValue.
 //
@@ -379,30 +386,30 @@ std::string sliceGatherCall(const std::vector<int64_t>& indices, int src_width,
     return std::format(".gatherBits<{}{}>()", n, list);
 }
 
-std::string fixedValueFromTypeExpr(int64_t value, const Type& type) {
-    return std::format("{}::fromI64({})", fixedValueType(type), value);
-}
-
 // A CONST's value (at `type`, as DFGNode::constValue returns it). Values up to
 // 64 bits keep the fromI64 form; wider ones are built from their words.
-std::string fixedValueFromTypeExpr(const BitVectorValue& value, const Type& type) {
-    if (value.width() != type.width) {
+std::string fixedValueExpr(const BitVectorValue& value, int width, const std::string& fixed_type) {
+    if (value.width() != width) {
         throw CompilerError(std::format(
             "mate-dpi-codegen: constant width {} does not match type width {}",
-            value.width(), type.width));
+            value.width(), width));
     }
-    if (type.width <= 64) {
-        return fixedValueFromTypeExpr(value.toInt64("mate-dpi-codegen constant"), type);
+    if (width <= 64) {
+        return std::format("{}::fromI64({})", fixed_type, value.toInt64("mate-dpi-codegen constant"));
     }
-    const int nwords = (type.width + 63) / 64;
+    const int nwords = (width + 63) / 64;
     std::string words;
     for (int i = 0; i < nwords; ++i) {
         const int low = 64 * i;
-        const int high = std::min(low + 63, type.width - 1);
+        const int high = std::min(low + 63, width - 1);
         words += std::format("{}0x{:x}ULL", i ? ", " : "", value.slice(high, low).lowU64());
     }
     return std::format("{}::fromWords(std::array<uint64_t, {}>{{{}}}.data(), {})",
-                       fixedValueType(type), nwords, words, nwords);
+                       fixed_type, nwords, words, nwords);
+}
+
+std::string fixedValueExpr(const BitVectorValue& value, int width) {
+    return fixedValueExpr(value, width, fixedValueType(width));
 }
 
 std::string boolLiteral(bool value) {
@@ -2956,7 +2963,7 @@ MuxEmissionPlan muxEmissionPlan(const DFGNode* node) {
         const DFGNode* data = node->muxArmData(i).node;
         ArmKey key = data->kind() == DFGOp::CONST
             ? ArmKey{nullptr, data->constValue().toHexString(),
-                     data->type ? data->type->width : -1}
+                     data->hasWidth() ? data->width() : -1}
             : ArmKey{data, std::string(), 0};
         auto [it, inserted] = group_for_key.try_emplace(key, plan.groups.size());
         if (inserted) plan.groups.push_back({i, {}});
@@ -3021,19 +3028,13 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         }
     }
 
-    auto checkedType = [&](const DFGNode* node) -> const Type& {
-        if (!node || !node->type || node->type->width <= 0) {
+    auto checkedWidth = [&](const DFGNode* node) -> int {
+        if (!node || !node->hasWidth() || node->width() <= 0) {
             throw CompilerError(std::format(
                 "mate-dpi-codegen: DFG node '{}' has no resolved type",
                 node ? node->str() : "<null>"));
         }
-        // Node types are width-only: every generated value is a FixedValue<W, false>.
-        if (const std::string why = dfgNodeTypeShapeViolation(*node->type); !why.empty()) {
-            throw CompilerError(std::format(
-                "[BUG] mate-dpi-codegen: DFG node '{}' has a non-width-only type ({})",
-                node->str(), why));
-        }
-        return *node->type;
+        return node->width();
     };
 
     // The instance word buffer (NativeWordLayout): every input, output, storage
@@ -3128,43 +3129,43 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
     for (const DFGNode* node : order) {
         if (!needs_spill(node)) continue;
         spill_offset_for_node[node] = spill_words_count;
-        spill_words_count += wordops::wordCount(checkedType(node).width);
+        spill_words_count += wordops::wordCount(checkedWidth(node));
     }
 
     auto localName = [&](const DFGNode* node) {
         return std::format("t{}", topo_index_for_node.at(node));
     };
 
-    // `expr` is the value of `src`, used where a value of `type` is required. The widths
+    // `expr` is the value of `src`, used where a value of `width` is required. The widths
     // must already be equal (the DFG equal-width contract); nothing is extended or relabelled.
-    auto sameWidthExpr = [&](const std::string& expr, const DFGNode* src, const Type& type,
+    auto sameWidthExpr = [&](const std::string& expr, const DFGNode* src, int width,
                              const DFGNode* user) {
-        const Type& src_type = checkedType(src);
-        if (src_type.width != type.width) {
+        const int src_width = checkedWidth(src);
+        if (src_width != width) {
             throw CompilerError(std::format(
                 "[BUG] mate-dpi-codegen: {} reads {} ({} bits) where {} bits are required",
-                user->str(), src->str(), src_type.width, type.width));
+                user->str(), src->str(), src_width, width));
         }
         return expr;
     };
 
-    auto inputLoadExpr = [&](size_t input_id, const Type& type) {
-        return std::format("{}::fromWords({}, {})", fixedValueType(type), layout.inputAt(input_id),
+    auto inputLoadExpr = [&](size_t input_id, int width) {
+        return std::format("{}::fromWords({}, {})", fixedValueType(width), layout.inputAt(input_id),
                            layout.input_words.at(input_id));
     };
-    auto storageLoadExpr = [&](size_t index, const Type& type) {
-        return std::format("{}::fromWords({}, {})", fixedValueType(type), layout.storageAt(index),
+    auto storageLoadExpr = [&](size_t index, int width) {
+        return std::format("{}::fromWords({}, {})", fixedValueType(width), layout.storageAt(index),
                            layout.storage_words.at(index));
     };
     auto storageStore = [&](size_t index) {
         return std::format(".copyToWords({}, {});\n", layout.storageAt(index), layout.storage_words.at(index));
     };
 
-    auto spillLoadExpr = [&](size_t offset, const Type& type) {
+    auto spillLoadExpr = [&](size_t offset, int width) {
         return std::format("{}::fromWords({}, {})",
-                           fixedValueType(type),
+                           fixedValueType(width),
                            layout.spillAt(offset),
-                           wordops::wordCount(type.width));
+                           wordops::wordCount(width));
     };
 
     const size_t file_count = nativeCombinationalFileCount(chunk_count);
@@ -3187,24 +3188,24 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             auto local_it = local_value_expr.find(node);
             if (local_it != local_value_expr.end()) return local_it->second;
 
-            const auto& type = checkedType(node);
+            const int width = checkedWidth(node);
             if (node->kind() == DFGOp::INPUT) {
                 if (const auto* input = findInputForNode(model.metadata(), node)) {
-                    return inputLoadExpr(input->id.value, type);
+                    return inputLoadExpr(input->id.value, width);
                 }
                 if (auto storage_index = storageIndexForObservable(
                         model, node, RuntimeObservableKind::FlopQ)) {
-                    return storageLoadExpr(*storage_index, type);
+                    return storageLoadExpr(*storage_index, width);
                 }
             }
             if (node->kind() == DFGOp::CONST) {
-                return fixedValueFromTypeExpr(node->constValue(), type);
+                return fixedValueExpr(node->constValue(), width);
             }
             if (node->kind() == DFGOp::X) {
-                return std::format("{}::zero()", fixedValueType(type));
+                return std::format("{}::zero()", fixedValueType(width));
             }
             if (auto spill_it = spill_offset_for_node.find(node); spill_it != spill_offset_for_node.end()) {
-                return spillLoadExpr(spill_it->second, type);
+                return spillLoadExpr(spill_it->second, width);
             }
             throw CompilerError(std::format(
                 "mate-dpi-codegen: generated value for node '{}' is not available in chunk {}",
@@ -3225,7 +3226,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
         for (size_t topo_index = begin; topo_index < end; ++topo_index) {
             const DFGNode* node = order[topo_index];
             const DFGOp kind = node->kind();
-            const auto& type = checkedType(node);
+            const int width = checkedWidth(node);
 
             if (kind == DFGOp::INPUT || kind == DFGOp::CONST || kind == DFGOp::X) {
                 continue;
@@ -3239,10 +3240,10 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                 // Equal-width contract (dfg_types checkDfgOperandContracts): the
                 // producer made the widths equal; nothing is extended here.
                 auto requireWidth = [&](const DFGNode* operand, int want) {
-                    if (checkedType(operand).width != want) {
+                    if (checkedWidth(operand) != want) {
                         throw CompilerError(std::format(
                             "[BUG] mate-dpi-codegen: {} operand {} is {} bits, expected {}",
-                            node->str(), operand->str(), checkedType(operand).width, want));
+                            node->str(), operand->str(), checkedWidth(operand), want));
                     }
                 };
                 switch (kind) {
@@ -3250,32 +3251,32 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                     case DFGOp::BITWISE_AND: case DFGOp::BITWISE_OR:
                     case DFGOp::BITWISE_XOR: case DFGOp::BITWISE_XNOR: {
                         auto in = node->binaryInputs();
-                        requireWidth(in.lhs.node, type.width);
-                        requireWidth(in.rhs.node, type.width);
+                        requireWidth(in.lhs.node, width);
+                        requireWidth(in.rhs.node, width);
                         break;
                     }
                     case DFGOp::EQ: case DFGOp::LT: case DFGOp::LE: case DFGOp::GT:
                     case DFGOp::GE: case DFGOp::SLT: case DFGOp::SLE: case DFGOp::SGT:
                     case DFGOp::SGE: {
                         auto in = node->binaryInputs();
-                        requireWidth(in.rhs.node, checkedType(in.lhs.node).width);
+                        requireWidth(in.rhs.node, checkedWidth(in.lhs.node));
                         requireWidth(node, 1);
                         break;
                     }
                     case DFGOp::SHL: case DFGOp::SHR: case DFGOp::ASR:
-                        requireWidth(node->binaryInputs().lhs.node, type.width);
+                        requireWidth(node->binaryInputs().lhs.node, width);
                         break;
                     case DFGOp::UNARY_NEGATE: case DFGOp::BITWISE_NOT:
-                        requireWidth(node->unaryInputs().operand.node, type.width);
+                        requireWidth(node->unaryInputs().operand.node, width);
                         break;
                     case DFGOp::SIGNAL: case DFGOp::OUTPUT:
-                        if (auto driver = node->driver()) requireWidth(driver->node, type.width);
+                        if (auto driver = node->driver()) requireWidth(driver->node, width);
                         break;
                     case DFGOp::MUX:
                         for (size_t i = 0; i < node->muxArmCount(); ++i) {
-                            requireWidth(node->muxArmData(i).node, type.width);
+                            requireWidth(node->muxArmData(i).node, width);
                         }
-                        if (node->muxDefault()) requireWidth(node->muxDefault(), type.width);
+                        if (node->muxDefault()) requireWidth(node->muxDefault(), width);
                         break;
                     default:
                         break;
@@ -3374,7 +3375,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                         : node->muxArmData(plan.groups.at(*plan.default_group).representative_arm).node;
                     auto groupData = [&](const MuxEmissionGroup& group) {
                         const DFGNode* arm = node->muxArmData(group.representative_arm).node;
-                        return sameWidthExpr(nodeValue(arm), arm, type, node);
+                        return sameWidthExpr(nodeValue(arm), arm, width, node);
                     };
                     auto emitted = [&](size_t g) { return !(plan.default_group && *plan.default_group == g); };
                     // Two-way MUX: one emitted group of exact keys (a few labels) plus the
@@ -3401,14 +3402,14 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                                     if (!cond.empty()) cond += " | ";
                                     cond += std::format("({}.lowU64() == 0x{:x}ULL)", sel, key.value.lowU64());
                                 }
-                                expr = std::format("{}::select({}, {}, {})", fixedValueType(type), cond,
+                                expr = std::format("{}::select({}, {}, {})", fixedValueType(width), cond,
                                                    groupData(plan.groups[*only_group]),
-                                                   sameWidthExpr(nodeValue(default_data), default_data, type, node));
+                                                   sameWidthExpr(nodeValue(default_data), default_data, width, node));
                                 break;
                             }
                         }
                     }
-                    expr = std::format("[&]() -> {} {{\n", fixedValueType(type));
+                    expr = std::format("[&]() -> {} {{\n", fixedValueType(width));
                     if (key_width <= 64) {
                         // Masks in first-appearance order; labels >= 2^63 need an unsigned switch.
                         std::vector<std::string> masks;
@@ -3463,17 +3464,16 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                                 expr += std::format("           {} return {};\n", labels, groupData(plan.groups[g]));
                             }
                             expr += std::format("            default: return {};\n",
-                                                sameWidthExpr(nodeValue(default_data), default_data, type, node));
+                                                sameWidthExpr(nodeValue(default_data), default_data, width, node));
                             expr += "        }\n";
                         } else {
-                            expr += std::format("        return {};\n", sameWidthExpr(nodeValue(default_data), default_data, type, node));
+                            expr += std::format("        return {};\n", sameWidthExpr(nodeValue(default_data), default_data, width, node));
                         }
                     } else {
                         // Wider than 64 bits: a key whose mask fits one 64-bit window compares
                         // that window; any other key compares the whole selector.
-                        const Type key_type = Type::makeInteger(key_width, false);
                         expr += std::format("        const auto selector = {};\n",
-                                            sameWidthExpr(nodeValue(node->muxSelector().node), node->muxSelector().node, key_type, node));
+                                            sameWidthExpr(nodeValue(node->muxSelector().node), node->muxSelector().node, key_width, node));
                         for (size_t g = 0; g < plan.groups.size(); ++g) {
                             if (!emitted(g)) continue;
                             for (const DFGMuxKey& key : plan.groups[g].keys) {
@@ -3489,16 +3489,16 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                                                        lo, key.mask.slice(hi, lo).lowU64(),
                                                        key.value.slice(hi, lo).lowU64());
                                 } else if (key.isExact()) {
-                                    test = std::format("selector.eq({})", fixedValueFromTypeExpr(key.value, key_type));
+                                    test = std::format("selector.eq({})", fixedValueExpr(key.value, key_width));
                                 } else {
                                     test = std::format("selector.bitwiseAnd({}).eq({})",
-                                                       fixedValueFromTypeExpr(key.mask, key_type),
-                                                       fixedValueFromTypeExpr(key.value, key_type));
+                                                       fixedValueExpr(key.mask, key_width),
+                                                       fixedValueExpr(key.value, key_width));
                                 }
                                 expr += std::format("        if ({}) return {};\n", test, groupData(plan.groups[g]));
                             }
                         }
-                        expr += std::format("        return {};\n", sameWidthExpr(nodeValue(default_data), default_data, type, node));
+                        expr += std::format("        return {};\n", sameWidthExpr(nodeValue(default_data), default_data, width, node));
                     }
                     expr += "    }()";
                     break;
@@ -3565,32 +3565,32 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                     } else {
                         const DFGNode* source = node->sliceSource().node;
                         expr = nodeValue(source) +
-                               sliceGatherCall(indices, checkedType(source).width, node);
+                               sliceGatherCall(indices, checkedWidth(source), node);
                     }
                     break;
                 }
 
                 case DFGOp::CONCAT: {
-                    if (type.width <= 64) {
+                    if (width <= 64) {
                         // Single word: one OR of the part words at generator-computed shifts.
                         // Every FixedValue is zero above its width (fromWords/fromU64 mask,
                         // op fast paths preserve it), so the parts need no masking.
                         int total = 0;
-                        for (const auto& part : node->concatParts()) total += checkedType(part.node).width;
-                        if (total != type.width) {
+                        for (const auto& part : node->concatParts()) total += checkedWidth(part.node);
+                        if (total != width) {
                             throw CompilerError(std::format(
                                 "[BUG] mate-dpi-codegen: {} parts total {} bits, expected {}",
-                                node->str(), total, type.width));
+                                node->str(), total, width));
                         }
                         std::string words;
                         int dst = total;
                         for (const auto& part : node->concatParts()) {
-                            dst -= checkedType(part.node).width;
+                            dst -= checkedWidth(part.node);
                             if (!words.empty()) words += " | ";
                             words += dst == 0 ? std::format("{}.lowU64()", nodeValue(part.node))
                                               : std::format("({}.lowU64() << {})", nodeValue(part.node), dst);
                         }
-                        expr = std::format("mate::FixedValue<{}, false>::fromU64({})", type.width, words);
+                        expr = std::format("mate::FixedValue<{}, false>::fromU64({})", width, words);
                         break;
                     }
                     std::vector<std::string> parts;
@@ -3602,7 +3602,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                         if (i) args += ", ";
                         args += parts[i];
                     }
-                    expr = std::format("mate::FixedValue<{}, false>::concat({})", type.width, args);
+                    expr = std::format("mate::FixedValue<{}, false>::concat({})", width, args);
                     break;
                 }
 
@@ -3614,7 +3614,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
 
             const std::string var = localName(node);
             // The explicit type is the width contract: a mismatched expression does not compile.
-            out << "    const " << fixedValueType(type) << " " << var << " = " << expr << ";\n";
+            out << "    const " << fixedValueType(width) << " " << var << " = " << expr << ";\n";
             local_value_expr[node] = var;
 
             // Internal observables are write-only as far as compute goes:
@@ -3644,7 +3644,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
             }
             if (auto spill_it = spill_offset_for_node.find(node); spill_it != spill_offset_for_node.end()) {
                 out << "    " << var << ".copyToWords(" << layout.spillAt(spill_it->second)
-                    << ", " << wordops::wordCount(type.width) << ");\n";
+                    << ", " << wordops::wordCount(width) << ");\n";
             }
         }
 
@@ -3701,14 +3701,14 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                 "mate-dpi-codegen: observable '{}' has no assigned storage slot",
                 observable.full_path));
         }
-        const auto& type = checkedType(node);
+        const int width = checkedWidth(node);
         std::string value_expr;
         if (node->kind() == DFGOp::INPUT) {
             if (const auto* input = findInputForNode(model.metadata(), node)) {
-                value_expr = inputLoadExpr(input->id.value, type);
+                value_expr = inputLoadExpr(input->id.value, width);
             } else if (auto q_index = storageIndexForObservable(
                            model, node, RuntimeObservableKind::FlopQ)) {
-                value_expr = storageLoadExpr(*q_index, type);
+                value_expr = storageLoadExpr(*q_index, width);
             } else {
                 throw CompilerError(std::format(
                     "mate-dpi-codegen: internal observable '{}' is bound to INPUT node '{}' "
@@ -3716,7 +3716,7 @@ NativeCombinationalCode makeNativeCombinationalCpp(const RtlRuntimeModel& model,
                     observable.full_path, node->name));
             }
         } else {
-            value_expr = fixedValueFromTypeExpr(node->constValue(), type);
+            value_expr = fixedValueExpr(node->constValue(), width);
         }
         seed_out[regions.output_nodes.contains(node) ? 0 : 1]
             << "    " << value_expr << storageStore(*observable.storage_slot);
@@ -4185,7 +4185,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                 const auto& initial = leaf.initial_value.value();
                 const auto leaf_initial = initial.resized(leaf.type.width, initial.isSigned())
                                               .resized(leaf.type.width, leaf.type.isSigned());
-                out << "        " << fixedValueFromTypeExpr(leaf_initial, leaf.type)
+                out << "        " << fixedValueExpr(leaf_initial, leaf.type.width, fixedValueType(leaf.type))
                     << storageStore(flopQStorageIndex(leaf.q_node));
             }
         }

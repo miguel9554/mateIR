@@ -60,9 +60,9 @@ static DFGNode* constantNodeOfValue(ResolutionContext& ctx, const ConstantValue&
 // expression and still untyped takes that type here; a typed node (or a CONST, which carries
 // its own sign handling) is never retyped.
 static ExprValue scalarValue(const Type& type, DFGNode* node) {
-    if (node && !node->hasType() && node->kind() != DFGOp::CONST && type.width > 0 &&
+    if (node && !node->hasWidth() && node->kind() != DFGOp::CONST && type.width > 0 &&
         type.unpacked_dims.empty() && !type.isStruct()) {
-        node->type = dfgWidthType(type);
+        node->value_width = type.width;
     }
     return sharedScalarValue(type, node);
 }
@@ -116,7 +116,7 @@ DFGNode* lowerTruth(const ExprValue& value,
     if (value.type.width == 1) return value.scalar;
 
     auto* node = ctx.graph.reductionOr(value.scalar);
-    node->type = Type::makeInteger(1, false);
+    node->value_width = 1;
     if (loc) node->loc = *loc;
     return node;
 }
@@ -125,7 +125,7 @@ DFGNode* lowerLogicalNot(const ExprValue& value,
                                 ResolutionContext& ctx,
                                 const std::optional<SourceLoc>& loc) {
     auto* node = ctx.graph.bitwiseNot(lowerTruth(value, ctx, loc));
-    node->type = Type::makeInteger(1, false);
+    node->value_width = 1;
     if (loc) node->loc = *loc;
     return node;
 }
@@ -151,7 +151,7 @@ DFGNode* lowerLogicalBinary(DFGOp op,
                 std::format("Unsupported logical binary lowering op {}", op), loc);
     }
 
-    node->type = Type::makeInteger(1, false);
+    node->value_width = 1;
     if (loc) node->loc = *loc;
     return node;
 }
@@ -297,7 +297,7 @@ static DFGNode* scalarStorageNode(ResolutionContext& ctx, const Symbol& sym,
     } else if (std::holds_alternative<std::monostate>(sym.target)) {
         if (auto it = ctx.local_nodes.find(baseName); it != ctx.local_nodes.end()) node = it->second;
     }
-    if (!node || !node->hasType()) {
+    if (!node || !node->hasWidth()) {
         throw CompilerError("Symbol '" + baseName + "' has no typed storage node", loc);
     }
     return node;
@@ -322,7 +322,7 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
         leafPaths.reserve(plan.size());
         for (size_t i = 0; i < plan.size(); ++i) {
             auto* n = graph.constant(fieldLeafValues[i]->toBitVectorValue());
-            n->type = dfgWidthType(plan[i].leaf_type);
+            n->value_width = plan[i].leaf_type.width;
             if (loc) n->loc = *loc;
             leaves.push_back(n);
             leafPaths.push_back(plan[i].path);
@@ -336,7 +336,7 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
         };
     }
     auto* n = graph.constant(cv.toBitVectorValue());
-    n->type = dfgWidthType(type);
+    n->value_width = type.width;
     if (loc) n->loc = *loc;
     return ExprValue{.type = type, .scalar = n, .leaves = {}, .leaf_paths = {}};
 }
@@ -447,7 +447,7 @@ static ExprValue exprValueFromIdentifierRaw(const std::string& baseName,
         }
         if (!current && ctx.in_unevaluated_operand) {
             // Only the type is used: an X placeholder stands in for the never-evaluated value.
-            current = ctx.graph.x(dfgWidthType(declaredType->width));
+            current = ctx.graph.x(declaredType->width);
             current->loc = loc;
         }
         if (!current) {
@@ -533,7 +533,7 @@ static DFGNode* buildDynamicReadMux(ResolutionContext& ctx, const DynamicReadSel
     std::optional<DFGOutput> fallback;
     if (!covered) fallback = DFGOutput(makeX());
     auto* mux = graph.mux(sel.node, std::move(arms), fallback, "", loc);
-    mux->type = dfgWidthType(resultType);
+    mux->value_width = resultType.width;
     if (loc) mux->loc = *loc;
     return mux;
 }
@@ -615,8 +615,8 @@ static ExprValue readStaticPlace(const ExprValue& value, const Place& place,
         if (!fullLeaf || preserveSlice) {
             node = ctx.graph.slice(node, ctx.graph.constant(segment.leafLow + segment.width - 1),
                                    ctx.graph.constant(segment.leafLow));
-            node->type = preserveSlice ? dfgWidthType(place.type)
-                                       : dfgWidthType(static_cast<int>(segment.width));
+            node->value_width = preserveSlice ? place.type.width
+                                       : static_cast<int>(segment.width);
             node->loc = loc;
             marker = sliceUnassigned(marker, segment.leafLow, segment.width);
         }
@@ -636,7 +636,7 @@ static ExprValue readStaticPlace(const ExprValue& value, const Place& place,
     }
     if (!aggregate && !result.scalar) {
         result.scalar = ctx.graph.concat(result.leaves);
-        result.scalar->type = dfgWidthType(place.type);
+        result.scalar->value_width = place.type.width;
         result.scalar->loc = loc;
         result.leaves.clear();
         result.unassigned = std::move(joinedGaps);
@@ -698,7 +698,7 @@ static ExprValue applyRuntimeSelector(ExprValue value, const AccessStep& access,
             if (term.unpacked) {
                 arm.type.unpacked_dims.front() = {0, static_cast<int>(inEnd - inLow - 1)};
             } else {
-                arm.type = dfgWidthType(static_cast<int>(arm.width));
+                arm.type = Type::makeInteger(static_cast<int>(arm.width), false);
             }
         }
         auto selected = readStaticPlace(value, arm, ctx, loc, false, followedBySelect);
@@ -723,7 +723,7 @@ static ExprValue applyRuntimeSelector(ExprValue value, const AccessStep& access,
                 parts.push_back(data);
                 if (inLow > low) parts.push_back(ctx.sharedX(ctx.graph, (inLow - low) * term.stride));
                 data = ctx.graph.concat(parts);
-                data->type = dfgWidthType(place.type);
+                data->value_width = place.type.width;
                 data->loc = loc;
             }
             mergeReadGaps(missing[0], selected.unassigned, place.type, (inLow - low) * term.stride);
@@ -904,7 +904,7 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
                                    muxArmAtMergedWidth(trueValue, mergedType, ctx, loc),
                                    muxArmAtMergedWidth(falseValue, mergedType, ctx, loc));
         node->loc = loc;
-        node->type = dfgWidthType(mergedType);
+        node->value_width = mergedType.width;
         return ExprValue{.type = mergedType, .scalar = node, .leaves = {}, .leaf_paths = {}};
     }
 
@@ -941,7 +941,7 @@ static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
                                   muxArmAtMergedWidth(lhsLeaf, mergedType, ctx, loc),
                                   muxArmAtMergedWidth(rhsLeaf, mergedType, ctx, loc));
         if (loc) mux->loc = *loc;
-        mux->type = dfgWidthType(mergedType);
+        mux->value_width = mergedType.width;
         leafTypes.push_back(mergedType);
         leaves.push_back(mux);
     }
@@ -1002,7 +1002,7 @@ ExprValue buildConditionalExprValueForTarget(
                                   muxArmAtMergedWidth(lhsLeaf, mergedType, ctx, loc),
                                   muxArmAtMergedWidth(rhsLeaf, mergedType, ctx, loc));
         mux->loc = loc;
-        mux->type = dfgWidthType(mergedType);
+        mux->value_width = mergedType.width;
         leafTypes.push_back(mergedType);
         leaves.push_back(mux);
     }
@@ -1044,11 +1044,11 @@ ExprValue convertScalarWidth(ExprValue value,
         node = ctx.graph.slice(value.scalar, std::move(indices));
     } else {
         auto* pad = ctx.graph.constant(0);
-        pad->type = Type::makeInteger(width - sourceWidth, false);
+        pad->value_width = width - sourceWidth;
         if (loc) pad->loc = *loc;
         node = ctx.graph.concat(std::vector<DFGNode*>{pad, value.scalar});
     }
-    node->type = dfgWidthType(width);
+    node->value_width = width;
     if (loc) node->loc = *loc;
     value.scalar = node;
     value.type = Type::makeInteger(width, resultSigned);
@@ -1066,7 +1066,7 @@ static void retypeConst(DFGNode* node, const Type& from, const Type& to) {
     const std::string name = node->name;
     node->rewriteToConst(value);
     node->name = name;
-    node->type = dfgWidthType(to);
+    node->value_width = to.width;
 }
 
 static ExprValue retagConstOrReturnValue(ExprValue value,
@@ -1175,7 +1175,7 @@ ExprValue convertOperandToContext(ExprValue value,
                             : BitVectorValue::ones(width, chainSigned))
             : own.resized(width, chainSigned);
         auto* fresh = ctx.graph.constant(wanted);
-        fresh->type = dfgWidthType(width);
+        fresh->value_width = width;
         if (loc) fresh->loc = *loc;
         value.scalar = fresh;
         value.type = Type::makeInteger(width, chainSigned);
@@ -1388,7 +1388,7 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
     const auto loc = resolveSourceLoc(*expr, ctx.sm);
     const Type opType = Type::makeInteger(chain.width, chain.chainSigned);
     auto finish = [&](DFGNode* node) {
-        node->type = dfgWidthType(opType);
+        node->value_width = opType.width;
         node->loc = loc;
         return node;
     };
@@ -1428,7 +1428,7 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
         // Arithmetic shift rounds down. Bias negative dividends by 2**shift - 1
         // before shifting to truncate toward zero, then recover the signed remainder.
         auto* negative = ctx.graph.slice(lhs, chain.width - 1, chain.width - 1);
-        negative->type = dfgWidthType(1);
+        negative->value_width = 1;
         negative->loc = loc;
         auto* zero = finish(ctx.graph.constant(BitVectorValue::zero(chain.width, true)));
         auto* bias = finish(ctx.graph.mux(negative, maskNode, zero));
@@ -1508,7 +1508,7 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
             }
             if (it->second.folded) {
                 auto* node = ctx.graph.constant(foldedLeafValue(expr, chain));
-                node->type = dfgWidthType(opType);
+                node->value_width = opType.width;
                 node->loc = loc;
                 return node;
             }
@@ -1519,7 +1519,7 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
                                     : BitVectorValue::ones(chain.width, chain.chainSigned))
                     : own.resized(chain.width, chain.chainSigned);
                 auto* node = ctx.graph.constant(wanted);
-                node->type = dfgWidthType(opType);
+                node->value_width = opType.width;
                 node->loc = loc;
                 return node;
             }
@@ -1568,11 +1568,11 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
     chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
     DFGNode* root = emitContextChain(expr, chain);
     const Type result = Type::makeInteger(resultWidth, chain.chainSigned);
-    if (!root->hasType() || root->type->width != result.width) {
+    if (!root->hasWidth() || root->width() != result.width) {
         // A right-shift chain is truncated to the context width (a passthrough leaf is already
         // W wide; node types are width-only, so a sign difference needs no node).
         auto* truncated = ctx.graph.slice(root, result.width - 1, 0);
-        truncated->type = dfgWidthType(result);
+        truncated->value_width = result.width;
         if (root->loc) truncated->loc = root->loc;
         root = truncated;
     }
@@ -1830,12 +1830,12 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
 
     auto freshConst = [&](const BitVectorValue& value, int width, bool isSigned) {
         auto* node = ctx.graph.constant(value.resized(width, isSigned));
-        node->type = dfgWidthType(width);
+        node->value_width = width;
         if (loc) node->loc = *loc;
         return node;
     };
     auto finish = [&](DFGNode* eqOrRel) -> DFGNode* {
-        if (!eqOrRel->hasType() || enumInvolved) eqOrRel->type = dfgWidthType(one);
+        if (!eqOrRel->hasWidth() || enumInvolved) eqOrRel->value_width = one.width;
         if (loc) eqOrRel->loc = *loc;
         if (kind == CompareKind::Ne) {
             return lowerLogicalNot(
@@ -1870,7 +1870,7 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
         if (!fits) {
             if (!equality) return nullptr;
             auto* folded = ctx.graph.constant(kind == CompareKind::Ne ? 1 : 0);
-            folded->type = dfgWidthType(one);
+            folded->value_width = one.width;
             if (loc) folded->loc = *loc;
             return folded;
         }
@@ -1938,16 +1938,16 @@ std::vector<DFGNode*> buildInsideMatches(
                 auto* geq = emitComparison(sc, CompareKind::Ge, li, item.valueOrLow, ctx, loc);
                 auto* leq = emitComparison(sc, CompareKind::Le, li, *item.high, ctx, loc);
                 match = ctx.graph.bitwiseAnd(geq, leq);
-                match->type = Type::makeInteger(1, false);
+                match->value_width = 1;
                 match->loc = loc;
             } else {
                 match = emitComparison(sc, CompareKind::Eq, li, item.valueOrLow, ctx, loc);
             }
             result = result ? ctx.graph.bitwiseOr(result, match) : match;
-            result->type = Type::makeInteger(1, false);
+            result->value_width = 1;
         }
         if (!result) result = ctx.graph.constant(0);
-        result->type = Type::makeInteger(1, false);
+        result->value_width = 1;
         result->loc = loc;
         matches.push_back(result);
     }
@@ -1969,14 +1969,14 @@ static DFGNode* emitAggregateEquality(const ExprValue* lhs, const ExprValue* rhs
     DFGNode* all = nullptr;
     for (size_t i = 0; i < lhs->leaves.size(); ++i) {
         DFGNode* same = ctx.graph.eq(lhs->leaves[i], rhs->leaves[i]);
-        if (!same->hasType()) same->type = dfgWidthType(one);
+        if (!same->hasWidth()) same->value_width = one.width;
         if (loc) same->loc = *loc;
         if (!all) {
             all = same;
             continue;
         }
         all = ctx.graph.bitwiseAnd(all, same);
-        all->type = dfgWidthType(one);
+        all->value_width = one.width;
         if (loc) all->loc = *loc;
     }
     if (negate) {
@@ -2050,19 +2050,19 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
                             : BitVectorValue::ones(targetWidth, false))
             : own.resized(targetWidth, ownSigned);
         if (wanted.toHexString() == inPlace.toHexString()) {
-            expr->type = dfgWidthType(newType);
+            expr->value_width = newType.width;
             value.type = newType;
             return value;
         }
         auto* fresh = ctx.graph.constant(wanted);
-        fresh->type = dfgWidthType(newType);
+        fresh->value_width = newType.width;
         fresh->loc = expr->loc;
         value.scalar = fresh;
         value.type = newType;
         return value;
     }
 
-    if (!expr->hasType()) {
+    if (!expr->hasWidth()) {
         throw CompilerError(std::format("[BUG] untyped {} expression reached an assignment",
                                         to_string(expr->kind())), loc);
     }
@@ -2080,7 +2080,7 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
             lowNode->loc = *loc;
         }
         auto* truncated = ctx.graph.slice(expr, highNode, lowNode);
-        truncated->type = dfgWidthType(targetWidth);
+        truncated->value_width = targetWidth;
         if (loc) truncated->loc = *loc;
         expr = truncated;
         value.scalar = expr;
@@ -2105,10 +2105,10 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
 
     if (targetType && value.type.width > 0 && value.type.width < targetWidth) {
         // A narrower typed scalar is extended by its OWN sign (§10.7), not the target's.
-        if (value.type.width != expr->type->width) {
+        if (value.type.width != expr->width()) {
             throw CompilerError(std::format(
                 "[BUG] assignment operand type is {} bits but its node is {} bits",
-                value.type.width, expr->type->width), loc);
+                value.type.width, expr->width()), loc);
         }
         value = convertScalarWidth(std::move(value), targetWidth, value.type.isSigned(), ctx, loc,
                                    value.type.integralSigned());
@@ -2138,7 +2138,7 @@ static ExprValue constantValueToExprValue(const ConstantValue& value,
             loc);
     }
     auto* node = constantNodeOfValue(ctx, value);
-    node->type = dfgWidthType(value.type());
+    node->value_width = value.type().width;
     node->loc = loc;
     return ExprValue{.type = value.type(), .scalar = node, .leaves = {}, .leaf_paths = {}};
 }
@@ -2165,7 +2165,7 @@ static ExprValue structBits(const ExprValue& value, ResolutionContext& ctx,
         node = value.leaves.front();
         if (value.leaves.size() > 1) {
             node = ctx.graph.concat(value.leaves);
-            node->type = dfgWidthType(width);
+            node->value_width = width;
             if (loc) node->loc = *loc;
         }
     }
@@ -2254,9 +2254,9 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
             auto* fill = ctx.graph.constant(inner.scalar->constValue().isZero()
                                                 ? BitVectorValue::zero(fillWidth, false)
                                                 : BitVectorValue::ones(fillWidth, false));
-            fill->type = Type::makeInteger(fillWidth, false);
+            fill->value_width = fillWidth;
             fill->loc = loc;
-            inner = scalarValue(*fill->type, fill);
+            inner = scalarValue(Type::makeInteger(fillWidth, false), fill);
         }
         inner.fill_literal = false;
         if (typeCast) {
@@ -2290,7 +2290,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
             highNode->loc = loc;
             lowNode->loc = loc;
             auto* truncated = ctx.graph.slice(inner.scalar, highNode, lowNode);
-            truncated->type = dfgWidthType(castType);
+            truncated->value_width = castType.width;
             truncated->loc = loc;
             inner.scalar = truncated;
         } else {
@@ -2399,7 +2399,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                     }
                     auto* node = isEnum ? ctx.graph.constant(data.toBitVectorValue())
                                         : constantNodeOfValue(ctx, data);
-                    node->type = dfgWidthType(data.type());
+                    node->value_width = data.type().width;
                     node->loc = root.loc;
                     value = scalarValue(data.type(), node);
                 }
@@ -2535,7 +2535,7 @@ ExprValue scalarizeExprValue(ExprValue value, const std::optional<SourceLoc>& lo
         auto* node = value.leaves.size() == 1
             ? value.leaves[0]
             : ctx.graph.concat(value.leaves);
-        node->type = dfgWidthType(value.type.width);
+        node->value_width = value.type.width;
         node->loc = loc;
         return ExprValue{.type = Type::makeInteger(value.type.width, false), .scalar = node,
                          .leaves = {}, .leaf_paths = {}};
@@ -2751,7 +2751,7 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
                 "[BUG] sign extension of a narrower signed constant into a packed struct", loc);
         }
         auto* wider = ctx.graph.constant(sourceScalar->constValue());
-        wider->type = Type::makeInteger(targetType.width, false);
+        wider->value_width = targetType.width;
         wider->loc = loc;
         sourceScalar = wider;
     } else if (sourceScalar->kind() != DFGOp::CONST &&
@@ -2763,10 +2763,10 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
                 loc);
         }
         auto* pad = ctx.graph.constant(0);
-        pad->type = Type::makeInteger(targetType.width - scalarValue.type.width, false);
+        pad->value_width = targetType.width - scalarValue.type.width;
         pad->loc = loc;
         auto* wider = ctx.graph.concat(std::vector<DFGNode*>{pad, sourceScalar});
-        wider->type = Type::makeInteger(targetType.width, false);
+        wider->value_width = targetType.width;
         wider->loc = loc;
         sourceScalar = wider;
     }
@@ -2791,7 +2791,7 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
         auto* loNode = ctx.graph.constant(lo);
         auto* hiNode = ctx.graph.constant(hi);
         auto* sliceNode = ctx.graph.slice(sourceScalar, hiNode, loNode);
-        sliceNode->type = dfgWidthType(plan[i].leaf_type);
+        sliceNode->value_width = plan[i].leaf_type.width;
         sliceNode->loc = loc;
         leaves.push_back(sliceNode);
         if (scalarValue.unassigned) {
@@ -2996,7 +2996,7 @@ static ExprValue buildPackedArrayPatternExprValue(
     }
 
     DFGNode* result = (numElements == 1) ? elementNodes[0] : ctx.graph.concat(elementNodes);
-    result->type = dfgWidthType(targetType);
+    result->value_width = targetType.width;
 
     return ExprValue{.type = targetType, .scalar = result, .leaves = {}, .leaf_paths = {}};
 }
@@ -3139,7 +3139,7 @@ ExprValue buildExprScalarImpl(
         case SyntaxKind::IntegerVectorExpression: {
             const ConstantValue lit = parseIntegerLiteral(*expr, &ctx.sm);
             auto* node = ctx.graph.constant(lit.toBitVectorValue());
-            node->type = dfgWidthType(lit.type());
+            node->value_width = lit.type().width;
             node->loc = resolveSourceLoc(*expr, ctx.sm);
             return scalarValue(lit.type(), node);
         }
@@ -3390,7 +3390,7 @@ ExprValue buildExprScalarImpl(
                         const auto bits = evaluateConstantAt(expr, 32, true, ctx.params,
                             &ctx.pkgRegistry, ctx.inlineValueScope(), &ctx.sm);
                         auto* node = ctx.graph.constant(bits);
-                        node->type = dfgWidthType(32);
+                        node->value_width = 32;
                         node->loc = loc;
                         return scalarValue(Type::makeInteger(32, true), node);
                     } catch (const NotConstant&) {
@@ -3427,7 +3427,7 @@ ExprValue buildExprScalarImpl(
                         : type.unpacked_dims.empty() && type.packed_dims.empty()
                             ? type.width - 1 : std::max(type.outerDim().left, type.outerDim().right);
                     auto* node = ctx.graph.constant(result);
-                    node->type = dfgWidthType(32);
+                    node->value_width = 32;
                     node->loc = loc;
                     return scalarValue(Type::makeInteger(32, true), node);
                 }
@@ -3469,7 +3469,7 @@ static ExprValue freshScalarCopy(const ExprValue& value, ResolutionContext& ctx)
     ExprValue copy = value;
     if (copy.scalar && copy.scalar->kind() == DFGOp::CONST) {
         auto* fresh = ctx.graph.constant(copy.scalar->constValue());
-        if (copy.scalar->hasType()) fresh->type = copy.scalar->type;
+        if (copy.scalar->hasWidth()) fresh->value_width = copy.scalar->value_width;
         fresh->loc = copy.scalar->loc;
         copy.scalar = fresh;
     }

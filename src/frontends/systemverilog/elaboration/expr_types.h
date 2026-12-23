@@ -1,7 +1,7 @@
 #pragma once
 
 // IEEE 1800-2023 self-determined expression types (Table 11-21, §11.8.1, §6.24.1),
-// computed bottom-up from operand types. Independent of DFG node types (dfgResultType).
+// computed bottom-up from operand types. Independent of DFG node widths (dfgResultWidth).
 // Results are flat integers (no packed dims); every rule throws a located CompilerError when
 // an operand has no width.
 

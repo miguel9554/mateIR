@@ -22,7 +22,7 @@ std::vector<DFGNode*> lanesOf(const DFGNode* concat) {
 }
 
 int typedWidth(const DFGNode* node) {
-    return node->hasType() ? node->type->width : -1;
+    return node->hasWidth() ? node->width() : -1;
 }
 
 void adoptIdentity(DFGNode* fresh, const DFGNode* original) {
@@ -67,21 +67,21 @@ DFGNode* materializeVector(DFG& graph, const std::vector<DFGNode*>& lanes,
             for (int j = 0; j < lane_width; ++j) indices.push_back(j);
         }
         DFGNode* replicated = graph.slice(lanes.front(), std::move(indices));
-        replicated->type = Type::makeInteger(total, false);
+        replicated->value_width = total;
         adoptIdentity(replicated, site);
         return replicated;
     }
 
     if (all_const) {
         DFGNode* packed = graph.constant(packConstLanes(lanes, lane_width));
-        packed->type = Type::makeInteger(total, false);
+        packed->value_width = total;
         adoptIdentity(packed, site);
         return packed;
     }
 
     std::vector<DFGNode*> parts(lanes.rbegin(), lanes.rend());
     DFGNode* vec = graph.concat(parts);
-    vec->type = Type::makeInteger(total, false);
+    vec->value_width = total;
     adoptIdentity(vec, site);
     return vec;
 }
@@ -110,14 +110,14 @@ DFGNode* buildSliceMerge(DFG& graph, const std::vector<DFGNode*>& lanes, const D
     }
 
     // Identity gather of the full source is the source itself.
-    if (source->hasType() && static_cast<int>(merged.size()) == source->type->width) {
+    if (source->hasWidth() && static_cast<int>(merged.size()) == source->width()) {
         bool identity = true;
         for (size_t j = 0; j < merged.size(); ++j) identity &= merged[j] == static_cast<int64_t>(j);
         if (identity) return source;
     }
 
     DFGNode* fused = graph.slice(source, std::move(merged));
-    fused->type = Type::makeInteger(static_cast<int>(fused->sliceIndices().size()), false);
+    fused->value_width = static_cast<int>(fused->sliceIndices().size());
     adoptIdentity(fused, site);
     return fused;
 }
@@ -131,7 +131,7 @@ DFGNode* buildConstPack(DFG& graph, const std::vector<DFGNode*>& lanes, const DF
         total += w;
     }
     DFGNode* packed = graph.constant(packConstLanes(lanes, 0));
-    packed->type = Type::makeInteger(total, false);
+    packed->value_width = total;
     adoptIdentity(packed, site);
     return packed;
 }
@@ -189,7 +189,7 @@ DFGNode* buildBitwiseMerge(DFG& graph, const std::vector<DFGNode*>& lanes, const
             default: return nullptr;
         }
     }
-    wide->type = Type::makeInteger(total, false);
+    wide->value_width = total;
     adoptIdentity(wide, site);
     return wide;
 }
@@ -321,7 +321,7 @@ DFGNode* buildRefinedSharedSelectorMux(DFG& graph, const std::vector<DFGNode*>& 
         return only;
     }
     DFGNode* wide = graph.mux(selector, std::move(arms), wide_default, "", site->loc);
-    wide->type = Type::makeInteger(total, false);
+    wide->value_width = total;
     adoptIdentity(wide, site);
     return wide;
 }
@@ -370,7 +370,7 @@ DFGNode* buildSharedSelectorMux(DFG& graph, const std::vector<DFGNode*>& lanes,
         wide_default = DFGOutput(materializeVector(graph, default_lanes, lane_width, site));
     }
     DFGNode* wide = graph.mux(selector, std::move(arms), wide_default, "", site->loc);
-    wide->type = Type::makeInteger(total, false);
+    wide->value_width = total;
     adoptIdentity(wide, site);
     return wide;
 }
@@ -407,7 +407,7 @@ DFGNode* buildMaskedMerge(DFG& graph, const std::vector<DFGNode*>& lanes, const 
             for (int j = 0; j < lane_width; ++j) expand.push_back(static_cast<int64_t>(i));
         }
         DFGNode* expanded = graph.slice(mask, std::move(expand));
-        expanded->type = Type::makeInteger(total, false);
+        expanded->value_width = total;
         adoptIdentity(expanded, site);
         mask = expanded;
     }
@@ -415,13 +415,13 @@ DFGNode* buildMaskedMerge(DFG& graph, const std::vector<DFGNode*>& lanes, const 
     DFGNode* taken_vec = materializeVector(graph, taken, lane_width, site);
     DFGNode* fall_vec = materializeVector(graph, fallthrough, lane_width, site);
     DFGNode* inverted = graph.bitwiseNot(mask);
-    inverted->type = Type::makeInteger(total, false);
+    inverted->value_width = total;
     DFGNode* on_taken = graph.bitwiseAnd(mask, taken_vec);
-    on_taken->type = Type::makeInteger(total, false);
+    on_taken->value_width = total;
     DFGNode* on_fall = graph.bitwiseAnd(inverted, fall_vec);
-    on_fall->type = Type::makeInteger(total, false);
+    on_fall->value_width = total;
     DFGNode* merged = graph.bitwiseOr(on_taken, on_fall);
-    merged->type = Type::makeInteger(total, false);
+    merged->value_width = total;
     for (DFGNode* fresh : {inverted, on_taken, on_fall, merged}) adoptIdentity(fresh, site);
     return merged;
 }
@@ -455,9 +455,9 @@ bool sameSegment(const DFGNode* a, const DFGNode* b) {
 bool tryVectorizeConcat(DFG& graph, DFGNode* concat) {
     const auto lanes = lanesOf(concat);
     if (lanes.size() < 2) return false;
-    if (!concat->hasType()) return false;
+    if (!concat->hasWidth()) return false;
     for (DFGNode* lane : lanes) {
-        if (!lane->hasType()) return false;
+        if (!lane->hasWidth()) return false;
     }
 
     // Uniform fast path: the whole concat collapses into one node.
@@ -504,7 +504,7 @@ bool tryVectorizeConcat(DFG& graph, DFGNode* concat) {
 
     std::vector<DFGNode*> parts(new_lanes.rbegin(), new_lanes.rend());
     DFGNode* rebuilt = graph.concat(parts);
-    rebuilt->type = concat->type;
+    rebuilt->value_width = concat->value_width;
     adoptIdentity(rebuilt, concat);
     graph.redirectConsumers(concat, rebuilt);
     return true;

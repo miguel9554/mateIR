@@ -57,7 +57,7 @@ void inlineModuleNode(Module& parent, ModuleInstanceBinding& binding) {
         // parent's driver. instance_path "" becomes the child path in Step 3. Bindings thus
         // never alias the parent's net.
         DFGNode* sig = sub->dfg->signal("", leafName);
-        sig->type = subInputNode->type;
+        sig->value_width = subInputNode->value_width;
         for (auto& node : sub->dfg->nodes) {
             node->replaceInputNode(subInputNode, DFGOutput{sig, 0});
         }
@@ -89,7 +89,7 @@ void inlineModuleNode(Module& parent, ModuleInstanceBinding& binding) {
                         "an OUTPUT node", instanceName, moduleTypeName, outNode.name, leaf.name));
                 }
                 DFGNode* sig = sub->dfg->signal("", subOutputNode->name);
-                sig->type = subOutputNode->type;
+                sig->value_width = subOutputNode->value_width;
                 if (auto outDriver = subOutputNode->driver()) {
                     sub->dfg->connectDriver(sig, *outDriver);
                 }

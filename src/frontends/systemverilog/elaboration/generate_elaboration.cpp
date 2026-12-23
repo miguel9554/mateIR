@@ -369,7 +369,7 @@ static void resolveGenerateScopeDecls(
             collectAggregateLeafPlan(type, name, {}, localLeafPlan);
             for (auto& leaf : localLeafPlan) {
                 auto* node = ctx.graph.signal(ctx.instance_path, leaf.name);
-                node->type = dfgWidthType(leaf.leaf_type);
+                node->value_width = leaf.leaf_type.width;
                 leaf.leaf = node;
             }
             ModuleNodeBinding binding;

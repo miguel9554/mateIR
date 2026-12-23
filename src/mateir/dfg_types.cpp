@@ -10,46 +10,40 @@ namespace mate {
 
 namespace {
 
-using Status = DfgTypeRuleResult::Status;
+using Status = DfgWidthRuleResult::Status;
 
-DfgTypeRuleResult derived(Type t) {
-    DfgTypeRuleResult r;
+DfgWidthRuleResult derived(int width) {
+    DfgWidthRuleResult r;
     r.status = Status::Derived;
-    r.type = std::move(t);
+    r.width = width;
     return r;
 }
 
-DfgTypeRuleResult operandUntyped() {
-    DfgTypeRuleResult r;
+DfgWidthRuleResult operandUntyped() {
+    DfgWidthRuleResult r;
     r.status = Status::OperandUntyped;
     return r;
 }
 
-DfgTypeRuleResult rejected(std::string message, std::optional<SourceLoc> loc) {
-    DfgTypeRuleResult r;
+DfgWidthRuleResult rejected(std::string message, std::optional<SourceLoc> loc) {
+    DfgWidthRuleResult r;
     r.status = Status::Rejected;
     r.message = std::move(message);
     r.loc = std::move(loc);
     return r;
 }
 
-DfgTypeRuleResult noRule(const char* reason) {
-    DfgTypeRuleResult r;
+DfgWidthRuleResult noRule(const char* reason) {
+    DfgWidthRuleResult r;
     r.status = Status::NoRule;
     r.reason = reason;
     return r;
 }
 
-Type makeOneBitUnsigned() {
-    return dfgWidthType(1);
-}
-
 } // namespace
 
-// Rules are width-only: a DFG node type is the unsigned integer of its width (dfg.h
-// dfgWidthType); signedness lives in the ops. Struct/enum/unpacked values never reach the DFG as
-// node types (the frontend lowers them to leaves and widths; the checker enforces the shape).
-DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
+// Signedness lives in the operations. Aggregates are lowered to leaves.
+DfgWidthRuleResult dfgWidthRule(const DFGNode& nodeRef) {
     const DFGNode* node = &nodeRef;
     switch (node->kind()) {
         case DFGOp::INPUT:
@@ -70,8 +64,8 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
             auto inputs = node->binaryInputs();
             const DFGNode* lhs = inputs.lhs.node;
             const DFGNode* rhs = inputs.rhs.node;
-            if (!lhs->hasType() || !rhs->hasType()) return operandUntyped();
-            return derived(dfgWidthType(std::max(lhs->type->width, rhs->type->width)));
+            if (!lhs->hasWidth() || !rhs->hasWidth()) return operandUntyped();
+            return derived(std::max(lhs->width(), rhs->width()));
         }
 
         // Comparisons: one bit
@@ -85,8 +79,8 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
         case DFGOp::SGT:
         case DFGOp::SGE: {
             auto inputs = node->binaryInputs();
-            if (!inputs.lhs.node->hasType() || !inputs.rhs.node->hasType()) return operandUntyped();
-            return derived(makeOneBitUnsigned());
+            if (!inputs.lhs.node->hasWidth() || !inputs.rhs.node->hasWidth()) return operandUntyped();
+            return derived(1);
         }
 
         // Shift ops: the left operand's width
@@ -94,8 +88,8 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
         case DFGOp::SHR:
         case DFGOp::ASR: {
             const DFGNode* lhs = node->binaryInputs().lhs.node;
-            if (!lhs->hasType()) return operandUntyped();
-            return derived(dfgWidthType(*lhs->type));
+            if (!lhs->hasWidth()) return operandUntyped();
+            return derived(lhs->width());
         }
 
         // MUX: the widest data input (arms and default)
@@ -106,10 +100,10 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
                     node->str(), node->muxDataCount()), node->loc);
             }
             const DFGNode* selector = node->muxSelector().node;
-            if (selector->hasType() && selector->type->width != node->muxKeyWidth()) {
+            if (selector->hasWidth() && selector->width() != node->muxKeyWidth()) {
                 return rejected(std::format(
                     "Type propagation: MUX {} has {}-bit keys for a {}-bit selector",
-                    node->str(), node->muxKeyWidth(), selector->type->width), node->loc);
+                    node->str(), node->muxKeyWidth(), selector->width()), node->loc);
             }
             std::vector<const DFGNode*> data;
             data.reserve(node->muxDataCount());
@@ -117,18 +111,18 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
             if (const DFGNode* fallback = node->muxDefault()) data.push_back(fallback);
             int width = 0;
             for (const DFGNode* input : data) {
-                if (!input->hasType()) return operandUntyped();
-                width = std::max(width, input->type->width);
+                if (!input->hasWidth()) return operandUntyped();
+                width = std::max(width, input->width());
             }
-            return derived(dfgWidthType(width));
+            return derived(width);
         }
 
         // Unary arithmetic: the operand's width
         case DFGOp::UNARY_NEGATE:
         case DFGOp::BITWISE_NOT: {
             const DFGNode* operand = node->unaryInputs().operand.node;
-            if (!operand->hasType()) return operandUntyped();
-            return derived(dfgWidthType(*operand->type));
+            if (!operand->hasWidth()) return operandUntyped();
+            return derived(operand->width());
         }
 
         // Reduction ops: one bit
@@ -139,8 +133,8 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
         case DFGOp::REDUCTION_XOR:
         case DFGOp::REDUCTION_XNOR: {
             const DFGNode* operand = node->unaryInputs().operand.node;
-            if (!operand->hasType()) return operandUntyped();
-            return derived(makeOneBitUnsigned());
+            if (!operand->hasWidth()) return operandUntyped();
+            return derived(1);
         }
 
         // OUTPUT/SIGNAL: the driver's width. A declared signal may legitimately be wider than
@@ -150,8 +144,8 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
             auto driverOutput = node->driver();
             if (!driverOutput) return noRule("no driver: nothing to inherit from");
             const DFGNode* driver = driverOutput->node;
-            if (!driver->hasType()) return operandUntyped();
-            return derived(dfgWidthType(*driver->type));
+            if (!driver->hasWidth()) return operandUntyped();
+            return derived(driver->width());
         }
 
         // CONCAT: the sum of the input widths
@@ -162,35 +156,35 @@ DfgTypeRuleResult dfgTypeRule(const DFGNode& nodeRef) {
             }
             int totalWidth = 0;
             for (const auto& input : node->concatParts()) {
-                if (!input.node->hasType()) return operandUntyped();
-                totalWidth += input.node->type->width;
+                if (!input.node->hasWidth()) return operandUntyped();
+                totalWidth += input.node->width();
             }
-            return derived(dfgWidthType(totalWidth));
+            return derived(totalWidth);
         }
 
         // SLICE: one bit per index
         case DFGOp::SLICE: {
-            if (!node->sliceSource().node->hasType()) return operandUntyped();
-            return derived(dfgWidthType(static_cast<int>(node->sliceIndices().size())));
+            if (!node->sliceSource().node->hasWidth()) return operandUntyped();
+            return derived(static_cast<int>(node->sliceIndices().size()));
         }
     }
     return rejected(std::format("Type propagation: unhandled op {}", node->str()), node->loc);
 }
 
-std::optional<Type> dfgResultType(const DFGNode& node) {
-    DfgTypeRuleResult r = dfgTypeRule(node);
+std::optional<int> dfgResultWidth(const DFGNode& node) {
+    DfgWidthRuleResult r = dfgWidthRule(node);
     switch (r.status) {
-        case Status::Derived: return std::move(r.type);
+        case Status::Derived: return r.width;
         case Status::OperandUntyped:
         case Status::NoRule: return std::nullopt;
         case Status::Rejected: throw CompilerError(r.message, r.loc);
     }
-    throw CompilerError("dfgResultType: invalid rule status", node.loc);
+    throw CompilerError("dfgResultWidth: invalid rule status", node.loc);
 }
 
-std::optional<Type> dfgBuildTimeType(const DFGNode& node) {
-    DfgTypeRuleResult r = dfgTypeRule(node);
-    if (r.status == DfgTypeRuleResult::Status::Derived) return std::move(r.type);
+std::optional<int> dfgBuildTimeWidth(const DFGNode& node) {
+    DfgWidthRuleResult r = dfgWidthRule(node);
+    if (r.status == DfgWidthRuleResult::Status::Derived) return r.width;
     return std::nullopt;
 }
 
@@ -198,23 +192,8 @@ std::optional<Type> dfgBuildTimeType(const DFGNode& node) {
 // Checker
 // ---------------------------------------------------------------------------
 
-std::string describeDfgType(const Type& type) {
-    std::ostringstream os;
-    type.print(os);
-    os << " w=" << type.width;
-    for (const auto& d : type.unpacked_dims) os << " unpacked[" << d.left << ":" << d.right << "]";
-    return os.str();
-}
-
-// A node type is the unsigned integer of its width: no sign, packed or unpacked dims, enum or
-// struct. Empty when the shape is right.
-std::string dfgNodeTypeShapeViolation(const Type& type) {
-    if (type.kind != TypeKind::Integer) return type.isEnum() ? "enum type" : "struct/enum type";
-    if (type.isSigned()) return "signed type";
-    if (!type.packed_dims.empty()) return "packed dims";
-    if (!type.unpacked_dims.empty()) return "unpacked dims";
-    if (type.width <= 0) return "non-positive width";
-    return "";
+static std::string describeDfgWidth(int width) {
+    return std::format("Integer[{}] unsigned w={}", width, width);
 }
 
 void DfgTypeCheckReport::merge(DfgTypeCheckReport&& other) {
@@ -224,18 +203,6 @@ void DfgTypeCheckReport::merge(DfgTypeCheckReport&& other) {
     for (const auto& [k, v] : other.checked_per_pass) checked_per_pass[k] += v;
 }
 
-void assertDfgNodeTypeShape(const DFG& graph, const std::string& passName) {
-    for (const auto& nodePtr : graph.nodes) {
-        const DFGNode& n = *nodePtr;
-        if (!n.hasType()) continue;
-        if (const std::string why = dfgNodeTypeShapeViolation(*n.type); !why.empty()) {
-            throw CompilerError(std::format(
-                "[dfg-type-check] after {}: node {} has a non-width-only type ({}): {}", passName,
-                n.str(), why, describeDfgType(*n.type)), &n);
-        }
-    }
-}
-
 DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) {
     DfgTypeCheckReport report;
     auto skip = [&](const DFGNode& n, const std::string& reason) {
@@ -243,14 +210,12 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
     };
     for (const auto& nodePtr : graph.nodes) {
         const DFGNode& n = *nodePtr;
-        if (n.hasType()) {
-            if (const std::string why = dfgNodeTypeShapeViolation(*n.type); !why.empty()) {
-                report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "shape",
-                                                "unsigned integer of its width (" + why + ")",
-                                                describeDfgType(*n.type), &n});
-            }
+        if (n.hasWidth() && n.width() <= 0) {
+            report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "shape",
+                                            "unsigned integer of its width (non-positive width)",
+                                            describeDfgWidth(n.width()), &n});
         }
-        DfgTypeRuleResult rule = dfgTypeRule(n);
+        DfgWidthRuleResult rule = dfgWidthRule(n);
         switch (rule.status) {
             case Status::NoRule:
                 skip(n, rule.reason);
@@ -262,7 +227,7 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
             case Status::Derived:
                 break;
         }
-        if (!n.hasType()) {
+        if (!n.hasWidth()) {
             // Rejected without a node type is still a finding; a derivable type
             // on an untyped node is just "not yet typed".
             if (rule.status == Status::Derived) {
@@ -274,12 +239,12 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
         if (rule.status == Status::Rejected) {
             report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "rejected",
                                             rule.message,
-                                            n.hasType() ? describeDfgType(*n.type) : "<untyped>", &n});
+                                            n.hasWidth() ? describeDfgWidth(n.width()) : "<untyped>", &n});
             continue;
         }
-        const std::string expected = describeDfgType(*rule.type);
-        const std::string actual = describeDfgType(*n.type);
-        if (expected == actual) continue;
+        if (rule.width == n.value_width) continue;
+        const std::string expected = describeDfgWidth(*rule.width);
+        const std::string actual = describeDfgWidth(n.width());
         report.disagreements.push_back({passName, n.kind(), n.debug_id, n.loc, "mismatch",
                                         expected, actual, &n});
     }
@@ -293,8 +258,8 @@ DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName) 
 namespace {
 
 std::optional<int> nodeWidth(const DFGNode* n) {
-    if (!n || !n->hasType()) return std::nullopt;
-    return n->type->width;
+    if (!n || !n->hasWidth()) return std::nullopt;
+    return n->width();
 }
 
 } // namespace
@@ -369,7 +334,7 @@ DfgTypeSnapshot snapshotDfgTypes(const DFG& graph) {
     DfgTypeSnapshot snap;
     snap.reserve(graph.nodes.size());
     for (const auto& n : graph.nodes) {
-        snap.push_back(n->hasType() ? std::optional<std::string>(describeDfgType(*n->type))
+        snap.push_back(n->hasWidth() ? std::optional<std::string>(describeDfgWidth(n->width()))
                                     : std::nullopt);
     }
     return snap;
@@ -387,7 +352,7 @@ void checkTypePropagationChanges(const DFG& graph, const DfgTypeSnapshot& before
     for (size_t i = 0; i < before.size(); ++i) {
         const DFGNode& n = *graph.nodes[i];
         const auto& was = before[i];
-        const std::string after = n.hasType() ? describeDfgType(*n.type) : "<untyped>";
+        const std::string after = n.hasWidth() ? describeDfgWidth(n.width()) : "<untyped>";
         if (!was) {
             report.offenders.push_back({passName, moduleName, n.kind(), n.debug_id,
                                         "untyped_at_type_propagation", "-> " + after, n.loc, &n});
@@ -401,6 +366,13 @@ void checkTypePropagationChanges(const DFG& graph, const DfgTypeSnapshot& before
 
 void assertDfgContracts(const DFG& graph, const std::string& passName,
                         const std::string& moduleName, const DfgTypeSnapshot* typesBefore) {
+    for (const auto& node : graph.nodes) {
+        if (node->hasWidth() && node->width() <= 0) {
+            throw CompilerError(std::format(
+                "[dfg-type-check] after {}: node {} has a non-width-only type (non-positive width): {}",
+                passName, node->str(), describeDfgWidth(node->width())), node.get());
+        }
+    }
     DfgTypeCheckReport report = checkDfgTypes(graph, passName);
     for (const auto& d : report.disagreements) {
         throw CompilerError(std::format(

@@ -42,9 +42,9 @@ static std::vector<DFGNode*> buildPostOrder(DFG& graph) {
 // ---------------------------------------------------------------------------
 
 // The forward rule for every operator lives in mateir/dfg_types.cpp
-// (dfgResultType); this only applies it to untyped nodes.
-bool inferNodeType(DFGNode* node) {
-    if (node->hasType()) return false;
+// (dfgResultWidth); this only applies it to untyped nodes.
+bool inferNodeWidth(DFGNode* node) {
+    if (node->hasWidth()) return false;
 
     // Leaf nodes: type must already be set during construction
     switch (node->kind()) {
@@ -61,9 +61,9 @@ bool inferNodeType(DFGNode* node) {
             break;
     }
 
-    std::optional<Type> result = dfgResultType(*node);
+    std::optional<int> result = dfgResultWidth(*node);
     if (!result) return false;
-    node->type = std::move(*result);
+    node->value_width = *result;
     return true;
 }
 
@@ -74,9 +74,9 @@ bool inferNodeType(DFGNode* node) {
 bool propagateTypes(DFG& graph) {
     // Every node is typed when built; an untyped node here is a producer bug.
     for (const auto& node : graph.nodes) {
-        if (node->hasType()) continue;
+        if (node->hasWidth()) continue;
         // A rejected rule (illegal operands) reports its own located message.
-        (void)dfgResultType(*node);
+        (void)dfgResultWidth(*node);
         throw CompilerError(std::format(
             "Type propagation: node {} reached type propagation untyped (producer bug)",
             node->str()), node->loc);
@@ -87,7 +87,7 @@ bool propagateTypes(DFG& graph) {
         changed = false;
         auto order = buildPostOrder(graph);
         for (DFGNode* node : order) {
-            if (inferNodeType(node)) {
+            if (inferNodeWidth(node)) {
                 changed = true;
             }
         }
@@ -96,7 +96,7 @@ bool propagateTypes(DFG& graph) {
 
     // Verify all nodes have types
     for (const auto& node : graph.nodes) {
-        if (!node->hasType()) {
+        if (!node->hasWidth()) {
             throw CompilerError(std::format(
                 "Type propagation: node {} still untyped after fixed-point",
                 node->str()), node->loc);

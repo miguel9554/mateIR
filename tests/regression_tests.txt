@@ -860,3 +860,4 @@ chs_formal_dimension_fail FAIL chs_formal_dimension_fail.sv:3: && 'n' is not a c
 chs_unpacked_destructure_fail FAIL chs_unpacked_destructure_fail.sv:6: && LHS concatenation requires a packed RHS
 chs_compound_runtime_divisor_fail FAIL chs_compound_runtime_divisor_fail.sv:5: && DIV operation requires constant operands
 chs_predefined_int_selects PASS
+int_assignment_pattern_param_array PASS

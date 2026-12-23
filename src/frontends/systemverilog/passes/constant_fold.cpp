@@ -28,11 +28,11 @@ static bool isConst(const DFGNode* n) {
 }
 
 static bool hasEvaluableType(const DFGNode* n) {
-    return n->hasType() && isEvaluableBitVectorType(*n->type);
+    return n->hasWidth() && n->width() > 0;
 }
 
 static int widthOf(const DFGNode* n) {
-    return n->type->width;
+    return n->width();
 }
 
 // Replacing every use of `node` by `replacement` preserves semantics when both
@@ -40,7 +40,7 @@ static int widthOf(const DFGNode* n) {
 // signedness from the op itself, not from operand node types.
 static bool sameValueType(const DFGNode* node, const DFGNode* replacement) {
     return hasEvaluableType(node) && hasEvaluableType(replacement) &&
-           node->type->width == replacement->type->width;
+           node->width() == replacement->width();
 }
 
 static bool isConstZero(const DFGNode* n) {
@@ -65,7 +65,7 @@ static std::pair<DFGNode*, DFGNode*> binaryNodes(const DFGNode* n) {
 // Rewrite typed `n` in place to the CONST holding `value` at n's type.
 // Always succeeds; returns true so callers can report the change.
 static bool rewriteToConstValue(DFGNode* n, const BitVectorValue& value) {
-    if (value.width() != n->type->width) {
+    if (value.width() != n->width()) {
         throw CompilerError(std::format("constant_fold: value width {} does not match {}",
                                         value.width(), n->str()), n);
     }
@@ -75,14 +75,14 @@ static bool rewriteToConstValue(DFGNode* n, const BitVectorValue& value) {
 
 // Rewrite `n` to the CONST of `n`'s own width holding zero.
 static bool makeZero(DFGNode* n) {
-    if (!n->hasType()) inferNodeType(n);
+    if (!n->hasWidth()) inferNodeWidth(n);
     if (!hasEvaluableType(n)) return false;
-    return rewriteToConstValue(n, BitVectorValue::zero(n->type->width, false));
+    return rewriteToConstValue(n, BitVectorValue::zero(n->width(), false));
 }
 
 // Comparisons are 1 bit wide; any other width is a producer bug.
 static bool makeCompareResult(DFGNode* n, bool value) {
-    if (!n->hasType()) inferNodeType(n);
+    if (!n->hasWidth()) inferNodeWidth(n);
     if (!hasEvaluableType(n)) return false;
     return rewriteToConstValue(n, BitVectorValue::fromU64(value ? 1 : 0, 1, false));
 }
@@ -147,7 +147,7 @@ static bool tryConstantFold(DFGNode* node) {
     });
     if (!foldable) return false;
 
-    if (!node->hasType()) inferNodeType(node);
+    if (!node->hasWidth()) inferNodeWidth(node);
     if (!hasEvaluableType(node)) return false;
 
     const BitVectorValue value = evaluateDFGNode(
@@ -225,7 +225,7 @@ static bool canonicalizeMux(DFG& graph, DFGNode* node) {
     std::optional<DFGOutput> default_data;
     if (dflt) default_data = DFGOutput(dflt);
     DFGNode* fresh = graph.mux(node->muxSelector().node, std::move(arms), default_data, "", node->loc);
-    fresh->type = node->type;
+    fresh->value_width = node->value_width;
     fresh->loc = node->loc;
     fresh->instance_path = node->instance_path;
     graph.redirectConsumers(node, fresh);
@@ -234,7 +234,7 @@ static bool canonicalizeMux(DFG& graph, DFGNode* node) {
 
 static bool tryAlgebraicSimplify(DFG& graph, DFGNode* node) {
     if (!hasSimplificationRules(node->kind())) return false;
-    if (!node->hasType()) inferNodeType(node);
+    if (!node->hasWidth()) inferNodeWidth(node);
     if (!hasEvaluableType(node)) return false;
     bool operandsTyped = true;
     DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) {

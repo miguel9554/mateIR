@@ -70,7 +70,7 @@ static bool tryNormalize(DFG& graph, DFGNode* node) {
         auto* lhs = binary.lhs.node;
         auto* rhs = binary.rhs.node;
 
-        if (isConst(rhs) && lhs->hasType() && lhs->type->width == 1) {
+        if (isConst(rhs) && lhs->hasWidth() && lhs->width() == 1) {
             if (constIsZero(rhs)) {
                 // EQ(x, 0) -> BITWISE_NOT(x)
                 node->rewriteToUnary(DFGOp::BITWISE_NOT, DFGOutput(lhs));
@@ -83,7 +83,7 @@ static bool tryNormalize(DFG& graph, DFGNode* node) {
             }
         }
 
-        if (isConst(lhs) && rhs->hasType() && rhs->type->width == 1) {
+        if (isConst(lhs) && rhs->hasWidth() && rhs->width() == 1) {
             if (constIsZero(lhs)) {
                 // EQ(0, x) -> BITWISE_NOT(x)
                 node->rewriteToUnary(DFGOp::BITWISE_NOT, DFGOutput(rhs));

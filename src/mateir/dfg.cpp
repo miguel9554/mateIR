@@ -367,8 +367,8 @@ std::string DFG::renderDot(const std::string& graphName,
         }
 
         // Append type info if available
-        if (node->hasType()) {
-            ss << "\\n[" << node->type->width << "]";
+        if (node->hasWidth()) {
+            ss << "\\n[" << node->width() << "]";
         }
         if (node->loc) {
             ss << "\\n" << node->loc->file << ":" << node->loc->line;
@@ -501,9 +501,9 @@ std::string DFG::renderJson(int indent, const std::set<const DFGNode*>* filter) 
             }
         }
         // Add type info if available
-        if (node->hasType()) {
+        if (node->hasWidth()) {
             // Node types are width-only (no sign, dims, enum or struct).
-            ss << indentStr(indent + 3) << "\"type\": {\"width\": " << node->type->width << "},\n";
+            ss << indentStr(indent + 3) << "\"type\": {\"width\": " << node->width() << "},\n";
         }
 
         // Add source location if available

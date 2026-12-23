@@ -142,8 +142,8 @@ std::optional<BitVectorValue> constantValueOfNode(const DFGNode* node) {
         std::vector<BitVectorValue> parts;
         for (const auto& input : node->concatParts()) {
             auto part = constantValueOfNode(input.node);
-            if (!part || !input.node->type) return std::nullopt;
-            int width = input.node->type->width;
+            if (!part || !input.node->value_width) return std::nullopt;
+            int width = input.node->width();
             if (width <= 0) return std::nullopt;
             parts.push_back(part->resized(width, false));
         }
@@ -177,11 +177,11 @@ void extract_reset_from_concat(
     // bits, so the complete picture is only visible here.
     {
         std::string missing;
-        int64_t high = dNodeDriver->type ? dNodeDriver->type->width - 1 : -1;
+        int64_t high = dNodeDriver->value_width ? dNodeDriver->width() - 1 : -1;
         bool widthsKnown = high >= 0;
         for (const auto& input : dNodeDriver->concatParts()) {
-            if (!input.node->type) { widthsKnown = false; break; }
-            int64_t w = input.node->type->width;
+            if (!input.node->value_width) { widthsKnown = false; break; }
+            int64_t w = input.node->width();
             if (input.node->kind() != DFGOp::MUX) {
                 if (!missing.empty()) missing += ", ";
                 missing += w == 1 ? std::format("[{}]", high)
@@ -229,7 +229,7 @@ void extract_reset_from_concat(
 
     std::vector<BitVectorValue> resetParts;
     int64_t partWidthSum = 0;
-    int64_t high = dNodeDriver->type ? dNodeDriver->type->width - 1 : -1;
+    int64_t high = dNodeDriver->value_width ? dNodeDriver->width() - 1 : -1;
 
     for (const auto& input : dNodeDriver->concatParts()) {
         auto* mux = input.node;
@@ -254,7 +254,7 @@ void extract_reset_from_concat(
         auto* functionalBranch = mux->muxDataForValue(reset.edge == edge_t::POSEDGE ? 0 : 1);
         functionalParts.push_back(functionalBranch);
 
-        int partWidth = mux->type ? mux->type->width : (resetBranch->type ? resetBranch->type->width : 0);
+        int partWidth = mux->value_width ? mux->width() : (resetBranch->value_width ? resetBranch->width() : 0);
         if (partWidth <= 0) {
             throw CompilerError(
                 std::format("flop '{}' reset CONCAT contains unsupported slice width {}", flop_name, partWidth),
@@ -275,17 +275,17 @@ void extract_reset_from_concat(
 
     // The reset shape is recovered from D; parts that do not tile D exactly would silently
     // shift or drop reset bits.
-    if (dNodeDriver->type && dNodeDriver->type->width != partWidthSum) {
+    if (dNodeDriver->value_width && dNodeDriver->width() != partWidthSum) {
         throw CompilerError(
             std::format("flop '{}' reset CONCAT parts are {} bits wide but D is {} bits",
-                        flop_name, partWidthSum, dNodeDriver->type->width),
+                        flop_name, partWidthSum, dNodeDriver->width()),
             dNodeDriver->loc);
     }
 
     reset_value = BitVectorValue::concat(resetParts);
 
     functionalLogic = functionalParts.size() == 1 ? functionalParts[0] : graph.concat(functionalParts);
-    functionalLogic->type = dNodeDriver->type;
+    functionalLogic->value_width = dNodeDriver->value_width;
     functionalLogic->loc = dNodeDriver->loc;
 }
 

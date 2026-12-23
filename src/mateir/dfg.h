@@ -169,11 +169,6 @@ struct std::formatter<mate::DFGOp> : std::formatter<const char*> {
 namespace mate {
 
 struct DFGNode; // forward declare
-
-// A DFG node's type is the width of its value, an unsigned integer: no sign, packed dims, enum or
-// struct. Signedness lives in ops (SLT.., ASR, SLICE repeating the MSB) and in Module types.
-inline Type dfgWidthType(int width) { return Type::makeInteger(width, false); }
-inline Type dfgWidthType(const Type& type) { return dfgWidthType(type.width); }
 struct DFG;     // forward declare
 struct DFGTraversal; // forward declare
 struct MateIRJsonReader; // ir_json.cpp: rebuilds nodes, debug ids and name maps from a file
@@ -406,9 +401,8 @@ struct DFGNode {
     // For inlined sub-module nodes: "inst" or "inst.subinst"
     std::string instance_path;
 
-    // Width-only type (dfgWidthType): unsigned, no dims/enum/struct. Set at construction by the
-    // creator; operator nodes get it from the forward rule (dfg_types.cpp).
-    std::optional<Type> type;
+    // Value width, unset while the node is being built or awaiting local inference.
+    std::optional<int> value_width;
 
     // Source location in the original Verilog (set during elaboration)
     std::optional<SourceLoc> loc;
@@ -424,7 +418,14 @@ public:
         ConstructionKey() = default;
     };
 
-    bool hasType() const { return type.has_value(); }
+    bool hasWidth() const { return value_width.has_value(); }
+
+    int width() const {
+        if (!value_width) {
+            throw CompilerError(std::format("DFG node {} has no width", debugName()), this);
+        }
+        return *value_width;
+    }
 
     std::string debugName() const {
         if (instance_path.empty()) return name;
@@ -516,12 +517,12 @@ public:
     }
 
     // The constant's raw bits at this node's width (stored bits truncated or zero-extended to
-    // type->width, unsigned); the stored bits when the node is untyped. Callers that need a
+    // the width, unsigned); the stored bits when the node is untyped. Callers that need a
     // plain integer use constValue().toInt64(context), which throws when it does not fit.
     BitVectorValue constValue() const {
         const auto& bits = std::get<DFGConstPayload>(payload_).bits;
-        if (!type || type->width <= 0) return bits;
-        return bits.resized(type->width, false);
+        if (!hasWidth() || width() <= 0) return bits;
+        return bits.resized(width(), false);
     }
 
     // The CONST payload's raw stored bits (>= 64 wide, zero-extended), not narrowed to the node's
@@ -606,7 +607,7 @@ public:
     bool isBinaryMux() const {
         if (opValue() != DFGOp::MUX || muxDataCount() != 2) return false;
         const DFGNode* sel = muxSelector().node;
-        if (sel->type && sel->type->width != 1) return false;
+        if (sel->hasWidth() && sel->width() != 1) return false;
         return muxKeyWidth() == 1;
     }
 
@@ -827,10 +828,8 @@ struct std::formatter<mate::DFGNode*> : std::formatter<std::string> {
 
 namespace mate {
 
-// Build-time type for a freshly created operator node (dfg_types.cpp): the forward rule's
-// result when it derives one from the already-typed operands, nullopt otherwise (the creator
-// then authors the type itself).
-std::optional<Type> dfgBuildTimeType(const DFGNode& node);
+// Build-time width from the forward rule, or nullopt when the caller must supply it.
+std::optional<int> dfgBuildTimeWidth(const DFGNode& node);
 
 struct DFG {
     std::vector<std::unique_ptr<DFGNode>> nodes;
@@ -994,7 +993,7 @@ public:
                             const std::string& name) {
         nodes.push_back(makeNode(DFGConstPayload::of(v), name));
         nodes.back()->instance_path = instance_path;
-        nodes.back()->type = Type::makeInteger(32, false);
+        nodes.back()->value_width = 32;
         constants[nodeKey(instance_path, name)] = nodes.back().get();
         return nodes.back().get();
     }
@@ -1004,15 +1003,15 @@ public:
     }
     DFGNode* constant(const BitVectorValue& v) {
         nodes.push_back(makeNode(DFGConstPayload::of(v)));
-        nodes.back()->type = Type::makeInteger(32, false);
+        nodes.back()->value_width = 32;
         return nodes.back().get();
     }
 
-    DFGNode* x(const Type& type, const std::string& name = "") {
+    DFGNode* x(int width, const std::string& name = "") {
         auto n = name.empty()
             ? makeNode(DFGXPayload{})
             : makeNode(DFGXPayload{}, name);
-        n->type = dfgWidthType(type);
+        n->value_width = width;
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
@@ -1036,7 +1035,7 @@ public:
         auto n = name.empty()
             ? makeNode(DFGSlicePayload{DFGOutput(source), std::move(bit_indices)})
             : makeNode(DFGSlicePayload{DFGOutput(source), std::move(bit_indices)}, name);
-        n->type = dfgBuildTimeType(*n);
+        n->value_width = dfgBuildTimeWidth(*n);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
@@ -1168,7 +1167,7 @@ public:
         auto n = name.empty()
             ? makeNode(std::move(payload))
             : makeNode(std::move(payload), name);
-        n->type = dfgBuildTimeType(*n);
+        n->value_width = dfgBuildTimeWidth(*n);
         nodes.push_back(std::move(n));
         return nodes.back().get();
     }
@@ -1305,10 +1304,10 @@ public:
                 }
                 validateMuxPayload(node->muxPayload(), node.get());
                 auto* selector = node->muxSelector().node;
-                if (!selector->hasType()) {
+                if (!selector->hasWidth()) {
                     continue;
                 }
-                const int width = selector->type->width;
+                const int width = selector->width();
                 if (width <= 0 || width != node->muxKeyWidth()) {
                     throw CompilerError(std::format(
                         "DFG validate: MUX {} has {}-bit keys for selector width {}",
@@ -1321,19 +1320,19 @@ public:
                         "DFG validate: SLICE {} has no bit indices", node->str()), node.get());
                 }
                 DFGNode* source = node->sliceSource().node;
-                if (!source->hasType()) {
+                if (!source->hasWidth()) {
                     continue;  // type not yet propagated; bounds check deferred
                 }
-                if (source->type->width <= 0) {
+                if (source->width() <= 0) {
                     throw CompilerError(std::format(
                         "DFG validate: SLICE {} source has invalid width {}",
-                        node->str(), source->type->width), node.get());
+                        node->str(), source->width()), node.get());
                 }
                 for (int64_t bit : indices) {
-                    if (bit < 0 || bit >= source->type->width) {
+                    if (bit < 0 || bit >= source->width()) {
                         throw CompilerError(std::format(
                             "DFG validate: SLICE {} reads bit {} outside source width {}",
-                            node->str(), bit, source->type->width), node.get());
+                            node->str(), bit, source->width()), node.get());
                     }
                 }
             }
@@ -1342,7 +1341,6 @@ public:
 
     // Call after DCE. Rejects shapes that must not survive to the live DFG:
     // - any non-INPUT/CONST node with zero inputs (undriven or tombstoned)
-    // - any node still carrying unpacked_dims (arrays must be leaf-bound)
     void validateStrictLiveDFG() const {
         for (const auto& node : nodes) {
             if (node->rawInputs().empty() &&
@@ -1353,13 +1351,8 @@ public:
                     "DFG validateStrict: node {} has no inputs but is not INPUT or CONST",
                     node->str()), node.get());
             }
-            if (node->type.has_value() && !node->type->unpacked_dims.empty()) {
-                throw CompilerError(std::format(
-                    "DFG validateStrict: node {} still carries unpacked_dims",
-                    node->str()), node.get());
-            }
             if (node->kind() == DFGOp::SLICE) {
-                if (!node->sliceSource().node->hasType()) {
+                if (!node->sliceSource().node->hasWidth()) {
                     throw CompilerError(std::format(
                         "DFG validateStrict: SLICE {} source has no type",
                         node->str()), node.get());

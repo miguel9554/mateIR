@@ -17,31 +17,29 @@ namespace mate {
 // applies them, the checker below compares them with the types on the graph.
 // ---------------------------------------------------------------------------
 
-struct DfgTypeRuleResult {
+struct DfgWidthRuleResult {
     enum class Status {
-        Derived,        // `type` is the rule's result
+        Derived,        // `width` is the rule's result
         OperandUntyped, // an operand the rule needs has no type yet
         Rejected,       // operands are illegal for the op; `message`/`loc` say why
         NoRule,         // type is not derivable from operands; `reason` says why
     };
     Status status = Status::NoRule;
-    std::optional<Type> type;
+    std::optional<int> width;
     std::string message;
     std::optional<SourceLoc> loc;
     const char* reason = "";
 };
 
-// Applies the rule for node.kind() to the current operand types. Never reads
-// node.type, except for non-contiguous SLICE whose type is authored by the
-// pass that created it (the rule validates it against the index count).
-DfgTypeRuleResult dfgTypeRule(const DFGNode& node);
+// Derives the result width from the operands and the operator payload.
+DfgWidthRuleResult dfgWidthRule(const DFGNode& node);
 
 // The rule's result type. nullopt when an operand is untyped or the op has no
 // rule. Throws CompilerError (located) when the operands are illegal.
-std::optional<Type> dfgResultType(const DFGNode& node);
+std::optional<int> dfgResultWidth(const DFGNode& node);
 
 // ---------------------------------------------------------------------------
-// Checker: compares node.type with dfgResultType for every typed node.
+// Checker: compares the stored width with dfgResultWidth.
 // ---------------------------------------------------------------------------
 
 struct DfgTypeDisagreement {
@@ -79,12 +77,6 @@ struct DfgTypeCheckReport {
     void merge(DfgTypeCheckReport&& other);
 };
 
-std::string describeDfgType(const Type& type);
-
-// Why `type` is not a legal DFG node type (an unsigned integer of its width: no sign, dims, enum
-// or struct); empty when it is.
-std::string dfgNodeTypeShapeViolation(const Type& type);
-
 // Operand contracts (reports; assertDfgContracts throws): binary operand widths, MUX arms,
 // shift lhs, SIGNAL/OUTPUT vs driver.
 void checkDfgOperandContracts(const DFG& graph, const std::string& passName,
@@ -99,13 +91,10 @@ void checkTypePropagationChanges(const DFG& graph, const DfgTypeSnapshot& before
                                  DfgTypeCheckReport& report);
 
 // Check mode: throws a located CompilerError (pass, node op/id/widths, node loc) for the first
-// violated neutral op contract: rule result type (dfgResultType), operand contracts, and, when
+// violated neutral op contract: rule result type (dfgResultWidth), operand contracts, and, when
 // typesBefore is given (type_propagation), untyped/retyped nodes.
 void assertDfgContracts(const DFG& graph, const std::string& passName,
                         const std::string& moduleName, const DfgTypeSnapshot* typesBefore);
-
-// Check mode: throws a located CompilerError for the first node whose type is not width-only.
-void assertDfgNodeTypeShape(const DFG& graph, const std::string& passName);
 
 DfgTypeCheckReport checkDfgTypes(const DFG& graph, const std::string& passName);
 

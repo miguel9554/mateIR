@@ -293,7 +293,7 @@ json showNode(const Index& ix, int id) {
     o["kind"] = "node";
     o["id"] = id;
     o["op"] = mate::to_string(n.kind());
-    o["width"] = n.type ? json(n.type->width) : json(nullptr);
+    o["width"] = n.hasWidth() ? json(n.width()) : json(nullptr);
     json inputs = json::array();
     mate::DFGTraversal::forEachInput(&n, [&](size_t, const mate::DFGOutput& in) {
         const int nid = ix.nodeId(in.node);

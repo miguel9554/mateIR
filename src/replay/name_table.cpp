@@ -145,7 +145,7 @@ struct Builder {
                 ++count;
             });
             if (count != 1 || !next) return n;
-            if (!n->type || !next->type || n->type->width != next->type->width) return n;
+            if (!n->hasWidth() || !next->hasWidth() || n->width() != next->width()) return n;
             n = next;
         }
         bad("alias cycle in the DFG");
@@ -248,7 +248,7 @@ struct Builder {
                 const DFGNode* node = nodes[cursor + i];
                 if (!node) bad(std::format("'{}': leaf {} has no DFG node", name, cursor + i));
                 v.obs.push_back(obsFor(node, name));
-                sum += node->type ? node->type->width : 0;
+                sum += node->hasWidth() ? node->width() : 0;
                 std::string suffix;
                 for (const auto& elem : leaf_plan[i].path) {
                     if (elem.kind == AggregatePathElemKind::Index) suffix += std::format("[{}]", elem.index);

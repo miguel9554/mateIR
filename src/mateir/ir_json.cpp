@@ -333,7 +333,7 @@ private:
         j["debug_id"] = n.debug_id;
         if (!n.name.empty()) j["name"] = n.name;
         if (!n.instance_path.empty()) j["instance_path"] = n.instance_path;
-        if (n.type) j["type"] = typeToJson(*n.type);
+        if (n.hasWidth()) j["type"] = typeToJson(Type::makeInteger(n.width(), false));
         if (n.loc) j["loc"] = locToJson(*n.loc);
         switch (op) {
             case DFGOp::INPUT:
@@ -1051,7 +1051,14 @@ struct MateIRJsonReader {
         node.debug_id = static_cast<uint64_t>(getInt(nj, "debug_id", 0));
         if (const json* v = findKey(nj, "name")) node.name = strValue(*v, "name");
         if (const json* v = findKey(nj, "instance_path")) node.instance_path = strValue(*v, "instance_path");
-        if (const json* v = findKey(nj, "type")) node.type = readType(*v);
+        if (const json* v = findKey(nj, "type")) {
+            const Type type = readType(*v);
+            if (type.kind != TypeKind::Integer || type.isSigned() ||
+                !type.packed_dims.empty() || !type.unpacked_dims.empty()) {
+                readFail("DFG node type must be a width-only unsigned integer");
+            }
+            node.value_width = type.width;
+        }
         if (const json* v = findKey(nj, "loc")) node.loc = readLoc(*v);
     }
 

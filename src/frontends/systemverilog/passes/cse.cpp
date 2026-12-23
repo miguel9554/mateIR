@@ -27,11 +27,11 @@ void postOrderVisit(DFGNode* node,
 
 // Node types are width-only (signedness lives in the ops), so the width is the whole type.
 void appendTypeSignature(std::string& key, const DFGNode* node) {
-    if (!node->hasType()) {
+    if (!node->hasWidth()) {
         key += "|t?";
         return;
     }
-    key += std::format("|w{}", node->type->width);
+    key += std::format("|w{}", node->width());
 }
 
 // Operand identity inside keys. Every keyable node (named or not) is

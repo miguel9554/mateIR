@@ -7,23 +7,23 @@ namespace mate {
 
 namespace {
 
-const Type& evaluableType(const DFGNode* node) {
-    if (!node->type) {
+int evaluableWidth(const DFGNode* node) {
+    if (!node->hasWidth()) {
         throw CompilerError(std::format(
             "evaluateDFGNode: node {} has no type", node->str()), node);
     }
-    if (!isEvaluableBitVectorType(*node->type)) {
+    if (node->width() <= 0) {
         throw CompilerError(std::format(
             "evaluateDFGNode: node {} type is not an evaluable bit vector", node->str()), node);
     }
-    return *node->type;
+    return node->width();
 }
 
 BitVectorValue operand(const DFGNode* node, const DFGOperandValueFn& operandValue) {
-    const Type& type = evaluableType(node);
+    const int width = evaluableWidth(node);
     BitVectorValue value = operandValue(node);
     // DFG values are raw bits: the width must match; the sign label is not consulted.
-    if (value.isAggregate() || value.width() != type.width) {
+    if (value.isAggregate() || value.width() != width) {
         throw CompilerError(std::format(
             "evaluateDFGNode: operand value for {} does not match its type", node->str()), node);
     }
@@ -197,28 +197,24 @@ BitVectorValue evaluateOp(const DFGNode& node, const DFGOperandValueFn& operandV
 
 } // namespace
 
-bool isEvaluableBitVectorType(const Type& type) {
-    return type.width > 0 && type.unpacked_dims.empty() && !type.isStruct();
-}
-
 BitVectorValue constNodeValue(const DFGNode& node) {
     if (node.kind() != DFGOp::CONST) {
         throw CompilerError(std::format("constNodeValue: {} is not CONST", node.str()), &node);
     }
-    evaluableType(&node);
+    evaluableWidth(&node);
     return node.constValue();
 }
 
 BitVectorValue evaluateDFGNode(const DFGNode& node, const DFGOperandValueFn& operandValue) {
-    const Type& type = evaluableType(&node);
+    const int width = evaluableWidth(&node);
     BitVectorValue result = evaluateOp(node, operandValue);
-    if (result.width() != type.width) {
+    if (result.width() != width) {
         throw CompilerError(std::format(
             "[BUG] evaluateDFGNode: {} computes {} bits but its type is {} bits",
-            node.str(), result.width(), type.width), &node);
+            node.str(), result.width(), width), &node);
     }
     // Same width: the result is raw (unsigned-labelled) bits; no bit changes.
-    return result.resized(type.width, false);
+    return result.resized(width, false);
 }
 
 } // namespace mate

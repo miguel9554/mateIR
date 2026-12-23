@@ -217,6 +217,4 @@ packed or not, is split into one node per field.
 | for an unpacked array, `width` is the width of one element | total bits. Every existing use has to be reviewed |
 | an enum stores only its base type's width and sign | it points to its base type |
 | `int [3:0] x` is accepted and the dimension is dropped | error |
-| each DFG node holds a full `Type` used only for its width | the node holds a width |
 
-Order of work: DFG nodes store a width; this `Type` class.

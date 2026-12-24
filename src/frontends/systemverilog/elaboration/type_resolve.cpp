@@ -96,19 +96,8 @@ std::vector<Dimension> ResolveDimensions(
             resolvedDimensions.push_back(resolveSelectorDimension(
                 *rangeSpec.selector, ctx, pkgRegistry, sm, scope));
         }
-    } else {
-        // Commit C represents plain logic as a scalar instead of [0:0].
-        resolvedDimensions.push_back(Dimension{.left = 0, .right = 0});
     }
     return resolvedDimensions;
-}
-
-void dropLegacySingletonUnpackedDimension(std::vector<Dimension>& dims) {
-    // ResolveDimensions uses [0:0] for an omitted range. Commit C distinguishes this
-    // placeholder from an explicit [0:0]. Constant formals already keep the explicit range.
-    if (dims.size() == 1 && dims.front() == Dimension{0, 0}) {
-        dims.clear();
-    }
 }
 
 Type composeType(Type t,
@@ -116,6 +105,9 @@ Type composeType(Type t,
                  const std::vector<Dimension>& unpackedDims,
                  const std::optional<SourceLoc>& loc) {
     if (!packedDims.empty()) {
+        if (t.isPredefinedInteger()) {
+            throw CompilerError("Predefined-width integer types cannot have packed dimensions (IEEE 1800-2023 7.4.1)", loc);
+        }
         if (t.hasUnpackedDimensions()) {
             throw CompilerError(
                 "packed dimensions cannot be applied to a type that has unpacked dimensions",
@@ -128,18 +120,6 @@ Type composeType(Type t,
         t = t.withPackedDimensions(packedDims, loc);
     }
     return unpackedDims.empty() ? t : t.withUnpackedDimensions(unpackedDims, loc);
-}
-
-// Dimensions of a typedef/declarator list. Unlike ResolveDimensions, an empty
-// list yields no dimensions.
-static std::vector<Dimension> resolveOptionalDimensions(
-        const SyntaxList<VariableDimensionSyntax>& dims,
-        const ParameterContext& ctx,
-        const PackageRegistry* pkgRegistry,
-        const slang::SourceManager* sm,
-        const ConstScope& scope) {
-    if (dims.empty()) return {};
-    return ResolveDimensions(dims, ctx, pkgRegistry, sm, scope);
 }
 
 Type resolveNamedType(const NameSyntax& syntax,
@@ -286,7 +266,7 @@ Type resolveType(
                               resolveStructFields(aggregate, typeName, identity, ctx, scope, pkgRegistry, sm), loc)
             : buildUnionType(aggregate, typeName, identity, ctx, scope, pkgRegistry, sm);
         return composeType(std::move(type),
-                           resolveOptionalDimensions(aggregate.dimensions, ctx, pkgRegistry, sm, scope), {}, loc);
+                           ResolveDimensions(aggregate.dimensions, ctx, pkgRegistry, sm, scope), {}, loc);
     }
 
     SyntaxList<VariableDimensionSyntax> packedDimensionsSyntax = nullptr;
@@ -340,14 +320,16 @@ Type resolveType(
                 sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
 
-    // Commit C rejects extra packed dimensions on predefined-width integer types.
+    const auto loc = sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt;
     if (scalarWidth > 1) {
-        return Type::makeInteger(scalarWidth, is_signed, {{scalarWidth - 1, 0}});
+        if (!syntax.as<IntegerTypeSyntax>().dimensions.empty()) {
+            throw CompilerError("Predefined-width integer types cannot have packed dimensions (IEEE 1800-2023 7.4.1)", loc);
+        }
+        return Type::makePredefinedInteger(scalarWidth, is_signed);
     }
     const auto packedDimensions = ResolveDimensions(packedDimensionsSyntax, ctx, pkgRegistry, sm, scope);
 
-    return Type::makeInteger(scalarWidth, is_signed).withPackedDimensions(
-        packedDimensions, sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
+    return Type::makeInteger(1, false).withPackedDimensions(packedDimensions, loc).withSign(is_signed);
 }
 
 // Type of a parameter declared with an ImplicitType (IEEE 1800-2023 6.20.2).
@@ -403,9 +385,7 @@ static Type resolveImplicitParamType(const UnresolvedParam& param,
     }
     if (!valueType) return Type::makeInteger(32, declaredSigned, {{31, 0}});
     const int width = valueType->packedElementWidth();
-    return Type::makeInteger(width, hasSigning ? declaredSigned : valueType->integralSigned(),
-                             width > 1 ? std::vector<Dimension>{{width - 1, 0}}
-                                       : std::vector<Dimension>{});
+    return Type::makeVector(width, hasSigning ? declaredSigned : valueType->integralSigned());
 }
 
 // An override value converted to the parameter's declared type, as an assignment (IEEE 1800-2023
@@ -446,6 +426,7 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
         bool same = given.hasStructBase() == declared.hasStructBase() &&
                     given.unpackedRanges().size() == declared.unpackedRanges().size() &&
                     (given.packedRanges() == declared.packedRanges() ||
+                     scalarVectorConstantArrayMatch(given, declared) ||
                      (given.hasStructBase() && !given.hasUnpackedDimensions() &&
                       sameAggregateStructTypedefShape(given, declared, true)));
         for (size_t i = 0; same && i < given.unpackedRanges().size(); ++i) {
@@ -552,20 +533,6 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName, std::st
     }
     const int width = base.packedElementWidth();
     const bool baseSigned = isSigned(base);
-    if (syntax.baseType) {
-        for (const Dimension& dim : base.packedRanges()) {
-            // Commit C keeps the base type and its range. A range other than [N-1:0] would
-            // renumber the bits of selects on the enum.
-            if (dim.right != 0 || dim.left < 0) {
-                const std::optional<SourceLoc> baseLoc =
-                    sm ? std::optional<SourceLoc>(resolveSourceLoc(*syntax.baseType, *sm))
-                       : std::nullopt;
-                throw CompilerError(std::format(
-                    "enum base range must be [N-1:0], got [{}:{}] in '{}'",
-                    dim.left, dim.right, enumBaseTypeText(syntax)), baseLoc);
-            }
-        }
-    }
     std::vector<EnumMember> members;
     for (const auto* decl : syntax.members) {
         const std::string name(decl->name.valueText());
@@ -654,6 +621,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
             scope,
             pkgRegistry,
             sm)}};
+    resolved.loc = param.valueParamLoc;
 
     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
         resolved.type = composeType(
@@ -758,7 +726,7 @@ std::vector<StructField> resolveStructFields(
                 throw CompilerError("struct member initializers/defaults are not supported", loc);
             }
             const auto dims =
-                resolveOptionalDimensions(declarator->dimensions, ctx, pkgRegistry, sm, scope);
+                ResolveDimensions(declarator->dimensions, ctx, pkgRegistry, sm, scope);
             std::string fieldName(declarator->name.valueText());
             if (!seenNames.insert(fieldName).second) {
                 throw CompilerError("duplicate field name in struct typedef '" + typeName + "': " + fieldName, loc);
@@ -922,7 +890,7 @@ NamedTypeRegistry declareFileScopeTypedefs(
             return resolveType(*td.syntax, ctx, scope, &registry, &sm);
         }();
         auto dims = td.dimensions
-            ? resolveOptionalDimensions(*td.dimensions, ctx, &registry, &sm, scope)
+            ? ResolveDimensions(*td.dimensions, ctx, &registry, &sm, scope)
             : std::vector<Dimension>{};
         types.insert_or_assign(td.name, composeType(base, {}, dims, loc));
         table.declareTypedef(unitScope, td.name, types.at(td.name), loc);
@@ -1104,7 +1072,7 @@ PackageRegistry resolvePackages(
                 const auto typedefLoc =
                     std::optional<SourceLoc>(resolveSourceLoc(syntax, sourceManager));
                 auto typedefUnpackedDims = [&]() {
-                    return resolveOptionalDimensions(
+                    return ResolveDimensions(
                         syntax.dimensions, packageCtx, &registry, &sourceManager,
                         scope);
                 };

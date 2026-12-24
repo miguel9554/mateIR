@@ -3176,9 +3176,10 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                    !assignmentTargetType->hasUnpackedDimensions() &&
                    assignmentTargetType->hasPackedDimensions();
         };
-        if ((!hasRangeSelect || inUnionView) && assignmentTargetType &&
-            (typeContainsStructValue(*assignmentTargetType) || isPackedArrayTarget() ||
-             unpackedArrayRange || assignmentTargetType->isUnion())) {
+        if (isPackedArrayTarget() ||
+            ((!hasRangeSelect || inUnionView) && assignmentTargetType &&
+             (typeContainsStructValue(*assignmentTargetType) ||
+              unpackedArrayRange || assignmentTargetType->isUnion()))) {
             RHSvalue = buildValueForTargetType(
                 right,
                 *assignmentTargetType,
@@ -3726,7 +3727,6 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
     for (auto* d : dataDecl.declarators) {
         Type declaredType = localType;
         auto unpacked = ResolveDimensions(d->dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
-        dropLegacySingletonUnpackedDimension(unpacked);
         const SourceLoc declLoc = resolveSourceLoc(*d, ctx.sm);
         declaredType = composeType(std::move(declaredType), {}, unpacked, declLoc);
         std::string localName(d->name.valueText());
@@ -3949,7 +3949,8 @@ SubroutineResult inlineSubroutineCall(
             const bool integralScalar =
                 (formal.type.baseKind() == TypeKind::Integer || formal.type.baseKind() == TypeKind::Union) &&
                 !formal.type.hasUnpackedDimensions() &&
-                (actualValue.type.baseKind() == TypeKind::Integer || actualValue.type.baseKind() == TypeKind::Union) &&
+                (actualValue.type.baseKind() == TypeKind::Integer ||
+                 actualValue.type.baseKind() == TypeKind::Union || actualValue.type.baseKind() == TypeKind::Enum) &&
                 !actualValue.type.hasUnpackedDimensions();
             if (formal.type.hasStructBase()) {
                 // Struct arrays are bound flattened: the formal takes the flattened actual's type.
@@ -3992,18 +3993,10 @@ SubroutineResult inlineSubroutineCall(
     // 5. Elaborate body items
     std::string retName = getFuncName(*decl);
     if (returnVarType) {
-        // A single-struct return variable is an aggregate local (leaf storage + leaf types);
-        // struct arrays stay the flattened unsigned integer.
-        const Type retVarType = returnVarType->isArrayOfStructs()
-                                    ? Type::makeInteger(returnVarType->packedElementWidth(), false)
-                                    : *returnVarType;
-        const auto id = sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{},
-                                          resolveSourceLoc(*decl->prototype, sub.sm));
-        if (returnVarType->isArrayOfStructs()) {
-            sub.flattened_struct_array_symbols.insert(id);
-        }
-        if (returnVarType->isStructType()) {
-            declareLocalAggregateValue(sub, retName, retVarType);
+        sub.declareSymbol(retName, SymKind::SubroutineLocal, *returnVarType, SymbolTarget{},
+                          resolveSourceLoc(*decl->prototype, sub.sm));
+        if (returnVarType->hasStructBase()) {
+            declareLocalAggregateValue(sub, retName, *returnVarType);
         }
     }
     sub.current_return_var = returnVarType ? retName : "";
@@ -4043,7 +4036,7 @@ SubroutineResult inlineSubroutineCall(
         }
         DFGNode* placeholder = nullptr;
         std::optional<ExprValue> aggregatePlaceholder;
-        if (returnVarType && returnVarType->isStructType()) {
+        if (returnVarType && returnVarType->hasStructBase()) {
             std::vector<AggregateLeafBinding> plan;
             collectAggregateLeafPlan(*returnVarType, "", {}, plan);
             ExprValue value{.type = *returnVarType, .scalar = nullptr, .leaves = {},
@@ -4084,7 +4077,7 @@ SubroutineResult inlineSubroutineCall(
         }
     });
     DFGNode* result = nullptr;
-    if (returnVarType && !returnVarType->isStructType()) {
+    if (returnVarType && !returnVarType->hasStructBase()) {
         const auto key = writeKey(sub, retName, callLoc);
         result = readCurrent(sub, key);
         if (auto unassigned = unassignedBits(sub, key, retName, &*returnVarType, false, true)) {
@@ -4093,7 +4086,7 @@ SubroutineResult inlineSubroutineCall(
     }
     // A struct return was written into the return variable (by `return` or by assignment).
     std::optional<ExprValue> aggregateResult;
-    if (returnVarType && returnVarType->isStructType()) {
+    if (returnVarType && returnVarType->hasStructBase()) {
         aggregateResult = readLocalAggregate(sub, retName, *returnVarType,
                                              resolveSourceLoc(invoc, ctx.sm), "return value");
     }
@@ -4266,24 +4259,19 @@ void resolveExpressionStatementInPlace(
         std::optional<Type> combinedType;
         if (isShift) {
             combined = (*compoundOp)(lhsValue.scalar, rhsValue.scalar);
-            rejectFrontendEnum(lhsValue, to_string(combined->kind()), loc);
-            // A shift result takes the left operand's type (§11.4.10).
-            combinedType = lhsValue.type;
+            // A shift result takes the left operand's width and sign (§11.4.10).
+            combinedType = Type::makeInteger(lhsValue.type.packedElementWidth(), lhsDeclaredSigned);
             combined->value_width = combinedType.value().packedElementWidth();
         } else {
             // `x op= y` is `x = x op y`: the operation runs at x's width, both operands
             // converted by the chain sign (§11.8.2, signed only if x and y are both signed).
             const int width = lhsValue.type.packedElementWidth();
             const bool chainSigned = isSigned(lhsValue.type) && isSigned(rhsValue.type);
-            const ExprValue lhsOperand = lhsValue;
-            const ExprValue rhsOperand = rhsValue;
             DFGNode* lhsNode =
                 convertOperandToContext(std::move(lhsValue), width, chainSigned, ctx, loc).scalar;
             DFGNode* rhsNode =
                 convertOperandToContext(std::move(rhsValue), width, chainSigned, ctx, loc).scalar;
             combined = (*compoundOp)(lhsNode, rhsNode);
-            rejectFrontendEnum(lhsOperand, to_string(combined->kind()), loc);
-            rejectFrontendEnum(rhsOperand, to_string(combined->kind()), loc);
             combinedType = Type::makeInteger(width, chainSigned);
             combined->value_width = combinedType.value().packedElementWidth();
         }
@@ -4874,7 +4862,7 @@ void resolveStatementInPlace(
                 throw CompilerError("[BUG] missing implicit return variable", loc);
             }
             const Type* retType = resultSymbol ? &resultSymbol->type.value() : nullptr;
-            if (ret.returnValue && retType && retType->isStructType()) {
+            if (ret.returnValue && retType && retType->hasStructBase()) {
                 // `return x;` assigns the struct return variable (§13.4.1): the same coercion as
                 // `f = x;`; inlineSubroutineCall reads the variable back as the call's value.
                 const auto valueLoc = resolveSourceLoc(*ret.returnValue, ctx.sm);

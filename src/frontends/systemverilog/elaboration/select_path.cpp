@@ -34,12 +34,8 @@ static IndexedDim indexedDim(const Type& cur, const std::optional<SourceLoc>& lo
     if (cur.hasUnpackedStructBase() || cur.packedElementWidth() <= 0) {
         throw CompilerError("Select on an expression without a known width is not supported", loc);
     }
-    const bool plain = !cur.hasPackedDimensions();
     const auto dim = indexRange(cur, loc);
-    if (!plain && cur.packedElementWidth() % dim.size(loc) != 0) {
-        throw CompilerError("Packed type width is not a multiple of its packed dimensions");
-    }
-    return IndexedDim{dim, plain ? 1 : cur.arrayElementType().packedElementWidth()};
+    return IndexedDim{dim, indexedType(cur, loc).width()};
 }
 
 void validateRangeDirection(const Dimension& dim, int64_t left, int64_t right,

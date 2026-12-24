@@ -35,7 +35,6 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
 
     if (signal.dimensions.syntax) {
         auto unpacked = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, scope);
-        dropLegacySingletonUnpackedDimension(unpacked);
         // Only the declarator's unpacked dimensions can fail here; synthesized signals have none.
         const slang::syntax::SyntaxNode& site = signal.declarator
             ? static_cast<const slang::syntax::SyntaxNode&>(*signal.declarator)

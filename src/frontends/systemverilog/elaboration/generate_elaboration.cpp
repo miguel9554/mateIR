@@ -306,7 +306,6 @@ static void resolveGenerateScopeDecls(
 
         // Resolve unpacked dimensions from the declarator
         auto unpacked = ResolveDimensions(decl.dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
-        dropLegacySingletonUnpackedDimension(unpacked);
         type = composeType(std::move(type), {}, unpacked, resolveSourceLoc(decl, ctx.sm));
 
         if (isFlop) {

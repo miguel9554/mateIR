@@ -197,7 +197,8 @@ struct_array_member_oob_read_fail FAIL struct_array_member_oob_read_fail.sv: && 
 struct_array_const_oob_read_fail FAIL struct_array_const_oob_read_fail.sv: && Unpacked index 2 out of bounds
 struct_array_member_shape_fail FAIL struct_array_member_shape_fail.sv: && Whole-array assignment shape mismatch
 struct_array_member_dynamic_write_fail FAIL struct_array_member_dynamic_write_fail.sv: && Dynamic index on an unpacked array element on LHS is not supported
-struct_array_member_single_copy_fail FAIL struct_array_member_single_copy_fail.sv: && Whole-array assignment shape mismatch
+struct_array_member_single_copy PASS
+scalar_to_single_element_array_fail FAIL scalar_to_single_element_array_fail.sv:5: && Whole-array assignment shape mismatch
 struct_array_member_partial_fail FAIL struct_array_member_partial_fail.sv: && Struct member 's.m[1]' is never driven
 struct_member_default_fail FAIL struct member initializers/defaults are not supported
 unpacked_struct_ops PASS
@@ -545,7 +546,7 @@ const_enum_member_override_fail FAIL override value 2 is not of enum type 'e_t';
 compound_assign_func_ff PASS
 compound_assign_in_ff_fail FAIL Compound assignments are blocking and are not supported in sequential blocks
 context_chain_self_and_shift PASS
-enum_conditional_arith_fail FAIL enum type 'e_t' cannot be used with operator ADD
+enum_conditional_arith PASS
 compare_case_context PASS
 port_connection_context PASS
 port_implicit_width_mismatch_fail FAIL Implicit port connection of input port 'x'
@@ -768,8 +769,8 @@ select_direction_legal PASS
 comb_loop_real_fail FAIL comb_loop_real_fail.sv:7:16: Combinational loop(s) detected in module 'comb_loop_real_fail' involving signal 'o'
 comb_loop_vector_fail FAIL comb_loop_vector_fail.sv:11:12: Combinational loop(s) detected in module 'comb_loop_vector_fail' involving signal 'o'
 comb_loop_union_fail FAIL comb_loop_union_fail.sv:9:17: Combinational loop(s) detected in module 'comb_loop_union_fail' involving signal 'u'
-enum_base_ascending_range_fail FAIL enum_base_ascending_range_fail.sv:6:18: enum base range must be [N-1:0], got [0:2]
-enum_base_offset_range_typedef_fail FAIL enum_base_offset_range_typedef_fail.sv:7:18: enum base range must be [N-1:0], got [4:1]
+enum_base_ascending_range PASS
+enum_base_offset_range_typedef PASS
 comb_loop_alias_fail FAIL comb_loop_alias_fail.sv:6:17: Combinational loop(s) detected in module 'comb_loop_alias_fail' involving signal
 comb_loop_alias_instance_fail FAIL comb_loop_alias_instance_fail.sv:10:17: Combinational loop(s) detected in module 'comb_loop_alias_instance_fail' involving signal
 case_inside PASS
@@ -813,7 +814,7 @@ cast_call_formal_fail FAIL cast_call_formal_fail.sv:4: && Variable 'n' is not co
 cast_member_formal_fail FAIL cast_member_formal_fail.sv:7: && Variable 'c' is not constant in a width cast
 struct_array_ranges PASS
 struct_array_formal_select_fail FAIL struct_array_formal_select_fail.sv:4: && Select on flattened struct-array
-struct_array_return_select_fail FAIL struct_array_return_select_fail.sv:5: && Select on flattened struct-array
+struct_array_return_select PASS
 struct_array_runtime_range_fail FAIL struct_array_runtime_range_fail.sv:6: && is not a constant
 struct_array_oob_range_fail FAIL struct_array_oob_range_fail.sv:5: && Packed index 4 out of bounds
 struct_array_reversed_range_fail FAIL struct_array_reversed_range_fail.sv:5: && opposite direction
@@ -866,3 +867,16 @@ enum_unpacked_base_fail FAIL enum_unpacked_base_fail.sv:6: && enum base type mus
 module_instance_array_fail FAIL module_instance_array_fail.sv:7: && Module instance 'u': arrays of module instances are not supported
 module_instance_singleton_array_fail FAIL module_instance_singleton_array_fail.sv:6: && Module instance 'u': arrays of module instances are not supported
 generate_module_instance_array_fail FAIL generate_module_instance_array_fail.sv:7: && Module instance 'g.u': arrays of module instances are not supported
+
+# Recursive type semantics
+packed_level_signs PASS
+signed_enum_operators PASS
+vector_part_select_pattern PASS
+struct_array_returns PASS
+predefined_integer_packed_dimensions_fail FAIL predefined_integer_packed_dimensions_fail.sv:2: && Predefined-width integer types cannot have packed dimensions
+typedef_integer_packed_dimensions_fail FAIL typedef_integer_packed_dimensions_fail.sv:3: && Predefined-width integer types cannot have packed dimensions
+scalar_index_fail FAIL scalar_index_fail.sv:2: && Cannot index a scalar
+external_struct_array_parameter_fail FAIL bb.sv:1: && parameter 'P' has a non-integer value
+enum_input_formal_resize PASS
+inferred_single_bit_parameter PASS
+constant_single_bit_array_conversion PASS

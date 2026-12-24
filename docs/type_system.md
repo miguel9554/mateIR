@@ -2,7 +2,7 @@
 
 How mate represents SystemVerilog types, and the type rules of the operators.
 
-**Status: recursive representation implemented in commit B.** "Differences from the current code" lists the rules still pending.
+**Status: recursive types and operator result types are implemented.** "Differences from the current code" lists the rules still pending.
 Update this file in the same commit that changes the behaviour. Clause numbers refer to IEEE 1800-2023.
 
 ## Model
@@ -230,18 +230,16 @@ v[1][2][0][0]         error
 
 ### Slice: `slicedType`
 
-A slice of an `Array` is an `Array` of the same element type with the selected range (7.4.5). A packed struct, union or enum is
-sliced as the same vector it is indexed as. A slice of a packed type is always unsigned (7.4.1, 11.8.1). A `Scalar` and an unpacked
-struct or union cannot be sliced.
+A slice of a packed type is always unsigned (7.4.1, 11.8.1). A scalar and an unpacked struct or union cannot be sliced.
+Both bounds of `a[l:r]` are constant and follow the declared direction. The size of an indexed part-select is constant, and
+its start may be a runtime value (11.5.1).
 
-There is one rule for the three ways to write a slice: `a[7:0]`, `a[0 +: 8]` and `a[7 -: 8]` are the same slice of
-`logic [31:0] a` (11.5.1). In `a[l:r]` both bounds are constant, and `l` must be the more significant one (11.5.1), or for an unpacked
-array follow the declared direction. The size is always constant; the start of `+:` and `-:` may be a runtime value.
+An `[l:r]` slice of a multidimensional packed array preserves its element type and selected bounds. Vector part-selects and
+packed `+:` and `-:` selects return a flat `[w-1:0]` vector, where `w` is the selected width. Packed structs and unions
+use their flat vector view, and enums use their base type.
 
-A slice with constant bounds keeps their numbering. When the start is a runtime value, only the size is known, and the result is
-numbered from 0 in the declared direction. **IEEE does not say how a slice is numbered; this is our choice.** It never changes the value
-of an assignment, which does not depend on the numbering (7.6). It is visible only to array queries (`$high(a[7:4])` is 7) and
-`type(...)`.
+Mate accepts a select after a range as an extension to the IEEE grammar. For example, `x[7:4][1]` selects `x[5]` when
+`x` is a descending vector. The regression tests compare this extension with Verilator.
 
 ### Field: `fieldType`
 
@@ -355,14 +353,8 @@ not at whether its type is packed: `st [3:0]` is packed, but its bits are spread
 
 | Today | Design |
 |---|---|
-| A packed integer array and all its levels share one sign, and indexing clears the sign | each packed level has its own sign, and indexing preserves the element sign |
-| `logic a` and `logic [0:0] a` are stored the same | `Scalar`, and packed `Array [0:0]` of `Scalar` |
 | enums have scoped identities, but comparisons use the display name | compare enum identities |
-| width-only vectors carry a canonical range marked for legacy printing and shape checks | use the range directly |
-| enum base ranges other than `[N-1:0]` are rejected | preserve the base range |
 | the same-type check is written separately in several files | one `sameType` |
-| `int [3:0] x` is accepted and the dimension is dropped | error |
-| `+:`, `-:` and part-selects of a vector are renumbered `[w-1:0]` | one slice rule, numbering kept |
-| arithmetic on an enum is an error | legal, returns a vector |
+| Mate accepts a select after a range, such as `x[7:4][1]` | IEEE grammar ends a select sequence at the first range |
 | an enum port accepts any integral value | a cast is required (6.19.3) |
 | unpacked arrays connect when only their element signs differ | error (7.6, 6.22.2) |

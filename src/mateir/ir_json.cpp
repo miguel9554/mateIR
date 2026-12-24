@@ -69,10 +69,6 @@ json typeToJson(const Type& t) {
             j["kind"] = "array";
             j["range"] = {{"left", shape.range.left}, {"right", shape.range.right}};
             j["element"] = typeToJson(Type(shape.element));
-            if constexpr (std::is_same_v<Shape, PackedArray>) {
-                // Commit C removes the legacy distinction for width-only vectors.
-                if (shape.width_only) j["width_only"] = true;
-            }
         } else {
             j["type_name"] = shape.type_name;
             j["type_identity"] = shape.type_identity;
@@ -448,6 +444,7 @@ private:
         j["value"] = constantValueToJson(p.value);
         j["dfg_node"] = p.dfg_node ? json(nodeIndex(ctx, p.dfg_node, "param '" + p.name + "' dfg_node"))
                                    : json(nullptr);
+        if (p.loc) j["loc"] = locToJson(*p.loc);
         return j;
     }
 
@@ -749,9 +746,7 @@ Type readType(const json& j) {
             if (std::find(keys.begin(), keys.end(), key) == keys.end())
                 readFail(std::format("type: unknown key '{}'", key));
         }
-        for (const auto* key : keys) {
-            if (std::string_view(key) != "width_only") (void)needKey(j, key);
-        }
+        for (const auto* key : keys) (void)needKey(j, key);
     };
     const auto name = [&] { return TypeName{getStr(j, "type_name"), getStr(j, "type_identity")}; };
     const Type result = [&]() -> Type {
@@ -761,23 +756,14 @@ Type readType(const json& j) {
             return Type::makeInteger(1, sign);
         }
         if (kind == "array") {
-            if (packed) check({"range", "element", "width_only"});
-            else check({"range", "element"});
+            check({"range", "element"});
             const auto& r = needKey(j, "range");
             checkKeys(r, "type range", {"left", "right"});
             const Dimension range{static_cast<int>(getInt(r, "left", INT_MIN, INT_MAX)),
                                   static_cast<int>(getInt(r, "right", INT_MIN, INT_MAX))};
             const Type element = readType(needKey(j, "element"));
             if (packed && !element.packed()) readFail("type: packed array has unpacked element");
-            if (findKey(j, "width_only")) {
-                // Commit C removes the legacy distinction for width-only vectors.
-                if (!getBool(j, "width_only") || range.right != 0 || range.left < 1 ||
-                    !std::holds_alternative<Scalar>((*element.packed())->shape) ||
-                    (*element.packed())->is_signed != sign)
-                    readFail("type: invalid width-only array");
-                return Type::makeInteger(range.size(), sign);
-            }
-            return Type::makeArray(range, element, packed);
+            return Type::makeArray(range, element, packed).withSign(sign);
         }
         if (kind == "enum") {
             check({"type_name", "type_identity", "base", "members"});
@@ -1198,13 +1184,14 @@ struct MateIRJsonReader {
     // ---- module ----
 
     Param readParam(const json& j) const {
-        checkKeys(j, "param", {"name", "type", "value", "dfg_node"});
+        checkKeys(j, "param", {"name", "type", "value", "dfg_node"}, {"loc"});
         const std::string name = getStr(j, "name");
         CtxScope scope("param '" + name + "'");
         Param p{{name, readType(needKey(j, "type"))}};
         p.value = readConstantValue(needKey(j, "value"));
         const json& n = needKey(j, "dfg_node");
         p.dfg_node = n.is_null() ? nullptr : readNodeRef(n, "dfg_node");
+        if (const json* loc = findKey(j, "loc")) p.loc = readLoc(*loc);
         return p;
     }
 

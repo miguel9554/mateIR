@@ -15,29 +15,34 @@ int width(const Type& type, const std::optional<SourceLoc>&) {
 Dimension indexRange(const Type& type, const std::optional<SourceLoc>& loc) {
     if (type.hasUnpackedDimensions()) return type.outerRange();
     if (type.hasPackedDimensions()) return type.outerRange();
+    if (type.isEnum()) return indexRange(Type(type.enumInfo().base), loc);
     if (type.hasUnpackedStructBase() || type.packedElementWidth() <= 0)
         throw CompilerError("Select on an expression without a known width is not supported", loc);
-    // Commit C separates scalar logic from a one-bit array and uses the enum base range.
+    // Array queries view a scalar as having bounds [0:0].
     return {type.packedElementWidth() - 1, 0};
 }
 
 Type indexedType(const Type& type, const std::optional<SourceLoc>& loc) {
     (void)indexRange(type, loc);
     if (type.hasUnpackedDimensions()) return type.arrayElementType();
-    if (!type.hasPackedDimensions()) return Type::makeInteger(1, false);
-    // Commit C gives a selected packed element its own sign.
-    return type.arrayElementType().withSign(false);
+    if (type.hasPackedDimensions()) return type.arrayElementType();
+    if (type.isEnum()) return indexedType(Type(type.enumInfo().base), loc);
+    if (type.baseKind() == TypeKind::Integer)
+        throw CompilerError("Cannot index a scalar", loc);
+    return Type::makeInteger(1, false);
 }
 
 Type slicedType(const Type& type, Dimension range, bool indexed,
                 const std::optional<SourceLoc>& loc) {
     if (type.hasUnpackedDimensions()) return type.withOuterSlice(range, loc);
-    (void)indexRange(type, loc);
-    const auto stride = !type.hasPackedDimensions() ? 1 : type.arrayElementType().packedElementWidth();
-    // Commit C keeps the range and shape of indexed and vector part-selects.
-    if (indexed || !type.hasPackedDimensions() || (stride == 1 && !type.usesElementLeaves()))
-        return Type::makeInteger(arrayWidth(stride, range, loc), false);
-    return type.withOuterSlice(range, loc).withSign(false);
+    const Type element = indexedType(type, loc);
+    const auto* packed = element.packed();
+    // Vector part-selects and indexed part-selects use a flat range starting at zero.
+    if (indexed || std::holds_alternative<Scalar>((*packed)->shape)) {
+        const int bits = arrayWidth(element.width(), range, loc);
+        return Type::makeInteger(bits, false, {{bits - 1, 0}});
+    }
+    return Type::makeArray(range, element, true, loc);
 }
 
 std::optional<size_t> findField(const TypeFields& fields, std::string_view name) {
@@ -59,8 +64,7 @@ Type fieldType(const Type& type, std::string_view name, const std::optional<Sour
 }
 
 bool isSigned(const Type& type) {
-    // Commit C takes an enum's sign from its base type.
-    return type.integerSigned();
+    return type.integralSigned();
 }
 
 } // namespace mate

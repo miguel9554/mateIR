@@ -16,9 +16,8 @@
 
 namespace mateq {
 
-// Commit C changes aggregate reports to show the total type width.
 inline int reportedTypeWidth(const mate::Type& type) {
-    return type.packedElementWidth();
+    return type.width();
 }
 
 // Exit code 2: usage error, bad selector, ref not found, ambiguous ref.

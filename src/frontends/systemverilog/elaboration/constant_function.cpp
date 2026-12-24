@@ -176,11 +176,6 @@ std::vector<FormalArg> resolveFunctionFormals(const FunctionDeclarationSyntax& d
             }
             auto unpacked = ResolveDimensions(port.declarator->dimensions, params,
                                               &registry, &sm, scope);
-            if (port.declarator->dimensions.empty()) {
-                unpacked.clear();
-            } else if (!constant) {
-                dropLegacySingletonUnpackedDimension(unpacked);
-            }
             previousFormalType = formalType;
             formalType = composeType(std::move(formalType), {}, unpacked, resolveSourceLoc(*port.declarator, sm));
 

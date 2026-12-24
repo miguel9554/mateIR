@@ -49,9 +49,8 @@ Type Type::makeInteger(int bits, bool sign, std::vector<Dimension> ranges) {
     }
     if (leafBits == 0) throw CompilerError("Integer width must be positive");
     const auto plainVector = [](int width, bool signedVector) {
-        const Type& bit = signedVector ? signedBit : unsignedBit;
-        return width == 1 ? bit : packedType(
-            PackedArray{{{width - 1, 0}, *bit.packed()}, true}, signedVector, width);
+        return width == 1 ? (signedVector ? signedBit : unsignedBit) : packedType(
+            PackedArray{{width - 1, 0}, *unsignedBit.packed()}, signedVector, width);
     };
     static const auto smallIntegers = [&] {
         std::array<std::array<PT, 64>, 2> types;
@@ -62,15 +61,27 @@ Type Type::makeInteger(int bits, bool sign, std::vector<Dimension> ranges) {
         }
         return types;
     }();
+    const bool leafSign = ranges.empty() && sign;
     const Type leaf = leafBits <= static_cast<int>(smallIntegers[0].size())
-        ? Type(smallIntegers[sign][leafBits - 1]) : plainVector(leafBits, sign);
-    return ranges.empty() ? leaf : leaf.withPackedDimensions(ranges);
+        ? Type(smallIntegers[leafSign][leafBits - 1]) : plainVector(leafBits, leafSign);
+    return ranges.empty() ? leaf : leaf.withPackedDimensions(ranges).withSign(sign);
 }
 
 Type Type::makeEnum(TypeName name, const Type& base, std::vector<EnumMember> members) {
     const auto& packed = requirePacked(base);
     return packedType(EnumInfo{std::move(name), packed, std::move(members)},
                       packed->is_signed, packed->width);
+}
+
+Type Type::makePredefinedInteger(int width, bool sign) {
+    Type result = makeInteger(width, sign);
+    result.predefinedInteger = true;
+    return result;
+}
+
+Type Type::makeVector(int width, bool sign) {
+    if (width == 1) return makeInteger(1, sign, {{0, 0}});
+    return makeInteger(width, sign);
 }
 
 Type Type::makeStruct(TypeName name, bool packed, std::vector<StructField> fields,
@@ -108,8 +119,7 @@ Type Type::makeArray(Dimension range, const Type& element, bool packed,
     const int bits = arrayWidth(element.width(), range, loc);
     if (!packed) return unpackedType(TypeArray<Type>{range, element}, bits);
     const auto& pt = requirePacked(element, loc);
-    // Commit C sets the sign on each packed level independently.
-    return packedType(PackedArray{{range, pt}}, pt->is_signed, bits);
+    return packedType(PackedArray{range, pt}, false, bits);
 }
 
 Type Type::withPackedDimensions(const std::vector<Dimension>& outer,
@@ -154,7 +164,7 @@ int Type::width() const {
 
 int Type::packedElementWidth() const {
     const Type& element = unpackedElement();
-    // Commit C revisits callers that use zero to represent unpacked structure storage.
+    // Unpacked structs have no packed storage width.
     return element.packed() ? element.width() : 0;
 }
 
@@ -167,8 +177,7 @@ bool Type::hasPackedDimensions() const {
     const Type& element = unpackedElement();
     const auto* pt = element.packed();
     const auto* array = pt ? std::get_if<PackedArray>(&(*pt)->shape) : nullptr;
-    // Commit C counts the range of integers built from a width alone.
-    return array && !array->width_only;
+    return array != nullptr;
 }
 
 std::vector<Dimension> Type::packedRanges() const {
@@ -177,8 +186,7 @@ std::vector<Dimension> Type::packedRanges() const {
     const auto* pt = element.packed();
     for (const PackedType* current = pt ? pt->get() : nullptr; current; current = packedElement(current)) {
         const auto* array = std::get_if<PackedArray>(&current->shape);
-        // Commit C keeps the range of integers built from a width alone.
-        if (!array || array->width_only) break;
+        if (!array) break;
         ranges.push_back(array->range);
     }
     return ranges;
@@ -289,26 +297,24 @@ FieldView TypeFields::operator[](size_t i) const {
 }
 
 Type Type::withSign(bool sign) const {
-    // Commit C changes only the outer packed sign and allows non-integers.
-    if (baseKind() != TypeKind::Integer || integerSigned() == sign) return *this;
-    return integerWithSign(sign);
+    const auto* pt = packed();
+    if (!pt || (*pt)->is_signed == sign) return *this;
+    if (std::holds_alternative<EnumInfo>((*pt)->shape))
+        throw std::logic_error("Enum sign is set by its base type");
+    return packedType((*pt)->shape, sign, (*pt)->width);
 }
 
 bool Type::integerSigned() const {
-    const auto* pt = packedBase();
-    return pt && std::holds_alternative<Scalar>(pt->shape) && pt->is_signed;
+    return baseKind() == TypeKind::Integer && integralSigned();
 }
 
 bool Type::integralSigned() const {
-    // Commit C reads the packed level's sign rather than the enum's base sign.
-    if (baseKind() == TypeKind::Enum) return Type(enumInfo().base).integerSigned();
-    return integerSigned();
+    const auto* pt = unpackedElement().packed();
+    return pt && (*pt)->is_signed;
 }
 
 Type Type::integerWithSign(bool sign) const {
-    // Commit C makes sign casts return flat vectors.
-    return makeInteger(packedElementWidth(), sign, packedRanges())
-        .withUnpackedDimensions(unpackedRanges());
+    return makeVector(packedElementWidth(), sign);
 }
 
 void Type::print(std::ostream& os) const {

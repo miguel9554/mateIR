@@ -7,7 +7,7 @@ type:
   kind: integer
   width: 1
   signed: false
-  packed_dims: [[0,0]]
+  packed_dims: []
   unpacked_dims: []
 clock:
   ref: clock:0

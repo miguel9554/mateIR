@@ -440,7 +440,7 @@ ConstantValue parseIntegerLiteral(const ExpressionSyntax& expr, const slang::Sou
         }
         width = std::max<int>(kDefaultWidth, static_cast<int>(digits) * bitsPerDigit);
     }
-    return ConstantValue::bitWords(Type::makeInteger(width, isSigned), words);
+    return ConstantValue::bitWords(Type::makeVector(width, isSigned), words);
 }
 
 // An integer literal as an int64: its zero-extended bit pattern, whatever its sign (used for
@@ -983,8 +983,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& targetSyntax,
 
 namespace {
 
-// A constant's integral view: its full width, and its type's integral sign (an enum's base sign;
-// packed structs and arrays unsigned). Reals and unpacked aggregates have none.
+// A constant's integral type. Reals and unpacked aggregates have no integral view.
 Type scalarConstantType(const ConstantValue& value, const std::string& what,
                         const std::optional<SourceLoc>& loc) {
     const Type& type = value.type();
@@ -992,7 +991,7 @@ Type scalarConstantType(const ConstantValue& value, const std::string& what,
     if (type.hasUnpackedDimensions() || type.isUnpackedStruct()) {
         throwUnsupported(what + " is an unpacked aggregate constant, not an integer", loc);
     }
-    return Type::makeInteger(type.packedElementWidth(), type.integralSigned());
+    return type;
 }
 
 BitVectorValue scalarConstantBits(const ConstantValue& value, const Type& flat) {
@@ -1117,7 +1116,11 @@ Type ConstEvaluator::selfType(const ExpressionSyntax* expr) const {
             const auto& cond = expr->as<ConditionalExpressionSyntax>();
             const auto* predicate = conditionOf(cond);
             if (scope_.checkSelfDeterminedOperands) (void)selfType(predicate);
-            return ieee::selfArithmetic(op, selfType(cond.left), selfType(cond.right), loc(expr));
+            const Type left = selfType(cond.left);
+            const Type right = selfType(cond.right);
+            if (left.isEnum() && right.isEnum() &&
+                left.enumInfo().type_name == right.enumInfo().type_name) return left;
+            return ieee::selfArithmetic(op, left, right, loc(expr));
         }
         case ieee::OperatorForm::Compare:
         case ieee::OperatorForm::Logical: {
@@ -1566,8 +1569,9 @@ ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool type
         default:
             break;
     }
-    const auto bits = selfValue(expr);
-    return ConstantValue::bitWords(Type::makeInteger(bits.width(), bits.isSigned()),
+    const Type type = selfType(expr);
+    const auto bits = at(expr, type.packedElementWidth(), isSigned(type));
+    return ConstantValue::bitWords(type,
                                    {bits.words().begin(), bits.words().end()});
 }
 
@@ -1707,7 +1711,7 @@ Type ConstEvaluator::castTargetType(const CastExpressionSyntax& cast, bool& size
         throwUnsupported("Constant cast to an unpacked aggregate type is not supported",
                          loc(&cast));
     }
-    return Type::makeInteger(type.packedElementWidth(), type.integralSigned());
+    return type;
 }
 
 BitVectorValue ConstEvaluator::castValue(const CastExpressionSyntax& cast,
@@ -2228,6 +2232,17 @@ static ConstantValue evaluateAggregateDefault(const ExpressionSyntax* defaultExp
     return ConstantValue::namedStruct(structType, std::move(values));
 }
 
+bool scalarVectorConstantArrayMatch(const Type& lhs, const Type& rhs) {
+    if (!lhs.hasUnpackedDimensions() || !rhs.hasUnpackedDimensions() ||
+        lhs.baseKind() != TypeKind::Integer || rhs.baseKind() != TypeKind::Integer ||
+        lhs.packedElementWidth() != 1 || rhs.packedElementWidth() != 1 ||
+        isSigned(lhs) != isSigned(rhs)) return false;
+    const auto left = lhs.packedRanges();
+    const auto right = rhs.packedRanges();
+    const std::vector<Dimension> singleton{{0, 0}};
+    return (left.empty() && right == singleton) || (right.empty() && left == singleton);
+}
+
 // IEEE 1800-2023 10.7 / 10.8: `value` converted to the declared type `target`. An integral
 // value (bit vector, packed aggregate, enum) is truncated, or extended by the SOURCE's
 // signedness, and the result has the target's type. An enum target takes an integral value or
@@ -2251,7 +2266,8 @@ ConstantValue convertConstantToType(const ConstantValue& value, const Type& targ
     if (!packedTarget) {
         bool same = value.isAggregate() && given.hasStructBase() == target.hasStructBase() &&
                     given.unpackedRanges().size() == target.unpackedRanges().size() &&
-                    given.packedRanges() == target.packedRanges();
+                    (given.packedRanges() == target.packedRanges() ||
+                     scalarVectorConstantArrayMatch(given, target));
         for (size_t i = 0; same && i < given.unpackedRanges().size(); ++i) {
             same = given.unpackedRanges()[i].size() == target.unpackedRanges()[i].size();
         }
@@ -2267,7 +2283,9 @@ ConstantValue convertConstantToType(const ConstantValue& value, const Type& targ
                                    " (IEEE 1800-2023 10.9)",
                                loc);
         }
-        if (target.hasUnpackedDimensions() && given.unpackedRanges() != target.unpackedRanges()) {
+        if (target.hasUnpackedDimensions() &&
+            (given.unpackedRanges() != target.unpackedRanges() ||
+             given.packedRanges() != target.packedRanges())) {
             std::vector<ConstantValue> elements;
             const Type elementType = target.arrayElementType();
             for (const auto& element : value.asAggregate().elements) {

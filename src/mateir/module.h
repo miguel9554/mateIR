@@ -178,6 +178,7 @@ struct ModuleNode : NamedValueBase {
 struct Param : NamedValueBase {
     ConstantValue value;
     DFGNode* dfg_node = nullptr;  // direct pointer to the corresponding CONST node
+    std::optional<SourceLoc> loc = std::nullopt;
     void print(std::ostream& os) const {
         NamedValueBase::print(os);
         os << " value=" << value.debugString();

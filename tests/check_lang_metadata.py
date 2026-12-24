@@ -326,15 +326,14 @@ def check_inconsistent_rejected(mate_binary):
     def wrong_sign(top, f):
         f["type"]["signed"] = not f["type"]["signed"]
 
-    def bad_width_only(top, f):
+    def unknown_width_only(top, f):
         f["type"]["width_only"] = True
-        f["type"]["range"] = {"left": 8, "right": 1}  # same width, but not [N-1:0]
 
     cases["wrong stored width"] = (
         mutate_flop("arr[0]", wrong_width), "stored width differs from computed width")
     cases["wrong stored sign"] = (
-        mutate_flop("arr[0]", wrong_sign), "stored sign differs from computed sign")
-    cases["bad width_only"] = (mutate_flop("arr[0]", bad_width_only), "invalid width-only array")
+        mutate_flop("arr[0]", wrong_sign), "type does not match")
+    cases["unknown width_only"] = (mutate_flop("arr[0]", unknown_width_only), "unknown key 'width_only'")
     bad = copy.deepcopy(ir)
     del bad["top"]["flops"][0]["declaration"]
     cases["missing declaration key"] = (bad, "declaration")
@@ -388,7 +387,7 @@ def check_recursive_types(mate_binary):
     assert enum["type_identity"].endswith("::sgn_e"), enum
     dims, scalar = type_arrays(enum["base"], True)
     assert enum["base"]["signed"] and dims == [{"left": 3, "right": 0}], enum
-    assert scalar == {"kind": "scalar", "packed": True, "width": 1, "signed": True}, scalar
+    assert scalar == {"kind": "scalar", "packed": True, "width": 1, "signed": False}, scalar
     assert named["int_e"]["base"]["width"] == 32 and named["int_e"]["base"]["signed"], named["int_e"]
 
     top = compile_ir(mate_binary, "iface_array_dims")["top"]

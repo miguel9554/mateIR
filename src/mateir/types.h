@@ -121,6 +121,9 @@ struct Type {
 
     static Type makeInteger(int width, bool is_signed,
                             std::vector<Dimension> packed_dims = {});
+    static Type makePredefinedInteger(int width, bool is_signed);
+    static Type makeVector(int width, bool is_signed);
+    bool isPredefinedInteger() const { return predefinedInteger; }
     static Type makeEnum(TypeName name, const Type& base, std::vector<EnumMember> members);
     static Type makeStruct(TypeName name, bool is_packed, std::vector<StructField> fields,
                            const std::optional<SourceLoc>& loc = std::nullopt);
@@ -168,15 +171,12 @@ private:
     const PackedType* packedBase() const;
     const UnpackedType* unpackedBase() const;
     std::variant<PT, UT> value;
+    // Declaration provenance used while resolving typedefs, outside the IR type shape.
+    bool predefinedInteger = false;
 };
 
 struct Scalar {};
-struct PackedArray : TypeArray<PT> {
-    // Commit C removes this distinction. Integers built from a width alone have no
-    // declared range; printed type text needs to know that only for assignment
-    // patterns on vector part-selects.
-    bool width_only = false;
-};
+using PackedArray = TypeArray<PT>;
 
 struct PackedType {
     using Shape = std::variant<Scalar, EnumInfo, PackedArray, TypeStruct<PT>, TypeUnion<PT>>;

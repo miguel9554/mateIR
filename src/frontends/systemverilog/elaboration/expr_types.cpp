@@ -82,22 +82,22 @@ Type selfArithmetic(std::string_view op, const Type& lhs, const Type& rhs,
                     const std::optional<SourceLoc>& loc) {
     requireWidth(op, lhs, loc);
     requireWidth(op, rhs, loc);
-    return Type::makeInteger(std::max(lhs.packedElementWidth(), rhs.packedElementWidth()), isSigned(lhs) && isSigned(rhs));
+    return Type::makeVector(std::max(lhs.packedElementWidth(), rhs.packedElementWidth()), isSigned(lhs) && isSigned(rhs));
 }
 
 Type selfUnary(std::string_view op, const Type& operand, const std::optional<SourceLoc>& loc) {
     requireWidth(op, operand, loc);
-    return Type::makeInteger(operand.packedElementWidth(), isSigned(operand));
+    return Type::makeVector(operand.packedElementWidth(), isSigned(operand));
 }
 
 Type selfShift(std::string_view op, const Type& lhs, const std::optional<SourceLoc>& loc) {
     requireWidth(op, lhs, loc);
-    return Type::makeInteger(lhs.packedElementWidth(), isSigned(lhs));
+    return Type::makeVector(lhs.packedElementWidth(), isSigned(lhs));
 }
 
 Type selfPower(std::string_view op, const Type& lhs, const std::optional<SourceLoc>& loc) {
     requireWidth(op, lhs, loc);
-    return Type::makeInteger(lhs.packedElementWidth(), isSigned(lhs));
+    return Type::makeVector(lhs.packedElementWidth(), isSigned(lhs));
 }
 
 Type compareContext(std::string_view op, const Type& lhs, const Type& rhs,
@@ -109,7 +109,7 @@ Type compareContext(std::string_view op, const Type& lhs, const Type& rhs,
 
 Type selfSignCast(bool makeSigned, const Type& operand, const std::optional<SourceLoc>& loc) {
     requireWidth(makeSigned ? "signed'" : "unsigned'", operand, loc);
-    return Type::makeInteger(operand.packedElementWidth(), makeSigned);
+    return operand.integerWithSign(makeSigned);
 }
 
 Type selfOneBit() { return Type::makeInteger(1, false); }
@@ -119,11 +119,11 @@ Type selfConcat(int64_t totalWidth, const std::optional<SourceLoc>& loc) {
         throw CompilerError(
             std::format("no IEEE type rule for concatenation of width {}", totalWidth), loc);
     }
-    return Type::makeInteger(static_cast<int>(totalWidth), false);
+    return Type::makeVector(static_cast<int>(totalWidth), false);
 }
 
 Type selfSizeCast(int width, const Type& operand) {
-    return Type::makeInteger(width, operand.integralSigned());
+    return Type::makeVector(width, operand.integralSigned());
 }
 
 Type selfFlattened(const Type& type, const std::optional<SourceLoc>& loc) {

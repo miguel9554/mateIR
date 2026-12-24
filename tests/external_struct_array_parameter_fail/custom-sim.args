@@ -1,0 +1,1 @@
+--infer-top-domains --dpi-lib --output-dir build --module-name type_c_dpi --function-prefix type_c --dpi-out-lib build/type_c.a

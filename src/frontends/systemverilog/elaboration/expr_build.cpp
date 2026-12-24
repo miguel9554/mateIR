@@ -645,7 +645,7 @@ static ExprValue applyRuntimeSelector(ExprValue value, const AccessStep& access,
     const auto selector = buildScalarExprValue(term.index, ctx);
     if (term.op == SelectOp::Element && value.scalar &&
             !value.type.hasStructBase() &&
-            (selector.type.packedElementWidth() <= 0 || selector.type.packedElementWidth() > 64 || selector.type.isEnum())) {
+            (selector.type.packedElementWidth() <= 0 || selector.type.packedElementWidth() > 64)) {
         throw CompilerError("Dynamic packed bit-select selector must be an integer of 1 to 64 bits", loc);
     }
     const auto sel = dynamicReadSelector(selector, loc);
@@ -1069,16 +1069,6 @@ static ExprValue retagConstOrReturnValue(ExprValue value,
     return value;
 }
 
-void rejectFrontendEnum(const ExprValue& value,
-                               const char* opName,
-                               const std::optional<SourceLoc>& loc) {
-    if (value.type.isEnum()) {
-        throw CompilerError(std::format(
-            "Type error: enum type '{}' cannot be used with operator {}",
-            value.type.enumInfo().type_name, opName), loc);
-    }
-}
-
 static const ExpressionSyntax* stripParens(const ExpressionSyntax* expr) {
     while (expr->kind == SyntaxKind::ParenthesizedExpression) {
         expr = expr->as<ParenthesizedExpressionSyntax>().expression;
@@ -1210,37 +1200,16 @@ struct ContextChain {
     }
 };
 
-const char* chainOpName(SyntaxKind kind) {
-    switch (kind) {
-        case SyntaxKind::AddExpression: return "ADD";
-        case SyntaxKind::SubtractExpression: return "SUB";
-        case SyntaxKind::MultiplyExpression: return "MUL";
-        case SyntaxKind::UnaryMinusExpression: return "UNARY_NEGATE";
-        case SyntaxKind::UnaryBitwiseNotExpression: return "BITWISE_NOT";
-        case SyntaxKind::LogicalShiftLeftExpression:
-        case SyntaxKind::ArithmeticShiftLeftExpression: return "SHL";
-        case SyntaxKind::LogicalShiftRightExpression: return "SHR";
-        case SyntaxKind::ArithmeticShiftRightExpression: return "ASR";
-        case SyntaxKind::BinaryAndExpression: return "BITWISE_AND";
-        case SyntaxKind::BinaryOrExpression: return "BITWISE_OR";
-        case SyntaxKind::BinaryXorExpression: return "BITWISE_XOR";
-        case SyntaxKind::BinaryXnorExpression: return "BITWISE_XNOR";
-        default: return nullptr;
-    }
-}
-
-// `parentOp`: the operator a leaf is the direct operand of (enum operands are rejected, as in
-// the self-determined builders); a conditional arm inherits its parent's; null for a transparent unary plus.
-void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, const char* parentOp) {
+// Conditional arms inherit the enclosing operator's aggregate context.
+void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, bool scalarOperands) {
     expr = stripParens(expr);
     auto& ctx = chain.ctx;
     if (isContextChainKind(expr->kind)) {
         switch (*ieee::operatorForm(expr->kind)) {
             case ieee::OperatorForm::Arithmetic: {
                 const auto& binary = expr->as<BinaryExpressionSyntax>();
-                const char* op = chainOpName(expr->kind);
-                collectContextChain(binary.left, chain, op);
-                collectContextChain(binary.right, chain, op);
+                collectContextChain(binary.left, chain, true);
+                collectContextChain(binary.right, chain, true);
                 return;
             }
             case ieee::OperatorForm::Shift: {
@@ -1251,21 +1220,20 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
                     expr->kind == SyntaxKind::ArithmeticShiftRightExpression) {
                     chain.hasRightShift = true;
                 }
-                collectContextChain(binary.left, chain, chainOpName(expr->kind));
+                collectContextChain(binary.left, chain, true);
                 chain.shiftCounts[expr] = buildExprDFG(binary.right, ctx);
                 return;
             }
             case ieee::OperatorForm::Unary:
-                // Unary plus has no op name: it is transparent (null parentOp).
                 collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain,
-                                    chainOpName(expr->kind));
+                                    expr->kind != SyntaxKind::UnaryPlusExpression);
                 return;
             case ieee::OperatorForm::Conditional: {
                 const auto& cond = expr->as<ConditionalExpressionSyntax>();
                 const auto loc = resolveSourceLoc(cond, ctx.sm);
                 chain.conditions[expr] = buildConditionalPredicate(cond, ctx, loc);
-                collectContextChain(cond.left, chain, parentOp);
-                collectContextChain(cond.right, chain, parentOp);
+                collectContextChain(cond.left, chain, scalarOperands);
+                collectContextChain(cond.right, chain, scalarOperands);
                 return;
             }
             default:
@@ -1326,7 +1294,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
                     }
                 }();
                 chain.addLeaf(stripParens(binary.right), ContextChain::Leaf{}, divisor);
-                collectContextChain(binary.left, chain, divide ? "DIV" : "MOD");
+                collectContextChain(binary.left, chain, true);
                 chain.runtimeDivisions.insert(expr);
                 chain.hasRightShift = true;
                 return;
@@ -1337,13 +1305,12 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, cons
         }
         default: {
             ExprValue leaf = buildExprValue(expr, ctx);
-            if (chain.keepAggregates && !parentOp &&
+            if (chain.keepAggregates && !scalarOperands &&
                 (leaf.type.isUnpackedStruct() || leaf.type.hasUnpackedDimensions())) {
                 chain.aggregates.emplace(expr, std::move(leaf));
                 return;
             }
             leaf = scalarizeExprValue(std::move(leaf), resolveSourceLoc(*expr, ctx.sm), ctx);
-            if (parentOp) rejectFrontendEnum(leaf, parentOp, resolveSourceLoc(*expr, ctx.sm));
             const Type leafSelf = Type::makeInteger(leaf.type.packedElementWidth(), leaf.type.integralSigned());
             chain.addLeaf(expr, ContextChain::Leaf{std::move(leaf), std::nullopt}, leafSelf);
             return;
@@ -1535,7 +1502,7 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
     const auto loc = resolveSourceLoc(*expr, ctx.sm);
     ContextChain chain{.ctx = ctx, .width = 0};
     chain.keepAggregates = keepAggregates;
-    collectContextChain(expr, chain, nullptr);
+    collectContextChain(expr, chain, false);
     if (!chain.aggregates.empty()) return emitAggregate(expr, chain);
     chain.chainSigned = operandsSigned && chain.allSigned();
     const int resultWidth = contextWidth ? *contextWidth : chain.maxWidth();
@@ -1547,7 +1514,7 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
     // evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
     chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
     DFGNode* root = emitContextChain(expr, chain);
-    const Type result = Type::makeInteger(resultWidth, chain.chainSigned);
+    const Type result = Type::makeVector(resultWidth, chain.chainSigned);
     if (!root->hasWidth() || root->width() != result.packedElementWidth()) {
         // A right-shift chain is truncated to the context width (a passthrough leaf is already
         // W wide; node types are width-only, so a sign difference needs no node).
@@ -1590,7 +1557,7 @@ static size_t addRoot(SharedContextState& st, const ExpressionSyntax* root, bool
     r.expr = root;
     r.chain.reset(new ContextChain{.ctx = st.ctx, .width = 0});
     r.chain->keepAggregates = keepAggregates;
-    collectContextChain(root, *r.chain, nullptr);
+    collectContextChain(root, *r.chain, false);
     if (!r.chain->aggregates.empty()) r.aggregate = emitAggregate(root, *r.chain);
     st.roots.push_back(std::move(r));
     return st.roots.size() - 1;
@@ -1845,7 +1812,7 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
                                    bool leafIsLeft) -> DFGNode* {
         const int wx = leaf->type.packedElementWidth();
         if (wx >= W.packedElementWidth()) return nullptr;
-        if (!equality && leaf->type.isEnum()) return nullptr;  // the narrow compare would be unsigned
+        if (!equality && leaf->type.isEnum()) return nullptr;
         const bool fits =
             constant.resized(wx, isSigned(W)).resized(W.packedElementWidth(), isSigned(W)).eq(constant);
         if (!fits) {
@@ -1935,13 +1902,19 @@ std::vector<DFGNode*> buildInsideMatches(
     return matches;
 }
 
-// `a == b` / `a != b` between two unpacked struct values of the same type: every leaf compared,
-// the results AND-ed (IEEE 1800-2023 7.2.1: structs are equal when every member is). A non-struct
-// operand, or a different struct type, is an error.
+// Compare aggregate leaves in declaration order for equivalent struct operands.
 static DFGNode* emitAggregateEquality(const ExprValue* lhs, const ExprValue* rhs, bool negate,
                                       ResolutionContext& ctx,
                                       const std::optional<SourceLoc>& loc) {
-    requireComparableStructs(lhs ? &lhs->type : nullptr, rhs ? &rhs->type : nullptr, loc);
+    const bool structArrays = lhs && rhs && lhs->type.isArrayOfStructs() &&
+                              rhs->type.isArrayOfStructs();
+    if (structArrays) {
+        if (!sameAggregateStructTypedefShape(lhs->type, rhs->type)) {
+            throw CompilerError("struct-array equality requires matching types and shapes", loc);
+        }
+    } else {
+        requireComparableStructs(lhs ? &lhs->type : nullptr, rhs ? &rhs->type : nullptr, loc);
+    }
     if (lhs->leaves.empty() || lhs->leaves.size() != rhs->leaves.size()) {
         throw CompilerError("[BUG] unpacked struct comparison operands have different leaf shapes",
                             loc);
@@ -3426,10 +3399,7 @@ ExprValue buildExprScalarImpl(
             if (!declaredReturn) {
                 throw CompilerError("function call used as a value has no return type", callLoc);
             }
-            // Enum and struct returns are used as plain integers by operators.
-            const Type callType = (declaredReturn->isEnum() || declaredReturn->hasStructBase())
-                ? ieee::selfFlattened(*declaredReturn, callLoc) : *declaredReturn;
-            return sharedScalarValue(callType, result);
+            return sharedScalarValue(*declaredReturn, result);
         }
 
         default:

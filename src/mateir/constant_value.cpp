@@ -311,7 +311,10 @@ ConstantValue ConstantValue::flattenToBits() const {
 }
 
 std::optional<int64_t> ConstantValue::asInt64() const {
-    if (isAggregate() && type_.hasPackedStructBase()) return flattenToBits().asInt64();
+    if (type_.hasPackedStructBase()) {
+        if (type_.usesElementLeaves()) return std::nullopt;
+        if (isAggregate()) return flattenToBits().asInt64();
+    }
     if (!isBits()) return std::nullopt;
     const auto& value = std::get<ConstantBitVector>(payload_);
     auto bit = [&](int index) {

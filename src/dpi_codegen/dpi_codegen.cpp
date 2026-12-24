@@ -727,7 +727,9 @@ void collectExternalPorts(const RtlRuntimeModel& model, ModelPorts& ports) {
                         throw CompilerError(std::format(
                             "mate-dpi-codegen: external instance '{}' parameter '{}' has a "
                             "non-integer value and cannot be re-emitted",
-                            path, param.name));
+                            path, param.name),
+                            param.type.hasPackedStructBase() && param.type.usesElementLeaves()
+                                ? param.loc : std::nullopt);
                     }
                     instance.parameters.emplace_back(param.name, *value);
                 }
@@ -2486,7 +2488,9 @@ std::vector<IfacePortGroup> collectTopIfacePortGroups(const RtlRuntimeModel& mod
                 if (!value) {
                     throw CompilerError(std::format(
                         "mate-dpi-codegen: interface parameter '{}' has a "
-                        "non-integer value", binding.anchor.name));
+                        "non-integer value", binding.anchor.name),
+                        param->type.hasPackedStructBase() && param->type.usesElementLeaves()
+                            ? param->loc : std::nullopt);
                 }
                 group.params.emplace_back(param_name, *value);
             }

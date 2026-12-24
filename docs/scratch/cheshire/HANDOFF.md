@@ -10,7 +10,7 @@ Cheshire yet, so the current work is closing the SystemVerilog frontend gaps tha
 
 ## State
 
-**Current work: the type system** (`docs/type_system.md`), commits A and B of four done (`124ca44f`, `567b3da5`). Next: commit C, see "Next session: commit C" in `docs/scratch/plan.md`. After batch 1 (`d7c088e0`) Cheshire stops at
+**Current work: the type system** (`docs/type_system.md`), commits A, B and C of four done (`124ca44f`, `567b3da5`, `d003b33b`). Next: array patterns, see "Next session: array patterns" in `docs/scratch/plan.md`, then commit D. After batch 1 (`d7c088e0`) Cheshire stops at
 `flat/0294_axi_riscv_lrsc.sv:1047`, blocking assignments to registers (survey row 5). The rest of this section is older.
 
 Extraction reports 0 errors and elaboration starts. `chs_top` does not compile yet, so there is no MateIR.

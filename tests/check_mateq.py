@@ -7,8 +7,8 @@ rebuild the compiler), run `build/<preset>/mateq <ir> <args...>` twice, require 
 byte-identical (determinism) and compare against tests/mateq/golden/<case>.out.
 
 Golden format: the first line is `exit=<code>`, the rest is the stdout of the run. stderr is not
-compared. The IR identity fields that change with every source edit (ir.sha256, ir.mate_version)
-are replaced by <normalized> before comparing, so goldens only change when query results change.
+compared. The IR provenance is checked against the input artifact separately. The golden
+comparison uses the original format-version stamp and normalizes the hash and build ID.
 
 Usage: check_mateq.py [--build dev|sanitized] [--case NAME]... [--test TEST]... [--update]
   --case    run only the named cases (repeatable)
@@ -17,6 +17,7 @@ Usage: check_mateq.py [--build dev|sanitized] [--case NAME]... [--test TEST]... 
 """
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -27,6 +28,39 @@ TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
 CASES_FILE = TESTS_DIR / "mateq" / "cases.json"
 GOLDEN_DIR = TESTS_DIR / "mateq" / "golden"
+GOLDEN_IR_FORMAT = 2
+
+
+def ir_provenance(path):
+    data = path.read_bytes()
+    ir = json.loads(data)
+    return {
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "format_version": ir["format_version"],
+        "mate_version": ir["mate_version"],
+        "top": ir["top"]["name"],
+    }
+
+
+def align_ir_provenance(output, expected):
+    if output.startswith("{"):
+        doc = json.loads(output)
+        stamps = [doc["ir"]]
+        if "other_ir" in doc:
+            stamps.append(doc["other_ir"])
+        for stamp in stamps:
+            if stamp != expected:
+                raise ValueError(f"incorrect IR provenance: {stamp!r}, expected {expected!r}")
+        return re.sub(r'("sha256":"[a-f0-9]+","format_version":)\d+',
+                      rf"\g<1>{GOLDEN_IR_FORMAT}", output)
+    first, sep, rest = output.partition("\n")
+    suffix = (f'top={expected["top"]} ir={expected["sha256"][:12]} '
+              f'format_version={expected["format_version"]} mate_version={expected["mate_version"]}')
+    if not first.startswith("# mateq/1 ") or not first.endswith(suffix):
+        raise ValueError(f"incorrect IR provenance: {first!r}, expected {suffix!r}")
+    first = first.replace(f'format_version={expected["format_version"]}',
+                          f"format_version={GOLDEN_IR_FORMAT}")
+    return first + sep + rest
 
 _NORMALIZE = [
     (re.compile(r'("sha256"\s*:\s*")[0-9a-fA-F]+(")'), r"\1<normalized>\2"),
@@ -154,16 +188,26 @@ def run_checks(build="dev", cases_filter=None, tests_filter=None, update=False, 
     GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
     lines, ok = [], True
     irs = {}
+    provenance = {}
     for test in sorted({c["test"] for c in cases}):
         ir, err = build_ir(test, build, run)
         if err:
             return False, "\n".join(lines + [err])
         irs[test] = ir
+        provenance[test] = ir_provenance(ir)
     for case in cases:
         name = case["name"]
-        first = render(*run_case(mateq, irs[case["test"]], case, run))
+        code, output = run_case(mateq, irs[case["test"]], case, run)
+        first = render(code, output)
         second = render(*run_case(mateq, irs[case["test"]], case, run))
         same = first == second
+        if code == 0:
+            try:
+                first = render(code, align_ir_provenance(output, provenance[case["test"]]))
+            except (KeyError, ValueError) as error:
+                ok = False
+                lines.append(f"FAIL  {name}: {error}")
+                continue
         first = normalize(first, case)
         golden = GOLDEN_DIR / f"{name}.out"
         if not same:  # raw outputs: includes the unnormalized node ids and the IR sha256

@@ -66,7 +66,7 @@ struct Symbol {
     SymbolId id = 0;
     std::string name;
     SymKind kind = SymKind::Var;
-    Type type;                       // declared type (meaningless when !typed)
+    std::optional<Type> type;        // absent while resolving forward declarations
     // false: the declaration has no declared data type to report: function/task formals and
     // the implicit return variable (an inlined call binds the formal to the actual argument's
     // node), and Typedef / Function names.
@@ -100,6 +100,7 @@ struct Scope {
     std::string path;                // generate path ("g[0].h"); empty at module level
     std::string package;             // Package scopes: the package name
     std::string definition;          // Module or interface name in diagnostics
+    std::string occurrence;          // Full instance path for declared type identities
     const ParameterContext* instance_params = nullptr;
     std::optional<SourceLoc> function_position;
     // Names a constant-function body can bind before their types or values are elaborated.
@@ -151,14 +152,14 @@ public:
     // Throws on a duplicate name in the same scope, when the name is explicitly imported into
     // that scope, and when the name was already referenced through a wildcard import of that
     // scope (IEEE 1800-2023 26.3).
-    SymbolId declare(ScopeId scope, std::string name, SymKind kind, Type type,
+    SymbolId declare(ScopeId scope, std::string name, SymKind kind, std::optional<Type> type,
                      SymbolTarget target, std::optional<SourceLoc> loc = std::nullopt);
 
     // Declares a function / typedef name (untyped). A typedef keeps its type for reference.
     SymbolId declareFunction(ScopeId scope, std::string name,
                              const slang::syntax::FunctionDeclarationSyntax* decl,
                              std::optional<SourceLoc> loc = std::nullopt);
-    SymbolId declareTypedef(ScopeId scope, std::string name, Type type,
+    SymbolId declareTypedef(ScopeId scope, std::string name, std::optional<Type> type,
                             std::optional<SourceLoc> loc = std::nullopt);
 
     // The Package scope named `name`, or InvalidScope when none was built yet.
@@ -173,9 +174,10 @@ public:
     void indexConstantFunctionName(ScopeId scope, const std::string& name, SymKind kind,
                                    const SourceLoc& loc);
     void setModuleDefinition(ScopeId scope, const std::string& name,
-                             const ParameterContext& params) {
+                             const ParameterContext& params, std::string occurrence) {
         scopes_.at(scope).definition = name;
         scopes_.at(scope).instance_params = &params;
+        scopes_.at(scope).occurrence = std::move(occurrence);
     }
     const Symbol* findFunctionInScope(ScopeId scope, const std::string& name) const;
 

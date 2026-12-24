@@ -553,7 +553,7 @@ static void resolveFlopsForModule(Module& resolved,
     forEachOutputNode(resolved, [&](ModuleNode& output) {
         const std::string& outName = output.name;
         if (!privateFacts.flop_triggers.contains(outName)) return;
-        if (output.type.unpackedDimensions().empty()) {
+        if (!output.type.hasUnpackedDimensions()) {
             if (output.type.hasStructBase()) {
                 for (DFGNode* outLeaf : moduleNodeLeaves(output)) {
                     DFGNode* qNode = graph.getGraphInput(dfgInstancePath, outLeaf->name + ".q");

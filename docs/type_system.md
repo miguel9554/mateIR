@@ -2,7 +2,7 @@
 
 How mate represents SystemVerilog types, and the type rules of the operators.
 
-**Status: approved design, not implemented yet.** "Differences from the current code" at the end lists what still has to change.
+**Status: recursive representation implemented in commit B.** "Differences from the current code" lists the rules still pending.
 Update this file in the same commit that changes the behaviour. Clause numbers refer to IEEE 1800-2023.
 
 ## Model
@@ -69,7 +69,7 @@ differences are rules: only a packed type has a sign, and only a packed type can
 2. **Packed types contain only packed types** (7.4.1, 7.2.1). The C++ types enforce this: `Array<PT>` cannot hold a `UT`.
 3. **An array has exactly one range.** More dimensions are arrays of arrays.
 4. **The width is computed, never set.** It is the value of `$bits` (20.6.2), kept in an `int`. A type that does not fit
-   (2^31 bits or more, 256 MB) is an error, never a wrapped value:
+   (2^31 bits or more, 256 MB) is rejected at the declaration when the type is built, including an unused typedef:
    - `Scalar`: 1;
    - `Array`: range size × element width;
    - `Enum`: its base type's width;
@@ -355,19 +355,14 @@ not at whether its type is packed: `st [3:0]` is packed, but its bits are spread
 
 | Today | Design |
 |---|---|
-| one `Type` struct for everything, with a metadata variant | packed and unpacked types, each with its own shapes |
-| one flat list of packed ranges and one of unpacked ranges per type | one range per array, pointing to its element type |
-| a typedef's ranges are merged into the array around it, so `s8 [3:0]` loses the element sign | the named type stays intact |
+| A packed integer array and all its levels share one sign, and indexing clears the sign | each packed level has its own sign, and indexing preserves the element sign |
 | `logic a` and `logic [0:0] a` are stored the same | `Scalar`, and packed `Array [0:0]` of `Scalar` |
-| a stored range on a struct means "several structs" | the shape tells them apart |
-| `width` is a public field, set separately | computed |
-| for an unpacked array, `width` is the width of one element | total bits. Every existing use has to be reviewed |
-| an enum stores only its base type's width and sign | it points to its base type |
-| enums have no identity and are compared by name, which has no package or module: `pkg_a::state_e` and `pkg_b::state_e` count as the same type | identity, as for structs and unions |
+| enums have scoped identities, but comparisons use the display name | compare enum identities |
+| width-only vectors carry a canonical range marked for legacy printing and shape checks | use the range directly |
+| enum base ranges other than `[N-1:0]` are rejected | preserve the base range |
 | the same-type check is written separately in several files | one `sameType` |
 | `int [3:0] x` is accepted and the dimension is dropped | error |
 | `+:`, `-:` and part-selects of a vector are renumbered `[w-1:0]` | one slice rule, numbering kept |
 | arithmetic on an enum is an error | legal, returns a vector |
 | an enum port accepts any integral value | a cast is required (6.19.3) |
 | unpacked arrays connect when only their element signs differ | error (7.6, 6.22.2) |
-| a type not resolved yet is an empty `Type{}` | `std::optional`: there is no "no type" value |

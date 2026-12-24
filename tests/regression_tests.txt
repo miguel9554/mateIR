@@ -859,5 +859,7 @@ chs_clog2_signal_fail FAIL chs_clog2_signal_fail.sv:2: && $clog2 requires a cons
 chs_formal_dimension_fail FAIL chs_formal_dimension_fail.sv:3: && 'n' is not a constant
 chs_unpacked_destructure_fail FAIL chs_unpacked_destructure_fail.sv:6: && LHS concatenation requires a packed RHS
 chs_compound_runtime_divisor_fail FAIL chs_compound_runtime_divisor_fail.sv:5: && DIV operation requires constant operands
+oversized_unpacked_typedef_fail FAIL oversized_unpacked_typedef_fail.sv:5: && Type is too wide: more than 2147483647 bits
 chs_predefined_int_selects PASS
 int_assignment_pattern_param_array PASS
+enum_unpacked_base_fail FAIL enum_unpacked_base_fail.sv:6: && enum base type must be packed, got 'a_t'

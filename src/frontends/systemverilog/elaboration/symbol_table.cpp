@@ -20,7 +20,7 @@ ScopeId SymbolTable::addScope(ScopeId parent, ScopeKind kind, std::string path) 
     return static_cast<ScopeId>(scopes_.size() - 1);
 }
 
-SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, Type type,
+SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, std::optional<Type> type,
                               SymbolTarget target, std::optional<SourceLoc> loc) {
     Scope& sc = scopes_.at(scopeId);
     if (auto it = sc.names.find(name); it != sc.names.end()) {
@@ -59,7 +59,7 @@ SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, T
     sym.qualified = sc.path.empty() ? name : sc.path + "." + name;
     sym.name = name;
     sym.kind = kind;
-    sym.typed = kind != SymKind::Task;
+    sym.typed = type.has_value() && kind != SymKind::Task;
     sym.type = std::move(type);
     sym.scope = scopeId;
     sym.loc = std::move(loc);
@@ -73,13 +73,13 @@ SymbolId SymbolTable::declare(ScopeId scopeId, std::string name, SymKind kind, T
 SymbolId SymbolTable::declareFunction(ScopeId scopeId, std::string name,
                                       const slang::syntax::FunctionDeclarationSyntax* decl,
                                       std::optional<SourceLoc> loc) {
-    const SymbolId id = declare(scopeId, std::move(name), SymKind::Function, Type{},
+    const SymbolId id = declare(scopeId, std::move(name), SymKind::Function, std::nullopt,
                                 FunctionRef{decl}, std::move(loc));
     syms_[id].typed = false;
     return id;
 }
 
-SymbolId SymbolTable::declareTypedef(ScopeId scopeId, std::string name, Type type,
+SymbolId SymbolTable::declareTypedef(ScopeId scopeId, std::string name, std::optional<Type> type,
                                      std::optional<SourceLoc> loc) {
     const SymbolId id = declare(scopeId, std::move(name), SymKind::Typedef, std::move(type),
                                 SymbolTarget{}, std::move(loc));
@@ -240,9 +240,9 @@ void SymbolTable::promoteToFlop(ScopeId scopeId, const std::string& name, const 
         throw CompilerError("Flop '" + name + "' redeclares a name that is not a port");
     }
     Symbol& sym = syms_[it->second];
-    if (!sameDeclaredType(sym.type, type)) {
+    if (!sameDeclaredType(sym.type.value(), type)) {
         throw CompilerError("Flop '" + name + "' type " + describeType(type) +
-                            " differs from its port type " + describeType(sym.type));
+                            " differs from its port type " + describeType(sym.type.value()));
     }
     sym.kind = SymKind::Flop;
     sym.target = FlopIndex{flopIndex};
@@ -411,7 +411,8 @@ std::vector<PathToken> splitName(const std::string& name) {
 std::optional<Type> stepType(const Type& type, const std::string& step) {
     if (step.size() >= 2 && step.front() == '.') {
         if (!type.isStructType()) return std::nullopt;
-        if (const auto* field = findField(type, std::string_view(step).substr(1))) return *field->type;
+        const auto fields = type.structInfo().fields;
+        if (const auto index = findField(fields, std::string_view(step).substr(1))) return fields[*index].type;
         return std::nullopt;
     }
     if (step.size() >= 3 && step.front() == '[' && step.back() == ']') {
@@ -444,7 +445,7 @@ SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::st
                                                       const std::optional<SourceLoc>& loc) {
     if (name.empty()) return {};
     if (const Symbol* sym = lookup(from, name, loc)) {
-        return {sym, "", sym->typed ? &sym->type : nullptr};
+        return {sym, "", sym->typed ? &sym->type.value() : nullptr};
     }
 
     const std::vector<PathToken> tokens = splitName(name);
@@ -513,8 +514,8 @@ std::string SymbolTable::qualifiedLeafName(const TargetKey& key) const {
 }
 
 bool sameDeclaredType(const Type& a, const Type& b) {
-    if (a.baseKind() != b.baseKind() || a.packedElementWidth() != b.packedElementWidth() || a.packedDimensions() != b.packedDimensions() ||
-        a.unpackedDimensions() != b.unpackedDimensions() || isSigned(a) != isSigned(b)) {
+    if (a.baseKind() != b.baseKind() || a.packedElementWidth() != b.packedElementWidth() || a.packedRanges() != b.packedRanges() ||
+        a.unpackedRanges() != b.unpackedRanges() || isSigned(a) != isSigned(b)) {
         return false;
     }
     if (a.baseKind() == TypeKind::Enum) return a.enumInfo().type_name == b.enumInfo().type_name;
@@ -530,7 +531,7 @@ std::string describeType(const Type& t) {
     t.print(os);
     os << " w=" << t.packedElementWidth();
     if (t.baseKind() == TypeKind::Struct) os << " identity=" << t.structInfo().type_identity;
-    for (const auto& d : t.unpackedDimensions()) os << " unpacked[" << d.left << ":" << d.right << "]";
+    for (const auto& d : t.unpackedRanges()) os << " unpacked[" << d.left << ":" << d.right << "]";
     return os.str();
 }
 

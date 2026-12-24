@@ -133,7 +133,7 @@ void validateLangMetadata(const LangMetadata& meta, const Module& top) {
                 }
                 // The interface array dims are the leading unpacked dims of every member.
                 if (iface && isMember) {
-                    const auto& ud = anchored->type.unpackedDimensions();
+                    const auto& ud = anchored->type.unpackedRanges();
                     if (ud.size() < arrayDims.size() ||
                         !std::equal(arrayDims.begin(), arrayDims.end(), ud.begin())) {
                         fail(std::format(

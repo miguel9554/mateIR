@@ -1,6 +1,6 @@
 #pragma once
 
-// Lossless, deterministic JSON serialization of a MateIR (format_version 2).
+// Lossless, deterministic JSON serialization of a MateIR (format_version 3).
 //
 // Determinism: nodes in dfg->nodes order, std::map key order, no pointer values.
 //
@@ -44,7 +44,12 @@
 
 namespace mate {
 
-inline constexpr int kMateIRFormatVersion = 2;
+// Each type has kind, packed, width (total bits), and signed for packed levels.
+// Arrays have one range and an element, enums have a base and constant members,
+// and named shapes include type_name and type_identity. Struct fields and union
+// members each have a name and a type. A width_only array preserves the legacy
+// spelling of inferred integers. DFG node types retain their width-only format.
+inline constexpr int kMateIRFormatVersion = 3;
 
 void writeMateIRJson(const MateIR& ir, std::ostream& os);
 

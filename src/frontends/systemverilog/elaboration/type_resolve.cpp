@@ -116,7 +116,7 @@ Type composeType(Type t,
                  const std::vector<Dimension>& unpackedDims,
                  const std::optional<SourceLoc>& loc) {
     if (!packedDims.empty()) {
-        if (!t.unpackedDimensions().empty()) {
+        if (t.hasUnpackedDimensions()) {
             throw CompilerError(
                 "packed dimensions cannot be applied to a type that has unpacked dimensions",
                 loc);
@@ -127,7 +127,7 @@ Type composeType(Type t,
         }
         t = t.withPackedDimensions(packedDims, loc);
     }
-    return unpackedDims.empty() ? t : t.withUnpackedDimensions(unpackedDims);
+    return unpackedDims.empty() ? t : t.withUnpackedDimensions(unpackedDims, loc);
 }
 
 // Dimensions of a typedef/declarator list. Unlike ResolveDimensions, an empty
@@ -174,39 +174,41 @@ Type resolveNamedType(const NameSyntax& syntax,
             "Unsupported type name: " + std::string(toString(nameNode->kind)), typeLoc);
     }
 
-    Type base;
-    if (pkgNode) {
-        if (pkgNode->kind != SyntaxKind::IdentifierName) {
-            throw CompilerError(
-                "Unsupported package name in type: " + std::string(toString(pkgNode->kind)),
-                typeLoc);
-        }
-        std::string pkgName(pkgNode->as<IdentifierNameSyntax>().identifier.valueText());
-        if (!pkgRegistry) throw CompilerError("No package registry available for qualified type: " + pkgName + "::" + typeName, typeLoc);
-        auto pkgIt = pkgRegistry->find(pkgName);
-        if (pkgIt == pkgRegistry->end()) throw CompilerError("Unknown package: " + pkgName, typeLoc);
-        auto it = pkgIt->second.namedTypes.find(typeName);
-        if (it == pkgIt->second.namedTypes.end()) throw CompilerError("Unknown type: " + pkgName + "::" + typeName, typeLoc);
-        base = it->second;
-    } else {
-        const Symbol* sym = scope.symbols->lookup(scope.scope, typeName, typeLoc);
-        if (!sym) throw CompilerError("Unknown type: " + typeName, typeLoc);
-        if (sym->kind != SymKind::Typedef) {
-            throw CompilerError("'" + typeName + "' is not a type", typeLoc);
-        }
-        const Scope& declaring = scope.symbols->scope(sym->scope);
-        if (declaring.kind == ScopeKind::Package && pkgRegistry) {
-            const auto& types = pkgRegistry->at(declaring.package).namedTypes;
-            auto type = types.find(typeName);
-            if (type == types.end()) {
-                throw CompilerError("Package type '" + declaring.package + "::" + typeName +
-                                    "' is not yet defined", typeLoc);
+    Type base = [&]() -> Type {
+        if (pkgNode) {
+            if (pkgNode->kind != SyntaxKind::IdentifierName) {
+                throw CompilerError(
+                    "Unsupported package name in type: " + std::string(toString(pkgNode->kind)),
+                    typeLoc);
             }
-            base = type->second;
+            std::string pkgName(pkgNode->as<IdentifierNameSyntax>().identifier.valueText());
+            if (!pkgRegistry) throw CompilerError("No package registry available for qualified type: " + pkgName + "::" + typeName, typeLoc);
+            auto pkgIt = pkgRegistry->find(pkgName);
+            if (pkgIt == pkgRegistry->end()) throw CompilerError("Unknown package: " + pkgName, typeLoc);
+            auto it = pkgIt->second.namedTypes.find(typeName);
+            if (it == pkgIt->second.namedTypes.end()) throw CompilerError("Unknown type: " + pkgName + "::" + typeName, typeLoc);
+            return it->second;
         } else {
-            base = sym->type;
+            const Symbol* sym = scope.symbols->lookup(scope.scope, typeName, typeLoc);
+            if (!sym) throw CompilerError("Unknown type: " + typeName, typeLoc);
+            if (sym->kind != SymKind::Typedef) {
+                throw CompilerError("'" + typeName + "' is not a type", typeLoc);
+            }
+            const Scope& declaring = scope.symbols->scope(sym->scope);
+            if (declaring.kind == ScopeKind::Package && pkgRegistry) {
+                const auto& types = pkgRegistry->at(declaring.package).namedTypes;
+                auto type = types.find(typeName);
+                if (type == types.end()) {
+                    throw CompilerError("Package type '" + declaring.package + "::" + typeName +
+                                        "' is not yet defined", typeLoc);
+                }
+                return type->second;
+            } else {
+                if (!sym->type) throw CompilerError("Unknown type: " + typeName, typeLoc);
+                return *sym->type;
+            }
         }
-    }
+    }();
 
     std::vector<Dimension> packedDims;
     if (selectors) {
@@ -226,6 +228,22 @@ static Type buildUnionType(const StructUnionTypeSyntax& syntax,
                            const ParameterContext& ctx, const ConstScope& scope,
                            const PackageRegistry* pkgRegistry, const slang::SourceManager* sm);
 
+std::string enumTypeIdentity(const ConstScope& scope, std::string_view declaration) {
+    if (scope.symbols && scope.scope != InvalidScope) {
+        const auto& path = scope.symbols->scope(scope.scope).path;
+        for (auto id = scope.scope; id != InvalidScope;) {
+            const auto& current = scope.symbols->scope(id);
+            if (!current.package.empty()) return std::format("{}::{}", current.package, declaration);
+            if (!current.occurrence.empty()) {
+                return path.empty() ? std::format("{}::{}", current.occurrence, declaration)
+                    : std::format("{}.{}::{}", current.occurrence, path, declaration);
+            }
+            id = current.view_of != InvalidScope ? current.view_of : current.parent;
+        }
+    }
+    return std::format("$unit::{}", declaration);
+}
+
 Type resolveType(
     const DataTypeSyntax& syntax,
     const ParameterContext& ctx,
@@ -244,7 +262,12 @@ Type resolveType(
         auto& enumSyntax = syntax.as<EnumTypeSyntax>();
         std::string typeName = "$anon_enum_" +
             std::to_string(reinterpret_cast<uintptr_t>(&enumSyntax));
-        return resolveEnumType(enumSyntax, std::move(typeName), ctx, scope, pkgRegistry, sm);
+        const auto token = enumSyntax.keyword.location();
+        const auto identity = memberIdentity.empty()
+            ? enumTypeIdentity(scope, std::format("enum [buffer {}, offset {}]",
+                                                  token.buffer().getId(), token.offset()))
+            : memberIdentity;
+        return resolveEnumType(enumSyntax, std::move(typeName), identity, ctx, scope, pkgRegistry, sm);
     }
 
     if (syntax.kind == SyntaxKind::StructType || syntax.kind == SyntaxKind::UnionType) {
@@ -414,25 +437,25 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
                                 loc());
         }
     }
-    const bool packed = declared.unpackedDimensions().empty() &&
+    const bool packed = !declared.hasUnpackedDimensions() &&
                         !(declared.hasStructBase() && !declared.hasPackedStructBase());
     // An aggregate override must have the declared struct type or unpacked array shape.
     if (value.isAggregate() && (declared.usesAggregateStorage())) {
         const Type& given = value.type();
         // A packed struct array of the same size is assignable whatever its numbering.
         bool same = given.hasStructBase() == declared.hasStructBase() &&
-                    given.unpackedDimensions().size() == declared.unpackedDimensions().size() &&
-                    (given.packedDimensions() == declared.packedDimensions() ||
-                     (given.hasStructBase() && given.unpackedDimensions().empty() &&
+                    given.unpackedRanges().size() == declared.unpackedRanges().size() &&
+                    (given.packedRanges() == declared.packedRanges() ||
+                     (given.hasStructBase() && !given.hasUnpackedDimensions() &&
                       sameAggregateStructTypedefShape(given, declared, true)));
-        for (size_t i = 0; same && i < given.unpackedDimensions().size(); ++i) {
-            same = given.unpackedDimensions()[i].size() == declared.unpackedDimensions()[i].size();
+        for (size_t i = 0; same && i < given.unpackedRanges().size(); ++i) {
+            same = given.unpackedRanges()[i].size() == declared.unpackedRanges()[i].size();
         }
         if (same && declared.hasStructBase()) {
             same = given.structInfo().type_identity == declared.structInfo().type_identity;
         } else if (same) {
             same = given.baseKind() == declared.baseKind() && given.packedElementWidth() == declared.packedElementWidth();
-            if (same && !declared.unpackedDimensions().empty()) {
+            if (same && declared.hasUnpackedDimensions()) {
                 if (declared.baseKind() == TypeKind::Enum) {
                     same = given.enumInfo().type_name == declared.enumInfo().type_name;
                 } else if (declared.baseKind() == TypeKind::Union) {
@@ -510,7 +533,7 @@ std::string enumBaseTypeText(const EnumTypeSyntax& syntax) {
 
 }  // namespace
 
-Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
+Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName, std::string typeIdentity,
                      const ParameterContext& ctx, const ConstScope& scope,
                      const PackageRegistry* pkgRegistry, const slang::SourceManager* sm) {
     if (!syntax.dimensions.empty()) {
@@ -519,11 +542,18 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
                                       : "packed dimensions on an unnamed enum are not supported",
                             sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
-    int width = 32;
-    bool baseSigned = true;  // the default base type is int
+    const Type base = syntax.baseType
+        ? resolveType(*syntax.baseType, ctx, scope, pkgRegistry, sm)
+        : Type::makeInteger(32, true, {{31, 0}});
+    if (!base.packed()) {
+        throw CompilerError(
+            "enum base type must be packed, got '" + enumBaseTypeText(syntax) + "'",
+            sm ? std::optional(resolveSourceLoc(*syntax.baseType, *sm)) : std::nullopt);
+    }
+    const int width = base.packedElementWidth();
+    const bool baseSigned = isSigned(base);
     if (syntax.baseType) {
-        const Type base = resolveType(*syntax.baseType, ctx, scope, pkgRegistry, sm);
-        for (const Dimension& dim : base.packedDimensions()) {
+        for (const Dimension& dim : base.packedRanges()) {
             // Commit C keeps the base type and its range. A range other than [N-1:0] would
             // renumber the bits of selects on the enum.
             if (dim.right != 0 || dim.left < 0) {
@@ -535,8 +565,6 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
                     dim.left, dim.right, enumBaseTypeText(syntax)), baseLoc);
             }
         }
-        width = base.packedElementWidth();
-        baseSigned = isSigned(base);
     }
     std::vector<EnumMember> members;
     for (const auto* decl : syntax.members) {
@@ -594,7 +622,7 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
         }
         members.push_back({name, std::move(value)});
     }
-    return Type::makeEnum(std::move(typeName), width, std::move(members), baseSigned);
+    return Type::makeEnum({std::move(typeName), std::move(typeIdentity)}, base, std::move(members));
 }
 
 ConstantValue enumMemberConstant(const Type& enumType, const EnumMember& member) {
@@ -610,9 +638,6 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
                                const PackageRegistry* pkgRegistry,
                                const slang::SourceManager* sm,
                                const ParamOverrideSites* overrideSites) {
-    Param resolved;
-    resolved.name = param.name;
-
     // An override: the value the parent evaluated (self-determined, in its own scope).
     const ConstantValue* overrideValue = nullptr;
     if (!isLocal) {
@@ -622,18 +647,19 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
     }
     ParameterContext mergedForType = topCtx;
     for (const auto& [k, v] : localCtx.values) mergedForType.values[k] = v;
-    resolved.type = param.type.syntax->kind == SyntaxKind::ImplicitType
+    Param resolved{{param.name, param.type.syntax->kind == SyntaxKind::ImplicitType
         ? resolveImplicitParamType(param, overrideValue, mergedForType, scope, pkgRegistry, sm)
         : resolveType(
             *param.type.syntax, localCtx,
             scope,
             pkgRegistry,
-            sm);
+            sm)}};
 
     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
         resolved.type = composeType(
             std::move(resolved.type), {},
-            ResolveDimensions(*param.dimensions.syntax, localCtx, pkgRegistry, sm, scope));
+            ResolveDimensions(*param.dimensions.syntax, localCtx, pkgRegistry, sm, scope),
+            param.valueParamLoc);
     }
 
     // Localparams cannot be overridden by instantiation context
@@ -739,7 +765,7 @@ std::vector<StructField> resolveStructFields(
             }
             fields.push_back({
                 .name = fieldName,
-                .type = std::make_shared<Type>(composeType(memberType, {}, dims, loc)),
+                .type = composeType(memberType, {}, dims, loc),
             });
         }
     }
@@ -755,14 +781,14 @@ Type buildStructType(const std::string& typeName,
     const bool isPacked = structSyntax.packed.kind == slang::parsing::TokenKind::PackedKeyword;
     if (isPacked) {
         for (const auto& field : fields) {
-            if (field.type->isUnpackedStruct() || !field.type->unpackedDimensions().empty()) {
+            if (field.type.isUnpackedStruct() || field.type.hasUnpackedDimensions()) {
                 throw CompilerError("packed struct '" + typeName + "' member '" + field.name +
                                         "' has an unpacked type (IEEE 1800-2023 7.2.1)",
                                     loc);
             }
         }
     }
-    return Type::makeStruct(typeName, typeIdentity, isPacked, std::move(fields), loc);
+    return Type::makeStruct({typeName, typeIdentity}, isPacked, std::move(fields), loc);
 }
 
 Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
@@ -793,7 +819,7 @@ static Type buildUnionType(const StructUnionTypeSyntax& syntax,
                            const std::string& typeName, const std::string& typeIdentity,
                            const ParameterContext& ctx, const ConstScope& scope,
                            const PackageRegistry* pkgRegistry, const slang::SourceManager* sm) {
-    UnionInfo info{.type_name = typeName, .type_identity = typeIdentity};
+    std::vector<StructField> members;
     std::set<std::string> names;
     int width = 0;
     for (const auto* member : syntax.members) {
@@ -809,24 +835,24 @@ static Type buildUnionType(const StructUnionTypeSyntax& syntax,
             if (declarator->initializer) {
                 throw CompilerError("union member initializers are not supported", loc);
             }
-            if ((type.hasStructBase() && !type.hasPackedStructBase()) || !type.unpackedDimensions().empty() ||
+            if ((type.hasStructBase() && !type.hasPackedStructBase()) || type.hasUnpackedDimensions() ||
                 !declarator->dimensions.empty()) {
                 throw CompilerError("union member '" + name + "' has an unpacked type", loc);
             }
-            if (info.members.empty()) width = type.packedElementWidth();
+            if (members.empty()) width = type.packedElementWidth();
             if (width != type.packedElementWidth()) {
                 throw CompilerError(
                     std::format("union member '{}' is {} bits, expected {} (IEEE 1800-2023 7.3.1)",
                                 name, type.packedElementWidth(), width), loc);
             }
-            info.members.push_back({name, std::make_shared<Type>(type)});
+            members.push_back({name, type});
         }
     }
     if (width <= 0) {
         throw CompilerError("packed union must have a positive width",
                             sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
-    return Type::makeUnion(width, std::move(info));
+    return Type::makeUnion({typeName, typeIdentity}, std::move(members));
 }
 
 Type resolveLocalparamType(const UnresolvedParam& param,
@@ -882,21 +908,23 @@ NamedTypeRegistry declareFileScopeTypedefs(
         if (table.findInScope(unitScope, td.name)) {
             throw CompilerError("Duplicate compilation-unit typedef: " + td.name, loc);
         }
-        Type base;
-        if (td.syntax->kind == SyntaxKind::EnumType) {
-            base = resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, ctx, scope,
-                                   &registry, &sm);
-        } else if (td.syntax->kind == SyntaxKind::StructType) {
-            base = resolveStructTypedef(td, ctx, scope, "$unit::" + td.name, &registry, &sm);
-        } else if (td.syntax->kind == SyntaxKind::UnionType) {
-            base = resolveUnionTypedef(td, ctx, scope, "$unit::" + td.name, &registry, sm);
-        } else {
-            base = resolveType(*td.syntax, ctx, scope, &registry, &sm);
-        }
+        const Type base = [&]() -> Type {
+            if (td.syntax->kind == SyntaxKind::EnumType) {
+                return resolveEnumType(td.syntax->as<EnumTypeSyntax>(), td.name, "$unit::" + td.name, ctx, scope,
+                                       &registry, &sm);
+            }
+            if (td.syntax->kind == SyntaxKind::StructType) {
+                return resolveStructTypedef(td, ctx, scope, "$unit::" + td.name, &registry, &sm);
+            }
+            if (td.syntax->kind == SyntaxKind::UnionType) {
+                return resolveUnionTypedef(td, ctx, scope, "$unit::" + td.name, &registry, sm);
+            }
+            return resolveType(*td.syntax, ctx, scope, &registry, &sm);
+        }();
         auto dims = td.dimensions
             ? resolveOptionalDimensions(*td.dimensions, ctx, &registry, &sm, scope)
             : std::vector<Dimension>{};
-        types[td.name] = composeType(base, {}, dims, loc);
+        types.insert_or_assign(td.name, composeType(base, {}, dims, loc));
         table.declareTypedef(unitScope, td.name, types.at(td.name), loc);
         if (td.syntax->kind == SyntaxKind::EnumType) {
             for (const auto& member : base.enumInfo().members) {
@@ -968,23 +996,23 @@ PackageRegistry resolvePackages(
                     case SyntaxKind::ParameterDeclarationStatement:
                         for (const auto& param : packageParams(*member)) {
                             if (param.kind == UnresolvedParam::Kind::Type) {
-                                table.declareTypedef(lexical, param.name, Type{}, param.typeParamLoc);
+                                table.declareTypedef(lexical, param.name, std::nullopt, param.typeParamLoc);
                             } else {
                                 const auto location = param.defaultValue
                                     ? std::optional(resolveSourceLoc(*param.defaultValue, sourceManager))
                                     : param.valueParamLoc;
-                                table.declare(lexical, param.name, SymKind::Localparam, Type{},
+                                table.declare(lexical, param.name, SymKind::Localparam, std::nullopt,
                                               ParamRef{param.name}, location);
                             }
                         }
                         break;
                     case SyntaxKind::TypedefDeclaration: {
                         const auto& td = member->as<TypedefDeclarationSyntax>();
-                        table.declareTypedef(lexical, std::string(td.name.valueText()), Type{}, loc);
+                        table.declareTypedef(lexical, std::string(td.name.valueText()), std::nullopt, loc);
                         if (td.type->kind == SyntaxKind::EnumType) {
                             for (const auto* enumerator : td.type->as<EnumTypeSyntax>().members) {
                                 const std::string name(enumerator->name.valueText());
-                                table.declare(lexical, name, SymKind::EnumMember, Type{},
+                                table.declare(lexical, name, SymKind::EnumMember, std::nullopt,
                                               ParamRef{name}, loc);
                             }
                         }
@@ -1000,7 +1028,7 @@ PackageRegistry resolvePackages(
                     }
                     case SyntaxKind::TaskDeclaration:
                         table.declare(lexical, getFuncName(member->as<FunctionDeclarationSyntax>()),
-                                      SymKind::Task, Type{}, SymbolTarget{}, loc);
+                                      SymKind::Task, std::nullopt, SymbolTarget{}, loc);
                         break;
                     default:
                         break;
@@ -1041,7 +1069,8 @@ PackageRegistry resolvePackages(
                     if (param.dimensions.syntax && !param.dimensions.syntax->empty()) {
                         type = composeType(
                             std::move(type), {},
-                            ResolveDimensions(*param.dimensions.syntax, packageCtx, &registry, &sourceManager, scope));
+                            ResolveDimensions(*param.dimensions.syntax, packageCtx, &registry, &sourceManager, scope),
+                            param.valueParamLoc);
                     }
                     ConstantValue value = [&]() {
                         try {
@@ -1084,12 +1113,12 @@ PackageRegistry resolvePackages(
                 }
                 if (td.syntax->kind == SyntaxKind::EnumType) {
                     const Type enumType = resolveEnumType(
-                        td.syntax->as<EnumTypeSyntax>(), td.name, packageCtx, scope, &registry,
+                        td.syntax->as<EnumTypeSyntax>(), td.name, pkg->name + "::" + td.name, packageCtx, scope, &registry,
                         &sourceManager);
-                    entry.namedTypes[td.name] = composeType(
-                        enumType, {}, typedefUnpackedDims(), typedefLoc);
+                    entry.namedTypes.insert_or_assign(td.name, composeType(
+                        enumType, {}, typedefUnpackedDims(), typedefLoc));
                     recordDeclaration(
-                        table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc));
+                        table.declareTypedef(pkgScope, td.name, entry.namedTypes.at(td.name), typedefLoc));
                     for (const auto& enumMember : enumType.enumInfo().members) {
                         entry.enumMembers[enumMember.name] = enumMemberConstant(enumType, enumMember);
                         packageCtx.values[enumMember.name] = entry.enumMembers[enumMember.name];
@@ -1099,23 +1128,23 @@ PackageRegistry resolvePackages(
                     continue;
                 }
                 if (td.syntax->kind == SyntaxKind::StructType) {
-                    entry.namedTypes[td.name] = composeType(
+                    entry.namedTypes.insert_or_assign(td.name, composeType(
                         resolveStructTypedef(
                             td, packageCtx, scope, pkg->name + "::" + td.name, &registry,
                             &sourceManager),
-                        {}, typedefUnpackedDims(), typedefLoc);
+                        {}, typedefUnpackedDims(), typedefLoc));
                     recordDeclaration(
-                        table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc));
+                        table.declareTypedef(pkgScope, td.name, entry.namedTypes.at(td.name), typedefLoc));
                     continue;
                 }
-                entry.namedTypes[td.name] = composeType(
+                entry.namedTypes.insert_or_assign(td.name, composeType(
                     td.syntax->kind == SyntaxKind::UnionType
                         ? resolveUnionTypedef(td, packageCtx, scope, pkg->name + "::" + td.name,
                                               &registry, sourceManager)
                         : resolveType(*td.syntax, packageCtx, scope, &registry, &sourceManager),
-                    {}, typedefUnpackedDims(), typedefLoc);
+                    {}, typedefUnpackedDims(), typedefLoc));
                 recordDeclaration(
-                    table.declareTypedef(pkgScope, td.name, entry.namedTypes[td.name], typedefLoc));
+                    table.declareTypedef(pkgScope, td.name, entry.namedTypes.at(td.name), typedefLoc));
                 continue;
             }
             if (member->kind == SyntaxKind::FunctionDeclaration) {
@@ -1126,7 +1155,7 @@ PackageRegistry resolvePackages(
             } else if (member->kind == SyntaxKind::TaskDeclaration) {
                 recordDeclaration(table.declare(
                     pkgScope, getFuncName(member->as<FunctionDeclarationSyntax>()), SymKind::Task,
-                    Type{}, SymbolTarget{}, resolveSourceLoc(*member, sourceManager)));
+                    std::nullopt, SymbolTarget{}, resolveSourceLoc(*member, sourceManager)));
             }
         }
     }
@@ -1165,7 +1194,7 @@ ScopeId ensurePackageScope(SymbolTable& symbols, const PackageRegistry& registry
                 symbols.declareFunction(id, name, entry.functions.at(name), declLoc);
                 break;
             case SymKind::Task:
-                symbols.declare(id, name, kind, Type{}, SymbolTarget{}, declLoc);
+                symbols.declare(id, name, kind, std::nullopt, SymbolTarget{}, declLoc);
                 break;
             default:
                 throw CompilerError("Unexpected package declaration '" + name + "'", declLoc);

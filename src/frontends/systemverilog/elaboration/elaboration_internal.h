@@ -105,7 +105,7 @@ struct PartialSliceDriver {
 };
 
 struct PartialTargetState {
-    Type type;
+    std::optional<Type> type;
     std::vector<PartialSliceDriver> slices;
     // The materialized value of `slices` as last published, by the block (write origin) that
     // published it: what a read of the target in that block sees (readCurrent). Part of the run

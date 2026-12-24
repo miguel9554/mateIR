@@ -154,7 +154,7 @@ std::string svRange(const Type& type) {
 
 std::string svUnpackedDims(const Type& type) {
     std::ostringstream out;
-    for (const auto& dim : type.unpackedDimensions()) {
+    for (const auto& dim : type.unpackedRanges()) {
         out << " [" << dim.left << ":" << dim.right << "]";
     }
     return out.str();
@@ -162,7 +162,7 @@ std::string svUnpackedDims(const Type& type) {
 
 std::string svPackedDims(const Type& type) {
     std::ostringstream out;
-    for (const auto& dim : type.packedDimensions()) {
+    for (const auto& dim : type.packedRanges()) {
         out << " [" << dim.left << ":" << dim.right << "]";
     }
     return out.str();
@@ -254,7 +254,7 @@ std::string svOutputLeafValueExpr(const Port& port, const PortLeaf& leaf, const 
     if (!port.sv_type_name) return bits;
     // A packed array of enums is one vector of the elements' enum type, which
     // cannot be a cast target; it takes the raw bits.
-    if (leaf.path.empty() && port.type.packedDimensions().empty()) {
+    if (leaf.path.empty() && !port.type.hasPackedDimensions()) {
         return std::format("{}'({})", *port.sv_type_name, bits);
     }
     return bits;

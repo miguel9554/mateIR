@@ -31,20 +31,17 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
                              const ConstScope& scope,
                              const PackageRegistry* pkgRegistry,
                              const slang::SourceManager* sm) {
-    ModuleNode resolved;
-    resolved.name = signal.name;
-
-    resolved.type = resolveType(
-        *signal.type.syntax,
-        ctx,
-        scope,
-        pkgRegistry,
-        sm);
+    ModuleNode resolved{{signal.name, resolveType(*signal.type.syntax, ctx, scope, pkgRegistry, sm)}};
 
     if (signal.dimensions.syntax) {
         auto unpacked = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, scope);
         dropLegacySingletonUnpackedDimension(unpacked);
-        resolved.type = composeType(std::move(resolved.type), {}, unpacked);
+        // Only the declarator's unpacked dimensions can fail here; synthesized signals have none.
+        const slang::syntax::SyntaxNode& site = signal.declarator
+            ? static_cast<const slang::syntax::SyntaxNode&>(*signal.declarator)
+            : *signal.type.syntax;
+        resolved.type = composeType(std::move(resolved.type), {}, unpacked,
+                                    sm ? std::optional(resolveSourceLoc(site, *sm)) : std::nullopt);
     }
 
     return resolved;
@@ -729,18 +726,16 @@ static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* im
                 "23.3.2.3); use an explicit connection", loc);
         return implicitDriver;
     }
-    ExprValue value;
-    if (port.type.isEnum()) {
+    const ExprValue value = [&]() -> ExprValue {
+        if (!port.type.isEnum()) return buildValueForTargetType(expr, port.type, ctx, loc);
         // An enum port accepts an integral actual as before (no enum assignment check here);
         // width and sign still follow the port.
         const Type portInt = Type::makeInteger(port.type.packedElementWidth(), port.type.integralSigned());
-        value = isContextChainRoot(expr) ? buildScalarInContext(expr, portInt, ctx)
-                                         : buildScalarExprValue(expr, ctx);
-        const bool valueSigned = isSigned(value.type);
-        value = convertScalarWidth(std::move(value), port.type.packedElementWidth(), valueSigned, ctx, loc);
-    } else {
-        value = buildValueForTargetType(expr, port.type, ctx, loc);
-    }
+        ExprValue actual = isContextChainRoot(expr) ? buildScalarInContext(expr, portInt, ctx)
+                                                    : buildScalarExprValue(expr, ctx);
+        const bool actualSigned = isSigned(actual.type);
+        return convertScalarWidth(std::move(actual), port.type.packedElementWidth(), actualSigned, ctx, loc);
+    }();
     if (!value.scalar || value.scalar->width() != port.type.packedElementWidth())
         throw CompilerError(
             "Input port '" + portName + "' connection could not be converted to the "
@@ -773,7 +768,7 @@ static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
     std::optional<Type> netType;  // the net viewed as one integral vector
     if (parentType && parentType->hasPackedStructBase())
         netType = Type::makeInteger(parentType->packedElementWidth(), false);
-    else if (parentType && !parentType->hasStructBase() && parentType->unpackedDimensions().empty() &&
+    else if (parentType && !parentType->hasStructBase() && !parentType->hasUnpackedDimensions() &&
              parentType->packedElementWidth() > 0)
         netType = *parentType;
 

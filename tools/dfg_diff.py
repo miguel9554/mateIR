@@ -208,7 +208,7 @@ def strip_additive_ir_keys(text):
     return json.dumps(doc, separators=(",", ":"))
 
 
-def compare(da, db):
+def compare(da, db, skip_mateir=False):
     fa = {p.name: p for p in da.iterdir() if p.suffix in (".json", ".txt")}
     fb = {p.name: p for p in db.iterdir() if p.suffix in (".json", ".txt")}
     for fs in (fa, fb):
@@ -220,6 +220,8 @@ def compare(da, db):
         norm = normalize_json if name.endswith(".json") else normalize
         ta, tb = fa[name].read_text(), fb[name].read_text()
         if name == "mateir.json":
+            if skip_mateir:
+                continue
             ta, tb = blank_mate_version(ta), blank_mate_version(tb)
             if has_flop_declarations(ta) != has_flop_declarations(tb):
                 ta, tb = strip_additive_ir_keys(ta), strip_additive_ir_keys(tb)
@@ -233,13 +235,13 @@ def compare(da, db):
     return None
 
 
-def one(test, a, b):
+def one(test, a, b, skip_mateir=False):
     args = mate_args(test)
     da, ea = dump(test, "a", a, args)
     db, eb = dump(test, "b", b, args)
     if ea or eb:
         return test, "MATE_FAIL", "; ".join(f"{s} {e}" for s, e in (("A", ea), ("B", eb)) if e)
-    d = compare(da, db)
+    d = compare(da, db, skip_mateir)
     return test, ("IDENTICAL" if d is None else "DIFF"), d or ""
 
 
@@ -264,6 +266,8 @@ def main():
     g.add_argument("--all-pass", action="store_true")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--skip-mateir", action="store_true",
+                    help="compare pass artifacts across MateIR format versions")
     ap.add_argument("--width-only-types", action="store_true",
                     help="compare node types by width only (binary A predates width-only node types)")
     a = ap.parse_args()
@@ -277,7 +281,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     try:
         with ThreadPoolExecutor(a.jobs) as ex:
-            results = list(ex.map(lambda t: one(t, A, B), tests))
+            results = list(ex.map(lambda t: one(t, A, B, a.skip_mateir), tests))
     finally:
         if not a.keep:
             shutil.rmtree(OUT, ignore_errors=True)

@@ -53,10 +53,10 @@ std::vector<Dimension> parseDims(const std::string& s, const std::string& what) 
 // width keeps its declared range; a scalar has none; every other packed value (several dimensions, struct,
 // enum, an atom type) is one vector and is written [W-1:0].
 std::string rangeOf(const Type& t) {
-    if (t.baseKind() == TypeKind::Integer && t.packedDimensions().size() == 1 && t.packedDimensions()[0].size() == t.packedElementWidth()) {
-        return std::format("[{}:{}]", t.packedDimensions()[0].left, t.packedDimensions()[0].right);
+    if (t.baseKind() == TypeKind::Integer && t.packedRanges().size() == 1 && t.packedRanges()[0].size() == t.packedElementWidth()) {
+        return std::format("[{}:{}]", t.packedRanges()[0].left, t.packedRanges()[0].right);
     }
-    if (t.packedElementWidth() == 1 && t.packedDimensions().empty() && !t.hasStructBase()) return "";
+    if (t.packedElementWidth() == 1 && !t.hasPackedDimensions() && !t.hasStructBase()) return "";
     return std::format("[{}:0]", t.packedElementWidth() - 1);
 }
 
@@ -69,8 +69,8 @@ using EmitFn = std::function<void(const std::vector<std::string>& scope, const s
 // of the runtime metadata (dimensions "[i]", members ".m").
 void visitType(const Type& type, const std::vector<std::string>& scope, const std::string& name, const std::string& key,
                const EmitFn& emit) {
-    if (!type.unpackedDimensions().empty()) {
-        const Dimension dim = type.unpackedDimensions().front();
+    if (type.hasUnpackedDimensions()) {
+        const Dimension dim = type.outerRange();
         const Type elem = dropFirstUnpackedDim(type);
         const int step = dim.left <= dim.right ? 1 : -1;
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step) {
@@ -82,7 +82,7 @@ void visitType(const Type& type, const std::vector<std::string>& scope, const st
     if (type.isUnpackedStruct()) {
         std::vector<std::string> inner = scope;
         inner.push_back(name);
-        for (const auto& f : type.structInfo().fields) visitType(*f.type, inner, f.name, key + "." + f.name, emit);
+        for (const auto& f : type.structInfo().fields.values()) visitType(f.type, inner, f.name, key + "." + f.name, emit);
         return;
     }
     emit(scope, name, type, key);
@@ -281,8 +281,8 @@ struct Builder {
             visitType(type, scope, member, "", emit);
             return;
         }
-        if (type.unpackedDimensions().empty()) bad("an interface array member has fewer unpacked dimensions than the instance array");
-        const Dimension dim = type.unpackedDimensions().front();
+        if (!type.hasUnpackedDimensions()) bad("an interface array member has fewer unpacked dimensions than the instance array");
+        const Dimension dim = type.outerRange();
         const Type elem = dropFirstUnpackedDim(type);
         const int step = dim.left <= dim.right ? 1 : -1;
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step) {

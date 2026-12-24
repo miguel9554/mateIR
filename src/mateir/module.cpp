@@ -31,7 +31,7 @@ Type scalarLeafType(Type type) {
 
 bool typeContainsStruct(const Type& type) {
     if (type.hasStructBase()) return true;
-    if (!type.unpackedDimensions().empty()) {
+    if (type.hasUnpackedDimensions()) {
         return typeContainsStruct(type.arrayElementType());
     }
     return false;
@@ -98,14 +98,14 @@ void collectAggregateLeafPlan(const Type& type,
     }
 
     if (type.hasStructBase()) {
-        for (const auto& field : type.structInfo().fields) {
+        for (const auto& field : type.structInfo().fields.values()) {
             AggregatePath child_path = path;
             child_path.push_back(AggregatePathElem{
                 .kind = AggregatePathElemKind::Field,
                 .field_name = field.name,
                 .index = 0,
             });
-            collectAggregateLeafPlan(*field.type, base_name + "." + field.name, child_path, out);
+            collectAggregateLeafPlan(field.type, base_name + "." + field.name, child_path, out);
         }
         return;
     }
@@ -124,7 +124,7 @@ void collectAggregateLeafPlan(const Type& type,
 
 size_t unpackedLeafCount(const Type& type) {
     size_t count = 1;
-    for (const auto& dim : type.unpackedDimensions()) {
+    for (const auto& dim : type.unpackedRanges()) {
         count *= static_cast<size_t>(dim.size());
     }
     return count;
@@ -163,12 +163,12 @@ size_t linearUnpackedIndex(const std::vector<Dimension>& dims,
 }
 
 std::vector<std::string> unpackedIndexSuffixes(const Type& type) {
-    if (type.unpackedDimensions().empty()) {
+    if (!type.hasUnpackedDimensions()) {
         return {""};
     }
 
     std::vector<std::string> result = {""};
-    for (const auto& dim : type.unpackedDimensions()) {
+    for (const auto& dim : type.unpackedRanges()) {
         std::vector<std::string> newResult;
         int step = (dim.left <= dim.right) ? 1 : -1;
         for (const auto& prefix : result) {
@@ -188,7 +188,7 @@ size_t aggregateValueLeafCount(const Type& type) {
 }
 
 Type dropFirstUnpackedDim(Type type) {
-    if (!type.unpackedDimensions().empty()) {
+    if (type.hasUnpackedDimensions()) {
         return indexedType(type);
     }
     return type;
@@ -209,7 +209,7 @@ DFGNode* scalarLeaf(const ModuleNodeBinding& binding) {
 DFGNode* leafAt(const ModuleNodeBinding& binding,
                 const Type& type,
                 const std::vector<int64_t>& indices) {
-    size_t idx = linearUnpackedIndex(type.unpackedDimensions(), indices);
+    size_t idx = linearUnpackedIndex(type.unpackedRanges(), indices);
     if (idx >= binding.leaves.size()) {
         throw CompilerError(std::format(
             "leafAt: index {} out of range (binding has {} leaves)", idx, binding.leaves.size()));
@@ -447,19 +447,16 @@ static std::vector<FlopLeafRef> flopLeafRefsImpl(const FlopInfo& flop,
     refs.reserve(leaves.size());
     const std::string suffix = isQLeaf ? ".q" : ".d";
     for (size_t i = 0; i < leaves.size(); ++i) {
-        std::string leafName;
-        Type leafType;
-        if (!flop.binding.aggregate_leaves.empty()) {
-            leafName = flop.binding.aggregate_leaves.at(i).name + suffix;
-            leafType = flop.binding.aggregate_leaves.at(i).leaf_type;
-        } else if (leaves.size() == 1) {
-            leafName = flop.name + suffix;
-            leafType = scalarLeafType(flop.type);
-        } else {
+        const bool hasLeafMetadata = !flop.binding.aggregate_leaves.empty();
+        if (!hasLeafMetadata && leaves.size() != 1) {
             throw CompilerError(std::format(
                 "flop '{}' is missing aggregate leaf metadata for {} leaves",
                 flop.name, leaves.size()));
         }
+        std::string leafName =
+            (hasLeafMetadata ? flop.binding.aggregate_leaves.at(i).name : flop.name) + suffix;
+        Type leafType = hasLeafMetadata ? flop.binding.aggregate_leaves.at(i).leaf_type
+                                        : scalarLeafType(flop.type);
         refs.push_back(FlopLeafRef{
             .flop = &flop,
             .node = leaves[i],
@@ -592,7 +589,7 @@ void FlopInfo::print(std::ostream& os, int indent) const {
     os << indent_str(indent) << "Flop: " << name << std::endl;
     os << indent_str(indent + 1) << "type: ";
     type.print(os);
-    for (const auto& dim : type.unpackedDimensions()) {
+    for (const auto& dim : type.unpackedRanges()) {
         os << "[" << dim.left << ":" << dim.right << "]";
     }
     os << std::endl;
@@ -620,7 +617,7 @@ void FlopInfo::print(std::ostream& os, int indent) const {
 void NamedValueBase::print(std::ostream& os) const {
     os << name << ": ";
     type.print(os);
-    for (const auto& dim : type.unpackedDimensions()) {
+    for (const auto& dim : type.unpackedRanges()) {
         os << "[" << dim.left << ":" << dim.right << "]";
     }
 }
@@ -781,19 +778,17 @@ void validateBoundLeafInvariants(const Module& top) {
 namespace {
 
 bool sameFlopLeafType(const Type& a, const Type& b) {
-    if (a.baseKind() != b.baseKind() || a.packedElementWidth() != b.packedElementWidth() || a.packedDimensions() != b.packedDimensions() ||
-        a.unpackedDimensions() != b.unpackedDimensions() || a.integralSigned() != b.integralSigned()) {
+    if (a.baseKind() != b.baseKind() || a.packedElementWidth() != b.packedElementWidth() || a.packedRanges() != b.packedRanges() ||
+        a.unpackedRanges() != b.unpackedRanges() || a.integralSigned() != b.integralSigned()) {
         return false;
     }
     if (a.baseKind() == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
-    const auto* sa = std::get_if<StructInfo>(&a.baseMetadata());
-    const auto* sb = std::get_if<StructInfo>(&b.baseMetadata());
-    if ((sa != nullptr) != (sb != nullptr)) return false;
-    if (sa && (sa->is_packed != sb->is_packed || sa->type_identity != sb->type_identity)) return false;
-    const auto* ea = std::get_if<EnumInfo>(&a.baseMetadata());
-    const auto* eb = std::get_if<EnumInfo>(&b.baseMetadata());
-    if ((ea != nullptr) != (eb != nullptr)) return false;
-    return !ea || ea->type_name == eb->type_name;
+    if (a.hasStructBase()) {
+        return a.hasPackedStructBase() == b.hasPackedStructBase() &&
+               a.structInfo().type_identity == b.structInfo().type_identity;
+    }
+    if (a.baseKind() == TypeKind::Enum) return a.enumInfo().type_name == b.enumInfo().type_name;
+    return true;
 }
 
 bool sameAggregatePath(const AggregatePath& a, const AggregatePath& b) {

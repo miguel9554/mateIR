@@ -12,6 +12,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace slang {
@@ -76,8 +77,9 @@ std::vector<Dimension> ResolveDimensions(
 // context at the base type; it is an error if the value does not fit the base width as a signed
 // or an unsigned value, or if it is a sized literal whose size is not the base width. Two
 // members with the same value are an error. Errors are located at the member when `sm` is given.
+std::string enumTypeIdentity(const ConstScope& scope, std::string_view declaration);
 Type resolveEnumType(const slang::syntax::EnumTypeSyntax& syntax,
-                     std::string typeName,
+                     std::string typeName, std::string typeIdentity,
                      const ParameterContext& ctx,
                      const ConstScope& scope,
                      const PackageRegistry* pkgRegistry,

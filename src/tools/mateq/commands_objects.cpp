@@ -44,8 +44,8 @@ json constantJson(const mate::ConstantValue& c) {
 void addTypeFields(json& row, const mate::Type& t) {
     row["width"] = reportedTypeWidth(t);
     row["signed"] = t.integralSigned();
-    if (!t.packedDimensions().empty() && t.packedDimensions().size() > 1) row["packed_dims"] = dimsJson(t.packedDimensions());
-    if (!t.unpackedDimensions().empty()) row["unpacked_dims"] = dimsJson(t.unpackedDimensions());
+    if (t.hasPackedDimensions() && t.packedRanges().size() > 1) row["packed_dims"] = dimsJson(t.packedRanges());
+    if (t.hasUnpackedDimensions()) row["unpacked_dims"] = dimsJson(t.unpackedRanges());
 }
 
 json synchronizerJson(const std::optional<mate::SynchronizerOrigin>& s) {

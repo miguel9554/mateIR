@@ -229,11 +229,9 @@ json typeJson(const mate::Type& t) {
     }
     o["width"] = reportedTypeWidth(t);
     o["signed"] = t.integralSigned();
-    o["packed_dims"] = dimsJson(t.packedDimensions());
-    o["unpacked_dims"] = dimsJson(t.unpackedDimensions());
-    if (const auto* e = std::get_if<mate::EnumInfo>(&t.baseMetadata())) o["type_name"] = e->type_name;
-    if (const auto* s = std::get_if<mate::StructInfo>(&t.baseMetadata())) o["type_name"] = s->type_name;
-    if (const auto* u = std::get_if<mate::UnionInfo>(&t.baseMetadata())) o["type_name"] = u->type_name;
+    o["packed_dims"] = dimsJson(t.packedRanges());
+    o["unpacked_dims"] = dimsJson(t.unpackedRanges());
+    if (const auto* name = t.baseName()) o["type_name"] = name->type_name;
     return o;
 }
 

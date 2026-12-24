@@ -29,7 +29,7 @@ int integralWidth(const Type& type) {
         throw CompilerError("Integral constant cannot be assigned to unpacked struct '" +
                             type.structInfo().type_name + "'");
     }
-    if (!type.unpackedDimensions().empty()) {
+    if (type.hasUnpackedDimensions()) {
         throw CompilerError("Integral constant cannot be assigned to an unpacked array");
     }
     if (type.packedElementWidth() <= 0) {
@@ -56,7 +56,7 @@ size_t aggregateElementCount(const Type& type) {
 
 bool sameType(const Type& lhs, const Type& rhs) {
     if (lhs.baseKind() != rhs.baseKind() || lhs.packedElementWidth() != rhs.packedElementWidth() ||
-        lhs.packedDimensions() != rhs.packedDimensions() || lhs.unpackedDimensions() != rhs.unpackedDimensions()) {
+        lhs.packedRanges() != rhs.packedRanges() || lhs.unpackedRanges() != rhs.unpackedRanges()) {
         return false;
     }
     if (lhs.hasStructBase()) {
@@ -98,7 +98,7 @@ ConstantValue ConstantValue::bitWords(Type type, std::vector<uint64_t> words) {
     const int width = integralWidth(type);
     words.resize(wordCount(width), 0);
     maskHighBits(words, width);
-    if (type.hasPackedStructBase() && !type.packedDimensions().empty()) {
+    if (type.hasPackedStructBase() && type.hasPackedDimensions()) {
         // Packed array of packed structs: split into elements, MSB first.
         const Type elementType = type.arrayElementType();
         const int count = indexRange(type).size();
@@ -115,7 +115,7 @@ ConstantValue ConstantValue::bitWords(Type type, std::vector<uint64_t> words) {
         reversedElements.reserve(type.structInfo().fields.size());
         int offset = 0;
         for (size_t i = type.structInfo().fields.size(); i-- > 0;) {
-            const Type& fieldType = *type.structInfo().fields[i].type;
+            const Type& fieldType = type.structInfo().fields[i].type;
             reversedElements.push_back(bitWords(fieldType, sliceWords(words, offset, fieldType.packedElementWidth())));
             offset += fieldType.packedElementWidth();
         }
@@ -153,7 +153,7 @@ ConstantValue ConstantValue::orderedStruct(Type type, std::vector<ConstantValue>
         throw CompilerError("Struct constant field count does not match its declared type");
     }
     for (size_t i = 0; i < fields.size(); ++i) {
-        validateElementType(*type.structInfo().fields[i].type, fields[i]);
+        validateElementType(type.structInfo().fields[i].type, fields[i]);
     }
     return aggregate(std::move(type), std::move(fields));
 }
@@ -164,12 +164,12 @@ ConstantValue ConstantValue::namedStruct(Type type, std::map<std::string, Consta
     }
     std::vector<ConstantValue> orderedFields;
     orderedFields.reserve(type.structInfo().fields.size());
-    for (const auto& field : type.structInfo().fields) {
+    for (const auto& field : type.structInfo().fields.values()) {
         auto it = fields.find(field.name);
         if (it == fields.end()) {
             throw CompilerError("Struct constant is missing field: " + field.name);
         }
-        validateElementType(*field.type, it->second);
+        validateElementType(field.type, it->second);
         orderedFields.push_back(std::move(it->second));
         fields.erase(it);
     }
@@ -196,7 +196,7 @@ ConstantValue ConstantValue::concatenate(Type type, const std::vector<ConstantVa
     std::vector<uint64_t> words(wordCount(width), 0);
     size_t outputBit = 0;
     for (auto it = elements.rbegin(); it != elements.rend(); ++it) {
-        if (!it->type().unpackedDimensions().empty()) {
+        if (it->type().hasUnpackedDimensions()) {
             throw CompilerError("Cannot concatenate an unpacked array constant");
         }
         const ConstantValue flatInput = it->flattenToBits();

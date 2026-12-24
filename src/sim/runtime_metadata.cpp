@@ -235,7 +235,7 @@ void collectParamLeaves(const Type& type,
                         const ConstantValue& value,
                         const std::string& base_name,
                         std::vector<std::pair<std::string, ConstantValue>>& out) {
-    if (!type.unpackedDimensions().empty()) {
+    if (type.hasUnpackedDimensions()) {
         const auto dim = indexRange(type);
         const Type elem_type = indexedType(type);
         const int step = dim.left <= dim.right ? 1 : -1;
@@ -250,7 +250,7 @@ void collectParamLeaves(const Type& type,
         // An unpacked struct has no single bit pattern: one leaf group per member.
         const auto& fields = type.structInfo().fields;
         for (size_t i = 0; i < fields.size(); ++i) {
-            collectParamLeaves(*fields[i].type, value.element(i), base_name + "." + fields[i].name, out);
+            collectParamLeaves(fields[i].type, value.element(i), base_name + "." + fields[i].name, out);
         }
         return;
     }

@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <limits>
 #include <ostream>
+#include <ranges>
+#include <span>
 #include <stdexcept>
 #include <memory>
 #include <string>
@@ -49,159 +51,178 @@ enum class SyncKind {
     Static, // compile-time/static value, independent of any clock domain
 };
 
-struct IntegerInfo {
-    bool is_signed = false;
+struct PackedType;
+struct UnpackedType;
+using PT = std::shared_ptr<const PackedType>;
+using UT = std::shared_ptr<const UnpackedType>;
+
+struct TypeName {
+    std::string type_name;
+    std::string type_identity;
+};
+
+template <class Element>
+struct TypeArray {
+    Dimension range;
+    Element element;
+};
+
+template <class Element>
+struct TypeField {
+    std::string name;
+    Element type;
+};
+
+template <class Element>
+struct TypeStruct : TypeName {
+    std::vector<TypeField<Element>> fields;
+};
+
+template <class Element>
+struct TypeUnion : TypeName {
+    std::vector<TypeField<Element>> members;
 };
 
 struct EnumMember {
-    std::string    name;
-    // The member's value at the enum's base width and sign
-    // (IEEE 1800-2023 6.19).
+    std::string name;
+    // The member's value at the enum base width and sign (IEEE 1800-2023 6.19).
     BitVectorValue value;
 };
 
-struct EnumInfo {
-    std::string                type_name;
-    std::vector<EnumMember>    members;
-    bool is_signed = true;  // the base integral type's sign (a plain `enum` is int)
+struct EnumInfo : TypeName {
+    PT base;
+    std::vector<EnumMember> members;
 };
 
-struct StructField {
-    std::string name;
-    std::shared_ptr<const Type> type;
-};
-
-struct StructInfo {
-    std::string type_name;
-    std::string type_identity;
-    bool is_packed = false;
-    std::vector<StructField> fields;
-};
-
-struct UnionInfo {
-    std::string type_name;
-    std::string type_identity;
-    std::vector<StructField> members;
-};
-
-using TypeMetadata = std::variant<
-    std::monostate,
-    IntegerInfo,
-    EnumInfo,
-    StructInfo,
-    UnionInfo
->;
+using StructField = TypeField<Type>;
+struct StructInfo;
+struct UnionInfo;
 
 struct Type {
-    Type() = default;
+    explicit Type(PT packed);
+    explicit Type(UT unpacked);
+    // Copy the immutable handle even when passed as an rvalue. Callers can
+    // inspect an expression's type in the same call that consumes the expression.
+    Type(const Type&) = default;
+    Type& operator=(const Type&) = default;
 
-    // The flat representation's innermost kind and ranges in declaration order.
-    TypeKind baseKind() const { return kind; }
-    const TypeMetadata& baseMetadata() const { return metadata; }
-    const std::vector<Dimension>& packedDimensions() const { return packed_dims; }
-    const std::vector<Dimension>& unpackedDimensions() const { return unpacked_dims; }
-    // Width after dropping all unpacked dimensions. An unpacked struct has no packed width.
-    int packedElementWidth() const { return packed_element_width; }
+    const PT* packed() const { return std::get_if<PT>(&value); }
+    const UT* unpacked() const { return std::get_if<UT>(&value); }
 
-    // MateIR's existing wire format stores the packed element width and flat metadata.
-    static Type fromSerializedType(TypeKind kind, int packed_element_width, TypeMetadata metadata,
-                                   std::vector<Dimension> packed_dims,
-                                   std::vector<Dimension> unpacked_dims);
-    static Type makeUnion(int width, UnionInfo info);
+    TypeKind baseKind() const;
+    const TypeName* baseName() const;
+    int width() const;
+    int packedElementWidth() const;
+    bool hasPackedDimensions() const;
+    bool hasUnpackedDimensions() const;
+    std::vector<Dimension> packedRanges() const;
+    std::vector<Dimension> unpackedRanges() const;
+    Dimension outerRange() const;
+
+    static Type makeInteger(int width, bool is_signed,
+                            std::vector<Dimension> packed_dims = {});
+    static Type makeEnum(TypeName name, const Type& base, std::vector<EnumMember> members);
+    static Type makeStruct(TypeName name, bool is_packed, std::vector<StructField> fields,
+                           const std::optional<SourceLoc>& loc = std::nullopt);
+    static Type makeUnion(TypeName name, std::vector<StructField> members);
+    static Type makeArray(Dimension range, const Type& element, bool packed,
+                          const std::optional<SourceLoc>& loc = std::nullopt);
+
     Type withPackedDimensions(const std::vector<Dimension>& outer,
                               const std::optional<SourceLoc>& loc = std::nullopt) const;
-    Type withUnpackedDimensions(const std::vector<Dimension>& outer) const;
+    Type withUnpackedDimensions(const std::vector<Dimension>& outer,
+                                const std::optional<SourceLoc>& loc = std::nullopt) const;
     Type withoutUnpackedDimensions() const;
     Type withOuterSlice(Dimension range, const std::optional<SourceLoc>& loc = std::nullopt) const;
     Type withSign(bool is_signed) const;
     Type integerWithSign(bool is_signed) const;
-
     void print(std::ostream& os) const;
 
-    static Type makeInteger(int width, bool is_signed,
-                            std::vector<Dimension> packed_dims = {},
-                            std::vector<Dimension> unpacked_dims = {});
-
-    static Type makeEnum(std::string type_name, int width,
-                         std::vector<EnumMember> members, bool is_signed);
-
-    static Type makeStruct(std::string type_name,
-                           std::string type_identity,
-                           bool is_packed,
-                           std::vector<StructField> fields,
-                           const std::optional<SourceLoc>& loc = std::nullopt);
-
-    // The sign the value has once it becomes its base integral type: an enum's base sign
-    // (IEEE 1800-2023 §6.19.3), else isSigned().
+    bool integerSigned() const;
     bool integralSigned() const;
-
-    // A packed array of enums (`state_e [3:0]`) is an integral vector, not an
-    // enum value; it keeps kind Enum so selecting an element yields the enum.
-    bool isEnum() const { return kind == TypeKind::Enum && packed_dims.empty(); }
-    bool hasStructBase() const { return kind == TypeKind::Struct; }
+    bool isEnum() const { return baseKind() == TypeKind::Enum && !hasPackedDimensions(); }
+    bool hasStructBase() const { return baseKind() == TypeKind::Struct; }
     bool hasStructBaseWithoutUnpackedDimensions() const {
-        return hasStructBase() && unpacked_dims.empty();
+        return hasStructBase() && !hasUnpackedDimensions();
     }
     bool isUnion() const {
-        return kind == TypeKind::Union && packed_dims.empty() && unpacked_dims.empty();
+        return baseKind() == TypeKind::Union && !hasPackedDimensions() && !hasUnpackedDimensions();
     }
-    bool hasPackedStructBase() const { return hasStructBase() && structInfo().is_packed; }
-    bool hasUnpackedStructBase() const { return hasStructBase() && !structInfo().is_packed; }
-    // One unpacked struct (not an array of them).
-    bool isUnpackedStruct() const {
-        return hasUnpackedStructBase() && unpacked_dims.empty();
-    }
-    // Struct with no packed and no unpacked dimensions.
+    bool hasPackedStructBase() const;
+    bool hasUnpackedStructBase() const { return hasStructBase() && !hasPackedStructBase(); }
+    bool isUnpackedStruct() const { return hasUnpackedStructBase() && !hasUnpackedDimensions(); }
     bool isStructType() const {
-        return hasStructBase() && packed_dims.empty() && unpacked_dims.empty();
+        return hasStructBase() && !hasPackedDimensions() && !hasUnpackedDimensions();
     }
     bool isArrayOfStructs() const { return hasStructBase() && !isStructType(); }
-    // True when the type is an array whose elements are separate leaves:
-    // any unpacked array, or a packed array of structs.
-    bool usesElementLeaves() const {
-        return !unpacked_dims.empty() || isArrayOfStructs();
-    }
-    // Structural element used for storage and assignment patterns.
-    // Commit C makes its sign agree with the expression returned by indexedType.
-    Type arrayElementType() const {
-        Type elem = *this;
-        if (!unpacked_dims.empty()) {
-            elem.unpacked_dims.erase(elem.unpacked_dims.begin());
-            return elem;
-        }
-        if (!packed_dims.empty()) {
-            const int count = packed_dims.front().size();
-            if (packed_element_width % count != 0) {
-                throw std::logic_error(
-                    "Type::elementType: width is not a multiple of the outer packed dimension");
-            }
-            elem.packed_element_width = packed_element_width / count;
-            elem.packed_dims.erase(elem.packed_dims.begin());
-            return elem;
-        }
-        throw std::logic_error("Type::elementType: type has no dimensions");
-    }
+    bool usesElementLeaves() const { return hasUnpackedDimensions() || isArrayOfStructs(); }
+    bool usesAggregateStorage() const { return hasStructBase() || hasUnpackedDimensions(); }
+    Type arrayElementType() const;
 
-    bool usesAggregateStorage() const { return hasStructBase() || !unpacked_dims.empty(); }
+    const EnumInfo& enumInfo() const;
+    StructInfo structInfo() const;
+    UnionInfo unionInfo() const;
 
-    const EnumInfo& enumInfo() const {
-        return std::get<EnumInfo>(baseMetadata());
-    }
+private:
+    const Type& unpackedElement() const;
+    const PackedType* packedBase() const;
+    const UnpackedType* unpackedBase() const;
+    std::variant<PT, UT> value;
+};
 
-    const StructInfo& structInfo() const {
-        return std::get<StructInfo>(baseMetadata());
-    }
+struct Scalar {};
+struct PackedArray : TypeArray<PT> {
+    // Commit C removes this distinction. Integers built from a width alone have no
+    // declared range; printed type text needs to know that only for assignment
+    // patterns on vector part-selects.
+    bool width_only = false;
+};
 
-    const UnionInfo& unionInfo() const {
-        return std::get<UnionInfo>(baseMetadata());
+struct PackedType {
+    using Shape = std::variant<Scalar, EnumInfo, PackedArray, TypeStruct<PT>, TypeUnion<PT>>;
+    const Shape shape;
+    const bool is_signed;
+    const int width;
+};
+
+struct UnpackedType {
+    using Shape = std::variant<TypeArray<Type>, TypeStruct<Type>, TypeUnion<Type>>;
+    const Shape shape;
+    const int width;
+};
+
+struct FieldView {
+    const std::string& name;
+    Type type;
+};
+
+class TypeFields {
+public:
+    explicit TypeFields(std::span<const TypeField<PT>> fields) : fields(fields) {}
+    explicit TypeFields(std::span<const StructField> fields) : fields(fields) {}
+
+    size_t size() const;
+    FieldView operator[](size_t i) const;
+    auto values() const {
+        return std::views::iota(size_t{0}, size()) |
+            std::views::transform([fields = *this](size_t i) { return fields[i]; });
     }
 
 private:
-    TypeKind kind = TypeKind::Integer;
-    int packed_element_width = 0;
-    TypeMetadata metadata;
-    std::vector<Dimension> packed_dims;
-    std::vector<Dimension> unpacked_dims;
+    std::variant<std::span<const TypeField<PT>>, std::span<const StructField>> fields;
+};
+
+struct StructInfo {
+    const std::string& type_name;
+    const std::string& type_identity;
+    bool is_packed;
+    TypeFields fields;
+};
+
+struct UnionInfo {
+    const std::string& type_name;
+    const std::string& type_identity;
+    TypeFields members;
 };
 
 } // namespace mate

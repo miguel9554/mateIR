@@ -22,8 +22,8 @@ ConstantValue zeroConstant(const Type& type) {
     }
     if (type.isUnpackedStruct()) {
         std::vector<ConstantValue> fields;
-        for (const auto& field : type.structInfo().fields) {
-            fields.push_back(zeroConstant(*field.type));
+        for (const auto& field : type.structInfo().fields.values()) {
+            fields.push_back(zeroConstant(field.type));
         }
         return ConstantValue::orderedStruct(type, std::move(fields));
     }
@@ -182,7 +182,7 @@ std::vector<FormalArg> resolveFunctionFormals(const FunctionDeclarationSyntax& d
                 dropLegacySingletonUnpackedDimension(unpacked);
             }
             previousFormalType = formalType;
-            formalType = composeType(std::move(formalType), {}, unpacked);
+            formalType = composeType(std::move(formalType), {}, unpacked, resolveSourceLoc(*port.declarator, sm));
 
             std::string formalName(port.declarator->name.valueText());
             if (std::any_of(formals.begin(), formals.end(),
@@ -494,7 +494,7 @@ private:
                                       : expr.as<PostfixUnaryExpressionSyntax>().operand.get();
             const auto path = target(*operand);
             const auto& type = targetType(path);
-            if (!type.unpackedDimensions().empty() || type.isUnpackedStruct()) {
+            if (type.hasUnpackedDimensions() || type.isUnpackedStruct()) {
                 throw CompilerError("Increment or decrement requires an integral target", at);
             }
             const auto current = readTarget(path).toBitVectorValue();
@@ -580,7 +580,7 @@ private:
                 if (!ret.returnValue) {
                     throw CompilerError("Constant function return requires a value", loc(node));
                 }
-                const Type& type = scope_.symbols->symbol(result_).type;
+                const Type& type = scope_.symbols->symbol(result_).type.value();
                 frame_.locals.at(result_) = convertConstantToType(value(ret.returnValue, type),
                                                                     type, loc(node));
                 return Flow::Return;

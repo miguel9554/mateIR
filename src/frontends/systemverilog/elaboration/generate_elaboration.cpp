@@ -307,10 +307,10 @@ static void resolveGenerateScopeDecls(
         // Resolve unpacked dimensions from the declarator
         auto unpacked = ResolveDimensions(decl.dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
         dropLegacySingletonUnpackedDimension(unpacked);
-        type = composeType(std::move(type), {}, unpacked);
+        type = composeType(std::move(type), {}, unpacked, resolveSourceLoc(decl, ctx.sm));
 
         if (isFlop) {
-            if (!type.unpackedDimensions().empty())
+            if (type.hasUnpackedDimensions())
                 throw CompilerError(
                     "Generate-scope flop arrays not yet supported: " + name);
 
@@ -387,9 +387,7 @@ static void resolveGenerateScopeDecls(
                 resolveSourceLoc(decl, ctx.sm));
             if (!ctx.instance_path.empty()) {
                 std::string qualName = ctx.instance_path + "." + name;
-                ModuleNode genSig;
-                genSig.name = qualName;
-                genSig.type = type;
+                ModuleNode genSig{{qualName, type}};
                 genSig.loc = resolveSourceLoc(decl, ctx.sm);
                 collectAggregateLeafPlan(type, qualName, {}, genSig.binding.aggregate_leaves);
                 for (size_t i = 0; i < genSig.binding.aggregate_leaves.size(); ++i) {
@@ -480,8 +478,8 @@ static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
 
         if (syntax.type->kind == SyntaxKind::EnumType) {
             const Type enumType = resolveEnumType(
-                syntax.type->as<EnumTypeSyntax>(), typeName, scopeParams, constScope,
-                &pkgRegistry, &sm);
+                syntax.type->as<EnumTypeSyntax>(), typeName, enumTypeIdentity(constScope, typeName),
+                scopeParams, constScope, &pkgRegistry, &sm);
             symbols.declareTypedef(
                 scope, typeName,
                 composeType(enumType, {}, typedefUnpackedDims(), typedefLoc), typedefLoc);

@@ -34,7 +34,7 @@ static IndexedDim indexedDim(const Type& cur, const std::optional<SourceLoc>& lo
     if (cur.hasUnpackedStructBase() || cur.packedElementWidth() <= 0) {
         throw CompilerError("Select on an expression without a known width is not supported", loc);
     }
-    const bool plain = cur.packedDimensions().empty();
+    const bool plain = !cur.hasPackedDimensions();
     const auto dim = indexRange(cur, loc);
     if (!plain && cur.packedElementWidth() % dim.size(loc) != 0) {
         throw CompilerError("Packed type width is not a multiple of its packed dimensions");
@@ -55,12 +55,9 @@ void validateRangeDirection(const Dimension& dim, int64_t left, int64_t right,
 SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t a, int64_t b,
                                   const std::optional<SourceLoc>& loc) {
     const IndexedDim base = indexedDim(cur, loc);
-    SelectStep step;
     if (kind == ConstSelectKind::Element) {
-        step.after = indexedType(cur, loc);
-        step.lowOffset = packedIndexOffsetFromLsb(base.dim, a, loc) * base.stride;
-        step.width = base.stride;
-        return step;
+        const Type after = indexedType(cur, loc);
+        return {packedIndexOffsetFromLsb(base.dim, a, loc) * base.stride, base.stride, after};
     }
 
     int64_t idxA = a;
@@ -88,13 +85,11 @@ SelectStep packedStepFromConstant(const Type& cur, ConstSelectKind kind, int64_t
 
     const int64_t offA = packedIndexOffsetFromLsb(base.dim, idxA, loc);
     const int64_t offB = packedIndexOffsetFromLsb(base.dim, idxB, loc);
-    step.lowOffset = std::min(offA, offB) * base.stride;
-    step.width = (std::llabs(offA - offB) + 1) * base.stride;
     const auto low = static_cast<int>(lowIdx);
     const auto high = static_cast<int>(highIdx);
     const Dimension range = base.dim.left >= base.dim.right ? Dimension{high, low} : Dimension{low, high};
-    step.after = slicedType(cur, range, indexed, loc);
-    return step;
+    return {std::min(offA, offB) * base.stride, (std::llabs(offA - offB) + 1) * base.stride,
+            slicedType(cur, range, indexed, loc)};
 }
 
 std::optional<Place> resolvePlace(const Type& root, std::span<const AccessStep> steps,
@@ -114,8 +109,8 @@ std::optional<Place> resolvePlace(const Type& root, std::span<const AccessStep> 
             int64_t offset = 0;
             if (!type.isUnion()) {
                 offset = place.width;
-                for (const auto& field : type.structInfo().fields) {
-                    offset -= width(*field.type, step.loc);
+                for (const auto& field : type.structInfo().fields.values()) {
+                    offset -= width(field.type, step.loc);
                     if (field.name == step.member) break;
                 }
             }
@@ -127,7 +122,7 @@ std::optional<Place> resolvePlace(const Type& root, std::span<const AccessStep> 
         const auto b = step.second ? evaluate(step.second, true) : std::optional<int64_t>(0);
         if (!b || (!a && (!runtime || step.kind == Kind::Range))) return std::nullopt;
         if (!a) {
-            const bool unpacked = !type.unpackedDimensions().empty();
+            const bool unpacked = type.hasUnpackedDimensions();
             if (!unpacked && type.isUnpackedStruct()) {
                 throw CompilerError(step.kind == Kind::Index
                     ? "Packed bit-select on aggregate-valued expression"
@@ -157,7 +152,7 @@ std::optional<Place> resolvePlace(const Type& root, std::span<const AccessStep> 
             continue;
         }
 
-        if (!type.unpackedDimensions().empty()) {
+        if (type.hasUnpackedDimensions()) {
             const auto dim = indexRange(type);
             const auto element = indexedType(type, step.loc);
             const int64_t stride = mate::width(element, step.loc);
@@ -216,7 +211,7 @@ static size_t storageLeafCount(const Type& type) {
     }
     if (!type.hasStructBase()) return 1;
     size_t count = 0;
-    for (const auto& field : type.structInfo().fields) count += storageLeafCount(*field.type);
+    for (const auto& field : type.structInfo().fields.values()) count += storageLeafCount(field.type);
     return count;
 }
 
@@ -247,13 +242,13 @@ std::vector<LeafSegment> segments(const Type& root, const Place& place,
             return;
         }
         if (type.hasStructBase()) {
-            for (const auto& field : type.structInfo().fields) {
-                const int64_t fieldLow = high - mate::width(*field.type);
+            for (const auto& field : type.structInfo().fields.values()) {
+                const int64_t fieldLow = high - mate::width(field.type);
                 if (bindings) path.push_back({AggregatePathElemKind::Field, field.name, 0});
-                self(self, *field.type, fieldLow, high, leaf,
+                self(self, field.type, fieldLow, high, leaf,
                      bindings ? name + "." + field.name : std::string{});
                 if (bindings) path.pop_back();
-                leaf += storageLeafCount(*field.type);
+                leaf += storageLeafCount(field.type);
                 high = fieldLow;
             }
             return;

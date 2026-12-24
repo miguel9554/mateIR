@@ -41,6 +41,16 @@ Next step: write the brief for C, get the user's approval for the list of existi
 
 **Existing tests that change (ask the user first):** `enum_base_ascending_range_fail` and `enum_base_offset_range_typedef_fail` become PASS tests. mateq goldens with memories change if they print widths. The inventory names candidates for enum signs: `enum_value_types`, `enum_const_context`, `compare_case_context`, `chs_hw_queries`.
 
+**State 2026-12-24 (second session).** Draft brief: `build/snippets/type_c/brief.md` (not in git). Nothing is implemented. **Approved by the user 2026-12-24:** today's slice numbering is kept, the test list in the draft, array patterns as a separate commit right after C, and first a small commit that makes instance arrays a located error (brief `build/snippets/type_c/brief_instance_arrays.md`). Order: instance arrays, C, array patterns.
+
+- Slice numbering: keeping the numbering everywhere (spec, "Slice") changes selects after a range (`x[7:4][1]`), breaks six PASS tests that match Verilator, and silently changes `v3[3-:2][2]`. Decided: keep today's numbering and correct the spec.
+- The list above was incomplete: `enum_conditional_arith_fail` also becomes PASS, eight mateq goldens change (scalars print no range; none because of memories), and three places in `check_lang_metadata.py`. Full list in the draft.
+- The 11 struct-array sites were reproduced (job `type-c-sites-3`, snippets `build/snippets/type_c/sites/`). Real: functions returning struct arrays (`$bits(f(x))` 8 instead of 16; assignment rejected) and `asInt64()` on an array of packed structs (wrong parameter in the generated wrapper): both in the draft. Casts to array types are rejected: they go with the array patterns. The other five are harmless or unreachable.
+- Found there, not planned yet: **instance arrays `c u [0:1] (...)` silently build one instance** (`inst_array_vec.sv`): error first, real support later; `$high` of a formal bound to a function result; struct arrays as function inputs or task outputs are rejected; `localparam v_t V = P` with an array `P` is accepted.
+
+- Instance arrays: done, commit `474fd7c5`; Codex session `01a2a970-c7ed-76a2-a7b9-6b8a34150fe3`; job `instance-array-error` 853/853; Opus accepted.
+- C: sent to Codex 2026-12-24 with the draft brief, reference `474fd7c5` (not `567b3da5`). If interrupted: check `git status` and the job `type-c-final`.
+
 **For D, found in the review of B:** an unnamed enum in an interface gets a different identity on each side of a connection (`x::enum [...]`, `y::enum [...]`), because `elaboration.cpp:122` passes the local name to `setModuleDefinition`. From reading only: two modules that each have an instance `b` would share one identity. Fix it before D compares identities.
 
 **Decisions made in the conversation**

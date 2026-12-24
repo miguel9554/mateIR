@@ -863,3 +863,6 @@ oversized_unpacked_typedef_fail FAIL oversized_unpacked_typedef_fail.sv:5: && Ty
 chs_predefined_int_selects PASS
 int_assignment_pattern_param_array PASS
 enum_unpacked_base_fail FAIL enum_unpacked_base_fail.sv:6: && enum base type must be packed, got 'a_t'
+module_instance_array_fail FAIL module_instance_array_fail.sv:7: && Module instance 'u': arrays of module instances are not supported
+module_instance_singleton_array_fail FAIL module_instance_singleton_array_fail.sv:6: && Module instance 'u': arrays of module instances are not supported
+generate_module_instance_array_fail FAIL generate_module_instance_array_fail.sv:7: && Module instance 'g.u': arrays of module instances are not supported

@@ -1132,6 +1132,13 @@ void instantiateSubmoduleInstance(
         const InstanceParamOverrides& overrides,
         const InstancePath& childOccurrencePath,
         ResolutionContext& ctx) {
+    if (instanceSyntax.decl && !instanceSyntax.decl->dimensions.empty()) {
+        throw CompilerError(
+            "Module instance '" + effectiveInstanceName +
+            "': arrays of module instances are not supported",
+            resolveSourceLoc(*instanceSyntax.decl, ctx.sm));
+    }
+
     SubIfacePortMap subIfacePorts;
     for (const auto& ip : unresolvedSubmodule.interfacePorts) {
         auto it = ctx.interfaceLookup->find(ip.interface_name);

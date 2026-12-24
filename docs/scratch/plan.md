@@ -17,7 +17,7 @@ co-author lines. Previous plan (complete): `docs/scratch/plan_unnamed_types.md`.
 | 3. Cheshire rerun | rerun 2026-12-23 on `80d1ae08` (job `chs-redesign-step3`, script `build/snippets/chs-step3.sh`, log `build/cheshire-probe/redesign-step3-full.log`): the range select at `0583:881` passes; next stop `flat/0582_cheshire_pkg.sv:281:12`, "DIV operation requires constant operands", from `get_llc_size(Cfg)` called in hardware at `0583:1083`. It is survey row 2a: the inliner drops the constancy of actual arguments. Survey: `docs/scratch/cheshire/elaboration-survey.md` (36 rows, ends inside CVA6 `ex_stage`; serial link is a design change). Next: batch 1 |
 | Cheshire batch 1: survey rows 2a, 2b, 2c, 3, 4, 6, with type system step 1 (real ranges for predefined types) | done, commit `d7c088e0`; Codex session `01a2a3c5-80a8-71f1-9715-a927753120d6`; job `chs-int-range-final`: 847/847, DFG identical, fuzz clean, perf 12.90 s vs 12.93 s; Opus accepted (fourth round). Cheshire stops at `0294_axi_riscv_lrsc.sv:1047` (row 5, blocking assignment). Known gaps, located errors: computed results of nested calls, `n *= -3`, partial constant writes and task outputs lose constancy. |
 | Type system step 2: DFG nodes store a width instead of a `Type` | done, commit `a1e24ff6`; Codex session `01a2a442-6192-74b0-93bc-291b24345990`; jobs `dfg-width-final`, `dfg-width-dpi`, `dfg-width-newtest`: 847/847 plus the new test, DFG, JSON and generated C++ identical on 7 designs, fuzz clean, perf 12.82 s vs 12.89 s; review accepted. Later, optional: most builders (input, output, signal, unary, binary, concat; slice and mux sometimes) leave the width unset until inference, so it is `std::optional<int>`; and the `Signed` parameter of `FixedValue` is always false for DFG values, so it could go if nothing else uses it |
-| Type system step 3: packed and unpacked types per `docs/type_system.md` | approved 2026-12-23 as four commits; inventory in `docs/scratch/type_class_inventory.md`. **A**: done, commit `124ca44f`; Codex session `01a2a4d6-06c3-7da1-9eb4-ef4fa77c6f09`; job `type-a-final6`: 848/848, 382 designs with identical DFG and JSON, 465 error outputs identical, 7 with identical C++, fuzz clean, perf 12.88 s in both; Opus accepted (second round). Next is **B**: see "Next session: commit B". A was: rule functions (`indexedType`, `slicedType`, `fieldType`, `width`) over today's struct, fields private, type questions separated from storage questions; output identical. **B**: `PackedType`/`UnpackedType` behind them, JSON format changes and stores identities; generated C++ and errors identical, with today's sign, `[0:0]` and enum range rules imitated in the builder until C. **C**: new meaning (signs, `Scalar`, slices, enum ranges and arithmetic, `int [3:0] x` error, mateq `width` = `$bits`), plus the latent struct-array sites from the inventory, reproduced first. **D**: one `sameType`, `equivalent` and `checkAssign` instead of 8 matching rules; rejects RTL accepted today, so count the cases in Cheshire first |
+| Type system step 3: packed and unpacked types per `docs/type_system.md` | approved 2026-12-23 as four commits; inventory in `docs/scratch/type_class_inventory.md`. **A**: done, commit `124ca44f`; Codex session `01a2a4d6-06c3-7da1-9eb4-ef4fa77c6f09`; job `type-a-final6`: 848/848, 382 designs with identical DFG and JSON, 465 error outputs identical, 7 with identical C++, fuzz clean, perf 12.88 s in both; Opus accepted (second round). A was: rule functions (`indexedType`, `slicedType`, `fieldType`, `width`) over today's struct, fields private, type questions separated from storage questions; output identical. **B**: done, commit `567b3da5`; Codex session `01a2a89a-eb13-7a51-bca4-5571f5c2e222`, review fixes by the Sonnet `implementer`; jobs `type-b-final2` and `type-b-probes3`: 850/850, 382 DFGs identical, C++ and mateq identical on 7 designs, fuzz clean, perf 12.82 s vs 12.88 s; Opus accepted (second round). JSON format version 3. Two diagnostics changed: oversized unpacked types are an error at their declaration, and an enum with an unpacked base is a located error. Today's sign, `[0:0]` and enum range rules are imitated until C. Next is **C**: see "Next session: commit C". **C**: new meaning (signs, `Scalar`, slices, enum ranges and arithmetic, `int [3:0] x` error, mateq `width` = `$bits`), plus the latent struct-array sites from the inventory, reproduced first. **D**: one `sameType`, `equivalent` and `checkAssign` instead of 8 matching rules; rejects RTL accepted today, so count the cases in Cheshire first |
 | Typed patterns and `?:` on unpacked arrays | **required before this plan is complete** (user, 2026-12-24): part of commit C, or right after it. Cases: "Array patterns to support" below |
 | Operand sizing and `'1` | order approved 2026-12-24: small step after type system step 3 is committed (same files). Findings and scope: "Operator findings" below |
 | Spec `docs/operators.md` | after the step above: how operators compute values, shared between constants and hardware. Needs the user's decision on `inside` |
@@ -25,39 +25,43 @@ co-author lines. Previous plan (complete): `docs/scratch/plan_unnamed_types.md`.
 
 Update this table and `HANDOFF.md` after every step.
 
-## Next session: commit B (written 2026-12-24)
+## Next session: commit C (written 2026-12-24)
 
-Next step: write the Codex brief for B (new session), run it, full gate, Opus review, commit. The user approved commits A to D; nothing is running and nothing else is uncommitted.
+Next step: write the brief for C, get the user's approval for the list of existing tests that change (below), then implement, full gate, Opus review, commit. The user approved commits A to D; nothing is running and nothing is uncommitted.
 
-**What B does.** Replace the flat `Type` (`src/mateir/types.h`) by the types of `docs/type_system.md` behind the functions of `src/mateir/type_rules.h`. Generated C++ and error texts stay identical. The MateIR JSON changes (one range per array,
-element sign, enum base, identities) and `kMateIRFormatVersion` goes up; mateq's own output stays identical. Today's meaning is imitated in the builders until C: every place is marked "Commit C" in `src`
-(`grep -rn "ommit C" src`).
+**What C does.** It replaces today's imitated rules by those of `docs/type_system.md`. Every place is marked: `grep -rn "ommit C" src`.
 
-**What the review of A says about B**
+- Each packed level has its own sign, and indexing keeps the element's sign (`s8 [3:0]`). An enum takes its sign from its base. Sign casts return flat vectors.
+- Plain `logic` is a `Scalar`, not `[0:0]`. The inventory notes a function formal that drops an unpacked `[0:0]` (`constant_function.cpp`), so a one-element array becomes a scalar.
+- Slices follow one rule and keep their numbering. Enum base ranges are kept, enum arithmetic is legal, `int [3:0] x` is an error. mateq prints the total width.
+- The width-only marker goes away (`types.h`, `ir_json.cpp`, a JSON key, so the format version goes up). Only assignment patterns on vector part-selects need it (`elaboration.cpp:3169`, `constant_eval.cpp:2508`): without it they are accepted.
+- The enum cases of "Operator findings" marked C are fixed here; the snippets in `build/snippets/opcmp/` become tests.
+- The 11 struct-array sites of the inventory are unconfirmed: reproduce each one first.
+- "Array patterns to support" are part of C or come right after it: decide when writing the brief.
 
-- About 200 lines still use the flat lists `packedDimensions()` and `unpackedDimensions()`, mostly in `constant_eval`, `expr_build` and `elaboration` (about 70 lines each), then `module`, `type_resolve`, `name_table`.
-- `baseMetadata()` returns a variant that B will not have: rewrite all its users, including the `get_if` chains in `ir_json`, `module` and mateq's `path_report`.
-- `arrayElementType()` keeps the outer sign and `indexedType()` clears it: B imitates the first until C.
-- `fromSerializedType` (`ir_json.cpp`) takes the flat format. Python that reads type fields from the JSON: `tests/check_lang_metadata.py`; `tools/dfg_diff.py` and `tools/dfg_inspect.py` read only node widths.
-- The reviewer's 246 snippets in `build/snippets/type_a_review/` catch what the test suite does not. Compare them old against new in B's gate.
+**Existing tests that change (ask the user first):** `enum_base_ascending_range_fail` and `enum_base_offset_range_typedef_fail` become PASS tests. mateq goldens with memories change if they print widths. The inventory names candidates for enum signs: `enum_value_types`, `enum_const_context`, `compare_case_context`, `chs_hw_queries`.
+
+**For D, found in the review of B:** an unnamed enum in an interface gets a different identity on each side of a connection (`x::enum [...]`, `y::enum [...]`), because `elaboration.cpp:122` passes the local name to `setModuleDefinition`. From reading only: two modules that each have an instance `b` would share one identity. Fix it before D compares identities.
 
 **Decisions made in the conversation**
 
-- Widths are `int`; a type of 2^31 bits or more is an error when its width is computed, even in an unused typedef. A 64-bit version was tried and dropped: no real design needs it.
-- "Not resolved yet" is `std::optional`, never an empty type (`Type{}` today, for example `type_resolve.cpp` when package names are declared before their types).
-- `comb_loop_union_fail` prints its nodes in the order of their memory addresses, so an unrelated change can reorder the lines. The user does not want this changed: compare that output with its lines sorted. Never bend the code to keep that order.
+- Widths are `int`, computed when a type is built. A type of 2^31 bits or more is an error at its declaration, even if unused. A 64-bit version was tried and dropped: no real design needs it.
+- "Not resolved yet" is `std::optional`. `Type` has no default constructor, so an unset type does not compile.
+- `comb_loop_union_fail`, `comb_loop_vector_fail` and `comb_loop_alias_instance_fail` print nodes in the order of their memory addresses (`std::set` of pointers, `module.cpp:918`). The user does not want this changed (said of the first; the other two have the same cause): compare with sorted lines, never bend the code to keep that order.
 - Slice numbering is our choice, IEEE does not define it (spec, "Slice").
 - Check SystemVerilog questions against `docs/1800-2023.pdf` (main checkout) before asking the user.
 
 **Running the gate**
 
 - Server: `export MATE_REMOTE_HOST=miguel@arch-server` (Tailscale; the IP fails outside the LAN), `MATE_RSYNC=/home/miguel/dev/asic/compiler/build/tools-local/rsync`, `MATE_REMOTE_WS=cheshire-finish-49c9f2ab`. Its login shell is fish: pipe scripts to `bash -s`.
-- Scripts of A's gate, not in git: `build/snippets/type_a/final_gate.sh`, `final6.sh`, `compare_failures_final4.py`, `review_probes_final6.py`. They compare against `1e745dc`; B needs a reference built from `124ca44f`, and its dfg phase must not compare the type JSON. Never delete or overwrite files in `build/snippets/`.
-- `dfg_diff.py --all-pass` fails on manifest names with a variant (`ibex_top:coremark`): pass a list without the suffix, as `final_gate.sh` does. Tool bug, not fixed.
+- Scripts of B's gate, not in git: `build/snippets/type_b/final_gate.sh` with `review_probes_final6.py`, `compare_failures_final4.py` and `compare_outputs.py`; briefs in the same directory. They compare against `124ca44f`; C needs a reference built from `567b3da5` and a list of the differences it expects.
+- Never delete or overwrite files in `build/snippets/`. A sync deletes files there that exist only on the server, so create them locally.
+- `dfg_diff.py --skip-mateir` compares across JSON format versions. `--all-pass` fails on manifest names with a variant (`ibex_top:coremark`): pass a list without the suffix, as `final_gate.sh` does. Tool bug, not fixed.
+- The snippets in `build/snippets/type_a_review/` (246) catch what the test suite does not. The probes of B's reviews are only on the server, in `build/type-b-review-probes/` of the workspace.
 
-**Old bugs found on the way, not fixed:** output ports that are unpacked arrays of structs compile but the DPI build fails (`Unknown built-in array method 'x'`, snippet `type_a_review/v/v_x1.sv`); the 11 struct-array sites of the inventory are still unconfirmed (C).
+**Old bugs found on the way, not fixed:** output ports that are unpacked arrays of structs compile but the DPI build fails (`Unknown built-in array method 'x'`, snippet `type_a_review/v/v_x1.sv`).
 
-**After B:** C, the array patterns, D, operand sizing, `docs/operators.md`, then blocking assignments and the Cheshire rerun.
+**After C:** the array patterns, D, operand sizing, `docs/operators.md`, then blocking assignments and the Cheshire rerun.
 
 ## Scope
 

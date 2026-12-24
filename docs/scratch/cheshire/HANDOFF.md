@@ -1,6 +1,6 @@
 # Handoff: compile Cheshire with mate
 
-Updated 2026-12-23. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), based on `cheshire-frontend`,
+Updated 2026-12-24. Branch `cheshire-finish` (worktree `.claude/worktrees/cheshire-finish`), based on `cheshire-frontend`,
 local only, not pushed.
 
 ## Goal
@@ -9,6 +9,9 @@ Analyze the clock domains of the Cheshire SoC (`../cheshire`) with `mateq`. Mate
 Cheshire yet, so the current work is closing the SystemVerilog frontend gaps that block it.
 
 ## State
+
+**Current work: the type system** (`docs/type_system.md`), commit A of four done (`124ca44f`). Next: commit B, see "Next session: commit B" in `docs/scratch/plan.md`. After batch 1 (`d7c088e0`) Cheshire stops at
+`flat/0294_axi_riscv_lrsc.sv:1047`, blocking assignments to registers (survey row 5). The rest of this section is older.
 
 Extraction reports 0 errors and elaboration starts. `chs_top` does not compile yet, so there is no MateIR.
 

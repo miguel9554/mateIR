@@ -111,6 +111,7 @@ set(MATEIR_SOURCES
     src/mateir/ir_json.cpp
     src/mateir/lang_metadata.cpp
     src/mateir/module.cpp
+    src/mateir/type_rules.cpp
     src/mateir/types.cpp
 )
 

@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/type_resolve.h"
+#include "mateir/type_rules.h"
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
@@ -96,10 +97,18 @@ std::vector<Dimension> ResolveDimensions(
                 *rangeSpec.selector, ctx, pkgRegistry, sm, scope));
         }
     } else {
-        // No dimension syntax - default to single bit [0:0]
+        // Commit C represents plain logic as a scalar instead of [0:0].
         resolvedDimensions.push_back(Dimension{.left = 0, .right = 0});
     }
     return resolvedDimensions;
+}
+
+void dropLegacySingletonUnpackedDimension(std::vector<Dimension>& dims) {
+    // ResolveDimensions uses [0:0] for an omitted range. Commit C distinguishes this
+    // placeholder from an explicit [0:0]. Constant formals already keep the explicit range.
+    if (dims.size() == 1 && dims.front() == Dimension{0, 0}) {
+        dims.clear();
+    }
 }
 
 Type composeType(Type t,
@@ -107,28 +116,18 @@ Type composeType(Type t,
                  const std::vector<Dimension>& unpackedDims,
                  const std::optional<SourceLoc>& loc) {
     if (!packedDims.empty()) {
-        if (!t.unpacked_dims.empty()) {
+        if (!t.unpackedDimensions().empty()) {
             throw CompilerError(
                 "packed dimensions cannot be applied to a type that has unpacked dimensions",
                 loc);
         }
-        if (t.isStruct() && !t.structInfo().is_packed) {
+        if (t.hasStructBase() && !t.structInfo().is_packed) {
             throw CompilerError(
                 "packed dimensions cannot be applied to an unpacked struct", loc);
         }
-        int64_t width = t.width;
-        for (const auto& dim : packedDims) width *= dim.size();
-        t.width = static_cast<int>(width);
-        std::vector<Dimension> merged = packedDims;
-        merged.insert(merged.end(), t.packed_dims.begin(), t.packed_dims.end());
-        t.packed_dims = std::move(merged);
+        t = t.withPackedDimensions(packedDims, loc);
     }
-    if (!unpackedDims.empty()) {
-        std::vector<Dimension> merged = unpackedDims;
-        merged.insert(merged.end(), t.unpacked_dims.begin(), t.unpacked_dims.end());
-        t.unpacked_dims = std::move(merged);
-    }
-    return t;
+    return unpackedDims.empty() ? t : t.withUnpackedDimensions(unpackedDims);
 }
 
 // Dimensions of a typedef/declarator list. Unlike ResolveDimensions, an empty
@@ -318,18 +317,14 @@ Type resolveType(
                 sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
 
+    // Commit C rejects extra packed dimensions on predefined-width integer types.
     if (scalarWidth > 1) {
         return Type::makeInteger(scalarWidth, is_signed, {{scalarWidth - 1, 0}});
     }
     const auto packedDimensions = ResolveDimensions(packedDimensionsSyntax, ctx, pkgRegistry, sm, scope);
 
-    // Compute total width as product of all dimension sizes
-    int width = scalarWidth;
-    for (const auto& dim : packedDimensions) {
-        width *= dim.size();
-    }
-
-    return Type::makeInteger(width, is_signed, packedDimensions);
+    return Type::makeInteger(scalarWidth, is_signed).withPackedDimensions(
+        packedDimensions, sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
 }
 
 // Type of a parameter declared with an ImplicitType (IEEE 1800-2023 6.20.2).
@@ -384,7 +379,7 @@ static Type resolveImplicitParamType(const UnresolvedParam& param,
         }
     }
     if (!valueType) return Type::makeInteger(32, declaredSigned, {{31, 0}});
-    const int width = valueType->width;
+    const int width = valueType->packedElementWidth();
     return Type::makeInteger(width, hasSigning ? declaredSigned : valueType->integralSigned(),
                              width > 1 ? std::vector<Dimension>{{width - 1, 0}}
                                        : std::vector<Dimension>{});
@@ -419,31 +414,31 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
                                 loc());
         }
     }
-    const bool packed = declared.unpacked_dims.empty() &&
-                        !(declared.isStruct() && !declared.isPackedStruct());
+    const bool packed = declared.unpackedDimensions().empty() &&
+                        !(declared.hasStructBase() && !declared.hasPackedStructBase());
     // An aggregate override must have the declared struct type or unpacked array shape.
-    if (value.isAggregate() && (declared.isStruct() || !declared.unpacked_dims.empty())) {
+    if (value.isAggregate() && (declared.usesAggregateStorage())) {
         const Type& given = value.type();
         // A packed struct array of the same size is assignable whatever its numbering.
-        bool same = given.isStruct() == declared.isStruct() &&
-                    given.unpacked_dims.size() == declared.unpacked_dims.size() &&
-                    (given.packed_dims == declared.packed_dims ||
-                     (given.isStruct() && given.unpacked_dims.empty() &&
+        bool same = given.hasStructBase() == declared.hasStructBase() &&
+                    given.unpackedDimensions().size() == declared.unpackedDimensions().size() &&
+                    (given.packedDimensions() == declared.packedDimensions() ||
+                     (given.hasStructBase() && given.unpackedDimensions().empty() &&
                       sameAggregateStructTypedefShape(given, declared, true)));
-        for (size_t i = 0; same && i < given.unpacked_dims.size(); ++i) {
-            same = given.unpacked_dims[i].size() == declared.unpacked_dims[i].size();
+        for (size_t i = 0; same && i < given.unpackedDimensions().size(); ++i) {
+            same = given.unpackedDimensions()[i].size() == declared.unpackedDimensions()[i].size();
         }
-        if (same && declared.isStruct()) {
+        if (same && declared.hasStructBase()) {
             same = given.structInfo().type_identity == declared.structInfo().type_identity;
         } else if (same) {
-            same = given.kind == declared.kind && given.width == declared.width;
-            if (same && !declared.unpacked_dims.empty()) {
-                if (declared.kind == TypeKind::Enum) {
+            same = given.baseKind() == declared.baseKind() && given.packedElementWidth() == declared.packedElementWidth();
+            if (same && !declared.unpackedDimensions().empty()) {
+                if (declared.baseKind() == TypeKind::Enum) {
                     same = given.enumInfo().type_name == declared.enumInfo().type_name;
-                } else if (declared.kind == TypeKind::Union) {
+                } else if (declared.baseKind() == TypeKind::Union) {
                     same = given.unionInfo().type_identity == declared.unionInfo().type_identity;
                 } else {
-                    same = given.isSigned() == declared.isSigned();
+                    same = isSigned(given) == isSigned(declared);
                 }
             }
         }
@@ -528,8 +523,8 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
     bool baseSigned = true;  // the default base type is int
     if (syntax.baseType) {
         const Type base = resolveType(*syntax.baseType, ctx, scope, pkgRegistry, sm);
-        for (const Dimension& dim : base.packed_dims) {
-            // The enum keeps only the base width, so a range that is not [N-1:0] would
+        for (const Dimension& dim : base.packedDimensions()) {
+            // Commit C keeps the base type and its range. A range other than [N-1:0] would
             // renumber the bits of selects on the enum.
             if (dim.right != 0 || dim.left < 0) {
                 const std::optional<SourceLoc> baseLoc =
@@ -540,8 +535,8 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
                     dim.left, dim.right, enumBaseTypeText(syntax)), baseLoc);
             }
         }
-        width = base.width;
-        baseSigned = base.isSigned();
+        width = base.packedElementWidth();
+        baseSigned = isSigned(base);
     }
     std::vector<EnumMember> members;
     for (const auto* decl : syntax.members) {
@@ -563,10 +558,10 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName,
             // Assignment context: evaluated at max(base, self) width with its own sign.
             const Type self = constantSelfType(expr, ctx, pkgRegistry, scope, sm);
             const BitVectorValue wide = evaluateConstantAt(
-                expr, std::max(width, self.width), self.isSigned(), ctx, pkgRegistry, scope, sm);
+                expr, std::max(width, self.packedElementWidth()), isSigned(self), ctx, pkgRegistry, scope, sm);
             // The value must lie in the base type's range, read with its own sign; an unsigned
             // value exactly as wide as the base is taken as its bit pattern (as slang does).
-            const bool bitPattern = !self.isSigned() && self.width == width;
+            const bool bitPattern = !isSigned(self) && self.packedElementWidth() == width;
             if (!bitPattern && !inBaseRange(wide, width, baseSigned)) {
                 throw CompilerError(std::format(
                     "Enum member '{}': enum value {} is out of range for base type '{}' "
@@ -760,14 +755,14 @@ Type buildStructType(const std::string& typeName,
     const bool isPacked = structSyntax.packed.kind == slang::parsing::TokenKind::PackedKeyword;
     if (isPacked) {
         for (const auto& field : fields) {
-            if (field.type->isUnpackedStruct() || !field.type->unpacked_dims.empty()) {
+            if (field.type->isUnpackedStruct() || !field.type->unpackedDimensions().empty()) {
                 throw CompilerError("packed struct '" + typeName + "' member '" + field.name +
                                         "' has an unpacked type (IEEE 1800-2023 7.2.1)",
                                     loc);
             }
         }
     }
-    return Type::makeStruct(typeName, typeIdentity, isPacked, std::move(fields));
+    return Type::makeStruct(typeName, typeIdentity, isPacked, std::move(fields), loc);
 }
 
 Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
@@ -814,15 +809,15 @@ static Type buildUnionType(const StructUnionTypeSyntax& syntax,
             if (declarator->initializer) {
                 throw CompilerError("union member initializers are not supported", loc);
             }
-            if ((type.isStruct() && !type.isPackedStruct()) || !type.unpacked_dims.empty() ||
+            if ((type.hasStructBase() && !type.hasPackedStructBase()) || !type.unpackedDimensions().empty() ||
                 !declarator->dimensions.empty()) {
                 throw CompilerError("union member '" + name + "' has an unpacked type", loc);
             }
-            if (info.members.empty()) width = type.width;
-            if (width != type.width) {
+            if (info.members.empty()) width = type.packedElementWidth();
+            if (width != type.packedElementWidth()) {
                 throw CompilerError(
                     std::format("union member '{}' is {} bits, expected {} (IEEE 1800-2023 7.3.1)",
-                                name, type.width, width), loc);
+                                name, type.packedElementWidth(), width), loc);
             }
             info.members.push_back({name, std::make_shared<Type>(type)});
         }
@@ -831,7 +826,7 @@ static Type buildUnionType(const StructUnionTypeSyntax& syntax,
         throw CompilerError("packed union must have a positive width",
                             sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
-    return Type{.kind = TypeKind::Union, .width = width, .metadata = std::move(info)};
+    return Type::makeUnion(width, std::move(info));
 }
 
 Type resolveLocalparamType(const UnresolvedParam& param,

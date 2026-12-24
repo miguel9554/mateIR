@@ -1,4 +1,5 @@
 #include "dpi_codegen/dpi_codegen.h"
+#include "mateir/type_rules.h"
 
 #include "mateir/dfg_types.h"
 #include "mateir/module.h"
@@ -147,13 +148,13 @@ std::string cppString(std::string_view text) {
 }
 
 std::string svRange(const Type& type) {
-    if (type.width == 1) return "";
-    return std::format("[{}:0] ", type.width - 1);
+    if (type.packedElementWidth() == 1) return "";
+    return std::format("[{}:0] ", type.packedElementWidth() - 1);
 }
 
 std::string svUnpackedDims(const Type& type) {
     std::ostringstream out;
-    for (const auto& dim : type.unpacked_dims) {
+    for (const auto& dim : type.unpackedDimensions()) {
         out << " [" << dim.left << ":" << dim.right << "]";
     }
     return out.str();
@@ -161,7 +162,7 @@ std::string svUnpackedDims(const Type& type) {
 
 std::string svPackedDims(const Type& type) {
     std::ostringstream out;
-    for (const auto& dim : type.packed_dims) {
+    for (const auto& dim : type.packedDimensions()) {
         out << " [" << dim.left << ":" << dim.right << "]";
     }
     return out.str();
@@ -253,19 +254,19 @@ std::string svOutputLeafValueExpr(const Port& port, const PortLeaf& leaf, const 
     if (!port.sv_type_name) return bits;
     // A packed array of enums is one vector of the elements' enum type, which
     // cannot be a cast target; it takes the raw bits.
-    if (leaf.path.empty() && port.type.packed_dims.empty()) {
+    if (leaf.path.empty() && port.type.packedDimensions().empty()) {
         return std::format("{}'({})", *port.sv_type_name, bits);
     }
     return bits;
 }
 
 std::string cppDpiType(const Type& type, bool output) {
-    if (type.width == 1) return output ? "svLogic*" : "svLogic";
+    if (type.packedElementWidth() == 1) return output ? "svLogic*" : "svLogic";
     return output ? "svLogicVecVal*" : "const svLogicVecVal*";
 }
 
 int abiWordCount(const Type& type) {
-    return (type.width + 63) / 64;
+    return (type.packedElementWidth() + 63) / 64;
 }
 
 std::string edgeAbiName(edge_t edge) {
@@ -299,12 +300,12 @@ std::string generatedStorageKindName(RuntimeObservableKind kind) {
 }
 
 std::string fixedValueType(const Type& type) {
-    if (type.width <= 0) {
+    if (type.packedElementWidth() <= 0) {
         throw CompilerError("mate-dpi-codegen: generated FixedValue has invalid width");
     }
     return std::format("mate::FixedValue<{}, {}>",
-                       type.width,
-                       type.isSigned() ? "true" : "false");
+                       type.packedElementWidth(),
+                       isSigned(type) ? "true" : "false");
 }
 
 std::string fixedValueType(int width) {
@@ -584,17 +585,17 @@ void validateDpiSupportedPort(const ModuleNode& node) {
             "mate-dpi-codegen: top port '{}' has no runtime leaves",
             node.name));
     }
-    if (node.type.kind != TypeKind::Integer &&
-        node.type.kind != TypeKind::Enum &&
-        node.type.kind != TypeKind::Struct && node.type.kind != TypeKind::Union) {
+    if (node.type.baseKind() != TypeKind::Integer &&
+        node.type.baseKind() != TypeKind::Enum &&
+        node.type.baseKind() != TypeKind::Struct && node.type.baseKind() != TypeKind::Union) {
         throw CompilerError(std::format(
             "mate-dpi-codegen: top port '{}' has unsupported type", node.name));
     }
     for (const auto& leaf : node.binding.aggregate_leaves) {
-        if ((leaf.leaf_type.kind != TypeKind::Integer &&
-             leaf.leaf_type.kind != TypeKind::Enum && leaf.leaf_type.kind != TypeKind::Union) ||
-            leaf.leaf_type.width <= 0 ||
-            leaf.leaf_type.isAggregate()) {
+        if ((leaf.leaf_type.baseKind() != TypeKind::Integer &&
+             leaf.leaf_type.baseKind() != TypeKind::Enum && leaf.leaf_type.baseKind() != TypeKind::Union) ||
+            leaf.leaf_type.packedElementWidth() <= 0 ||
+            leaf.leaf_type.usesAggregateStorage()) {
             throw CompilerError(std::format(
                 "mate-dpi-codegen: top port leaf '{}' has unsupported type",
                 leaf.name));
@@ -603,8 +604,8 @@ void validateDpiSupportedPort(const ModuleNode& node) {
 }
 
 std::optional<std::string> svTypeNameForPort(const PortTypeNames& port_type_names, const ModuleNode& node) {
-    if (node.type.kind != TypeKind::Enum && node.type.kind != TypeKind::Struct &&
-        node.type.kind != TypeKind::Union) {
+    if (node.type.baseKind() != TypeKind::Enum && node.type.baseKind() != TypeKind::Struct &&
+        node.type.baseKind() != TypeKind::Union) {
         return std::nullopt;
     }
     auto it = port_type_names.find(node.name);
@@ -622,16 +623,16 @@ std::optional<std::string> svTypeNameForPort(const PortTypeNames& port_type_name
 // have no ranges (they connect leaf-for-port).
 std::vector<std::pair<int, int>> externalPortLeafRanges(const ModuleNode& node,
                                                         const std::string& path) {
-    if (!node.type.isStruct()) return {};
-    if (!node.type.isPackedStruct()) {
+    if (!node.type.hasStructBase()) return {};
+    if (!node.type.hasPackedStructBase()) {
         throw CompilerError(std::format(
             "mate-dpi-codegen: external instance '{}' port '{}' is an unpacked struct",
             path, node.name));
     }
     std::vector<std::pair<int, int>> ranges;
-    int high = node.type.width - 1;
+    int high = node.type.packedElementWidth() - 1;
     for (const auto& leaf : node.binding.aggregate_leaves) {
-        const int width = leaf.leaf_type.width;
+        const int width = leaf.leaf_type.packedElementWidth();
         if (width <= 0) {
             throw CompilerError(std::format(
                 "mate-dpi-codegen: external instance '{}' port '{}' leaf '{}' has no width",
@@ -643,7 +644,7 @@ std::vector<std::pair<int, int>> externalPortLeafRanges(const ModuleNode& node,
     if (high != -1) {
         throw CompilerError(std::format(
             "mate-dpi-codegen: external instance '{}' port '{}': leaf widths do not add up "
-            "to the port width {}", path, node.name, node.type.width));
+            "to the port width {}", path, node.name, node.type.packedElementWidth()));
     }
     return ranges;
 }
@@ -653,7 +654,7 @@ void bundleExternalNet(ExternalPortNet& net, const ModuleNode& node, const std::
                        const std::vector<std::pair<int, int>>& ranges, size_t leaf_index) {
     if (ranges.empty()) return;
     net.bundle_net = leafIdentifier(path + "." + node.name);
-    net.bundle_width = node.type.width;
+    net.bundle_width = node.type.packedElementWidth();
     net.bundle_high = ranges[leaf_index].first;
     net.bundle_low = ranges[leaf_index].second;
 }
@@ -902,7 +903,7 @@ ModelPorts collectPorts(const RtlRuntimeModel& model, const PortTypeNames& port_
                     "mate-dpi-codegen: input leaf '{}' is not a direct top-level leaf",
                     leaf.name));
             }
-            if (input->type.width != leaf.leaf_type.width) {
+            if (input->type.packedElementWidth() != leaf.leaf_type.packedElementWidth()) {
                 throw CompilerError(std::format(
                     "mate-dpi-codegen: input leaf '{}' type width mismatch", leaf.name));
             }
@@ -973,7 +974,7 @@ ModelPorts collectPorts(const RtlRuntimeModel& model, const PortTypeNames& port_
                     "mate-dpi-codegen: output leaf '{}' is not a direct top-level leaf",
                     leaf.name));
             }
-            if (output->type.width != leaf.leaf_type.width) {
+            if (output->type.packedElementWidth() != leaf.leaf_type.packedElementWidth()) {
                 throw CompilerError(std::format(
                     "mate-dpi-codegen: output leaf '{}' type width mismatch", leaf.name));
             }
@@ -1333,12 +1334,12 @@ struct LaneLayout {
 LaneLayout laneLayout(const std::vector<const PortLeaf*>& leaves) {
     LaneLayout layout;
     for (const PortLeaf* leaf : leaves) {
-        if (leaf->type.width <= 0) {
+        if (leaf->type.packedElementWidth() <= 0) {
             throw CompilerError(std::format("mate-dpi-codegen: DPI leaf '{}' has invalid width {}",
-                                            leaf->leaf_name, leaf->type.width));
+                                            leaf->leaf_name, leaf->type.packedElementWidth()));
         }
         layout.bit.push_back(layout.total_bits);
-        layout.total_bits += leaf->type.width;
+        layout.total_bits += leaf->type.packedElementWidth();
     }
     return layout;
 }
@@ -1460,12 +1461,12 @@ NativeWordLayout nativeWordLayout(const ModelPorts& ports, const RtlRuntimeModel
     for (size_t i = 0; i < rt.input_leaves.size(); ++i) {
         const auto& leaf = inputLeaf(ports, port_inputs[i]);
         const auto& input = rt.input_leaves[i];
-        if (input.id.value != i || input.leaf_name != leaf.leaf_name || input.type.width != leaf.type.width) {
+        if (input.id.value != i || input.leaf_name != leaf.leaf_name || input.type.packedElementWidth() != leaf.type.packedElementWidth()) {
             throw CompilerError(std::format(
                 "[BUG] mate-dpi-codegen: runtime input {} ('{}') does not match input port leaf '{}'",
                 i, input.leaf_name, leaf.leaf_name));
         }
-        place(input.type.width, layout.input_offset, layout.input_words);
+        place(input.type.packedElementWidth(), layout.input_offset, layout.input_words);
     }
     layout.output_base = next;
     const auto port_outputs = allOutputLeaves(ports);
@@ -1476,16 +1477,16 @@ NativeWordLayout nativeWordLayout(const ModelPorts& ports, const RtlRuntimeModel
     for (size_t i = 0; i < rt.output_leaves.size(); ++i) {
         const auto& leaf = outputLeaf(ports, port_outputs[i]);
         const auto& output = rt.output_leaves[i];
-        if (output.id.value != i || output.leaf_name != leaf.leaf_name || output.type.width != leaf.type.width) {
+        if (output.id.value != i || output.leaf_name != leaf.leaf_name || output.type.packedElementWidth() != leaf.type.packedElementWidth()) {
             throw CompilerError(std::format(
                 "[BUG] mate-dpi-codegen: runtime output {} ('{}') does not match output port leaf '{}'",
                 i, output.leaf_name, leaf.leaf_name));
         }
-        place(output.type.width, layout.output_offset, layout.output_words);
+        place(output.type.packedElementWidth(), layout.output_offset, layout.output_words);
     }
     layout.storage_base = next;
     for (RuntimeObservableId owner_id : rt.storage_slot_owner) {
-        place(rt.observables.at(owner_id.value).type.width, layout.storage_offset, layout.storage_words);
+        place(rt.observables.at(owner_id.value).type.packedElementWidth(), layout.storage_offset, layout.storage_words);
     }
     layout.spill_base = next;
     return layout;
@@ -1672,7 +1673,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "constexpr Lane " << name << "[] = {\n";
         for (size_t j = 0; j < leaves.size(); ++j) {
             out << "    {kInput_" << leafIdentifier(leaves[j]->leaf_name) << ", " << layout.bit[j] << ", "
-                << leaves[j]->type.width << "},\n";
+                << leaves[j]->type.packedElementWidth() << "},\n";
         }
         out << "};\n";
         out << "constexpr unsigned " << name << "Words = " << layout.dpiWords() << ";\n";
@@ -1684,7 +1685,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
             out << "    uint64_t diff_out = 0;\n";
             out << "    uint64_t diff_d = 0;\n";
             for (size_t j = 0; j < leaves.size(); ++j) {
-                const int width = leaves[j]->type.width;
+                const int width = leaves[j]->type.packedElementWidth();
                 const auto* input = model.metadata().findInput(leaves[j]->leaf_name);
                 if (!input) {
                     throw CompilerError(std::format("mate-dpi-codegen: no runtime input '{}'", leaves[j]->leaf_name));
@@ -1730,7 +1731,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "template <typename Vec>\n";
         out << "inline void gather_" << name << "(const uint64_t* m, Vec* v) {\n";
         for (size_t j = 0; j < leaves.size(); ++j) {
-            const int width = leaves[j]->type.width;
+            const int width = leaves[j]->type.packedElementWidth();
             for (int k = 0; 64 * k < width; ++k) {
                 const int n = std::min(64, width - 64 * k);
                 const std::string var = std::format("s{}", pieces.size());
@@ -1779,7 +1780,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         out << "template <typename Vec>\n";
         out << "inline void recordAsync_kAsyncIn(mate::abi::Recorder& rec, uint64_t time_ns, const Vec* v) {\n";
         for (size_t j = 0; j < async_leaves.size(); ++j) {
-            const int width = async_leaves[j]->type.width;
+            const int width = async_leaves[j]->type.packedElementWidth();
             const std::string ident = leafIdentifier(async_leaves[j]->leaf_name);
             out << "    {\n";
             out << "        uint64_t* s = rec.asyncShadow(kInput_" << ident << ");\n";
@@ -1885,7 +1886,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         const std::string ident = leafIdentifier(input.leaf_name);
         out << "        context->inputs[kInput_" << ident << "] = checkedHandle(mate_input_id(context->model, "
             << cppString(input.leaf_name) << "), \"input\", " << cppString(input.leaf_name) << ");\n";
-        out << "        if (detail::inputWords(m, context->inputs[kInput_" << ident << "], " << input.type.width
+        out << "        if (detail::inputWords(m, context->inputs[kInput_" << ident << "], " << input.type.packedElementWidth()
             << ") != context->words + kInputWord_" << ident << ") failDpiCall(\"" << prefix
             << "_create_context\", " << cppString("word layout mismatch for input '" + input.leaf_name + "'") << ");\n";
     }
@@ -1894,7 +1895,7 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
         const std::string ident = leafIdentifier(output.leaf_name);
         out << "        if (detail::outputWords(m, checkedHandle(mate_output_id(context->model, "
             << cppString(output.leaf_name) << "), \"output\", " << cppString(output.leaf_name) << "), "
-            << output.type.width << ") != context->words + kOutputWord_" << ident << ") failDpiCall(\"" << prefix
+            << output.type.packedElementWidth() << ") != context->words + kOutputWord_" << ident << ") failDpiCall(\"" << prefix
             << "_create_context\", " << cppString("word layout mismatch for output '" + output.leaf_name + "'") << ");\n";
     }
     for (const auto& clock : model.metadata().clocks) {
@@ -1964,11 +1965,11 @@ void checkKnownLanes(const svLogicVecVal* v, unsigned nwords, uint32_t top_mask,
     auto emitPackLeaf = [&](const PortLeaf& input, std::string_view argument) {
         const std::string ident = leafIdentifier(input.leaf_name);
         out << "        std::array<uint64_t, " << abiWordCount(input.type) << "> words_" << ident << "{};\n";
-        if (input.type.width == 1) {
+        if (input.type.packedElementWidth() == 1) {
             out << "        words_" << ident << "[0] = packScalarInput("
                 << cppString(input.leaf_name) << ", " << argument << ");\n";
         } else {
-            out << "        packVectorInput<" << input.type.width << ">("
+            out << "        packVectorInput<" << input.type.packedElementWidth() << ">("
                 << cppString(input.leaf_name) << ", " << argument << ", words_" << ident << ");\n";
         }
     };
@@ -2759,7 +2760,7 @@ std::string makeSv(const Config& config, const ModelPorts& ports, const RtlRunti
             const auto& port = ports.outputs[index.port];
             const auto& output = outputLeaf(ports, index);
             const int low = out_layout.bit[j];
-            const std::string lane = std::format("{}[{}:{}]", out_vec, low + output.type.width - 1, low);
+            const std::string lane = std::format("{}[{}:{}]", out_vec, low + output.type.packedElementWidth() - 1, low);
             out << "        " << svOutputLeafExpr(output) << " = "
                 << svOutputLeafValueExpr(port, output, lane) << ";\n";
         }
@@ -3821,7 +3822,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
 
     auto storageSlotWidth = [&](size_t storage_index) -> int {
         const RuntimeObservableId owner = rt.storage_slot_owner.at(storage_index);
-        return rt.observables.at(owner.value).type.width;
+        return rt.observables.at(owner.value).type.packedElementWidth();
     };
     auto wordsForWidth = [](int width) -> size_t {
         if (width <= 0) {
@@ -3887,20 +3888,20 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                     // Extend (by the value's own signedness) or truncate to the
                     // leaf, as fromI64 of the former int64 reset value did.
                     const auto leaf_reset = reset_value
-                        .resized(leaf.type.width, reset_value.isSigned())
-                        .resized(leaf.type.width, leaf.type.isSigned());
+                        .resized(leaf.type.packedElementWidth(), reset_value.isSigned())
+                        .resized(leaf.type.packedElementWidth(), isSigned(leaf.type));
                     const size_t q = flopQStorageIndex(leaf.q_node);
                     written_slots.insert(q);
                     // Constant words (top word masked to the leaf width; storage
                     // words past the leaf's are zero, as copyToWords wrote them),
                     // compared against live Q before the store.
-                    const size_t leaf_words = wordsForWidth(leaf.type.width);
+                    const size_t leaf_words = wordsForWidth(leaf.type.packedElementWidth());
                     rec_text << "    {\n        uint64_t slot_diff = 0;\n";
                     for (size_t i = 0; i < layout.storage_words.at(q); ++i) {
                         uint64_t word = 0;
                         if (i < leaf_words) {
                             const int low = static_cast<int>(64 * i);
-                            const int high = std::min(low + 63, leaf.type.width - 1);
+                            const int high = std::min(low + 63, leaf.type.packedElementWidth() - 1);
                             word = leaf_reset.slice(high, low).lowU64();
                         }
                         const size_t at = layout.storage_offset.at(q) + i;
@@ -3947,10 +3948,10 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                             "clock-domain leaf; clock-domain pending blocks must be disjoint",
                             q, leaf.q_node->str()));
                     }
-                    if (storageSlotWidth(q) != leaf.type.width) {
+                    if (storageSlotWidth(q) != leaf.type.packedElementWidth()) {
                         throw CompilerError(std::format(
                             "mate-dpi-codegen: flop Q leaf '{}' has width {} but its storage slot "
-                            "has width {}", leaf.q_node->str(), leaf.type.width, storageSlotWidth(q)));
+                            "has width {}", leaf.q_node->str(), leaf.type.packedElementWidth(), storageSlotWidth(q)));
                     }
                     q_offset[q] = 0;
                 }
@@ -4005,26 +4006,26 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                 for (const auto& leaf : flop->leaves) {
                     const size_t q = flopQStorageIndex(leaf.q_node);
                     const size_t d = flopDStorageIndex(leaf.d_node);
-                    const size_t n = wordsForWidth(leaf.type.width);
+                    const size_t n = wordsForWidth(leaf.type.packedElementWidth());
                     const size_t qo = q_offset.at(q);
                     const size_t dof = flopd_offset.at(d);
-                    if (storageSlotWidth(d) == leaf.type.width) {
+                    if (storageSlotWidth(d) == leaf.type.packedElementWidth()) {
                         // Whole words, the top word masked to the leaf width (as
                         // copyBits of `width` bits into a clean entry).
-                        const size_t full = leaf.type.width % 64 == 0 ? n : n - 1;
+                        const size_t full = leaf.type.packedElementWidth() % 64 == 0 ? n : n - 1;
                         if (full > 0) {
                             out << indent << "std::memcpy(pending + " << qo << ", flopd + " << dof
                                 << ", " << full * 8 << ");\n";
                         }
                         if (full < n) {
                             out << indent << "pending[" << qo + n - 1 << "] = flopd[" << dof + n - 1
-                                << "] & " << topMaskLiteral(leaf.type.width) << ";\n";
+                                << "] & " << topMaskLiteral(leaf.type.packedElementWidth()) << ";\n";
                         }
                     } else {
                         out << indent << "mate::wordops::copyBits(pending + " << qo << ", " << n << ", "
-                            << leaf.type.width << ", 0, flopd + " << dof << ", "
-                            << wordsForWidth(storageSlotWidth(d)) << ", " << leaf.type.width
-                            << ", 0, " << leaf.type.width << ");\n";
+                            << leaf.type.packedElementWidth() << ", 0, flopd + " << dof << ", "
+                            << wordsForWidth(storageSlotWidth(d)) << ", " << leaf.type.packedElementWidth()
+                            << ", 0, " << leaf.type.packedElementWidth() << ");\n";
                     }
                 }
             }
@@ -4035,7 +4036,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                     for (const auto& leaf : flop->leaves) {
                         const size_t q = flopQStorageIndex(leaf.q_node);
                         out << "        std::memcpy(pending + " << q_offset.at(q) << ", " << layout.storageAt(q)
-                            << ", " << wordsForWidth(leaf.type.width) * 8 << ");\n";
+                            << ", " << wordsForWidth(leaf.type.packedElementWidth()) * 8 << ");\n";
                     }
                 }
                 out << "    }\n";
@@ -4145,7 +4146,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
             out << "            for (size_t i = 0; i < " << layout.storage_words.at(q) << "; ++i) m["
                 << layout.storage_offset.at(q) << " + i] = rng();\n";
             out << "            mate::wordops::maskTopWord(" << layout.storageAt(q) << ", "
-                << layout.storage_words.at(q) << ", " << leaf.type.width << ");\n";
+                << layout.storage_words.at(q) << ", " << leaf.type.packedElementWidth() << ");\n";
         }
     }
     out << "            break;\n";
@@ -4163,7 +4164,7 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
         for (const auto& leaf : flop.leaves) {
             const size_t q = flopQStorageIndex(leaf.q_node);
             out << "            mate::wordops::fillOnes(" << layout.storageAt(q) << ", "
-                << layout.storage_words.at(q) << ", " << leaf.type.width << ");\n";
+                << layout.storage_words.at(q) << ", " << leaf.type.packedElementWidth() << ");\n";
         }
     }
     out << "            break;\n";
@@ -4183,9 +4184,9 @@ NativeFlopCommitCode makeNativeFlopCommitCpp(const RtlRuntimeModel& model, const
                 // Extend (by the value's own signedness) or truncate to the leaf, as the
                 // reset value is.
                 const auto& initial = leaf.initial_value.value();
-                const auto leaf_initial = initial.resized(leaf.type.width, initial.isSigned())
-                                              .resized(leaf.type.width, leaf.type.isSigned());
-                out << "        " << fixedValueExpr(leaf_initial, leaf.type.width, fixedValueType(leaf.type))
+                const auto leaf_initial = initial.resized(leaf.type.packedElementWidth(), initial.isSigned())
+                                              .resized(leaf.type.packedElementWidth(), isSigned(leaf.type));
+                out << "        " << fixedValueExpr(leaf_initial, leaf.type.packedElementWidth(), fixedValueType(leaf.type))
                     << storageStore(flopQStorageIndex(leaf.q_node));
             }
         }
@@ -4242,8 +4243,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
             : -1;
         out << "        mate::abi::GeneratedInputMetadata{"
             << cppString(input.leaf_name) << ", "
-            << input.type.width << ", "
-            << (input.type.isSigned() ? "true" : "false") << ", "
+            << input.type.packedElementWidth() << ", "
+            << (isSigned(input.type) ? "true" : "false") << ", "
             << abiInputKindName(input.input_kind) << ", "
             << clock_id << ", "
             << reset_id << "},\n";
@@ -4254,8 +4255,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
         const auto& output = outputLeaf(ports, index);
         out << "        mate::abi::GeneratedOutputMetadata{"
             << cppString(output.leaf_name) << ", "
-            << output.type.width << ", "
-            << (output.type.isSigned() ? "true" : "false") << ", "
+            << output.type.packedElementWidth() << ", "
+            << (isSigned(output.type) ? "true" : "false") << ", "
             << generatedDomainForSync(model, model.metadata().findOutput(output.leaf_name)->sync_type) << "},\n";
     }
     out << "    };\n";
@@ -4287,8 +4288,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
             << generatedStorageKindName(observable.kind) << ", "
             << cppString(observable.full_path) << ", "
             << cppString(observable.leaf_name) << ", "
-            << observable.type.width << ", "
-            << (observable.type.isSigned() ? "true" : "false") << "},\n";
+            << observable.type.packedElementWidth() << ", "
+            << (isSigned(observable.type) ? "true" : "false") << "},\n";
     }
     out << "    };\n";
     // Every observable name (aliases included), each pointing at the
@@ -4308,8 +4309,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
             << generatedStorageKindName(observable.kind) << ", "
             << cppString(observable.full_path) << ", "
             << cppString(observable.leaf_name) << ", "
-            << observable.type.width << ", "
-            << (observable.type.isSigned() ? "true" : "false") << ", "
+            << observable.type.packedElementWidth() << ", "
+            << (isSigned(observable.type) ? "true" : "false") << ", "
             << *observable.storage_slot << ", "
             << generatedDomainForSync(model, observable.sync_type) << "},\n";
     }
@@ -4333,8 +4334,8 @@ NativeModelCode makeNativeModelCpp(const Config& config,
         out << "        mate::abi::GeneratedParamMetadata{"
             << cppString(param.module_path) << ", "
             << cppString(param.leaf_name) << ", "
-            << param.type.width << ", "
-            << (param.type.isSigned() ? "true" : "false") << ", "
+            << param.type.packedElementWidth() << ", "
+            << (isSigned(param.type) ? "true" : "false") << ", "
             << "std::span<const uint64_t>(kParamWords" << i << ")},\n";
     }
     out << "    };\n";

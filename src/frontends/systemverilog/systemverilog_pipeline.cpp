@@ -701,8 +701,8 @@ MateIR lowerSystemVerilogToMateIR(ExtractedIR& extracted,
                 if (!qualified) {
                     auto* port = findNode(ir.top, signal.name);
                     if (port && !port->loc && signal.type.syntax &&
-                        (port->type.isStruct() || port->type.kind == TypeKind::Union ||
-                         port->type.kind == TypeKind::Enum)) {
+                        (port->type.hasStructBase() || port->type.baseKind() == TypeKind::Union ||
+                         port->type.baseKind() == TypeKind::Enum)) {
                         port->loc = resolveSourceLoc(*signal.type.syntax, sourceManager);
                     }
                     continue;

@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/generate_elaboration.h"
+#include "mateir/type_rules.h"
 
 #include "frontends/systemverilog/elaboration/access_path.h"
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
@@ -67,7 +68,7 @@ static const MemberSyntax* selectCaseGenerateBlock(const CaseGenerateSyntax& cas
         }
     }
     const auto valueOf = [&](const ExpressionSyntax* e) {
-        return evaluateConstantAt(e, context.width, context.isSigned(), params, pkgRegistry,
+        return evaluateConstantAt(e, context.packedElementWidth(), isSigned(context), params, pkgRegistry,
                                   scope, &sm);
     };
     const BitVectorValue selector = valueOf(caseGen.condition);
@@ -305,13 +306,11 @@ static void resolveGenerateScopeDecls(
 
         // Resolve unpacked dimensions from the declarator
         auto unpacked = ResolveDimensions(decl.dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
-        // ResolveDimensions returns [{0,0}] for empty dims — clear it for scalars
-        if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
-            unpacked.clear();
+        dropLegacySingletonUnpackedDimension(unpacked);
         type = composeType(std::move(type), {}, unpacked);
 
         if (isFlop) {
-            if (!type.unpacked_dims.empty())
+            if (!type.unpackedDimensions().empty())
                 throw CompilerError(
                     "Generate-scope flop arrays not yet supported: " + name);
 
@@ -369,7 +368,7 @@ static void resolveGenerateScopeDecls(
             collectAggregateLeafPlan(type, name, {}, localLeafPlan);
             for (auto& leaf : localLeafPlan) {
                 auto* node = ctx.graph.signal(ctx.instance_path, leaf.name);
-                node->value_width = leaf.leaf_type.width;
+                node->value_width = leaf.leaf_type.packedElementWidth();
                 leaf.leaf = node;
             }
             ModuleNodeBinding binding;

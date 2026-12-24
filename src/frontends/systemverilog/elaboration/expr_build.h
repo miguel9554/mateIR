@@ -35,7 +35,6 @@ const Type* lookupDeclaredTypeWithSuffix(const std::string& baseName,
                                          const ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc);
 
-int64_t packedSuffixWidth(const Type& type, size_t fromDim);
 
 ExprValue exprValueFromIdentifier(const std::string& baseName,
                                          const std::optional<SourceLoc>& loc,

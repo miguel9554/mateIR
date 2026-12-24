@@ -221,19 +221,19 @@ json dimsJson(const std::vector<mate::Dimension>& dims) {
 
 json typeJson(const mate::Type& t) {
     json o = json::object();
-    switch (t.kind) {
+    switch (t.baseKind()) {
         case mate::TypeKind::Integer: o["kind"] = "integer"; break;
         case mate::TypeKind::Enum: o["kind"] = "enum"; break;
         case mate::TypeKind::Struct: o["kind"] = "struct"; break;
         case mate::TypeKind::Union: o["kind"] = "union"; break;
     }
-    o["width"] = t.width;
+    o["width"] = reportedTypeWidth(t);
     o["signed"] = t.integralSigned();
-    o["packed_dims"] = dimsJson(t.packed_dims);
-    o["unpacked_dims"] = dimsJson(t.unpacked_dims);
-    if (const auto* e = std::get_if<mate::EnumInfo>(&t.metadata)) o["type_name"] = e->type_name;
-    if (const auto* s = std::get_if<mate::StructInfo>(&t.metadata)) o["type_name"] = s->type_name;
-    if (const auto* u = std::get_if<mate::UnionInfo>(&t.metadata)) o["type_name"] = u->type_name;
+    o["packed_dims"] = dimsJson(t.packedDimensions());
+    o["unpacked_dims"] = dimsJson(t.unpackedDimensions());
+    if (const auto* e = std::get_if<mate::EnumInfo>(&t.baseMetadata())) o["type_name"] = e->type_name;
+    if (const auto* s = std::get_if<mate::StructInfo>(&t.baseMetadata())) o["type_name"] = s->type_name;
+    if (const auto* u = std::get_if<mate::UnionInfo>(&t.baseMetadata())) o["type_name"] = u->type_name;
     return o;
 }
 

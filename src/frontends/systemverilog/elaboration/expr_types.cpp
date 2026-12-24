@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/expr_types.h"
+#include "mateir/type_rules.h"
 
 #include "util/source_loc.h"
 
@@ -71,7 +72,7 @@ std::optional<OperatorForm> operatorForm(SyntaxKind kind) {
 
 static void requireWidth(std::string_view op, const Type& operand,
                          const std::optional<SourceLoc>& loc) {
-    if (operand.width <= 0) {
+    if (operand.hasUnpackedStructBase() || operand.packedElementWidth() <= 0) {
         throw CompilerError(
             std::format("no IEEE type rule for operand of '{}': operand has no width", op), loc);
     }
@@ -81,34 +82,34 @@ Type selfArithmetic(std::string_view op, const Type& lhs, const Type& rhs,
                     const std::optional<SourceLoc>& loc) {
     requireWidth(op, lhs, loc);
     requireWidth(op, rhs, loc);
-    return Type::makeInteger(std::max(lhs.width, rhs.width), lhs.isSigned() && rhs.isSigned());
+    return Type::makeInteger(std::max(lhs.packedElementWidth(), rhs.packedElementWidth()), isSigned(lhs) && isSigned(rhs));
 }
 
 Type selfUnary(std::string_view op, const Type& operand, const std::optional<SourceLoc>& loc) {
     requireWidth(op, operand, loc);
-    return Type::makeInteger(operand.width, operand.isSigned());
+    return Type::makeInteger(operand.packedElementWidth(), isSigned(operand));
 }
 
 Type selfShift(std::string_view op, const Type& lhs, const std::optional<SourceLoc>& loc) {
     requireWidth(op, lhs, loc);
-    return Type::makeInteger(lhs.width, lhs.isSigned());
+    return Type::makeInteger(lhs.packedElementWidth(), isSigned(lhs));
 }
 
 Type selfPower(std::string_view op, const Type& lhs, const std::optional<SourceLoc>& loc) {
     requireWidth(op, lhs, loc);
-    return Type::makeInteger(lhs.width, lhs.isSigned());
+    return Type::makeInteger(lhs.packedElementWidth(), isSigned(lhs));
 }
 
 Type compareContext(std::string_view op, const Type& lhs, const Type& rhs,
                     const std::optional<SourceLoc>& loc) {
     requireWidth(op, lhs, loc);
     requireWidth(op, rhs, loc);
-    return Type::makeInteger(std::max(lhs.width, rhs.width), lhs.isSigned() && rhs.isSigned());
+    return Type::makeInteger(std::max(lhs.packedElementWidth(), rhs.packedElementWidth()), isSigned(lhs) && isSigned(rhs));
 }
 
 Type selfSignCast(bool makeSigned, const Type& operand, const std::optional<SourceLoc>& loc) {
     requireWidth(makeSigned ? "signed'" : "unsigned'", operand, loc);
-    return Type::makeInteger(operand.width, makeSigned);
+    return Type::makeInteger(operand.packedElementWidth(), makeSigned);
 }
 
 Type selfOneBit() { return Type::makeInteger(1, false); }
@@ -127,7 +128,7 @@ Type selfSizeCast(int width, const Type& operand) {
 
 Type selfFlattened(const Type& type, const std::optional<SourceLoc>& loc) {
     requireWidth("value", type, loc);
-    return Type::makeInteger(type.width, false);
+    return Type::makeInteger(type.packedElementWidth(), false);
 }
 
 static bool g_checkEnabled = false;
@@ -142,7 +143,7 @@ void setCheckEnabled(bool enabled) { g_checkEnabled = enabled; }
 bool checkEnabled() { return g_checkEnabled; }
 
 static std::string describe(const Type& t) {
-    return std::format("{}{}", t.width, t.isSigned() ? "s" : "u");
+    return std::format("{}{}", t.packedElementWidth(), isSigned(t) ? "s" : "u");
 }
 
 void recordExpr(std::string_view syntaxKind, const DFGNode& node, const Type& ieeeType) {
@@ -159,7 +160,7 @@ void compareRecorded(const DFG& graph, std::string_view passName) {
         if (it == g_recorded.end()) continue;
         bool matched = false;
         for (const auto& r : it->second) {
-            if (r.type.width == n.width()) {  // node types are width-only
+            if (r.type.packedElementWidth() == n.width()) {  // node types are width-only
                 matched = true;
                 break;
             }

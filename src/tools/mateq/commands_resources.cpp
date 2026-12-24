@@ -176,7 +176,7 @@ CmdResult cmdResources(const Index& ix, const Args& a) {
     for (int i = 0; i < ninst; ++i) {
         for (const auto& f : ix.insts[i].mod->flops) {
             own[i].flops += 1;
-            own[i].flop_bits += static_cast<size_t>(f.type.width);
+            own[i].flop_bits += static_cast<size_t>(reportedTypeWidth(f.type));
         }
     }
 
@@ -239,7 +239,7 @@ CmdResult cmdResources(const Index& ix, const Args& a) {
             if (o.kind != Kind::Flop) continue;
             json f = json::object();
             f["ref"] = o.ref;
-            f["width"] = o.flop->type.width;
+            f["width"] = reportedTypeWidth(o.flop->type);
             flops.push_back(std::move(f));
         }
         row["flops"] = std::move(flops);

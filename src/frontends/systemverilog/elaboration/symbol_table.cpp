@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/symbol_table.h"
+#include "mateir/type_rules.h"
 
 #include <algorithm>
 #include <sstream>
@@ -409,15 +410,12 @@ std::vector<PathToken> splitName(const std::string& name) {
 // level of that type.
 std::optional<Type> stepType(const Type& type, const std::string& step) {
     if (step.size() >= 2 && step.front() == '.') {
-        if (!type.isSingleStruct()) return std::nullopt;
-        const std::string field = step.substr(1);
-        for (const auto& f : type.structInfo().fields) {
-            if (f.name == field) return *f.type;
-        }
+        if (!type.isStructType()) return std::nullopt;
+        if (const auto* field = findField(type, std::string_view(step).substr(1))) return *field->type;
         return std::nullopt;
     }
     if (step.size() >= 3 && step.front() == '[' && step.back() == ']') {
-        if (!type.hasElementLeaves()) return std::nullopt;
+        if (!type.usesElementLeaves()) return std::nullopt;
         int64_t index = 0;
         try {
             size_t used = 0;
@@ -426,11 +424,11 @@ std::optional<Type> stepType(const Type& type, const std::string& step) {
         } catch (const std::exception&) {
             return std::nullopt;
         }
-        const Dimension dim = type.outerDim();
+        const Dimension dim = indexRange(type);
         if (index < std::min(dim.left, dim.right) || index > std::max(dim.left, dim.right)) {
             return std::nullopt;
         }
-        return type.elementType();
+        return indexedType(type);
     }
     return std::nullopt;
 }
@@ -468,9 +466,7 @@ SymbolTable::LeafResolution SymbolTable::resolveLeaf(ScopeId from, const std::st
             type = stepType(*type, name.substr(tokens[i].begin, tokens[i].end - tokens[i].begin));
         }
         const Type* result = nullptr;
-        if (type && !type->hasElementLeaves() && !type->isStruct()) {
-            // Module stores a leaf as a scalar: no unpacked dims.
-            type->unpacked_dims.clear();
+        if (type && !type->usesElementLeaves() && !type->hasStructBase()) {
             derived_.push_back(std::move(*type));
             result = &derived_.back();
         }
@@ -485,7 +481,7 @@ std::optional<TargetKey> SymbolTable::resolveTarget(ScopeId from, const std::str
     if (name.size() > 2 && name.ends_with(".d")) {
         const LeafResolution stem = resolveLeaf(from, name.substr(0, name.size() - 2), loc);
         if (stem.base && stem.base->kind == SymKind::Flop && stem.type &&
-            !stem.type->isStruct() && !stem.type->hasElementLeaves()) {
+            !stem.type->hasStructBase() && !stem.type->usesElementLeaves()) {
             return TargetKey{stem.base->id, stem.suffix, TargetRole::FlopD};
         }
     }
@@ -517,13 +513,13 @@ std::string SymbolTable::qualifiedLeafName(const TargetKey& key) const {
 }
 
 bool sameDeclaredType(const Type& a, const Type& b) {
-    if (a.kind != b.kind || a.width != b.width || a.packed_dims != b.packed_dims ||
-        a.unpacked_dims != b.unpacked_dims || a.isSigned() != b.isSigned()) {
+    if (a.baseKind() != b.baseKind() || a.packedElementWidth() != b.packedElementWidth() || a.packedDimensions() != b.packedDimensions() ||
+        a.unpackedDimensions() != b.unpackedDimensions() || isSigned(a) != isSigned(b)) {
         return false;
     }
-    if (a.kind == TypeKind::Enum) return a.enumInfo().type_name == b.enumInfo().type_name;
-    if (a.kind == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
-    if (a.kind == TypeKind::Struct) {
+    if (a.baseKind() == TypeKind::Enum) return a.enumInfo().type_name == b.enumInfo().type_name;
+    if (a.baseKind() == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
+    if (a.baseKind() == TypeKind::Struct) {
         return a.structInfo().type_identity == b.structInfo().type_identity;
     }
     return true;
@@ -532,9 +528,9 @@ bool sameDeclaredType(const Type& a, const Type& b) {
 std::string describeType(const Type& t) {
     std::ostringstream os;
     t.print(os);
-    os << " w=" << t.width;
-    if (t.kind == TypeKind::Struct) os << " identity=" << t.structInfo().type_identity;
-    for (const auto& d : t.unpacked_dims) os << " unpacked[" << d.left << ":" << d.right << "]";
+    os << " w=" << t.packedElementWidth();
+    if (t.baseKind() == TypeKind::Struct) os << " identity=" << t.structInfo().type_identity;
+    for (const auto& d : t.unpackedDimensions()) os << " unpacked[" << d.left << ":" << d.right << "]";
     return os.str();
 }
 

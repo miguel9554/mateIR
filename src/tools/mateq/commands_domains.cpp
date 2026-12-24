@@ -379,7 +379,7 @@ json objRow(const Obj& o) {
     r["ref"] = o.ref;
     r["kind"] = kindName(o.kind);
     if (o.kind == Kind::Port) r["direction"] = roleName(o.mn->role);
-    r["width"] = o.kind == Kind::Flop ? o.flop->type.width : o.mn->type.width;
+    r["width"] = o.kind == Kind::Flop ? reportedTypeWidth(o.flop->type) : reportedTypeWidth(o.mn->type);
     r["domain"] = domainString(o.kind == Kind::Flop ? flopDomain(*o.flop) : o.mn->sync_type);
     r["loc"] = locJson(objLoc(o));
     return r;

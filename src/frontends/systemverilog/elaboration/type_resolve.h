@@ -61,6 +61,8 @@ Type resolveNamedType(
     const PackageRegistry* pkgRegistry,
     const slang::SourceManager* sm);
 
+void dropLegacySingletonUnpackedDimension(std::vector<Dimension>& dims);
+
 std::vector<Dimension> ResolveDimensions(
     const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>& dimensionsSyntaxList,
     const ParameterContext& ctx,

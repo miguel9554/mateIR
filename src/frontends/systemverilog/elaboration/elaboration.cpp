@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/elaboration.h"
+#include "mateir/type_rules.h"
 
 #include "frontends/systemverilog/elaboration/access_path.h"
 #include "frontends/systemverilog/elaboration/constant_eval.h"
@@ -56,8 +57,7 @@ static ModuleNode resolveInterfaceMemberNode(
         const std::vector<Dimension>& interfaceDims) {
     node.name = qualifiedName;
     if (!interfaceDims.empty()) {
-        node.type.unpacked_dims.insert(
-            node.type.unpacked_dims.begin(), interfaceDims.begin(), interfaceDims.end());
+        node.type = node.type.withUnpackedDimensions(interfaceDims);
     }
     return node;
 }
@@ -91,7 +91,7 @@ struct ElaboratedInterfaceScope {
 static void appendInterfaceParamIdentity(std::string& identity, const ConstantValue& value) {
     if (value.isBits()) {
         const auto bits = value.toBitVectorValue();
-        identity += std::format("b{}{}:{}", value.type().width,
+        identity += std::format("b{}{}:{}", value.type().packedElementWidth(),
                                 value.type().integralSigned() ? 's' : 'u', bits.toDecimalString());
     } else if (value.isReal()) {
         identity += std::format("r{:x}", std::bit_cast<uint64_t>(value.asReal().value));
@@ -690,7 +690,7 @@ static void commitBlockDrivers(ResolutionContext& ctx) {
         DFGNode* driver = materializeTarget(ctx, key, state, state.slices.front().loc);
         if (driver) connectTarget(ctx, key, driver);
         const bool singleFullRun = state.slices.size() == 1 && state.slices.front().low == 0 &&
-                                   state.slices.front().high == state.type.width - 1;
+                                   state.slices.front().high == state.type.packedElementWidth() - 1;
         if (singleFullRun && ws.full_origin == ctx.current_write_origin) {
             state.slices.clear();
         }
@@ -783,16 +783,16 @@ static std::string formatMissingPackedRanges(const std::vector<std::pair<int64_t
 
 static void validatePartialTargetFullyDriven(const std::string& targetName,
                                              const PartialTargetState& state) {
-    if (state.type.width <= 0) return;
+    if (state.type.packedElementWidth() <= 0) return;
 
-    std::vector<bool> driven(static_cast<size_t>(state.type.width), false);
+    std::vector<bool> driven(static_cast<size_t>(state.type.packedElementWidth()), false);
     std::optional<SourceLoc> firstLoc;
     for (const auto& slice : state.slices) {
         if (!firstLoc && slice.loc) firstLoc = slice.loc;
-        if (slice.low < 0 || slice.high < slice.low || slice.high >= state.type.width) {
+        if (slice.low < 0 || slice.high < slice.low || slice.high >= state.type.packedElementWidth()) {
             throw CompilerError(
                 std::format("Partial write for packed target '{}' has invalid range [{}:{}] for width {}",
-                            targetName, slice.high, slice.low, state.type.width),
+                            targetName, slice.high, slice.low, state.type.packedElementWidth()),
                 slice.loc);
         }
         for (int64_t bit = slice.low; bit <= slice.high; ++bit) {
@@ -801,7 +801,7 @@ static void validatePartialTargetFullyDriven(const std::string& targetName,
     }
 
     std::vector<std::pair<int64_t, int64_t>> missing;
-    int64_t bit = state.type.width - 1;
+    int64_t bit = state.type.packedElementWidth() - 1;
     while (bit >= 0) {
         if (driven[static_cast<size_t>(bit)]) {
             --bit;
@@ -838,7 +838,7 @@ static bool partialStatesEqual(const PartialTargetState& lhs, const PartialTarge
         if (!a) return true;
         return a->str() == b->str();
     };
-    if (lhs.type.width != rhs.type.width || lhs.type.isSigned() != rhs.type.isSigned()) return false;
+    if (lhs.type.packedElementWidth() != rhs.type.packedElementWidth() || isSigned(lhs.type) != isSigned(rhs.type)) return false;
     if (lhs.slices.size() != rhs.slices.size()) return false;
     for (size_t i = 0; i < lhs.slices.size(); ++i) {
         if (lhs.slices[i].low != rhs.slices[i].low || lhs.slices[i].high != rhs.slices[i].high ||
@@ -884,7 +884,7 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
     sortSlices(state);
     if (state.slices.empty()) return nullptr;
     if (state.slices.size() == 1 && state.slices.front().low == 0 &&
-            state.slices.front().high == state.type.width - 1) {
+            state.slices.front().high == state.type.packedElementWidth() - 1) {
         return state.slices.front().expr;
     }
 
@@ -901,7 +901,7 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
     // Bits of a combinational target this block assigns itself (written later, or by a path not
     // yet merged) are not held by the node: a read of them is an error, and holding them on the
     // node would loop the driver back onto itself.
-    std::vector<bool> mine(static_cast<size_t>(std::max<int64_t>(state.type.width, 0)), false);
+    std::vector<bool> mine(static_cast<size_t>(std::max<int64_t>(state.type.packedElementWidth(), 0)), false);
     const bool anyMine = holdNode && !isSequentialFlopWrite(ctx, key) && blockWriteBits(ctx, key, mine);
 
     auto makeHoldPiece = [&](int64_t low, int64_t high, bool placeholder) -> DFGNode* {
@@ -935,7 +935,7 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
 
     std::vector<DFGNode*> parts;
     parts.reserve(state.slices.size() * 2 + 1);
-    int64_t nextHigh = state.type.width - 1;
+    int64_t nextHigh = state.type.packedElementWidth() - 1;
     for (const auto& slice : state.slices) {
         if (slice.high < 0 || slice.low > nextHigh) continue;
         if (slice.high < nextHigh) {
@@ -948,7 +948,7 @@ static DFGNode* materializeTarget(ResolutionContext& ctx,
         parts.push_back(makeHold(0, nextHigh));
     }
     auto* driver = ctx.graph.concat(parts);
-    driver->value_width = state.type.width;
+    driver->value_width = state.type.packedElementWidth();
     if (loc) driver->loc = *loc;
     return driver;
 }
@@ -1236,8 +1236,8 @@ static std::optional<PartialTargetState> buildXPartialState(
     }
     PartialTargetState state{targetType, {}};
     for (const auto& [lo, hi] : merged) {
-        const bool whole = lo == 0 && hi == targetType.width - 1;
-        auto* x = ctx.graph.x(whole ? targetType.width : static_cast<int>(hi - lo + 1));
+        const bool whole = lo == 0 && hi == targetType.packedElementWidth() - 1;
+        auto* x = ctx.graph.x(whole ? targetType.packedElementWidth() : static_cast<int>(hi - lo + 1));
         if (loc) x->loc = *loc;
         state.slices.push_back({lo, hi, x, std::nullopt, std::nullopt});
     }
@@ -1374,7 +1374,7 @@ static std::optional<PartialTargetState> buildMergedPartialDriver(
     merged.type = targetType;
     std::pair<int64_t, int64_t> undriven;
     auto valueOf = [&](const std::optional<PartialTargetState>& state, int64_t low, int64_t high) {
-        return fillRange(ctx, state ? &*state : nullptr, retained, base, targetType.width, low, high,
+        return fillRange(ctx, state ? &*state : nullptr, retained, base, targetType.packedElementWidth(), low, high,
                          loc, undriven, mergingReturn && isLocalKey(ctx, targetName));
     };
     auto undrivenError = [&] {
@@ -1580,16 +1580,16 @@ static void formatPackedPieces(const std::vector<Dimension>& dims, size_t level,
 // packed value prints the declared selection per dimension (`[1][3:0]`, or `[0:1]` for whole
 // elements, comma-separated when the bits straddle element boundaries).
 static std::string formatBitRange(const Type& type, int64_t high, int64_t low) {
-    if (type.packed_dims.size() == 1 && type.packed_dims.front().size() == type.width) {
-        const Dimension& dim = type.packed_dims.front();
+    if (type.packedDimensions().size() == 1 && type.packedDimensions().front().size() == type.packedElementWidth()) {
+        const Dimension dim = type.packedDimensions().front();
         high = declaredIndex(dim, high);
         low = declaredIndex(dim, low);
-    } else if (type.packed_dims.size() > 1) {
+    } else if (type.packedDimensions().size() > 1) {
         int64_t total = 1;
-        for (const auto& dim : type.packed_dims) total *= dim.size();
-        if (total == type.width) {
+        for (const auto& dim : type.packedDimensions()) total *= dim.size();
+        if (total == type.packedElementWidth()) {
             std::vector<std::string> pieces;
-            formatPackedPieces(type.packed_dims, 0, low, high, "", pieces);
+            formatPackedPieces(type.packedDimensions(), 0, low, high, "", pieces);
             std::string joined;
             for (const auto& piece : pieces) joined += (joined.empty() ? "" : ", ") + piece;
             return joined;
@@ -1744,7 +1744,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
             // No participating state writes the target: it stays as the baseline, which must
             // drive it.
             if (!retained && !base && !(mergingReturn && isLocalKey(ctx, signalName))) {
-                throw undrivenError({targetType.width - 1, 0});
+                throw undrivenError({targetType.packedElementWidth() - 1, 0});
             }
             return std::nullopt;
         }
@@ -1761,7 +1761,7 @@ static void mergeCaseBranches(ResolutionContext& ctx,
             auto it = dataBySlices.find(key);
             if (it == dataBySlices.end()) {
                 DFGNode* data = fillRange(ctx, states[s] ? &*states[s] : nullptr, retained, base,
-                                          targetType.width, low, high, loc, undriven,
+                                          targetType.packedElementWidth(), low, high, loc, undriven,
                                           mergingReturn && isLocalKey(ctx, signalName));
                 if (!data) throw undrivenError(undriven);
                 it = dataBySlices.emplace(std::move(key), data).first;
@@ -1850,7 +1850,7 @@ static DFGNode* normalizeCaseMatchExpr(ResolutionContext& ctx,
                                        const BitVectorValue& selectorValue,
                                        const std::optional<SourceLoc>& loc) {
     ExprValue raw = buildScalarExprValue(expr, ctx);
-    if (raw.type.width != 1 || !raw.type.unpacked_dims.empty()) {
+    if (raw.type.packedElementWidth() != 1 || !raw.type.unpackedDimensions().empty()) {
         throw CompilerError("Constant-expression case items must be scalar 1-bit expressions", loc);
     }
     DFGNode* value = lowerTruth(raw, ctx, loc);
@@ -2030,9 +2030,9 @@ std::shared_ptr<const UnassignedRead> unassignedBits(const ResolutionContext& ct
     }
     const bool haveRuns = runs && !runs->slices.empty();
     const Type* type = declType ? declType : (haveRuns ? &runs->type : nullptr);
-    if (!type || type->width <= 0) return nullptr;
+    if (!type || type->packedElementWidth() <= 0) return nullptr;
     const bool local = isLocalKey(ctx, key);
-    std::vector<bool> expected(static_cast<size_t>(type->width), false);
+    std::vector<bool> expected(static_cast<size_t>(type->packedElementWidth()), false);
     if (local || wholeTarget) {
         expected.assign(expected.size(), true);
     } else if (!blockWriteBits(ctx, key, expected)) {
@@ -2050,14 +2050,14 @@ std::shared_ptr<const UnassignedRead> unassignedBits(const ResolutionContext& ct
                 continue;
             }
             for (int64_t bit = std::max<int64_t>(slice.low, 0);
-                 bit <= std::min<int64_t>(slice.high, type->width - 1); ++bit) {
+                 bit <= std::min<int64_t>(slice.high, type->packedElementWidth() - 1); ++bit) {
                 written[static_cast<size_t>(bit)] = true;
             }
         }
     }
     out->name = name;
     out->type = *type;
-    int64_t bit = type->width - 1;
+    int64_t bit = type->packedElementWidth() - 1;
     auto missing = [&](int64_t b) { return expected[static_cast<size_t>(b)] && !written[static_cast<size_t>(b)]; };
     while (bit >= 0) {
         if (!missing(bit)) {
@@ -2129,7 +2129,7 @@ static void writeWholeTarget(ResolutionContext& ctx,
     auto& writeState = ctx.write_env->targets[key];
     const Type type = !writeState.runs.slices.empty() ? writeState.runs.type
                                                       : lookupTargetTypeOrThrow(key, ctx, loc);
-    if (type.width <= 0) {
+    if (type.packedElementWidth() <= 0) {
         throw CompilerError("Whole write to '" + targetName + "', which has no bits", loc);
     }
     PartialTargetState& state = writeState.runs;
@@ -2137,10 +2137,10 @@ static void writeWholeTarget(ResolutionContext& ctx,
     if (isLocalKey(ctx, key)) {
         // A subroutine local has no ownership to check: the write replaces every run.
         state.slices.clear();
-        state.slices.push_back({0, type.width - 1, expr, ctx.current_write_origin, loc});
-        recordWritten(ctx, key, 0, type.width - 1);
+        state.slices.push_back({0, type.packedElementWidth() - 1, expr, ctx.current_write_origin, loc});
+        recordWritten(ctx, key, 0, type.packedElementWidth() - 1);
     } else {
-        setPartialSlice(ctx, key, 0, type.width - 1, expr, loc);
+        setPartialSlice(ctx, key, 0, type.packedElementWidth() - 1, expr, loc);
     }
     publishTarget(ctx, key, state, loc);
 }
@@ -2161,13 +2161,13 @@ static DFGNode* indexAtCompareWidth(ResolutionContext& ctx, DFGNode* idxNode, co
                                     const std::optional<SourceLoc>& loc) {
     int need = 1;
     while (need < 62 && (maxConst >> need) != 0) ++need;
-    const int idxWidth = idxType.width;
-    const bool isSigned = idxType.isSigned();
-    if (isSigned) ++need;
+    const int idxWidth = idxType.packedElementWidth();
+    const bool indexSigned = isSigned(idxType);
+    if (indexSigned) ++need;
     const int target = std::max({idxWidth, need, minWidth});
     if (target == idxWidth) return idxNode;
     const int extra = target - idxWidth;
-    if (isSigned) {
+    if (indexSigned) {
         std::vector<int64_t> indices;
         indices.reserve(static_cast<size_t>(target));
         for (int b = 0; b < idxWidth; ++b) indices.push_back(b);
@@ -2207,8 +2207,8 @@ static DFGNode* constantAtWidth(ResolutionContext& ctx, int64_t value, int width
 // Keep the shift-based muxes for an unsigned index with a provable base
 // offset, such as `{lane, 2'b0} + 8`. The add must also be unable to wrap.
 static int64_t runtimeIndexLowerBound(const ExprValue& index) {
-    const int width = index.type.width;
-    if (index.type.isSigned() && width > 0) {
+    const int width = index.type.packedElementWidth();
+    if (isSigned(index.type) && width > 0) {
         return width >= 64 ? std::numeric_limits<int64_t>::min()
                            : -(int64_t{1} << (width - 1));
     }
@@ -2378,8 +2378,8 @@ static WriteSelection resolveWriteSelection(const AccessPath& access, const std:
     }
     if (!access.steps.empty() && access.steps.back().kind != AccessStep::Kind::Index &&
             access.steps.back().kind != AccessStep::Kind::Member) {
-        result.structArrayRange = location->type.isStruct() && !location->type.packed_dims.empty();
-        result.unpackedArrayRange = !location->type.unpacked_dims.empty();
+        result.structArrayRange = location->type.hasStructBase() && !location->type.packedDimensions().empty();
+        result.unpackedArrayRange = !location->type.unpackedDimensions().empty();
     }
     if (!location->dynamic.empty()) {
         result.dynamicRoot = root;
@@ -2392,7 +2392,7 @@ static WriteSelection resolveWriteSelection(const AccessPath& access, const std:
         // comes from the same Place as the general segmented write.
         const bool element = term.op == SelectOp::Element;
         if (location->dynamic.size() == 1 && first == std::prev(prefixes.end()) &&
-                (!prefix.type.isAggregate() || (element && result.inUnionView)) &&
+                (!prefix.type.usesAggregateStorage() || (element && result.inUnionView)) &&
                 !term.unpacked && result.claimSegments.size() == 1 &&
                 (element || (term.stride == 1 && term.descending() &&
                              !prefix.packedSelection))) {
@@ -2415,10 +2415,10 @@ static WriteSelection resolveWriteSelection(const AccessPath& access, const std:
         result.indexedTargetType = leaf.leaf_type;
         result.rangeLow = part.leafLow;
         result.rangeHigh = part.leafLow + part.width - 1;
-        result.hasRangeSelect = part.leafLow || part.width != leaf.leaf_type.width ||
-            (!location->type.isAggregate() && location->packedSelection && !result.inUnionView);
+        result.hasRangeSelect = part.leafLow || part.width != leaf.leaf_type.packedElementWidth() ||
+            (!location->type.usesAggregateStorage() && location->packedSelection && !result.inUnionView);
     } else {
-        result.hasRangeSelect = !location->type.isAggregate();
+        result.hasRangeSelect = !location->type.usesAggregateStorage();
     }
     return result;
 }
@@ -2431,7 +2431,7 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
     Place valuePlace = place;
     valuePlace.lowBit = 0;
     valuePlace.dynamic.clear();
-    const bool aggregate = place.type.isAggregate() && !inUnionView;
+    const bool aggregate = place.type.usesAggregateStorage() && !inUnionView;
     const auto rhsLayout = inUnionView ? std::vector<LeafSegment>{{0, 0, place.width, 0}}
                                       : segments(place.type, valuePlace, &plan);
     std::vector<DFGNode*> values;
@@ -2439,7 +2439,7 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
         const bool bySize = rhs.range_value || outerBySize;
         bool compatible = sameAggregateStructTypedefShape(place.type, rhs.type, bySize);
         if (!typeContainsStructValue(place.type) && !typeContainsStructValue(rhs.type)) {
-            compatible = sameUnpackedShape(place.type.unpacked_dims, rhs.type.unpacked_dims, bySize);
+            compatible = sameUnpackedShape(place.type.unpackedDimensions(), rhs.type.unpackedDimensions(), bySize);
         }
         if (!compatible || rhs.leaves.size() != plan.size() || rhs.leaf_types.size() != plan.size()) {
             throw CompilerError("Dynamic assignment shape mismatch", loc);
@@ -2450,17 +2450,17 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
         }
     } else {
         ExprValue value = rhs;
-        if (!value.scalar && rhs.type.isPackedStruct() && rhs.type.unpacked_dims.empty() &&
+        if (!value.scalar && rhs.type.hasPackedStructBase() && rhs.type.unpackedDimensions().empty() &&
             !rhs.leaves.empty()) {
             value.scalar = ctx.graph.concat(rhs.leaves);
-            value.scalar->value_width = rhs.type.width;
+            value.scalar->value_width = rhs.type.packedElementWidth();
             value.scalar->loc = loc;
-            value.type = Type::makeInteger(rhs.type.width, false);
+            value.type = Type::makeInteger(rhs.type.packedElementWidth(), false);
         }
-        if (!value.scalar || !place.type.unpacked_dims.empty() || place.type.isUnpackedStruct()) {
+        if (!value.scalar || !place.type.unpackedDimensions().empty() || place.type.isUnpackedStruct()) {
             throw CompilerError("Dynamic assignment requires a compatible value", loc);
         }
-        const Type target = place.type.isStruct() ? Type::makeInteger(place.type.width, false) : place.type;
+        const Type target = place.type.hasStructBase() ? Type::makeInteger(place.type.packedElementWidth(), false) : place.type;
         value = coerceAssignmentExprToWidth(ctx, value, target, loc);
         for (const auto& part : rhsLayout) {
             values.push_back(sliceWriteSegment(ctx, value.scalar, part.valueLow, part.width, loc));
@@ -2472,10 +2472,10 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
     int selectorWidth = 0;
     for (const auto& term : place.dynamic) {
         auto index = firstIndex && indices.empty() ? *firstIndex : buildScalarExprValue(term.index, ctx);
-        if (!index.scalar || index.type.width <= 0 || index.type.isAggregate()) {
+        if (!index.scalar || index.type.packedElementWidth() <= 0 || index.type.usesAggregateStorage()) {
             throw CompilerError("Dynamic select index must be a scalar integral expression", loc);
         }
-        if (__builtin_add_overflow(selectorWidth, index.type.width, &selectorWidth)) {
+        if (__builtin_add_overflow(selectorWidth, index.type.packedElementWidth(), &selectorWidth)) {
             throw CompilerError("Dynamic index width exceeds the supported limit", loc);
         }
         selectors.push_back(index.scalar);
@@ -2516,16 +2516,16 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
             for (int64_t low = start; low < end; ++low) {
                 const int64_t index = term.indexAt(low);
                 bool representable = true;
-                if (type.isSigned() && type.width < 64) {
-                    const int64_t half = int64_t{1} << (type.width - 1);
+                if (isSigned(type) && type.packedElementWidth() < 64) {
+                    const int64_t half = int64_t{1} << (type.packedElementWidth() - 1);
                     representable = index >= -half && index < half;
-                } else if (!type.isSigned()) {
-                    representable = index >= 0 && (type.width >= 63 || index < (int64_t{1} << type.width));
+                } else if (!isSigned(type)) {
+                    representable = index >= 0 && (type.packedElementWidth() >= 63 || index < (int64_t{1} << type.packedElementWidth()));
                 }
                 const bool keyed = reachable && representable;
                 if (!keyed && !ctx.is_sequential) continue;
                 if (keyed) {
-                    keyParts.push_back(BitVectorValue::fromI64(index, 64, true).resized(type.width, true));
+                    keyParts.push_back(BitVectorValue::fromI64(index, 64, true).resized(type.packedElementWidth(), true));
                 }
                 self(self, at + 1, offset + low * term.stride, lower, upper, keyed);
                 if (keyed) keyParts.pop_back();
@@ -2653,7 +2653,7 @@ static void rememberInlineCompound(InlineFormalValues& values, const TargetKey& 
         if (!operand->hasWidth() || operand->width() <= 0) return std::nullopt;
         if (operand->kind() == DFGOp::CONST) return operand->constValue();
         for (const auto& [version, value] : values.constants) {
-            if (version.second == operand && value.type().width == operand->width()) {
+            if (version.second == operand && value.type().packedElementWidth() == operand->width()) {
                 return value.toBitVectorValue();
             }
         }
@@ -2752,8 +2752,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             throw CompilerError("Whole-array assignment element count mismatch", assignLoc);
         }
 
-        Type elementType = arrayType;
-        elementType.unpacked_dims.clear();
+        const Type elementType = arrayType.withoutUnpackedDimensions();
 
         for (size_t i = 0; i < suffixes.size(); ++i) {
             DFGNode* elemNode = coerceAssignmentExprToWidth(ctx, elementDrivers[i],
@@ -2787,12 +2786,12 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                    : *netTarget;
         const auto* declaredType = sliceTarget ? nullptr
             : lookupDeclaredType(baseName, ctx, assignLoc);
-        if (!declaredType || declaredType->unpacked_dims.empty() || typeContainsStructValue(*declaredType)) {
+        if (!declaredType || declaredType->unpackedDimensions().empty() || typeContainsStructValue(*declaredType)) {
             // Struct-literal assignment patterns are handled below after full LHS normalization.
         } else {
 
             const auto suffixes = unpackedIndexSuffixes(*declaredType);
-            const auto indices = enumerateIndices(declaredType->unpacked_dims.front());
+            const auto indices = enumerateIndices(declaredType->unpackedDimensions().front());
             std::vector<ExprValue> elementDrivers(suffixes.size());
             auto& patternExpr = right->as<AssignmentPatternExpressionSyntax>();
 
@@ -2803,7 +2802,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 std::vector<ExprValue> collected;
                 std::function<void(const ExpressionSyntax*, const Type&)> collectLeafDrivers =
                     [&](const ExpressionSyntax* elemExpr, const Type& elemType) {
-                        if (elemType.unpacked_dims.empty()) {
+                        if (elemType.unpackedDimensions().empty()) {
                             collected.push_back(buildScalarExprValue(elemExpr, ctx));
                             return;
                         }
@@ -2819,9 +2818,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                                 assignLoc);
                         }
                         const auto& nested = nestedExpr.pattern->as<SimpleAssignmentPatternSyntax>();
-                        Type innerType = elemType;
-                        const auto dim = innerType.unpacked_dims.front();
-                        innerType.unpacked_dims.erase(innerType.unpacked_dims.begin());
+                        const auto dim = indexRange(elemType);
+                        const Type innerType = indexedType(elemType);
                         const size_t count =
                             static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
                         if (nested.items.size() != count) {
@@ -2843,7 +2841,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 }
                 elementDrivers = std::move(collected);
             } else if (patternExpr.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
-                if (declaredType->unpacked_dims.size() != 1) {
+                if (declaredType->unpackedDimensions().size() != 1) {
                     throw CompilerError(
                         "Keyed assignment patterns are currently supported only for 1-D unpacked arrays",
                         assignLoc);
@@ -2954,14 +2952,16 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             checkInterfaceTarget(path.root);
             auto selection = resolveWriteSelection(path, path.root.name, assignLoc, ctx);
             if (selection.staticSegments.empty() || !selection.currentSelectedType ||
-                !selection.currentSelectedType->unpacked_dims.empty() ||
+                !selection.currentSelectedType->unpackedDimensions().empty() ||
                 selection.currentSelectedType->isUnpackedStruct()) {
                 throw CompilerError("LHS concatenation requires a static packed target",
                                     resolveSourceLoc(expr, ctx.sm));
             }
-            totalWidth += selection.currentSelectedType->width;
+            totalWidth = checkedTypeWidth(
+                static_cast<int64_t>(totalWidth) + selection.currentSelectedType->packedElementWidth(),
+                assignLoc);
             const bool plain = expr.kind == SyntaxKind::IdentifierName &&
-                               !selection.currentSelectedType->isAggregate();
+                               !selection.currentSelectedType->usesAggregateStorage();
             elements.push_back({path.root.name, std::move(selection), plain});
         };
         collect(*left);
@@ -2970,14 +2970,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         } else if (rhsNeedsAssignmentPatternContext) {
             RHSvalue = buildExprValue(right, ctx);
         }
-        if (RHSvalue.type.isPackedStruct() && RHSvalue.type.unpacked_dims.empty()) {
+        if (RHSvalue.type.hasPackedStructBase() && RHSvalue.type.unpackedDimensions().empty()) {
             RHSvalue = scalarizeExprValue(std::move(RHSvalue), assignLoc, ctx);
         }
         if (!RHSvalue.scalar || RHSvalue.type.isUnpackedStruct() ||
-            !RHSvalue.type.unpacked_dims.empty()) {
+            !RHSvalue.type.unpackedDimensions().empty()) {
             throw CompilerError("LHS concatenation requires a packed RHS", assignLoc);
         }
-        if (RHSvalue.fill_literal || RHSvalue.type.width < totalWidth) {
+        if (RHSvalue.fill_literal || RHSvalue.type.packedElementWidth() < totalWidth) {
             RHSvalue = coerceAssignmentExprToWidth(
                 ctx, RHSvalue, Type::makeInteger(totalWidth, false), assignLoc);
         }
@@ -3003,7 +3003,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             std::ranges::any_of(elements, [](const Element& elem) { return !elem.plain; });
         int64_t bitOffset = totalWidth;
         for (const auto& elem : elements) {
-            bitOffset -= elem.selection.currentSelectedType->width;
+            bitOffset -= elem.selection.currentSelectedType->packedElementWidth();
             for (const auto& [part, leaf] : elem.selection.staticSegments) {
                 const int64_t low = bitOffset + part.valueLow;
                 DFGNode* slice;
@@ -3045,7 +3045,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
     if (path.steps.empty()) {
         if (const auto* declaredType = lookupDeclaredType(baseName, ctx, assignLoc);
-            declaredType && !declaredType->unpacked_dims.empty()) {
+            declaredType && !declaredType->unpackedDimensions().empty()) {
             // Deferred assignment patterns are normally built after full LHS
             // normalization, but this whole-array path returns early — build
             // the RHS against the declared array type here.
@@ -3057,7 +3057,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 RHSvalue = buildExprValue(right, ctx);
                 RHSexprNode = RHSvalue.scalar;
             }
-            if (!sameUnpackedShape(declaredType->unpacked_dims, RHSvalue.type.unpacked_dims,
+            if (!sameUnpackedShape(declaredType->unpackedDimensions(), RHSvalue.type.unpackedDimensions(),
                                    RHSvalue.range_value) ||
                     RHSvalue.leaves.size() != aggregateValueLeafCount(*declaredType)) {
                 throw CompilerError("Whole-array assignment shape mismatch (dims/leaf count)", assignLoc);
@@ -3078,8 +3078,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 return;
             }
 
-            Type elementType = *declaredType;
-            elementType.unpacked_dims.clear();
+            const Type elementType = declaredType->withoutUnpackedDimensions();
             const auto suffixes = unpackedIndexSuffixes(*declaredType);
             std::vector<AggregateLeafBinding> elementPlan;
             collectAggregateLeafPlan(elementType, "", {}, elementPlan);
@@ -3141,7 +3140,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         const bool clipsLow = dynamicStep.op == SelectOp::IndexedUp && dynamicStep.count > 1 &&
                               runtimeIndexLowerBound(indexValue) < dynamicStep.dimension.right;
         const bool mayWrap = dynamicStep.dimension.right < 0 &&
-                             !dynamicIndexType.isSigned() && dynamicIndexType.width >= 32;
+                             !isSigned(dynamicIndexType) && dynamicIndexType.packedElementWidth() >= 32;
         if (hasDynamicRangeSelect && (clipsLow || mayWrap)) {
             firstRuntimeIndex = std::move(indexValue);
             hasDynamicRangeSelect = false;
@@ -3163,9 +3162,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     const auto& assignmentTargetType = currentSelectedType;
     if (rhsNeedsAssignmentPatternContext) {
         auto isPackedArrayTarget = [&]() {
-            return assignmentTargetType && !assignmentTargetType->isStruct() &&
-                   assignmentTargetType->unpacked_dims.empty() &&
-                   !assignmentTargetType->packed_dims.empty();
+            return assignmentTargetType && !assignmentTargetType->hasStructBase() &&
+                   assignmentTargetType->unpackedDimensions().empty() &&
+                   !assignmentTargetType->packedDimensions().empty();
         };
         if ((!hasRangeSelect || inUnionView) && assignmentTargetType &&
             (typeContainsStructValue(*assignmentTargetType) || isPackedArrayTarget() ||
@@ -3187,12 +3186,12 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
     }
     if (rhsChainNeedsTarget) {
-        if (assignmentTargetType && assignmentTargetType->width > 0 &&
-            !assignmentTargetType->isStruct() && assignmentTargetType->unpacked_dims.empty() &&
+        if (assignmentTargetType && assignmentTargetType->packedElementWidth() > 0 &&
+            !assignmentTargetType->hasStructBase() && assignmentTargetType->unpackedDimensions().empty() &&
             !assignmentTargetType->isEnum()) {
             RHSvalue = buildScalarInContext(right, *assignmentTargetType, ctx);
-        } else if (assignmentTargetType && (!hasRangeSelect || inUnionView) && assignmentTargetType->isPackedStruct() &&
-                   assignmentTargetType->unpacked_dims.empty() &&
+        } else if (assignmentTargetType && (!hasRangeSelect || inUnionView) && assignmentTargetType->hasPackedStructBase() &&
+                   assignmentTargetType->unpackedDimensions().empty() &&
                    (right->kind != SyntaxKind::ConditionalExpression ||
                     conditionalHasChainArm(right->as<ConditionalExpressionSyntax>()))) {
             // (a bare `c ? x : y` of leaves keeps the struct-conditional path below)
@@ -3215,7 +3214,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
     }
     if (!hasRangeSelect && !hasDynamicBitSelect && !hasDynamicRangeSelect &&
             !inUnionView && assignmentTargetType &&
-            (assignmentTargetType->hasElementLeaves() || typeContainsStructValue(*assignmentTargetType))) {
+            (assignmentTargetType->usesElementLeaves() || typeContainsStructValue(*assignmentTargetType))) {
         if (ctx.is_sequential && !isFlopName(baseName)) {
             throw CompilerError(
                 std::format("{} NOT a flop and assigned on seq. block", baseName),
@@ -3231,9 +3230,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         const bool outerBySize = structArrayRange || unpackedArrayRange || RHSvalue.range_value;
         bool matches = sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.type, outerBySize);
-        if (!assignmentTargetType->unpacked_dims.empty()) {
-            const auto& lhsDims = assignmentTargetType->unpacked_dims;
-            const auto& rhsDims = RHSvalue.type.unpacked_dims;
+        if (!assignmentTargetType->unpackedDimensions().empty()) {
+            const auto& lhsDims = assignmentTargetType->unpackedDimensions();
+            const auto& rhsDims = RHSvalue.type.unpackedDimensions();
             if (!sameUnpackedShape(lhsDims, rhsDims, outerBySize) ||
                     RHSvalue.leaves.size() != lhsPlan.size()) {
                 throw CompilerError("Whole-array assignment shape mismatch (dims/leaf count)", assignLoc);
@@ -3242,10 +3241,10 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 !typeContainsStructValue(RHSvalue.type)) {
                 matches = true;
                 // A port or output argument needs equivalent element types (§7.6).
-                if (prebuiltRhs && assignmentTargetType->width != RHSvalue.type.width) {
+                if (prebuiltRhs && assignmentTargetType->packedElementWidth() != RHSvalue.type.packedElementWidth()) {
                     throw CompilerError(std::format(
                         "Array element widths differ: {}-bit source, {}-bit target",
-                        RHSvalue.type.width, assignmentTargetType->width), assignLoc);
+                        RHSvalue.type.packedElementWidth(), assignmentTargetType->packedElementWidth()), assignLoc);
                 }
             }
         }
@@ -3256,7 +3255,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                     "whole-struct assignment requires matching typedef names",
                     assignLoc);
             }
-            if (assignmentTargetType->isStruct() && !assignmentTargetType->isPackedStruct()) {
+            if (assignmentTargetType->hasStructBase() && !assignmentTargetType->hasPackedStructBase()) {
                 throw CompilerError(
                     "an integral value cannot be assigned to unpacked struct '" +
                         assignmentTargetType->structInfo().type_name + "' (IEEE 1800-2023 7.2.1)",
@@ -3267,8 +3266,8 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             if (!RHSvalue.scalar) {
                 throw CompilerError("struct/vector assignment is not supported", assignLoc);
             }
-            if (right && assignmentTargetType->isPackedStruct() && !assignmentTargetType->packed_dims.empty() &&
-                RHSvalue.type.width < assignmentTargetType->width) {
+            if (right && assignmentTargetType->hasPackedStructBase() && !assignmentTargetType->packedDimensions().empty() &&
+                RHSvalue.type.packedElementWidth() < assignmentTargetType->packedElementWidth()) {
                 const auto* operand = right;
                 while (operand->kind == SyntaxKind::ParenthesizedExpression) {
                     operand = operand->as<ParenthesizedExpressionSyntax>().expression;
@@ -3282,27 +3281,27 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             }
             // A port or output argument narrower than its target is extended as by any
             // assignment (IEEE 1800-2023 23.3.3).
-            if (prebuiltRhs && assignmentTargetType->isPackedStruct() &&
-                    RHSvalue.type.width < assignmentTargetType->width) {
+            if (prebuiltRhs && assignmentTargetType->hasPackedStructBase() &&
+                    RHSvalue.type.packedElementWidth() < assignmentTargetType->packedElementWidth()) {
                 RHSvalue = coerceAssignmentExprToWidth(
-                    ctx, RHSvalue, Type::makeInteger(assignmentTargetType->width, false), assignLoc);
+                    ctx, RHSvalue, Type::makeInteger(assignmentTargetType->packedElementWidth(), false), assignLoc);
             }
             // Compute each leaf's LSB offset inside the scalar.
             int64_t cursor = 0; // accumulates from LSB end
             std::vector<int64_t> lsbOffsets(lhsPlan.size());
             for (int64_t i = static_cast<int64_t>(lhsPlan.size()) - 1; i >= 0; --i) {
                 lsbOffsets[i] = cursor;
-                cursor += lhsPlan[i].leaf_type.width;
+                cursor += lhsPlan[i].leaf_type.packedElementWidth();
             }
             RHSvalue.leaves.resize(lhsPlan.size());
             RHSvalue.leaf_types.clear();
             for (size_t i = 0; i < lhsPlan.size(); ++i) {
                 int64_t lo = lsbOffsets[i];
-                int64_t hi = lo + lhsPlan[i].leaf_type.width - 1;
+                int64_t hi = lo + lhsPlan[i].leaf_type.packedElementWidth() - 1;
                 auto* loNode = ctx.graph.constant(lo);
                 auto* hiNode = ctx.graph.constant(hi);
                 auto* sliceNode = ctx.graph.slice(RHSvalue.scalar, hiNode, loNode);
-                sliceNode->value_width = lhsPlan[i].leaf_type.width;
+                sliceNode->value_width = lhsPlan[i].leaf_type.packedElementWidth();
                 sliceNode->loc = assignLoc;
                 RHSvalue.leaves[i] = sliceNode;
                 RHSvalue.leaf_types.push_back(lhsPlan[i].leaf_type);
@@ -3340,7 +3339,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             (inUnionView || !assignmentTargetType ||
              !typeContainsStructValue(*assignmentTargetType))) {
         // Struct RHS assigned to a scalar LHS: concatenate field leaves MSB-first.
-        if (RHSvalue.type.isStruct() && !RHSvalue.type.isPackedStruct()) {
+        if (RHSvalue.type.hasStructBase() && !RHSvalue.type.hasPackedStructBase()) {
             throw CompilerError(
                 "an unpacked struct cannot be assigned to a packed vector (IEEE 1800-2023 7.2.1)",
                 assignLoc);
@@ -3349,7 +3348,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             throw CompilerError("struct/vector assignment is not supported", assignLoc);
         }
         RHSexprNode = ctx.graph.concat(RHSvalue.leaves);
-        RHSexprNode->value_width = RHSvalue.type.width;
+        RHSexprNode->value_width = RHSvalue.type.packedElementWidth();
         RHSexprNode->loc = assignLoc;
     }
 
@@ -3357,14 +3356,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         throw CompilerError("Array-valued expression used for scalar assignment", assignLoc);
     }
 
-    if (assignmentTargetType && assignmentTargetType->width > 0) {
+    if (assignmentTargetType && assignmentTargetType->packedElementWidth() > 0) {
         RHSvalue.scalar = RHSexprNode;
         // A struct value assigned to an integral target is read as an unsigned integral vector.
         if (typeContainsStructValue(RHSvalue.type)) {
-            RHSvalue.type = Type::makeInteger(RHSvalue.type.width, false);
+            RHSvalue.type = Type::makeInteger(RHSvalue.type.packedElementWidth(), false);
         }
-        const Type conversionType = inUnionView && assignmentTargetType->isPackedStruct()
-            ? Type::makeInteger(assignmentTargetType->width, false) : *assignmentTargetType;
+        const Type conversionType = inUnionView && assignmentTargetType->hasPackedStructBase()
+            ? Type::makeInteger(assignmentTargetType->packedElementWidth(), false) : *assignmentTargetType;
         RHSvalue = coerceAssignmentExprToWidth(ctx, RHSvalue, conversionType, assignLoc);
         RHSexprNode = RHSvalue.scalar;
     }
@@ -3391,7 +3390,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         const Type& dynamicBitTargetType = dynamicTargetType;
         DFGNode* dynamicBitSelectorNode = dynamicIndexNode;
-        const int64_t totalWidth = dynamicBitTargetType.width;
+        const int64_t totalWidth = dynamicBitTargetType.packedElementWidth();
         const int64_t stride = dynamicStep.stride;
 
         auto sliceOf = [&](DFGNode* source, int64_t low, int64_t width) {
@@ -3404,7 +3403,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
 
         // Per-element MUX nodes keyed by the element's LSB offset.
         std::map<int64_t, DFGNode*> elementDrivers;
-        const int64_t lowIndex = dynamicIndexType.isSigned()
+        const int64_t lowIndex = isSigned(dynamicIndexType)
             ? dynamicStep.lowIndex() : std::max<int64_t>(dynamicStep.lowIndex(), 0);
         const int64_t maxMagnitude = std::max({dynamicStep.highIndex(), -lowIndex - 1, int64_t{0}});
         DFGNode* eqIndexNode = indexAtCompareWidth(ctx, dynamicBitSelectorNode, dynamicIndexType,
@@ -3436,7 +3435,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         }
         if (next > 0) parts.push_back(sliceOf(currentDriver, 0, next));
         DFGNode* result = ctx.graph.concat(parts);
-        result->value_width = dynamicBitTargetType.width;
+        result->value_width = dynamicBitTargetType.packedElementWidth();
         result->loc = assignLoc;
 
         // The result covers the whole target: commit through the single write path so live
@@ -3474,7 +3473,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         const int64_t dynamicRangeWidth = dynamicStep.count;
         const Type& dynamicRangeTargetType = dynamicBeforeType;
         DFGNode* dynamicRangeBaseNode = dynamicIndexNode;
-        const int64_t totalWidth = dynamicRangeTargetType.width;
+        const int64_t totalWidth = dynamicRangeTargetType.packedElementWidth();
         const Type bitType = Type::makeInteger(1, false);
 
         // Zero-extend the RHS with headroom of width-1 bits above the target
@@ -3506,7 +3505,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         const int64_t rangeMaxConst = totalWidth + dynamicRangeWidth;
         DFGNode* rangeBase = indexAtCompareWidth(
             ctx, dynamicRangeBaseNode, dynamicIndexType, rangeMaxConst,
-            dynamicIndexType.width < 32 ? dynamicIndexType.width + 1 : 1,
+            dynamicIndexType.packedElementWidth() < 32 ? dynamicIndexType.packedElementWidth() + 1 : 1,
             assignLoc);
         const int rangeWidth = rangeBase->width();
         DFGNode* windowEnd = nullptr;
@@ -3537,36 +3536,36 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 condB = ctx.graph.lt(rangeBase,
                                      constantAtWidth(ctx, i + dynamicRangeWidth, rangeWidth, assignLoc));
             }
-            condA->value_width = bitType.width;
+            condA->value_width = bitType.packedElementWidth();
             condA->loc = assignLoc;
-            condB->value_width = bitType.width;
+            condB->value_width = bitType.packedElementWidth();
             condB->loc = assignLoc;
             auto* selected = ctx.graph.binaryOp(DFGOp::BITWISE_AND, condA, condB);
-            selected->value_width = bitType.width;
+            selected->value_width = bitType.packedElementWidth();
             selected->loc = assignLoc;
 
             auto* newBit = ctx.graph.slice(shifted, idxConst, idxConst);
-            newBit->value_width = bitType.width;
+            newBit->value_width = bitType.packedElementWidth();
             newBit->loc = assignLoc;
             auto* storageIndex = ctx.graph.constant(dynamicBase + i);
             auto* prevBit = ctx.graph.slice(currentDriver, storageIndex, storageIndex);
-            prevBit->value_width = bitType.width;
+            prevBit->value_width = bitType.packedElementWidth();
             prevBit->loc = assignLoc;
 
             auto* bitMux = ctx.graph.mux(selected, newBit, prevBit);
-            bitMux->value_width = bitType.width;
+            bitMux->value_width = bitType.packedElementWidth();
             bitMux->loc = assignLoc;
             parts.push_back(bitMux);
         }
         DFGNode* result = ctx.graph.concat(parts);
-        result->value_width = dynamicRangeTargetType.width;
+        result->value_width = dynamicRangeTargetType.packedElementWidth();
         result->loc = assignLoc;
 
         // The result covers every bit of the target, so it is a whole-target
         // write: writeTarget keeps multi-driver conflict detection and any
         // live partial-slice state centralized, and branch merging sees an
         // ordinary whole driver.
-        if (dynamicBase != 0 || totalWidth != dynamicTargetType.width) {
+        if (dynamicBase != 0 || totalWidth != dynamicTargetType.packedElementWidth()) {
             writePartialTargetSlice(ctx, outputName, dynamicTargetType,
                                     dynamicBase + totalWidth - 1, dynamicBase, result, assignLoc);
         } else {
@@ -3604,14 +3603,14 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         // Normal (non-range) assign path
         const auto name = seqWriteName(baseName, indexSuffix);
         if (ctx.inlineFormals && (right || compound) && assignmentTargetType && !inUnionView &&
-            assignmentTargetType->kind == TypeKind::Integer) {
+            assignmentTargetType->baseKind() == TypeKind::Integer) {
             const auto key = writeKey(ctx, name, assignLoc);
             if (ctx.inlineFormals->formalIds.contains(key.sym)) {
                 if (!prebuiltRhs) {
                     rememberInlineConstant(*ctx.inlineFormals, key, RHSexprNode, right,
                                            *assignmentTargetType, ctx);
                 } else if (compound && RHSexprNode == prebuiltRhs->scalar &&
-                           RHSexprNode->width() == assignmentTargetType->width) {
+                           RHSexprNode->width() == assignmentTargetType->packedElementWidth()) {
                     rememberInlineCompound(*ctx.inlineFormals, key, RHSexprNode, *assignmentTargetType);
                 }
             }
@@ -3717,8 +3716,7 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
     for (auto* d : dataDecl.declarators) {
         Type declaredType = localType;
         auto unpacked = ResolveDimensions(d->dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
-        if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0)
-            unpacked.clear();
+        dropLegacySingletonUnpackedDimension(unpacked);
         declaredType = composeType(std::move(declaredType), {}, unpacked);
         std::string localName(d->name.valueText());
         const SourceLoc declLoc = resolveSourceLoc(*d, ctx.sm);
@@ -3731,12 +3729,13 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
                                 "': it runs once, not on each call", declLoc);
         }
         ctx.declareSymbol(localName, SymKind::SubroutineLocal, declaredType, SymbolTarget{}, declLoc);
-        if (declaredType.isStruct() || !declaredType.unpacked_dims.empty()) {
+        if (declaredType.usesAggregateStorage()) {
             declareLocalAggregateValue(ctx, localName, declaredType);
         }
         if (!d->initializer) continue;
-        if (!declaredType.unpacked_dims.empty() || declaredType.width <= 0 ||
-            (declaredType.isStruct() && !declaredType.isSingleStruct())) {
+        if (!declaredType.unpackedDimensions().empty() || declaredType.isUnpackedStruct() ||
+            declaredType.packedElementWidth() <= 0 ||
+            declaredType.isArrayOfStructs()) {
             throw CompilerError("Initializer on automatic variable declaration '" + localName +
                                 "' is supported only for scalar and single-struct variables", declLoc);
         }
@@ -3745,7 +3744,7 @@ static void declareProceduralLocals(const DataDeclarationSyntax& dataDecl, Resol
         // Built exactly like the right side of a blocking assignment to the variable.
         ExprValue value = buildValueForTargetType(init, declaredType, ctx, initLoc, false);
         LocalWriteScope blocking(ctx, true);
-        if (declaredType.isStruct()) {
+        if (declaredType.hasStructBase()) {
             resolveAssignImpl(nullptr, nullptr, initLoc, ctx, &value, &localName);
         } else {
             writeWholeTarget(ctx, writeKey(ctx, localName, std::nullopt), value.scalar, initLoc);
@@ -3866,34 +3865,34 @@ SubroutineResult inlineSubroutineCall(
         // Formals are innermost-scope names of the body; their value is the bound actual
         // (a whole write of the formal's local state), typed by the formal's declared type.
         if (formal.direction == slang::parsing::TokenKind::InputKeyword &&
-            formal.type.isSingleStruct()) {
+            formal.type.isStructType()) {
             // A struct formal is an aggregate local (leaf storage + leaf types). IEEE 1800-2023
             // §13.5: the actual is assigned to the formal, so it must be the same struct type or a
             // packed integral of the same width.
             const auto actualLoc = resolveSourceLoc(*actual, ctx.sm);
             const bool needsTarget =
                 expressionNeedsAssignmentPatternContext(actual) ||
-                (isContextChainRoot(actual) && formal.type.isPackedStruct() &&
+                (isContextChainRoot(actual) && formal.type.hasPackedStructBase() &&
                  (actual->kind != SyntaxKind::ConditionalExpression ||
                   conditionalHasChainArm(actual->as<ConditionalExpressionSyntax>())));
             ExprValue actualValue = needsTarget
                 ? buildValueForTargetType(actual, formal.type, ctx, actualLoc, false)
                 : buildExprValue(actual, ctx);
             if (!actualValue.leaves.empty()) {
-                if (!actualValue.type.isStruct()) {
+                if (!actualValue.type.hasStructBase()) {
                     throw CompilerError("Cannot pass an array to struct formal '" + formal.name +
                                         "' of function '" + funcName + "'", actualLoc);
                 }
-            } else if (!actualValue.scalar || !actualValue.type.unpacked_dims.empty() ||
-                       actualValue.type.isStruct() || !formal.type.isPackedStruct() ||
-                       actualValue.type.width != formal.type.width) {
+            } else if (!actualValue.scalar || !actualValue.type.unpackedDimensions().empty() ||
+                       actualValue.type.hasStructBase() || !formal.type.hasPackedStructBase() ||
+                       actualValue.type.packedElementWidth() != formal.type.packedElementWidth()) {
                 throw CompilerError(
                     "Argument for struct formal '" + formal.name + "' of function '" + funcName +
                     (formal.type.isUnpackedStruct()
                          ? "' must be a value of unpacked struct '" +
                                formal.type.structInfo().type_name + "'"
                          : "' must be the same struct type or a packed integral of the same width (" +
-                               std::to_string(formal.type.width) + " bits)"), actualLoc);
+                               std::to_string(formal.type.packedElementWidth()) + " bits)"), actualLoc);
             }
             const auto id = sub.declareSymbol(
                 formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{}, formal.loc);
@@ -3931,28 +3930,28 @@ SubroutineResult inlineSubroutineCall(
             // A chain actual is evaluated at the formal's width (§11.6.1), so `f(ua8 + 8'd1)`
             // into an 8-bit formal truncates the carry.
             ExprValue actualValue =
-                ((formal.type.kind == TypeKind::Integer || formal.type.kind == TypeKind::Union) &&
-                 formal.type.unpacked_dims.empty() && formal.type.width > 0 &&
+                ((formal.type.baseKind() == TypeKind::Integer || formal.type.baseKind() == TypeKind::Union) &&
+                 formal.type.unpackedDimensions().empty() && formal.type.packedElementWidth() > 0 &&
                  isContextChainRoot(actual))
                     ? buildScalarInContext(actual, formal.type, ctx)
                     : buildScalarExprValue(actual, ctx);
             Type boundType = formal.type;
             const bool integralScalar =
-                (formal.type.kind == TypeKind::Integer || formal.type.kind == TypeKind::Union) &&
-                formal.type.unpacked_dims.empty() &&
-                (actualValue.type.kind == TypeKind::Integer || actualValue.type.kind == TypeKind::Union) &&
-                actualValue.type.unpacked_dims.empty();
-            if (formal.type.isStruct()) {
+                (formal.type.baseKind() == TypeKind::Integer || formal.type.baseKind() == TypeKind::Union) &&
+                formal.type.unpackedDimensions().empty() &&
+                (actualValue.type.baseKind() == TypeKind::Integer || actualValue.type.baseKind() == TypeKind::Union) &&
+                actualValue.type.unpackedDimensions().empty();
+            if (formal.type.hasStructBase()) {
                 // Struct arrays are bound flattened: the formal takes the flattened actual's type.
                 boundType = actualValue.type;
-            } else if (integralScalar && actualValue.type.width != formal.type.width) {
-                actualValue = convertScalarWidth(std::move(actualValue), formal.type.width,
-                                                 formal.type.isSigned(), ctx,
+            } else if (integralScalar && actualValue.type.packedElementWidth() != formal.type.packedElementWidth()) {
+                actualValue = convertScalarWidth(std::move(actualValue), formal.type.packedElementWidth(),
+                                                 isSigned(formal.type), ctx,
                                                  resolveSourceLoc(*actual, ctx.sm));
             }
             const auto id = sub.declareSymbol(
                 formal.name, SymKind::SubroutineLocal, boundType, SymbolTarget{}, formal.loc);
-            if (formal.type.isStruct()) sub.flattened_struct_array_symbols.insert(id);
+            if (formal.type.hasStructBase()) sub.flattened_struct_array_symbols.insert(id);
             const auto key = writeKey(sub, formal.name, std::nullopt);
             if (integralScalar) {
                 inlineFormals.formalIds.insert(id);
@@ -3964,7 +3963,7 @@ SubroutineResult inlineSubroutineCall(
         sub.declareSymbol(formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{},
                           formal.loc);
         if (formal.direction == slang::parsing::TokenKind::OutputKeyword &&
-            formal.type.isSingleStruct()) {
+            formal.type.isStructType()) {
             declareLocalAggregateValue(sub, formal.name, formal.type);
         }
         if (formal.direction == slang::parsing::TokenKind::OutputKeyword) {
@@ -3985,15 +3984,15 @@ SubroutineResult inlineSubroutineCall(
     if (returnVarType) {
         // A single-struct return variable is an aggregate local (leaf storage + leaf types);
         // struct arrays stay the flattened unsigned integer.
-        const Type retVarType = (returnVarType->isStruct() && !returnVarType->isSingleStruct())
-                                    ? Type::makeInteger(returnVarType->width, false)
+        const Type retVarType = returnVarType->isArrayOfStructs()
+                                    ? Type::makeInteger(returnVarType->packedElementWidth(), false)
                                     : *returnVarType;
         const auto id = sub.declareSymbol(retName, SymKind::SubroutineLocal, retVarType, SymbolTarget{},
                                           resolveSourceLoc(*decl->prototype, sub.sm));
-        if (returnVarType->isStruct() && !returnVarType->isSingleStruct()) {
+        if (returnVarType->isArrayOfStructs()) {
             sub.flattened_struct_array_symbols.insert(id);
         }
-        if (returnVarType->isSingleStruct()) {
+        if (returnVarType->isStructType()) {
             declareLocalAggregateValue(sub, retName, retVarType);
         }
     }
@@ -4034,13 +4033,13 @@ SubroutineResult inlineSubroutineCall(
         }
         DFGNode* placeholder = nullptr;
         std::optional<ExprValue> aggregatePlaceholder;
-        if (returnVarType && returnVarType->isSingleStruct()) {
+        if (returnVarType && returnVarType->isStructType()) {
             std::vector<AggregateLeafBinding> plan;
             collectAggregateLeafPlan(*returnVarType, "", {}, plan);
             ExprValue value{.type = *returnVarType, .scalar = nullptr, .leaves = {},
                             .leaf_paths = {}};
             for (const auto& leaf : plan) {
-                DFGNode* leafX = ctx.graph.x(leaf.leaf_type.width);
+                DFGNode* leafX = ctx.graph.x(leaf.leaf_type.packedElementWidth());
                 leafX->loc = callLoc;
                 value.leaves.push_back(leafX);
                 value.leaf_paths.push_back(leaf.path);
@@ -4048,7 +4047,7 @@ SubroutineResult inlineSubroutineCall(
             value.leaf_types = aggregateLeafTypes(*returnVarType);
             aggregatePlaceholder = std::move(value);
         } else if (returnVarType) {
-            placeholder = ctx.graph.x(returnVarType->width);
+            placeholder = ctx.graph.x(returnVarType->packedElementWidth());
             placeholder->loc = callLoc;
         }
         auto& env = *ctx.write_env;
@@ -4075,7 +4074,7 @@ SubroutineResult inlineSubroutineCall(
         }
     });
     DFGNode* result = nullptr;
-    if (returnVarType && !returnVarType->isSingleStruct()) {
+    if (returnVarType && !returnVarType->isStructType()) {
         const auto key = writeKey(sub, retName, callLoc);
         result = readCurrent(sub, key);
         if (auto unassigned = unassignedBits(sub, key, retName, &*returnVarType, false, true)) {
@@ -4084,7 +4083,7 @@ SubroutineResult inlineSubroutineCall(
     }
     // A struct return was written into the return variable (by `return` or by assignment).
     std::optional<ExprValue> aggregateResult;
-    if (returnVarType && returnVarType->isSingleStruct()) {
+    if (returnVarType && returnVarType->isStructType()) {
         aggregateResult = readLocalAggregate(sub, retName, *returnVarType,
                                              resolveSourceLoc(invoc, ctx.sm), "return value");
     }
@@ -4105,7 +4104,7 @@ SubroutineResult inlineSubroutineCall(
         }
         if (!formalArg) throw CompilerError("[BUG] output formal not found: " + formalOut,
                                             resolveSourceLoc(invoc, ctx.sm));
-        if (formalArg->type.isSingleStruct()) {
+        if (formalArg->type.isStructType()) {
             resolveAssignToTarget(actualExpr,
                                   readLocalAggregate(sub, formalOut, formalArg->type,
                                                      resolveSourceLoc(invoc, ctx.sm),
@@ -4122,8 +4121,8 @@ SubroutineResult inlineSubroutineCall(
             throwReadBeforeAssigned(*unassigned, unassigned->ranges, resolveSourceLoc(invoc, ctx.sm));
         }
         // A struct array formal is the flattened unsigned integer.
-        const Type outType = formalArg->type.isStruct()
-                                 ? Type::makeInteger(formalArg->type.width, false)
+        const Type outType = formalArg->type.hasStructBase()
+                                 ? Type::makeInteger(formalArg->type.packedElementWidth(), false)
                                  : formalArg->type;
         resolveAssignToTarget(actualExpr,
                               ExprValue{.type = outType, .scalar = outValue, .leaves = {},
@@ -4239,19 +4238,19 @@ void resolveExpressionStatementInPlace(
         const auto& assignExpr = expr->as<slang::syntax::BinaryExpressionSyntax>();
         auto loc = resolveSourceLoc(*exprStatement, ctx.sm);
         ExprValue lhsValue = buildScalarExprValue(assignExpr.left, ctx);
-        lhsDeclaredSigned = lhsValue.type.isSigned();
+        lhsDeclaredSigned = isSigned(lhsValue.type);
         const bool isShift =
             expr->kind == SyntaxKind::LogicalLeftShiftAssignmentExpression ||
             expr->kind == SyntaxKind::ArithmeticLeftShiftAssignmentExpression ||
             expr->kind == SyntaxKind::ArithmeticRightShiftAssignmentExpression;
         // `x op= y` is `x = x op y`: a chain y is evaluated at x's width, and x is an operand of
         // the chain sign (§11.8.1), so the carry of `y += a + b` is kept.
-        ExprValue rhsValue = (!isShift && lhsValue.type.width > 0 &&
-                              !lhsValue.type.isStruct() && lhsValue.type.unpacked_dims.empty() &&
+        ExprValue rhsValue = (!isShift && lhsValue.type.packedElementWidth() > 0 &&
+                              !lhsValue.type.hasStructBase() && lhsValue.type.unpackedDimensions().empty() &&
                               isContextChainRoot(assignExpr.right))
             ? buildScalarInContext(assignExpr.right,
-                                   Type::makeInteger(lhsValue.type.width, lhsValue.type.isSigned()),
-                                   ctx, lhsValue.type.isSigned())
+                                   Type::makeInteger(lhsValue.type.packedElementWidth(), isSigned(lhsValue.type)),
+                                   ctx, isSigned(lhsValue.type))
             : buildScalarExprValue(assignExpr.right, ctx);
         DFGNode* combined = nullptr;
         Type combinedType;
@@ -4260,12 +4259,12 @@ void resolveExpressionStatementInPlace(
             rejectFrontendEnum(lhsValue, to_string(combined->kind()), loc);
             // A shift result takes the left operand's type (§11.4.10).
             combinedType = lhsValue.type;
-            combined->value_width = combinedType.width;
+            combined->value_width = combinedType.packedElementWidth();
         } else {
             // `x op= y` is `x = x op y`: the operation runs at x's width, both operands
             // converted by the chain sign (§11.8.2, signed only if x and y are both signed).
-            const int width = lhsValue.type.width;
-            const bool chainSigned = lhsValue.type.isSigned() && rhsValue.type.isSigned();
+            const int width = lhsValue.type.packedElementWidth();
+            const bool chainSigned = isSigned(lhsValue.type) && isSigned(rhsValue.type);
             const ExprValue lhsOperand = lhsValue;
             const ExprValue rhsOperand = rhsValue;
             DFGNode* lhsNode =
@@ -4276,7 +4275,7 @@ void resolveExpressionStatementInPlace(
             rejectFrontendEnum(lhsOperand, to_string(combined->kind()), loc);
             rejectFrontendEnum(rhsOperand, to_string(combined->kind()), loc);
             combinedType = Type::makeInteger(width, chainSigned);
-            combined->value_width = combinedType.width;
+            combined->value_width = combinedType.packedElementWidth();
         }
         combined->loc = loc;
         const ExprValue combinedValue{.type = combinedType, .scalar = combined,
@@ -4595,14 +4594,14 @@ void resolveCaseStatementInPlace(
     } else {
         SharedContext& shared = *sharedCtx;
         const Type contextType = shared.type();
-        const bool contextSigned = contextType.isSigned();
+        const bool contextSigned = isSigned(contextType);
         const auto itemAtContext = [&](const CaseItemValue& item) {
             if (shared.isFill(item.root)) return *shared.constantValue(item.root);
             // The value at the root's self type, then extended to the context by its sign.
             const bool selfSigned = shared.selfSigned(item.root);
             return item.value.resized(shared.selfWidth(item.root), item.value.isSigned())
                 .resized(shared.selfWidth(item.root), selfSigned)
-                .resized(contextType.width, contextSigned);
+                .resized(contextType.packedElementWidth(), contextSigned);
         };
         const auto caseItemText = [](const BitVectorValue& v) {
             if (v.width() > 64) return "0x" + v.toHexString();
@@ -4626,11 +4625,11 @@ void resolveCaseStatementInPlace(
 
         // A leaf selector keeps its own width w; any other selector is built at the context
         // width W.
-        const int W = contextType.width;
+        const int W = contextType.packedElementWidth();
         int w = W;
         if (const ExprValue* leaf = shared.bareLeaf(selectorRoot)) {
             selectorNode = leaf->scalar;
-            w = leaf->type.width;
+            w = leaf->type.packedElementWidth();
         } else {
             selectorNode = shared.emit(selectorRoot);
         }
@@ -4767,8 +4766,8 @@ void resolveForLoopStatementInPlace(
         if (error.loc) throw;
         throw CompilerError(error.what(), resolveSourceLoc(decl, ctx.sm));
     }
-    if (loopVarType.kind != TypeKind::Integer || !loopVarType.unpacked_dims.empty() ||
-        loopVarType.width <= 0) {
+    if (loopVarType.baseKind() != TypeKind::Integer || !loopVarType.unpackedDimensions().empty() ||
+        loopVarType.packedElementWidth() <= 0) {
         throw CompilerError("For loop variable '" + loopVar +
                                 "' must have an integral (non-enum, non-struct) type",
                             resolveSourceLoc(decl, ctx.sm));
@@ -4865,7 +4864,7 @@ void resolveStatementInPlace(
                 throw CompilerError("[BUG] missing implicit return variable", loc);
             }
             const Type* retType = resultSymbol ? &resultSymbol->type : nullptr;
-            if (ret.returnValue && retType && retType->isSingleStruct()) {
+            if (ret.returnValue && retType && retType->isStructType()) {
                 // `return x;` assigns the struct return variable (§13.4.1): the same coercion as
                 // `f = x;`; inlineSubroutineCall reads the variable back as the call's value.
                 const auto valueLoc = resolveSourceLoc(*ret.returnValue, ctx.sm);
@@ -4876,7 +4875,7 @@ void resolveStatementInPlace(
                 } else {
                     // Evaluate the expression before switching to the result's declaring scope.
                     ExprValue value = expressionNeedsAssignmentPatternContext(ret.returnValue) ||
-                            (retType->isPackedStruct() && isContextChainRoot(ret.returnValue))
+                            (retType->hasPackedStructBase() && isContextChainRoot(ret.returnValue))
                         ? buildValueForTargetType(ret.returnValue, *retType, ctx, valueLoc, false)
                         : buildExprValue(ret.returnValue, ctx);
                     ScopeRestore restore(ctx);
@@ -4886,10 +4885,10 @@ void resolveStatementInPlace(
                 writeWholeTarget(ctx, *ctx.returned_key, ctx.returned, loc);
                 break;
             }
-            const bool retScalar = retType && !retType->isStruct() && retType->unpacked_dims.empty();
+            const bool retScalar = retType && !retType->hasStructBase() && retType->unpackedDimensions().empty();
             // A chain return value is evaluated at the return variable's width (§11.6.1).
             std::optional<ExprValue> returnValue;
-            if (retScalar && !retType->isEnum() && retType->width > 0 &&
+            if (retScalar && !retType->isEnum() && retType->packedElementWidth() > 0 &&
                 isContextChainRoot(ret.returnValue)) {
                 returnValue = buildScalarInContext(ret.returnValue, *retType, ctx);
             } else if (ret.returnValue) {
@@ -5051,7 +5050,7 @@ private:
         if (!selection.staticSegments.empty()) {
             for (const auto& [part, leaf] : selection.staticSegments) {
                 BlockWritePrefix prefix{leaf.name.substr(root.name.size()), std::nullopt};
-                if (part.leafLow || part.width != leaf.leaf_type.width) {
+                if (part.leafLow || part.width != leaf.leaf_type.packedElementWidth()) {
                     prefix.bits = {{part.leafLow + part.width - 1, part.leafLow}};
                 }
                 prefixes[sym->id].push_back(std::move(prefix));
@@ -5061,7 +5060,7 @@ private:
         BlockWritePrefix prefix{std::move(selection.indexSuffix), std::nullopt};
         if (selection.hasRangeSelect) prefix.bits = {{selection.rangeHigh, selection.rangeLow}};
         if (selection.structArrayRange) {
-            const auto dim = selection.currentSelectedType->outerDim();
+            const auto dim = indexRange(*selection.currentSelectedType);
             for (int64_t index = std::min(dim.left, dim.right); index <= std::max(dim.left, dim.right); ++index) {
                 prefixes[sym->id].push_back({prefix.leaf + "[" + std::to_string(index) + "]", std::nullopt});
             }
@@ -5332,7 +5331,7 @@ static void declareLocalAggregateValue(ResolutionContext& ctx,
     collectAggregateLeafPlan(type, name, {}, localLeafPlan);
     for (auto& leaf : localLeafPlan) {
         auto* node = ctx.graph.signal("", leaf.name);
-        node->value_width = leaf.leaf_type.width;
+        node->value_width = leaf.leaf_type.packedElementWidth();
         leaf.leaf = node;
         ctx.local_nodes[leaf.name] = node;
     }
@@ -5727,12 +5726,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // their own boundary handling, so reject them rather than mis-wire them.
     if (resolved.external) {
         forEachNamedValueNode(resolved, [&](const ModuleNode& port) {
-            if (!port.type.unpacked_dims.empty()) {
+            if (!port.type.unpackedDimensions().empty()) {
                 throw CompilerError(std::format(
                     "External module '{}': port '{}' has unpacked dimensions, which are "
                     "not supported", resolved.name, port.name));
             }
-            if (port.type.isStruct() && !port.type.isPackedStruct()) {
+            if (port.type.hasStructBase() && !port.type.hasPackedStructBase()) {
                 throw CompilerError(std::format(
                     "External module '{}': port '{}' has an unpacked struct type, which is "
                     "not supported", resolved.name, port.name));
@@ -6016,27 +6015,27 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
     // Pre-populate module PARAMETERS
     for (auto& parameter : resolved.parameters) {
-        if ((parameter.type.isStruct() || !parameter.type.unpacked_dims.empty())) {
+        if (parameter.type.usesAggregateStorage()) {
             continue;
         }
         if (!parameter.value.isBits()) continue;  // e.g. real-valued
         parameter.dfg_node =
             graph.named_constant(parameter.value.toBitVectorValue(), "", parameter.name);
-        parameter.dfg_node->value_width = parameter.type.width;
+        parameter.dfg_node->value_width = parameter.type.packedElementWidth();
     }
 
     // Pre-populate module LOCALPARAMS
     // For enum-typed localparams, fix the node type so that buildExprDFG returns
     // properly-typed CONST nodes for them.
     for (auto& parameter : resolved.localparams) {
-        if (parameter.type.isStruct() || !parameter.type.unpacked_dims.empty()) {
+        if (parameter.type.usesAggregateStorage()) {
             continue;
         }
         if (!parameter.value.isBits()) continue;  // e.g. real-valued
         auto* node =
             graph.named_constant(parameter.value.toBitVectorValue(), "", parameter.name);
         parameter.dfg_node = node;
-        node->value_width = parameter.type.width;
+        node->value_width = parameter.type.packedElementWidth();
     }
 
     // Pre-populate module INPUTS (ports only)

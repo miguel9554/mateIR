@@ -1,4 +1,5 @@
 #include "mateir/ir_json.h"
+#include "mateir/type_rules.h"
 
 #include <nlohmann/json.hpp>
 
@@ -55,20 +56,20 @@ json dimsToJson(const std::vector<Dimension>& dims) {
 
 json typeToJson(const Type& t) {
     json j = json::object();
-    switch (t.kind) {
+    switch (t.baseKind()) {
         case TypeKind::Integer: j["kind"] = "integer"; break;
         case TypeKind::Enum: j["kind"] = "enum"; break;
         case TypeKind::Struct: j["kind"] = "struct"; break;
         case TypeKind::Union: j["kind"] = "union"; break;
         default: fail("unknown TypeKind");
     }
-    j["width"] = t.width;
-    if (!t.packed_dims.empty()) j["packed_dims"] = dimsToJson(t.packed_dims);
-    if (!t.unpacked_dims.empty()) j["unpacked_dims"] = dimsToJson(t.unpacked_dims);
+    j["width"] = t.packedElementWidth();
+    if (!t.packedDimensions().empty()) j["packed_dims"] = dimsToJson(t.packedDimensions());
+    if (!t.unpackedDimensions().empty()) j["unpacked_dims"] = dimsToJson(t.unpackedDimensions());
     // metadata mirrors the TypeMetadata variant: absent = monostate.
-    if (const auto* i = std::get_if<IntegerInfo>(&t.metadata)) {
+    if (const auto* i = std::get_if<IntegerInfo>(&t.baseMetadata())) {
         j["metadata"] = {{"info", "integer"}, {"is_signed", i->is_signed}};
-    } else if (const auto* e = std::get_if<EnumInfo>(&t.metadata)) {
+    } else if (const auto* e = std::get_if<EnumInfo>(&t.baseMetadata())) {
         json members = json::array();
         for (const auto& m : e->members) {
             members.push_back({{"name", m.name}, {"value", bitVectorToJson(m.value)}});
@@ -77,7 +78,7 @@ json typeToJson(const Type& t) {
                          {"type_name", e->type_name},
                          {"is_signed", e->is_signed},
                          {"members", std::move(members)}};
-    } else if (const auto* s = std::get_if<StructInfo>(&t.metadata)) {
+    } else if (const auto* s = std::get_if<StructInfo>(&t.baseMetadata())) {
         json fields = json::array();
         for (const auto& f : s->fields) {
             json fj = json::object();
@@ -90,7 +91,7 @@ json typeToJson(const Type& t) {
                          {"type_identity", s->type_identity},
                          {"is_packed", s->is_packed},
                          {"fields", std::move(fields)}};
-    } else if (const auto* u = std::get_if<UnionInfo>(&t.metadata)) {
+    } else if (const auto* u = std::get_if<UnionInfo>(&t.baseMetadata())) {
         json members = json::array();
         for (const auto& member : u->members) {
             members.push_back({{"name", member.name}, {"type", typeToJson(*member.type)}});
@@ -751,22 +752,25 @@ std::vector<Dimension> readDims(const json& a, const char* what) {
 
 Type readType(const json& j) {
     checkKeys(j, "type", {"kind", "width"}, {"packed_dims", "unpacked_dims", "metadata"});
-    Type t;
+    TypeKind typeKind;
     const std::string kind = getStr(j, "kind");
-    if (kind == "integer") t.kind = TypeKind::Integer;
-    else if (kind == "enum") t.kind = TypeKind::Enum;
-    else if (kind == "struct") t.kind = TypeKind::Struct;
-    else if (kind == "union") t.kind = TypeKind::Union;
+    if (kind == "integer") typeKind = TypeKind::Integer;
+    else if (kind == "enum") typeKind = TypeKind::Enum;
+    else if (kind == "struct") typeKind = TypeKind::Struct;
+    else if (kind == "union") typeKind = TypeKind::Union;
     else readFail(std::format("type: unknown kind '{}'", kind));
-    t.width = static_cast<int>(getInt(j, "width", 0, INT_MAX));
-    if (const json* d = findKey(j, "packed_dims")) t.packed_dims = readDims(*d, "packed_dims");
-    if (const json* d = findKey(j, "unpacked_dims")) t.unpacked_dims = readDims(*d, "unpacked_dims");
+    const auto elementWidth = static_cast<int>(getInt(j, "width", 0, INT_MAX));
+    std::vector<Dimension> packedDims;
+    std::vector<Dimension> unpackedDims;
+    if (const json* d = findKey(j, "packed_dims")) packedDims = readDims(*d, "packed_dims");
+    if (const json* d = findKey(j, "unpacked_dims")) unpackedDims = readDims(*d, "unpacked_dims");
+    TypeMetadata metadata;
     if (const json* m = findKey(j, "metadata")) {
         if (!m->is_object()) readFail("type metadata: expected an object");
         const std::string info = getStr(*m, "info");
         if (info == "integer") {
             checkKeys(*m, "integer metadata", {"info", "is_signed"});
-            t.metadata = IntegerInfo{getBool(*m, "is_signed")};
+            metadata = IntegerInfo{getBool(*m, "is_signed")};
         } else if (info == "enum") {
             checkKeys(*m, "enum metadata", {"info", "type_name", "is_signed", "members"});
             EnumInfo e;
@@ -776,7 +780,7 @@ Type readType(const json& j) {
                 checkKeys(mem, "enum member", {"name", "value"});
                 e.members.push_back({getStr(mem, "name"), readBitVector(needKey(mem, "value"))});
             }
-            t.metadata = std::move(e);
+            metadata = std::move(e);
         } else if (info == "struct") {
             checkKeys(*m, "struct metadata", {"info", "type_name", "type_identity", "is_packed", "fields"});
             StructInfo s;
@@ -789,7 +793,7 @@ Type readType(const json& j) {
                 s.fields.push_back({getStr(f, "name"),
                                     ft.is_null() ? nullptr : std::make_shared<Type>(readType(ft))});
             }
-            t.metadata = std::move(s);
+            metadata = std::move(s);
         } else if (info == "union") {
             checkKeys(*m, "union metadata", {"info", "type_name", "type_identity", "members"});
             UnionInfo u{.type_name = getStr(*m, "type_name"), .type_identity = getStr(*m, "type_identity")};
@@ -798,12 +802,13 @@ Type readType(const json& j) {
                 u.members.push_back({getStr(member, "name"),
                                      std::make_shared<Type>(readType(needKey(member, "type")))});
             }
-            t.metadata = std::move(u);
+            metadata = std::move(u);
         } else {
             readFail(std::format("type metadata: unknown info '{}'", info));
         }
     }
-    return t;
+    return Type::fromSerializedType(typeKind, elementWidth, std::move(metadata),
+                                    std::move(packedDims), std::move(unpackedDims));
 }
 
 ConstantValue readConstantValue(const json& j) {
@@ -1053,11 +1058,11 @@ struct MateIRJsonReader {
         if (const json* v = findKey(nj, "instance_path")) node.instance_path = strValue(*v, "instance_path");
         if (const json* v = findKey(nj, "type")) {
             const Type type = readType(*v);
-            if (type.kind != TypeKind::Integer || type.isSigned() ||
-                !type.packed_dims.empty() || !type.unpacked_dims.empty()) {
+            if (type.baseKind() != TypeKind::Integer || isSigned(type) ||
+                !type.packedDimensions().empty() || !type.unpackedDimensions().empty()) {
                 readFail("DFG node type must be a width-only unsigned integer");
             }
-            node.value_width = type.width;
+            node.value_width = type.packedElementWidth();
         }
         if (const json* v = findKey(nj, "loc")) node.loc = readLoc(*v);
     }

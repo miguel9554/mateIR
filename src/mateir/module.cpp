@@ -1,4 +1,5 @@
 #include "mateir/mateir.h"
+#include "mateir/type_rules.h"
 #include "util/debug.h"
 
 #include <algorithm>
@@ -25,14 +26,13 @@ const char* moduleNodeRoleName(ModuleNodeRole role) {
 }
 
 Type scalarLeafType(Type type) {
-    type.unpacked_dims.clear();
-    return type;
+    return type.withoutUnpackedDimensions();
 }
 
 bool typeContainsStruct(const Type& type) {
-    if (type.isStruct()) return true;
-    if (!type.unpacked_dims.empty()) {
-        return typeContainsStruct(type.elementType());
+    if (type.hasStructBase()) return true;
+    if (!type.unpackedDimensions().empty()) {
+        return typeContainsStruct(type.arrayElementType());
     }
     return false;
 }
@@ -77,10 +77,10 @@ void collectAggregateLeafPlan(const Type& type,
                               const std::string& base_name,
                               const AggregatePath& path,
                               std::vector<AggregateLeafBinding>& out) {
-    if (type.hasElementLeaves()) {
+    if (type.usesElementLeaves()) {
         // Unpacked dims first, then packed dims of a packed array of structs.
-        const Dimension dim = type.outerDim();
-        const Type elem = type.elementType();
+        const Dimension dim = indexRange(type);
+        const Type elem = type.arrayElementType();
         int step = dim.left <= dim.right ? 1 : -1;
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step) {
             AggregatePath child_path = path;
@@ -97,7 +97,7 @@ void collectAggregateLeafPlan(const Type& type,
         return;
     }
 
-    if (type.isStruct()) {
+    if (type.hasStructBase()) {
         for (const auto& field : type.structInfo().fields) {
             AggregatePath child_path = path;
             child_path.push_back(AggregatePathElem{
@@ -124,7 +124,7 @@ void collectAggregateLeafPlan(const Type& type,
 
 size_t unpackedLeafCount(const Type& type) {
     size_t count = 1;
-    for (const auto& dim : type.unpacked_dims) {
+    for (const auto& dim : type.unpackedDimensions()) {
         count *= static_cast<size_t>(dim.size());
     }
     return count;
@@ -163,12 +163,12 @@ size_t linearUnpackedIndex(const std::vector<Dimension>& dims,
 }
 
 std::vector<std::string> unpackedIndexSuffixes(const Type& type) {
-    if (type.unpacked_dims.empty()) {
+    if (type.unpackedDimensions().empty()) {
         return {""};
     }
 
     std::vector<std::string> result = {""};
-    for (const auto& dim : type.unpacked_dims) {
+    for (const auto& dim : type.unpackedDimensions()) {
         std::vector<std::string> newResult;
         int step = (dim.left <= dim.right) ? 1 : -1;
         for (const auto& prefix : result) {
@@ -188,8 +188,8 @@ size_t aggregateValueLeafCount(const Type& type) {
 }
 
 Type dropFirstUnpackedDim(Type type) {
-    if (!type.unpacked_dims.empty()) {
-        type.unpacked_dims.erase(type.unpacked_dims.begin());
+    if (!type.unpackedDimensions().empty()) {
+        return indexedType(type);
     }
     return type;
 }
@@ -209,7 +209,7 @@ DFGNode* scalarLeaf(const ModuleNodeBinding& binding) {
 DFGNode* leafAt(const ModuleNodeBinding& binding,
                 const Type& type,
                 const std::vector<int64_t>& indices) {
-    size_t idx = linearUnpackedIndex(type.unpacked_dims, indices);
+    size_t idx = linearUnpackedIndex(type.unpackedDimensions(), indices);
     if (idx >= binding.leaves.size()) {
         throw CompilerError(std::format(
             "leafAt: index {} out of range (binding has {} leaves)", idx, binding.leaves.size()));
@@ -592,7 +592,7 @@ void FlopInfo::print(std::ostream& os, int indent) const {
     os << indent_str(indent) << "Flop: " << name << std::endl;
     os << indent_str(indent + 1) << "type: ";
     type.print(os);
-    for (const auto& dim : type.unpacked_dims) {
+    for (const auto& dim : type.unpackedDimensions()) {
         os << "[" << dim.left << ":" << dim.right << "]";
     }
     os << std::endl;
@@ -620,7 +620,7 @@ void FlopInfo::print(std::ostream& os, int indent) const {
 void NamedValueBase::print(std::ostream& os) const {
     os << name << ": ";
     type.print(os);
-    for (const auto& dim : type.unpacked_dims) {
+    for (const auto& dim : type.unpackedDimensions()) {
         os << "[" << dim.left << ":" << dim.right << "]";
     }
 }
@@ -781,17 +781,17 @@ void validateBoundLeafInvariants(const Module& top) {
 namespace {
 
 bool sameFlopLeafType(const Type& a, const Type& b) {
-    if (a.kind != b.kind || a.width != b.width || a.packed_dims != b.packed_dims ||
-        a.unpacked_dims != b.unpacked_dims || a.integralSigned() != b.integralSigned()) {
+    if (a.baseKind() != b.baseKind() || a.packedElementWidth() != b.packedElementWidth() || a.packedDimensions() != b.packedDimensions() ||
+        a.unpackedDimensions() != b.unpackedDimensions() || a.integralSigned() != b.integralSigned()) {
         return false;
     }
-    if (a.kind == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
-    const auto* sa = std::get_if<StructInfo>(&a.metadata);
-    const auto* sb = std::get_if<StructInfo>(&b.metadata);
+    if (a.baseKind() == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
+    const auto* sa = std::get_if<StructInfo>(&a.baseMetadata());
+    const auto* sb = std::get_if<StructInfo>(&b.baseMetadata());
     if ((sa != nullptr) != (sb != nullptr)) return false;
     if (sa && (sa->is_packed != sb->is_packed || sa->type_identity != sb->type_identity)) return false;
-    const auto* ea = std::get_if<EnumInfo>(&a.metadata);
-    const auto* eb = std::get_if<EnumInfo>(&b.metadata);
+    const auto* ea = std::get_if<EnumInfo>(&a.baseMetadata());
+    const auto* eb = std::get_if<EnumInfo>(&b.baseMetadata());
     if ((ea != nullptr) != (eb != nullptr)) return false;
     return !ea || ea->type_name == eb->type_name;
 }

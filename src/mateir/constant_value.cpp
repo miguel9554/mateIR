@@ -1,4 +1,5 @@
 #include "mateir/constant_value.h"
+#include "mateir/type_rules.h"
 
 #include "mateir/module.h"
 #include "util/source_loc.h"
@@ -28,13 +29,13 @@ int integralWidth(const Type& type) {
         throw CompilerError("Integral constant cannot be assigned to unpacked struct '" +
                             type.structInfo().type_name + "'");
     }
-    if (!type.unpacked_dims.empty()) {
+    if (!type.unpackedDimensions().empty()) {
         throw CompilerError("Integral constant cannot be assigned to an unpacked array");
     }
-    if (type.width <= 0) {
+    if (type.packedElementWidth() <= 0) {
         throw CompilerError("Integral constant type must have a positive width");
     }
-    return type.width;
+    return type.packedElementWidth();
 }
 
 std::vector<uint64_t> sliceWords(const std::vector<uint64_t>& words, int offset, int width) {
@@ -48,26 +49,26 @@ std::vector<uint64_t> sliceWords(const std::vector<uint64_t>& words, int offset,
 }
 
 size_t aggregateElementCount(const Type& type) {
-    if (type.hasElementLeaves()) return type.outerDim().size();
-    if (type.isStruct()) return type.structInfo().fields.size();
+    if (type.usesElementLeaves()) return indexRange(type).size();
+    if (type.hasStructBase()) return type.structInfo().fields.size();
     throw CompilerError("Expected aggregate constant type");
 }
 
 bool sameType(const Type& lhs, const Type& rhs) {
-    if (lhs.kind != rhs.kind || lhs.width != rhs.width ||
-        lhs.packed_dims != rhs.packed_dims || lhs.unpacked_dims != rhs.unpacked_dims) {
+    if (lhs.baseKind() != rhs.baseKind() || lhs.packedElementWidth() != rhs.packedElementWidth() ||
+        lhs.packedDimensions() != rhs.packedDimensions() || lhs.unpackedDimensions() != rhs.unpackedDimensions()) {
         return false;
     }
-    if (lhs.isStruct()) {
+    if (lhs.hasStructBase()) {
         return lhs.structInfo().type_identity == rhs.structInfo().type_identity;
     }
-    if (lhs.kind == TypeKind::Union) {
+    if (lhs.baseKind() == TypeKind::Union) {
         return lhs.unionInfo().type_identity == rhs.unionInfo().type_identity;
     }
     if (lhs.isEnum()) {
         return lhs.enumInfo().type_name == rhs.enumInfo().type_name;
     }
-    return lhs.isSigned() == rhs.isSigned();
+    return isSigned(lhs) == isSigned(rhs);
 }
 
 void validateElementType(const Type& expected, const ConstantValue& value) {
@@ -97,40 +98,40 @@ ConstantValue ConstantValue::bitWords(Type type, std::vector<uint64_t> words) {
     const int width = integralWidth(type);
     words.resize(wordCount(width), 0);
     maskHighBits(words, width);
-    if (type.isPackedStruct() && !type.packed_dims.empty()) {
+    if (type.hasPackedStructBase() && !type.packedDimensions().empty()) {
         // Packed array of packed structs: split into elements, MSB first.
-        const Type elementType = type.elementType();
-        const int count = type.outerDim().size();
+        const Type elementType = type.arrayElementType();
+        const int count = indexRange(type).size();
         std::vector<ConstantValue> elements;
         elements.reserve(static_cast<size_t>(count));
         for (int i = count; i-- > 0;) {
             elements.push_back(bitWords(
-                elementType, sliceWords(words, i * elementType.width, elementType.width)));
+                elementType, sliceWords(words, i * elementType.packedElementWidth(), elementType.packedElementWidth())));
         }
         return aggregate(std::move(type), std::move(elements));
     }
-    if (type.isPackedStruct()) {
+    if (type.hasPackedStructBase()) {
         std::vector<ConstantValue> reversedElements;
         reversedElements.reserve(type.structInfo().fields.size());
         int offset = 0;
         for (size_t i = type.structInfo().fields.size(); i-- > 0;) {
             const Type& fieldType = *type.structInfo().fields[i].type;
-            reversedElements.push_back(bitWords(fieldType, sliceWords(words, offset, fieldType.width)));
-            offset += fieldType.width;
+            reversedElements.push_back(bitWords(fieldType, sliceWords(words, offset, fieldType.packedElementWidth())));
+            offset += fieldType.packedElementWidth();
         }
         std::reverse(reversedElements.begin(), reversedElements.end());
         return aggregate(std::move(type), std::move(reversedElements));
     }
-    const bool isSigned = type.isSigned();
+    const bool signedBits = isSigned(type);
     return ConstantValue(
         std::move(type),
         ConstantBitVector{.words = std::move(words),
                           .width = width,
-                          .is_signed = isSigned});
+                          .is_signed = signedBits});
 }
 
 ConstantValue ConstantValue::real(Type type, double value) {
-    if (type.isAggregate()) {
+    if (type.usesAggregateStorage()) {
         throw CompilerError("Aggregate constant cannot contain a real payload directly");
     }
     return ConstantValue(std::move(type), ConstantReal{.value = value});
@@ -145,7 +146,7 @@ ConstantValue ConstantValue::aggregate(Type type, std::vector<ConstantValue> ele
 }
 
 ConstantValue ConstantValue::orderedStruct(Type type, std::vector<ConstantValue> fields) {
-    if (!type.isSingleStruct()) {
+    if (!type.isStructType()) {
         throw CompilerError("Ordered struct constant requires a struct type");
     }
     if (fields.size() != type.structInfo().fields.size()) {
@@ -158,7 +159,7 @@ ConstantValue ConstantValue::orderedStruct(Type type, std::vector<ConstantValue>
 }
 
 ConstantValue ConstantValue::namedStruct(Type type, std::map<std::string, ConstantValue> fields) {
-    if (!type.isSingleStruct()) {
+    if (!type.isStructType()) {
         throw CompilerError("Named struct constant requires a struct type");
     }
     std::vector<ConstantValue> orderedFields;
@@ -179,11 +180,11 @@ ConstantValue ConstantValue::namedStruct(Type type, std::map<std::string, Consta
 }
 
 ConstantValue ConstantValue::array(Type type, std::vector<ConstantValue> elements) {
-    if (!type.hasElementLeaves()) {
+    if (!type.usesElementLeaves()) {
         throw CompilerError(
             "Array constant requires an unpacked array or packed array of structs type");
     }
-    const Type elementType = type.elementType();
+    const Type elementType = type.arrayElementType();
     for (const auto& element : elements) {
         validateElementType(elementType, element);
     }
@@ -195,7 +196,7 @@ ConstantValue ConstantValue::concatenate(Type type, const std::vector<ConstantVa
     std::vector<uint64_t> words(wordCount(width), 0);
     size_t outputBit = 0;
     for (auto it = elements.rbegin(); it != elements.rend(); ++it) {
-        if (!it->type().unpacked_dims.empty()) {
+        if (!it->type().unpackedDimensions().empty()) {
             throw CompilerError("Cannot concatenate an unpacked array constant");
         }
         const ConstantValue flatInput = it->flattenToBits();
@@ -270,7 +271,7 @@ const ConstantAggregate& ConstantValue::asAggregate() const {
 }
 
 const ConstantValue& ConstantValue::field(std::string_view name) const {
-    if (!type_.isSingleStruct()) {
+    if (!type_.isStructType()) {
         throw CompilerError("Field selection requires a struct constant");
     }
     const auto& fields = type_.structInfo().fields;
@@ -299,18 +300,18 @@ std::vector<const ConstantValue*> ConstantValue::scalarLeaves() const {
 
 ConstantValue ConstantValue::flattenToBits() const {
     if (isBits()) return *this;
-    if (!isAggregate() || !type_.isPackedStruct()) {
+    if (!isAggregate() || !type_.hasPackedStructBase()) {
         throw CompilerError("Cannot flatten non-packed-struct constant to bits");
     }
     std::vector<ConstantValue> flatFields;
     for (const auto& elem : asAggregate().elements) {
         flatFields.push_back(elem.flattenToBits());
     }
-    return concatenate(Type::makeInteger(type_.width, false), flatFields);
+    return concatenate(Type::makeInteger(type_.packedElementWidth(), false), flatFields);
 }
 
 std::optional<int64_t> ConstantValue::asInt64() const {
-    if (isAggregate() && type_.isPackedStruct()) return flattenToBits().asInt64();
+    if (isAggregate() && type_.hasPackedStructBase()) return flattenToBits().asInt64();
     if (!isBits()) return std::nullopt;
     const auto& value = std::get<ConstantBitVector>(payload_);
     auto bit = [&](int index) {
@@ -342,7 +343,7 @@ int64_t ConstantValue::requireInt64(std::string_view context,
 int64_t ConstantValue::requireBitPatternInt64(std::string_view context,
                                               std::optional<SourceLoc> loc) const {
     const ConstantValue flat =
-        (isAggregate() && type_.isPackedStruct()) ? flattenToBits() : *this;
+        (isAggregate() && type_.hasPackedStructBase()) ? flattenToBits() : *this;
     if (!flat.isBits()) {
         throw CompilerError(std::string(context) + " is not a bit-vector constant", loc);
     }

@@ -98,7 +98,7 @@ int constantExprWidth(const slang::syntax::ExpressionSyntax* expr,
                       const ConstScope& scope,
                       const PackageRegistry* pkgRegistry);
 
-int64_t bitstreamWidth(const Type& type);
+int bitstreamWidth(const Type& type, const std::optional<SourceLoc>& loc = std::nullopt);
 
 // Throws unless `lhs` and `rhs`, the types of the operands of == / != (null: an integral
 // operand), are the same unpacked struct type.
@@ -122,7 +122,7 @@ std::optional<Type> staticSystemOperandType(
     const ConstScope& scope,
     const slang::SourceManager* sm);
 
-std::optional<int64_t> staticBitsWidth(
+std::optional<int> staticBitsWidth(
     const slang::syntax::ExpressionSyntax* expr,
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,

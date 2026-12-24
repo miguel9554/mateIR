@@ -53,11 +53,11 @@ std::vector<Dimension> parseDims(const std::string& s, const std::string& what) 
 // width keeps its declared range; a scalar has none; every other packed value (several dimensions, struct,
 // enum, an atom type) is one vector and is written [W-1:0].
 std::string rangeOf(const Type& t) {
-    if (t.kind == TypeKind::Integer && t.packed_dims.size() == 1 && t.packed_dims[0].size() == t.width) {
-        return std::format("[{}:{}]", t.packed_dims[0].left, t.packed_dims[0].right);
+    if (t.baseKind() == TypeKind::Integer && t.packedDimensions().size() == 1 && t.packedDimensions()[0].size() == t.packedElementWidth()) {
+        return std::format("[{}:{}]", t.packedDimensions()[0].left, t.packedDimensions()[0].right);
     }
-    if (t.width == 1 && t.packed_dims.empty() && !t.isStruct()) return "";
-    return std::format("[{}:0]", t.width - 1);
+    if (t.packedElementWidth() == 1 && t.packedDimensions().empty() && !t.hasStructBase()) return "";
+    return std::format("[{}:0]", t.packedElementWidth() - 1);
 }
 
 using EmitFn = std::function<void(const std::vector<std::string>& scope, const std::string& name, const Type& type,
@@ -69,8 +69,8 @@ using EmitFn = std::function<void(const std::vector<std::string>& scope, const s
 // of the runtime metadata (dimensions "[i]", members ".m").
 void visitType(const Type& type, const std::vector<std::string>& scope, const std::string& name, const std::string& key,
                const EmitFn& emit) {
-    if (!type.unpacked_dims.empty()) {
-        const Dimension dim = type.unpacked_dims.front();
+    if (!type.unpackedDimensions().empty()) {
+        const Dimension dim = type.unpackedDimensions().front();
         const Type elem = dropFirstUnpackedDim(type);
         const int step = dim.left <= dim.right ? 1 : -1;
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step) {
@@ -238,7 +238,7 @@ struct Builder {
             v.scope = mscope;
             v.scope.insert(v.scope.end(), scope.begin(), scope.end());
             v.name = vname;
-            v.width = static_cast<uint32_t>(vt.width);
+            v.width = static_cast<uint32_t>(vt.packedElementWidth());
             v.range = rangeOf(vt);
             v.source = name;
             v.top_iface_port = c6;
@@ -258,7 +258,7 @@ struct Builder {
                     ++v.fields[it->second].count;
                 }
             }
-            if (sum != vt.width) bad(std::format("'{}': leaf widths {} do not add up to the declared width {}", name, sum, vt.width));
+            if (sum != vt.packedElementWidth()) bad(std::format("'{}': leaf widths {} do not add up to the declared width {}", name, sum, vt.packedElementWidth()));
             if (n > 1) ++out.composites;
             cursor += n;
             addVar(std::move(v));
@@ -281,8 +281,8 @@ struct Builder {
             visitType(type, scope, member, "", emit);
             return;
         }
-        if (type.unpacked_dims.empty()) bad("an interface array member has fewer unpacked dimensions than the instance array");
-        const Dimension dim = type.unpacked_dims.front();
+        if (type.unpackedDimensions().empty()) bad("an interface array member has fewer unpacked dimensions than the instance array");
+        const Dimension dim = type.unpackedDimensions().front();
         const Type elem = dropFirstUnpackedDim(type);
         const int step = dim.left <= dim.right ? 1 : -1;
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step) {
@@ -314,7 +314,7 @@ struct Builder {
                 v.scope = mscope;
                 v.scope.insert(v.scope.end(), sc.begin(), sc.end());
                 v.name = vname;
-                v.width = static_cast<uint32_t>(vt.width);
+                v.width = static_cast<uint32_t>(vt.packedElementWidth());
                 v.range = rangeOf(vt);
                 v.param = static_cast<int32_t>(pk->second);
                 v.source = p.name;

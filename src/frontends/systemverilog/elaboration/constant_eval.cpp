@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/access_path.h"
+#include "mateir/type_rules.h"
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/constant_function.h"
 #include "frontends/systemverilog/elaboration/expr_build.h"
@@ -158,18 +159,18 @@ std::vector<uint64_t> lowerFrontendStringLiteralToWords(std::string_view text, i
 }
 
 ConstantValue lowerStringLiteralConstant(std::string_view text, const Type& expectedType) {
-    if (expectedType.isStruct() || !expectedType.unpacked_dims.empty()) {
+    if (expectedType.usesAggregateStorage()) {
         throwConstantError("String literal constant requires an integral destination type");
     }
-    if (expectedType.packed_dims.size() > 1) {
+    if (expectedType.packedDimensions().size() > 1) {
         throwConstantError(
             "String literal constants are not supported for multidimensional packed arrays");
     }
-    if (expectedType.width <= 0) {
+    if (expectedType.packedElementWidth() <= 0) {
         throwConstantError("Integral constant type must have a positive width");
     }
     return ConstantValue::bitWords(
-        expectedType, lowerFrontendStringLiteralToWords(text, expectedType.width));
+        expectedType, lowerFrontendStringLiteralToWords(text, expectedType.packedElementWidth()));
 }
 
 std::optional<SourceLoc> constantExprLoc(const SyntaxNode* expr,
@@ -527,17 +528,17 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
     if (selector->kind == SyntaxKind::BitSelect) {
         const auto& bit = selector->as<BitSelectSyntax>();
         const int64_t index = typeOnly
-            ? (type.unpacked_dims.empty() && type.packed_dims.empty() ? 0 : type.outerDim().right)
+            ? (type.unpackedDimensions().empty() && type.packedDimensions().empty() ? 0 : indexRange(type).right)
             : evaluateConstantExpr(bit.expr, ctx, pkgRegistry, scope, sm);
-        if (type.hasElementLeaves()) {
-            const auto dim = type.outerDim();
+        if (type.usesElementLeaves()) {
+            const auto dim = indexRange(type);
             if (index < std::min(dim.left, dim.right) || index > std::max(dim.left, dim.right)) {
                 throwConstantError(std::format("{} index {} out of bounds [{}:{}]",
-                                              type.unpacked_dims.empty() ? "Packed" : "Unpacked",
+                                              type.unpackedDimensions().empty() ? "Packed" : "Unpacked",
                                               index, dim.left, dim.right), loc);
             }
             // Aggregate elements are stored from the declared left bound to the right bound.
-            return {type.elementType(), static_cast<size_t>(std::abs(index - dim.left))};
+            return {type.arrayElementType(), static_cast<size_t>(std::abs(index - dim.left))};
         }
         const auto step = packedStepFromConstant(type, ConstSelectKind::Element, index, 0, loc);
         return {step.after, std::nullopt, static_cast<int>(step.lowOffset)};
@@ -555,7 +556,7 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
     const auto constantScope = scope.withoutInlineValues();
     const auto widthScope = scope.frame ? constantScope.withoutFunctionCalls() : constantScope;
     const auto& baseScope = kind == ConstSelectKind::Range ? widthScope : scope;
-    if (type.hasElementLeaves() && !type.unpacked_dims.empty()) {
+    if (type.usesElementLeaves() && !type.unpackedDimensions().empty()) {
         const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry,
             kind == ConstSelectKind::Range ? constantScope : scope, sm);
         const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, constantScope, sm);
@@ -569,9 +570,9 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
                 return expr == range.left ? a : b;
             }, nullptr, /*writeTarget=*/true);
         // Elements are stored left to right; a Place counts from the low end.
-        const size_t count = static_cast<size_t>(place->type.outerDim().size());
+        const size_t count = static_cast<size_t>(indexRange(place->type).size());
         const size_t stride = static_cast<size_t>(place->width) / count;
-        const size_t first = static_cast<size_t>(type.outerDim().size()) - count -
+        const size_t first = static_cast<size_t>(indexRange(type).size()) - count -
                              static_cast<size_t>(place->lowBit) / stride;
         return {place->type, std::nullopt, 0, first, count};
     }
@@ -583,10 +584,9 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
 
 static ConstantPathStep constantMemberStep(const Type& type, std::string_view member,
                                            const std::optional<SourceLoc>& loc) {
-    if (!type.isSingleStruct()) throwConstantError("Field selection requires a struct constant", loc);
-    const auto& fields = type.structInfo().fields;
-    for (size_t i = 0; i < fields.size(); ++i) {
-        if (fields[i].name == member) return {*fields[i].type, i};
+    if (!type.isStructType()) throwConstantError("Field selection requires a struct constant", loc);
+    if (const auto* field = findField(type, member)) {
+        return {*field->type, static_cast<size_t>(field - type.structInfo().fields.data())};
     }
     throwConstantError("Unknown constant struct field: " + std::string(member), loc);
 }
@@ -598,7 +598,7 @@ ConstantValue ConstantPathStep::read(const ConstantValue& base) const {
         for (size_t i = 0; i < count; ++i) elements.push_back(base.element(first + i));
         return ConstantValue::array(type, std::move(elements));
     }
-    const auto bits = base.toBitVectorValue().slice(lowBit + type.width - 1, lowBit);
+    const auto bits = base.toBitVectorValue().slice(lowBit + type.packedElementWidth() - 1, lowBit);
     return ConstantValue::bitWords(type, {bits.words().begin(), bits.words().end()});
 }
 
@@ -639,40 +639,22 @@ int constantExprWidth(const ExpressionSyntax* expr,
                          constantExprLoc(expr, sm));
     }
     if (auto width = staticBitsWidth(expr, *paramCtx, pkgRegistry, scope, sm)) {
-        if (*width > std::numeric_limits<int>::max()) {
-            throwUnsupported("Constant width exceeds supported range", constantExprLoc(expr, sm));
-        }
-        return static_cast<int>(*width);
+        return *width;
     }
-    return constantSelfType(expr, *paramCtx, pkgRegistry, scope, sm).width;
+    return constantSelfType(expr, *paramCtx, pkgRegistry, scope, sm).packedElementWidth();
 }
 
-int64_t bitstreamWidth(const Type& type) {
-    int64_t width = 0;
-    if (type.isStruct()) {
-        for (const auto& field : type.structInfo().fields) {
-            width += bitstreamWidth(*field.type);
-        }
-        for (const auto& dim : type.packed_dims) {
-            width *= static_cast<int64_t>(dim.size());
-        }
-    } else {
-        width = type.width;
-    }
-    if (width <= 0) {
-        throwUnsupported("Cannot determine bit-stream width for type");
-    }
-    for (const auto& dim : type.unpacked_dims) {
-        width *= static_cast<int64_t>(dim.size());
-    }
-    return width;
+int bitstreamWidth(const Type& type, const std::optional<SourceLoc>& loc) {
+    const int bits = width(type, loc);
+    if (bits <= 0) throwUnsupported("Cannot determine bit-stream width for type");
+    return bits;
 }
 
 static std::string describeOperandType(const Type* type) {
     if (!type) return "an integral value";
-    if (!type->unpacked_dims.empty()) return "an unpacked array";
-    if (!type->isStruct()) return "an integral value";
-    return std::string(type->isPackedStruct() ? "packed struct '" : "unpacked struct '") +
+    if (!type->unpackedDimensions().empty()) return "an unpacked array";
+    if (!type->hasStructBase()) return "an integral value";
+    return std::string(type->hasPackedStructBase() ? "packed struct '" : "unpacked struct '") +
            type->structInfo().type_name + "'";
 }
 
@@ -754,14 +736,14 @@ std::optional<Type> staticSystemOperandType(
     return std::nullopt;
 }
 
-std::optional<int64_t> staticBitsWidth(
+std::optional<int> staticBitsWidth(
     const ExpressionSyntax* expr,
     const ParameterContext& ctx,
     const PackageRegistry* pkgRegistry,
     const ConstScope& scope,
     const slang::SourceManager* sm) {
     if (auto type = staticSystemOperandType(expr, ctx, pkgRegistry, scope, sm)) {
-        return bitstreamWidth(*type);
+        return bitstreamWidth(*type, constantExprLoc(expr, sm));
     }
     return std::nullopt;
 }
@@ -865,7 +847,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& targetSyntax,
         return CastTargetResolution{
             .kind = CastTargetResolution::Kind::NamedType,
             .type = it->second,
-            .width = it->second.width,
+            .width = it->second.packedElementWidth(),
         };
     };
 
@@ -899,7 +881,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& targetSyntax,
                 return CastTargetResolution{
                     .kind = CastTargetResolution::Kind::NamedType,
                     .type = *resolved.type,
-                    .width = resolved.type->width,
+                    .width = resolved.type->packedElementWidth(),
                 };
             }
             return resolveWidth(ident, name);
@@ -982,7 +964,7 @@ CastTargetResolution resolveCastTarget(const SyntaxNode& targetSyntax,
             return CastTargetResolution{
                 .kind = CastTargetResolution::Kind::NamedType,
                 .type = type,
-                .width = type.width,
+                .width = type.packedElementWidth(),
             };
         }
 
@@ -1008,14 +990,14 @@ Type scalarConstantType(const ConstantValue& value, const std::string& what,
                         const std::optional<SourceLoc>& loc) {
     const Type& type = value.type();
     if (value.isReal()) throwUnsupported(what + " is a real constant, not an integer", loc);
-    if (!type.unpacked_dims.empty() || type.isUnpackedStruct()) {
+    if (!type.unpackedDimensions().empty() || type.isUnpackedStruct()) {
         throwUnsupported(what + " is an unpacked aggregate constant, not an integer", loc);
     }
-    return Type::makeInteger(type.width, type.integralSigned());
+    return Type::makeInteger(type.packedElementWidth(), type.integralSigned());
 }
 
 BitVectorValue scalarConstantBits(const ConstantValue& value, const Type& flat) {
-    return value.toBitVectorValue().resized(flat.width, flat.isSigned());
+    return value.toBitVectorValue().resized(flat.packedElementWidth(), isSigned(flat));
 }
 
 uint64_t shiftAmount(const BitVectorValue& count) {
@@ -1048,7 +1030,7 @@ public:
     BitVectorValue at(const ExpressionSyntax* expr, int width, bool isSigned) const;
     BitVectorValue selfValue(const ExpressionSyntax* expr) const {
         const Type type = selfType(expr);
-        return at(expr, type.width, type.isSigned());
+        return at(expr, type.packedElementWidth(), isSigned(type));
     }
     // The type and the value of an expression of unpacked struct (or unpacked array) type: a name,
     // a cast to an unpacked struct, or a `?:` of those; nullopt for any other expression.
@@ -1252,10 +1234,11 @@ BitVectorValue ConstEvaluator::at(const ExpressionSyntax* expr, int width, bool 
             if (const auto same = aggregateEquality(expr)) return bit(*same);
             const Type shared = ieee::compareContext(toString(expr->kind), selfType(binary.left),
                                                      selfType(binary.right), loc(expr));
-            const BitVectorValue a = at(binary.left, shared.width, shared.isSigned());
-            const BitVectorValue b = at(binary.right, shared.width, shared.isSigned());
+            const bool comparisonSigned = mate::isSigned(shared);
+            const BitVectorValue a = at(binary.left, shared.packedElementWidth(), comparisonSigned);
+            const BitVectorValue b = at(binary.right, shared.packedElementWidth(), comparisonSigned);
             const auto lt = [&](const BitVectorValue& x, const BitVectorValue& y) {
-                return shared.isSigned() ? x.signedLt(y) : x.unsignedLt(y);
+                return comparisonSigned ? x.signedLt(y) : x.unsignedLt(y);
             };
             switch (expr->kind) {
                 case SyntaxKind::EqualityExpression:
@@ -1326,11 +1309,11 @@ int ConstEvaluator::concatWidth(const ExpressionSyntax* expr) const {
                                                  bare->kind == SyntaxKind::ScopedName ||
                                                  bare->kind == SyntaxKind::MemberAccessExpression) {
                 std::string what;
-                if (!namedConstant(bare, what, true).type().unpacked_dims.empty()) {
+                if (!namedConstant(bare, what, true).type().unpackedDimensions().empty()) {
                     throwConstantError("Cannot concatenate an unpacked array constant", loc(item));
                 }
             }
-            total += selfType(item).width;
+            total += selfType(item).packedElementWidth();
             if (total > std::numeric_limits<int>::max()) {
                 throwUnsupported("Constant concatenation width exceeds supported range", loc(expr));
             }
@@ -1386,24 +1369,24 @@ BitVectorValue ConstEvaluator::concatValue(const ExpressionSyntax* expr) const {
 
 // Fixed unpacked arrays match by dimension sizes and equivalent element types (§6.22.2).
 bool equivalentConstantTypes(Type lhs, Type rhs) {
-    if (lhs.unpacked_dims.size() != rhs.unpacked_dims.size()) return false;
-    for (size_t i = 0; i < lhs.unpacked_dims.size(); ++i) {
-        if (lhs.unpacked_dims[i].size() != rhs.unpacked_dims[i].size()) return false;
+    if (lhs.unpackedDimensions().size() != rhs.unpackedDimensions().size()) return false;
+    for (size_t i = 0; i < lhs.unpackedDimensions().size(); ++i) {
+        if (lhs.unpackedDimensions()[i].size() != rhs.unpackedDimensions()[i].size()) return false;
     }
-    lhs.unpacked_dims.clear();
-    rhs.unpacked_dims.clear();
-    if (lhs.kind != rhs.kind || lhs.width != rhs.width ||
+    lhs = lhs.withoutUnpackedDimensions();
+    rhs = rhs.withoutUnpackedDimensions();
+    if (lhs.baseKind() != rhs.baseKind() || lhs.packedElementWidth() != rhs.packedElementWidth() ||
         lhs.integralSigned() != rhs.integralSigned()) return false;
-    if (lhs.isStruct()) return sameAggregateStructTypedefShape(lhs, rhs);
-    if (lhs.kind == TypeKind::Enum) return lhs.enumInfo().type_name == rhs.enumInfo().type_name;
-    if (lhs.kind == TypeKind::Union) {
+    if (lhs.hasStructBase()) return sameAggregateStructTypedefShape(lhs, rhs);
+    if (lhs.baseKind() == TypeKind::Enum) return lhs.enumInfo().type_name == rhs.enumInfo().type_name;
+    if (lhs.baseKind() == TypeKind::Union) {
         return lhs.unionInfo().type_identity == rhs.unionInfo().type_identity;
     }
     return true;
 }
 
 bool concatElementCompatible(const Type& given, const Type& target) {
-    if (!given.unpacked_dims.empty() || !target.unpacked_dims.empty() ||
+    if (!given.unpackedDimensions().empty() || !target.unpackedDimensions().empty() ||
         target.isUnpackedStruct() || target.isEnum()) {
         return equivalentConstantTypes(given, target);
     }
@@ -1417,7 +1400,7 @@ std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr) 
             const auto& invocation = expr->as<InvocationExpressionSyntax>();
             if (invocation.left->kind == SyntaxKind::SystemName) return std::nullopt;
             const Type type = constantFunctionType(invocation, pkgRegistry_, scope_, sm_);
-            return type.isUnpackedStruct() || !type.unpacked_dims.empty()
+            return type.isUnpackedStruct() || !type.unpackedDimensions().empty()
                 ? std::optional<Type>(type) : std::nullopt;
         }
         case SyntaxKind::IdentifierName:
@@ -1427,7 +1410,7 @@ std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr) 
         case SyntaxKind::ScopedName: {
             std::string what;
             Type type = namedConstant(expr, what, true).type();
-            if (!type.isUnpackedStruct() && type.unpacked_dims.empty()) return std::nullopt;
+            if (!type.isUnpackedStruct() && type.unpackedDimensions().empty()) return std::nullopt;
             return type;
         }
         case SyntaxKind::ConditionalExpression: {
@@ -1475,7 +1458,7 @@ std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSynt
         const BitVectorValue bits =
             inner ? unpackedStructBits(*inner, loc(expr)) : selfValue(operand);
         requireBitstreamCastSize(inner ? inner->type() : Type::makeInteger(bits.width(), false),
-                                 bits.width(), *type, bitstreamWidth(*type), loc(expr));
+                                 bits.width(), *type, bitstreamWidth(*type, loc(expr)), loc(expr));
         return unpackedStructFromBits(*type, bits);
     }
     std::string what;
@@ -1493,11 +1476,11 @@ BitVectorValue ConstEvaluator::unpackedStructBits(const ConstantValue& value,
 }
 
 ConstantValue ConstEvaluator::unpackedStructFromBits(const Type& type, const BitVectorValue& bits) {
-    if (!type.unpacked_dims.empty()) {
-        const Type elementType = type.elementType();
-        const int width = static_cast<int>(bitstreamWidth(elementType));
+    if (!type.unpackedDimensions().empty()) {
+        const Type elementType = type.arrayElementType();
+        const int width = bitstreamWidth(elementType);
         std::vector<ConstantValue> elements;
-        for (int i = type.outerDim().size(); i-- > 0;) {
+        for (int i = indexRange(type).size(); i-- > 0;) {
             const int low = i * width;
             elements.push_back(unpackedStructFromBits(elementType, bits.slice(low + width - 1, low)));
         }
@@ -1510,7 +1493,7 @@ ConstantValue ConstEvaluator::unpackedStructFromBits(const Type& type, const Bit
     std::vector<ConstantValue> fields;
     int low = bits.width();
     for (const auto& field : type.structInfo().fields) {
-        const int width = static_cast<int>(bitstreamWidth(*field.type));
+        const int width = bitstreamWidth(*field.type);
         low -= width;
         fields.push_back(unpackedStructFromBits(*field.type, bits.slice(low + width - 1, low)));
     }
@@ -1531,8 +1514,8 @@ std::optional<bool> ConstEvaluator::aggregateEquality(const ExpressionSyntax* ex
     // Rejects an operand that is not a constant (NotConstant) before calling it integral.
     if (!lhs) (void)selfType(binary.left);
     if (!rhs) (void)selfType(binary.right);
-    if ((lhs && !lhs->type().unpacked_dims.empty()) ||
-        (rhs && !rhs->type().unpacked_dims.empty())) {
+    if ((lhs && !lhs->type().unpackedDimensions().empty()) ||
+        (rhs && !rhs->type().unpackedDimensions().empty())) {
         if (!lhs || !rhs || !equivalentConstantTypes(lhs->type(), rhs->type())) {
             throwConstantError("unpacked array equality requires equivalent operand types", loc(expr));
         }
@@ -1572,7 +1555,7 @@ ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool type
             if (auto value = aggregateValue(expr)) return *value;
             const auto& cast = expr->as<CastExpressionSyntax>();
             const Type type = resolveCastTarget(*cast.left, ctx_, pkgRegistry_, scope_, sm_).type;
-            if (type.isPackedStruct()) {
+            if (type.hasPackedStructBase()) {
                 const auto bits = castValue(cast, type);
                 return ConstantValue::bitWords(type, {bits.words().begin(), bits.words().end()});
             }
@@ -1593,12 +1576,12 @@ ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool type
 // merged conditional write is a MUX, and a write to a sibling field cannot change this field.
 static std::optional<ConstantValue> readInlineValue(const ResolutionContext& ctx, SymbolId id,
                                                      const Type& type, const std::string& leaf) {
-    if (type.hasElementLeaves()) {
-        const auto& dim = type.outerDim();
+    if (type.usesElementLeaves()) {
+        const auto dim = indexRange(type);
         const int step = dim.left <= dim.right ? 1 : -1;
         std::vector<ConstantValue> elements;
         for (int64_t index = dim.left;; index += step) {
-            auto value = readInlineValue(ctx, id, type.elementType(),
+            auto value = readInlineValue(ctx, id, type.arrayElementType(),
                                          leaf + "[" + std::to_string(index) + "]");
             if (!value) return std::nullopt;
             elements.push_back(std::move(*value));
@@ -1606,7 +1589,7 @@ static std::optional<ConstantValue> readInlineValue(const ResolutionContext& ctx
         }
         return ConstantValue::array(type, std::move(elements));
     }
-    if (type.isSingleStruct()) {
+    if (type.isStructType()) {
         std::vector<ConstantValue> fields;
         for (const auto& field : type.structInfo().fields) {
             auto value = readInlineValue(ctx, id, *field.type, leaf + "." + field.name);
@@ -1663,7 +1646,7 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
                symbol && scope_.inlineContext->inlineFormals->formalIds.contains(symbol->id)) {
         Type selected = symbol->type;
         std::string leaf;
-        while (selected.isSingleStruct() && firstStep < access.steps.size() &&
+        while (selected.isStructType() && firstStep < access.steps.size() &&
                access.steps[firstStep].kind == AccessStep::Kind::Member) {
             const auto& member = access.steps[firstStep++];
             selected = constantMemberStep(selected, member.member, loc(member.owner)).type;
@@ -1721,11 +1704,11 @@ Type ConstEvaluator::castTargetType(const CastExpressionSyntax& cast, bool& size
         return ieee::selfSizeCast(target.width, selfType(cast.right->expression));
     }
     const Type& type = target.type;
-    if (!type.unpacked_dims.empty() || type.isUnpackedStruct()) {
+    if (!type.unpackedDimensions().empty() || type.isUnpackedStruct()) {
         throwUnsupported("Constant cast to an unpacked aggregate type is not supported",
                          loc(&cast));
     }
-    return Type::makeInteger(type.width, type.integralSigned());
+    return Type::makeInteger(type.packedElementWidth(), type.integralSigned());
 }
 
 BitVectorValue ConstEvaluator::castValue(const CastExpressionSyntax& cast,
@@ -1737,12 +1720,12 @@ BitVectorValue ConstEvaluator::castValue(const CastExpressionSyntax& cast,
     if (const auto aggregate = aggregateValue(inner)) {
         // A bit-stream cast (§6.24.3); a size cast was rejected by castTargetType.
         const BitVectorValue bits = unpackedStructBits(*aggregate, loc(&cast));
-        requireBitstreamCastSize(aggregate->type(), bits.width(), target, target.width, loc(&cast));
-        return bits.resized(target.width, target.isSigned());
+        requireBitstreamCastSize(aggregate->type(), bits.width(), target, target.packedElementWidth(), loc(&cast));
+        return bits.resized(target.packedElementWidth(), isSigned(target));
     }
     const Type own = selfType(inner);
-    return at(inner, std::max(target.width, own.width), own.isSigned())
-        .resized(target.width, target.isSigned());
+    return at(inner, std::max(target.packedElementWidth(), own.packedElementWidth()), isSigned(own))
+        .resized(target.packedElementWidth(), isSigned(target));
 }
 
 BitVectorValue ConstEvaluator::systemCallValue(const InvocationExpressionSyntax& invocation) const {
@@ -1765,8 +1748,8 @@ BitVectorValue ConstEvaluator::systemCallValue(const InvocationExpressionSyntax&
             throwUnsupported("$bits argument is not a known type or constant expression",
                              loc(&invocation));
         }
-        if (const auto aggregate = aggregateType(argument)) return result(bitstreamWidth(*aggregate));
-        return result(selfType(argument).width);
+        if (const auto aggregate = aggregateType(argument)) return result(bitstreamWidth(*aggregate, loc(argument)));
+        return result(selfType(argument).packedElementWidth());
     }
     if (systemName == "$signed" || systemName == "$unsigned") {
         const auto bits = selfValue(singleOrderedSystemFunctionArg(invocation, systemName));
@@ -1910,16 +1893,16 @@ BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr) const 
 BitVectorValue evaluateBits(const ExpressionSyntax* expr, const std::optional<Type>& context,
                             const ConstEvaluator& evaluator, const slang::SourceManager* sm) {
     const Type self = evaluator.selfType(expr);
-    if (!context) return evaluator.at(expr, self.width, self.isSigned());
-    if (context->width <= 0 || context->isAggregate()) {
+    if (!context) return evaluator.at(expr, self.packedElementWidth(), isSigned(self));
+    if (context->packedElementWidth() <= 0 || context->usesAggregateStorage()) {
         throwConstantError("[BUG] constant evaluation context must be a flat integral type",
                            constantExprLoc(expr, sm));
     }
     // Assignment context (§11.6.1): evaluated at max(context, self) with the expression's own
     // sign (§11.8.1), then truncated to the context and given its type.
     const bool contextSigned = context->integralSigned();
-    return evaluator.at(expr, std::max(context->width, self.width), self.isSigned())
-        .resized(context->width, contextSigned);
+    return evaluator.at(expr, std::max(context->packedElementWidth(), self.packedElementWidth()), isSigned(self))
+        .resized(context->packedElementWidth(), contextSigned);
 }
 
 ConstantValue bitsToConstant(const BitVectorValue& bits, const Type& type) {
@@ -1960,8 +1943,8 @@ ConstantValue evaluateConstantCompoundAssignment(const BinaryExpressionSyntax& a
     const Type type = shift ? ieee::selfShift(toString(operation), left, where)
                             : ieee::selfArithmetic(toString(operation), left,
                                                    eval.selfType(assign.right), where);
-    const int width = std::max(type.width, target.width);
-    const bool sign = type.isSigned();
+    const int width = std::max(type.packedElementWidth(), target.packedElementWidth());
+    const bool sign = isSigned(type);
     const auto a = current.toBitVectorValue().resized(width, sign);
     if (shift) {
         const uint64_t amount = shiftAmount(eval.selfValue(assign.right));
@@ -2039,10 +2022,10 @@ const SyntaxNode* selectConstantCaseClause(const CaseStatementSyntax& node,
         }
     }
 
-    const auto selector = eval.at(node.expr, shared.width, shared.isSigned());
+    const auto selector = eval.at(node.expr, shared.packedElementWidth(), isSigned(shared));
     const auto keyAt = [&](const Type& context) {
-        return selector.resized(selector.width(), context.isSigned())
-                       .resized(context.width, context.isSigned());
+        return selector.resized(selector.width(), isSigned(context))
+                       .resized(context.packedElementWidth(), isSigned(context));
     };
     for (const auto& item : items) {
         if (inside && item.expr->kind == SyntaxKind::ValueRangeExpression) {
@@ -2054,10 +2037,10 @@ const SyntaxNode* selectConstantCaseClause(const CaseStatementSyntax& node,
             const auto context = ieee::compareContext("case inside", selectorType,
                 ieee::compareContext("case inside", eval.selfType(range.left),
                                      eval.selfType(range.right), at), at);
-            const bool sign = context.isSigned();
+            const bool sign = isSigned(context);
             const auto key = keyAt(context);
-            const auto low = eval.at(range.left, context.width, sign);
-            const auto high = eval.at(range.right, context.width, sign);
+            const auto low = eval.at(range.left, context.packedElementWidth(), sign);
+            const auto high = eval.at(range.right, context.packedElementWidth(), sign);
             if (sign ? !key.signedLt(low) && !high.signedLt(key)
                      : !key.unsignedLt(low) && !high.unsignedLt(key)) return item.clause;
         } else if (item.pattern) {
@@ -2072,7 +2055,7 @@ const SyntaxNode* selectConstantCaseClause(const CaseStatementSyntax& node,
             const auto context = inside ? ieee::compareContext("case inside", selectorType,
                                                               eval.selfType(item.expr), at)
                                         : shared;
-            if (keyAt(context).eq(eval.at(item.expr, context.width, context.isSigned()))) {
+            if (keyAt(context).eq(eval.at(item.expr, context.packedElementWidth(), isSigned(context)))) {
                 return item.clause;
             }
         }
@@ -2111,7 +2094,7 @@ BitVectorValue evaluateConstantAt(const ExpressionSyntax* expr, int width, bool 
     }
     const ConstEvaluator evaluator(ctx, pkgRegistry, scope, sm);
     const Type self = evaluator.selfType(expr);
-    return evaluator.at(expr, std::max(width, self.width), isSigned).resized(width, isSigned);
+    return evaluator.at(expr, std::max(width, self.packedElementWidth()), isSigned).resized(width, isSigned);
 }
 
 // The int64 view of a self-determined constant. A signed value must fit int64_t; an unsigned
@@ -2225,18 +2208,18 @@ static ConstantValue evaluateAggregateDefault(const ExpressionSyntax* defaultExp
                                            const ConstScope& scope,
                                            const slang::SourceManager& sm) {
     if (defaultExpr->kind == SyntaxKind::AssignmentPatternExpression ||
-        (!structType.isUnpackedStruct() && structType.unpacked_dims.empty())) {
+        (!structType.isUnpackedStruct() && structType.unpackedDimensions().empty())) {
         return evaluateConstantValue(defaultExpr, structType, ctx, pkgRegistry, scope, sm);
     }
     if (auto value = evaluateUnpackedConstant(defaultExpr, ctx, &pkgRegistry, scope, &sm);
         value && sameAggregateStructTypedefShape(value->type(), structType)) {
         return *value;
     }
-    if (!structType.unpacked_dims.empty()) {
-        auto element = evaluateAggregateDefault(defaultExpr, structType.elementType(),
+    if (!structType.unpackedDimensions().empty()) {
+        auto element = evaluateAggregateDefault(defaultExpr, structType.arrayElementType(),
                                                 ctx, pkgRegistry, scope, sm);
         return ConstantValue::array(
-            structType, std::vector<ConstantValue>(structType.outerDim().size(), element));
+            structType, std::vector<ConstantValue>(indexRange(structType).size(), element));
     }
     std::map<std::string, ConstantValue> values;
     for (const auto& field : structType.structInfo().fields) {
@@ -2264,19 +2247,19 @@ ConstantValue convertConstantToType(const ConstantValue& value, const Type& targ
                                "'; an explicit cast is required (IEEE 1800-2023 6.19.3)",
                            loc);
     }
-    const bool packedTarget = target.unpacked_dims.empty() &&
-                              !(target.isStruct() && !target.isPackedStruct());
+    const bool packedTarget = target.unpackedDimensions().empty() &&
+                              !(target.hasStructBase() && !target.hasPackedStructBase());
     if (!packedTarget) {
-        bool same = value.isAggregate() && given.isStruct() == target.isStruct() &&
-                    given.unpacked_dims.size() == target.unpacked_dims.size() &&
-                    given.packed_dims == target.packed_dims;
-        for (size_t i = 0; same && i < given.unpacked_dims.size(); ++i) {
-            same = given.unpacked_dims[i].size() == target.unpacked_dims[i].size();
+        bool same = value.isAggregate() && given.hasStructBase() == target.hasStructBase() &&
+                    given.unpackedDimensions().size() == target.unpackedDimensions().size() &&
+                    given.packedDimensions() == target.packedDimensions();
+        for (size_t i = 0; same && i < given.unpackedDimensions().size(); ++i) {
+            same = given.unpackedDimensions()[i].size() == target.unpackedDimensions()[i].size();
         }
-        if (same && target.isStruct()) {
+        if (same && target.hasStructBase()) {
             same = given.structInfo().type_identity == target.structInfo().type_identity;
         } else if (same) {
-            same = given.kind == target.kind && given.width == target.width;
+            same = given.baseKind() == target.baseKind() && given.packedElementWidth() == target.packedElementWidth();
         }
         if (!same) {
             throwConstantError(std::string(value.isAggregate() ? "an aggregate of another type"
@@ -2285,9 +2268,9 @@ ConstantValue convertConstantToType(const ConstantValue& value, const Type& targ
                                    " (IEEE 1800-2023 10.9)",
                                loc);
         }
-        if (!target.unpacked_dims.empty() && given.unpacked_dims != target.unpacked_dims) {
+        if (!target.unpackedDimensions().empty() && given.unpackedDimensions() != target.unpackedDimensions()) {
             std::vector<ConstantValue> elements;
-            const Type elementType = target.elementType();
+            const Type elementType = target.arrayElementType();
             for (const auto& element : value.asAggregate().elements) {
                 elements.push_back(convertConstantToType(element, elementType, loc));
             }
@@ -2295,19 +2278,19 @@ ConstantValue convertConstantToType(const ConstantValue& value, const Type& targ
         }
         return value;
     }
-    if (value.isAggregate() && target.isStruct()) {
-        if (!given.isStruct() || given.structInfo().type_identity != target.structInfo().type_identity) {
+    if (value.isAggregate() && target.hasStructBase()) {
+        if (!given.hasStructBase() || given.structInfo().type_identity != target.structInfo().type_identity) {
             throwConstantError("an aggregate of another type cannot be assigned to " +
                                    describeOperandType(&target) + " (IEEE 1800-2023 10.9)",
                                loc);
         }
-        if (given.packed_dims != target.packed_dims &&
+        if (given.packedDimensions() != target.packedDimensions() &&
             sameAggregateStructTypedefShape(given, target, true)) {
             // A one-element range of a struct array is also a single struct.
-            if (given.packed_dims.size() > target.packed_dims.size()) {
+            if (given.packedDimensions().size() > target.packedDimensions().size()) {
                 return convertConstantToType(value.element(0), target, loc);
             }
-            if (given.packed_dims.size() < target.packed_dims.size()) {
+            if (given.packedDimensions().size() < target.packedDimensions().size()) {
                 return ConstantValue::aggregate(target, {value});
             }
             return ConstantValue::aggregate(target, value.asAggregate().elements);
@@ -2410,29 +2393,29 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         case SyntaxKind::ConcatenationExpression:
         case SyntaxKind::MultipleConcatenationExpression: {
             const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
-            if (!expectedType.unpacked_dims.empty()) {
+            if (!expectedType.unpackedDimensions().empty()) {
                 const auto loc = resolveSourceLoc(*expr, sm);
                 if (expr->kind == SyntaxKind::MultipleConcatenationExpression) {
                     throwConstantError("Unpacked array concatenation cannot use replication", loc);
                 }
-                const Type elementType = expectedType.elementType();
+                const Type elementType = expectedType.arrayElementType();
                 std::vector<ConstantValue> elements;
                 for (const auto* item : expr->as<ConcatenationExpressionSyntax>().expressions) {
                     const auto itemLoc = resolveSourceLoc(*item, sm);
                     const auto aggregate = evaluator.aggregateValue(item);
                     if (!aggregate) {
                         const Type type = evaluator.selfType(item);
-                        if (elementType.unpacked_dims.empty() && !elementType.isUnpackedStruct()) {
+                        if (elementType.unpackedDimensions().empty() && !elementType.isUnpackedStruct()) {
                             elements.push_back(convertConstantToType(
-                                bitsToConstant(evaluator.at(item, type.width, type.isSigned()), type),
+                                bitsToConstant(evaluator.at(item, type.packedElementWidth(), isSigned(type)), type),
                                 elementType, itemLoc));
                             continue;
                         }
                     } else if (concatElementCompatible(aggregate->type(), elementType)) {
                         elements.push_back(convertConstantToType(*aggregate, elementType, itemLoc));
                         continue;
-                    } else if (!aggregate->type().unpacked_dims.empty() &&
-                               concatElementCompatible(aggregate->type().elementType(), elementType)) {
+                    } else if (!aggregate->type().unpackedDimensions().empty() &&
+                               concatElementCompatible(aggregate->type().arrayElementType(), elementType)) {
                         for (const auto& element : aggregate->asAggregate().elements) {
                             elements.push_back(convertConstantToType(element, elementType, itemLoc));
                         }
@@ -2440,7 +2423,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     }
                     throwConstantError("Incompatible unpacked array concatenation item", itemLoc);
                 }
-                if (elements.size() != static_cast<size_t>(expectedType.outerDim().size())) {
+                if (elements.size() != static_cast<size_t>(indexRange(expectedType).size())) {
                     throwConstantError("Unpacked array concatenation element count does not match its type",
                                        loc);
                 }
@@ -2454,11 +2437,11 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         }
         case SyntaxKind::AssignmentPatternExpression: {
             const auto& assignment = expr->as<AssignmentPatternExpressionSyntax>();
-            if (expectedType.hasElementLeaves()) {
+            if (expectedType.usesElementLeaves()) {
                 // Unpacked array, or packed array of structs (elements are
                 // struct constants, first item in the most significant slot).
-                const Type elementType = expectedType.elementType();
-                const auto dim = expectedType.outerDim();
+                const Type elementType = expectedType.arrayElementType();
+                const auto dim = indexRange(expectedType);
                 if (assignment.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
                     // '{default: <expr>}: replicate the default value across
                     // every element of this dimension.
@@ -2476,8 +2459,8 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     // pattern one dimension down. A packed element (integral,
                     // packed struct, packed array of structs) takes the default
                     // expression as its whole value, coerced to its width.
-                    const bool descend = !elementType.unpacked_dims.empty() ||
-                        (elementType.isStruct() && !elementType.isPackedStruct());
+                    const bool descend = !elementType.unpackedDimensions().empty() ||
+                        (elementType.hasStructBase() && !elementType.hasPackedStructBase());
                     // An item that is itself a pattern is already the pattern
                     // for the next level; only a non-pattern default is
                     // re-applied one dimension down.
@@ -2523,21 +2506,19 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 }
                 return ConstantValue::array(expectedType, std::move(values));
             }
-            if (!expectedType.isStruct() && !expectedType.packed_dims.empty()) {
+            if (!expectedType.hasStructBase() && !expectedType.packedDimensions().empty()) {
                 // Packed array, e.g. `logic [15:0][3:0] P = '{a, b, ...}`: one
                 // item per element of the outermost packed dimension, first
                 // item in the most significant slot. That is bit-for-bit the
                 // concatenation {a, b, ...} at the element width.
-                const auto dim = expectedType.packed_dims.front();
+                const auto dim = expectedType.packedDimensions().front();
                 const int count = dim.size();
-                if (count <= 0 || expectedType.width % count != 0) {
+                if (count <= 0 || expectedType.packedElementWidth() % count != 0) {
                     throwConstantError(
                         "Packed array width is not a multiple of its outer dimension",
                         resolveSourceLoc(*expr, sm));
                 }
-                Type elementType = expectedType;
-                elementType.width = expectedType.width / count;
-                elementType.packed_dims.erase(elementType.packed_dims.begin());
+                const Type elementType = expectedType.arrayElementType();
                 std::vector<ConstantValue> values;
                 if (assignment.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
                     // '{default: <expr>}: replicate across the outer dimension.
@@ -2588,7 +2569,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                 }
                 return ConstantValue::concatenate(expectedType, values);
             }
-            if (!expectedType.isStruct()) {
+            if (!expectedType.hasStructBase()) {
                 throwConstantError(
                     "Assignment pattern requires an aggregate package constant type",
                     resolveSourceLoc(*expr, sm));
@@ -2650,7 +2631,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
                     // Only `default:` descends into an unpacked struct member; an explicit item
                     // must be a value of that member's type.
                     const bool descend = it == expressions.end() &&
-                        (field.type->isUnpackedStruct() || !field.type->unpacked_dims.empty());
+                        (field.type->isUnpackedStruct() || !field.type->unpackedDimensions().empty());
                     values.emplace(
                         field.name,
                         descend ? evaluateAggregateDefault(fieldExpr, *field.type, ctx, pkgRegistry,
@@ -2684,7 +2665,7 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         default:
             break;
     }
-    if (!expectedType.unpacked_dims.empty()) {
+    if (!expectedType.unpackedDimensions().empty()) {
         const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
         if (auto value = evaluator.aggregateValue(expr)) {
             return convertConstantToType(*value, expectedType, resolveSourceLoc(*expr, sm));
@@ -2694,12 +2675,12 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
             std::string(toString(expr->kind)),
             resolveSourceLoc(*expr, sm));
     }
-    if (expectedType.width <= 0) {
+    if (expectedType.packedElementWidth() <= 0) {
         throwConstantError("Integral constant type must have a positive width");
     }
     // Assignment context: the declared type (IEEE 1800-2023 §11.6.1).
     const ConstantValue flat = evaluateConstant(
-        expr, Type::makeInteger(expectedType.width, expectedType.integralSigned()), ctx,
+        expr, Type::makeInteger(expectedType.packedElementWidth(), expectedType.integralSigned()), ctx,
         &pkgRegistry, scope, &sm);
     return ConstantValue::bitWords(expectedType, flat.asBits().words);
 }
@@ -2723,10 +2704,10 @@ ConstantValue evaluateStepExpr(
                                constantExprLoc(iterExpr, sm));
         }
         const BitVectorValue current =
-            it->second.toBitVectorValue().resized(varType.width, varType.integralSigned());
-        const BitVectorValue one = BitVectorValue::fromU64(1, varType.width, varType.integralSigned());
+            it->second.toBitVectorValue().resized(varType.packedElementWidth(), varType.integralSigned());
+        const BitVectorValue one = BitVectorValue::fromU64(1, varType.packedElementWidth(), varType.integralSigned());
         const BitVectorValue next = increment ? current.add(one) : current.sub(one);
-        return bitsToConstant(next.resized(varType.width, varType.integralSigned()), varType);
+        return bitsToConstant(next.resized(varType.packedElementWidth(), varType.integralSigned()), varType);
     };
     switch (iterExpr->kind) {
         case SyntaxKind::AssignmentExpression: {
@@ -2769,12 +2750,12 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
                                const Type& type,
                                const std::optional<SourceLoc>& loc,
                                std::vector<BitVectorValue>& out) {
-    if (type.hasElementLeaves()) {
-        const Type elem = type.elementType();
-        const auto dim = type.outerDim();
+    if (type.usesElementLeaves()) {
+        const Type elem = type.arrayElementType();
+        const auto dim = indexRange(type);
         const size_t count =
             static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
-        if (value.isBits() && type.isPackedStruct() && type.unpacked_dims.empty()) {
+        if (value.isBits() && type.hasPackedStructBase() && type.unpackedDimensions().empty()) {
             // Packed array of packed structs held as flat bits: split it.
             flattenConstantLeavesImpl(
                 ConstantValue::bitWords(type, value.asBits().words), type, loc, out);
@@ -2793,7 +2774,7 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
         }
         return;
     }
-    if (type.isStruct()) {
+    if (type.hasStructBase()) {
         const auto& fields = type.structInfo().fields;
         if (value.isAggregate()) {
             const auto& elements = value.asAggregate().elements;
@@ -2808,10 +2789,10 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
         }
         // Packed struct value stored as flat bits: slice per field, first
         // field at the MSB (packed struct layout).
-        const BitVectorValue all = value.toBitVectorValue().resized(type.width, false);
-        int offset = type.width;
+        const BitVectorValue all = value.toBitVectorValue().resized(type.packedElementWidth(), false);
+        int offset = type.packedElementWidth();
         for (const auto& field : fields) {
-            const int fieldWidth = field.type->width;
+            const int fieldWidth = field.type->packedElementWidth();
             offset -= fieldWidth;
             if (offset < 0 || fieldWidth <= 0) {
                 throwConstantError(
@@ -2826,15 +2807,15 @@ void flattenConstantLeavesImpl(const ConstantValue& value,
         return;
     }
     const ConstantValue flat =
-        (value.isAggregate() && value.type().isPackedStruct()) ? value.flattenToBits() : value;
-    if (!flat.isBits() || type.width <= 0) {
+        (value.isAggregate() && value.type().hasPackedStructBase()) ? value.flattenToBits() : value;
+    if (!flat.isBits() || type.packedElementWidth() <= 0) {
         throwConstantError("constant leaf value is not a bit-vector constant", loc);
     }
     // The value's bits zero-extended or truncated to the leaf, typed as the leaf.
     const BitVectorValue bits = flat.toBitVectorValue();
     out.push_back(bits.resized(bits.width(), false)
-                      .resized(type.width, false)
-                      .resized(type.width, type.isSigned()));
+                      .resized(type.packedElementWidth(), false)
+                      .resized(type.packedElementWidth(), isSigned(type)));
 }
 
 } // namespace

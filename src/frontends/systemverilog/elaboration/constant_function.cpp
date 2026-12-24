@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/elaboration/constant_function.h"
+#include "mateir/type_rules.h"
 
 #include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/generate_elaboration.h"
@@ -15,9 +16,9 @@ namespace mate {
 using namespace slang::syntax;
 
 ConstantValue zeroConstant(const Type& type) {
-    if (type.hasElementLeaves()) {
+    if (type.usesElementLeaves()) {
         return ConstantValue::array(type, std::vector<ConstantValue>(
-            type.outerDim().size(), zeroConstant(type.elementType())));
+            indexRange(type).size(), zeroConstant(type.arrayElementType())));
     }
     if (type.isUnpackedStruct()) {
         std::vector<ConstantValue> fields;
@@ -43,7 +44,7 @@ void ConstantPathStep::write(ConstantValue& base, ConstantValue value) const {
         return;
     }
     const auto bits = base.toBitVectorValue();
-    const int end = lowBit + type.width;
+    const int end = lowBit + type.packedElementWidth();
     std::vector<BitVectorValue> parts;
     if (end < bits.width()) parts.push_back(bits.slice(bits.width() - 1, end));
     parts.push_back(value.toBitVectorValue());
@@ -175,9 +176,11 @@ std::vector<FormalArg> resolveFunctionFormals(const FunctionDeclarationSyntax& d
             }
             auto unpacked = ResolveDimensions(port.declarator->dimensions, params,
                                               &registry, &sm, scope);
-            if (port.declarator->dimensions.empty() ||
-                (!constant && unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0))
+            if (port.declarator->dimensions.empty()) {
                 unpacked.clear();
+            } else if (!constant) {
+                dropLegacySingletonUnpackedDimension(unpacked);
+            }
             previousFormalType = formalType;
             formalType = composeType(std::move(formalType), {}, unpacked);
 
@@ -491,7 +494,7 @@ private:
                                       : expr.as<PostfixUnaryExpressionSyntax>().operand.get();
             const auto path = target(*operand);
             const auto& type = targetType(path);
-            if (!type.unpacked_dims.empty() || type.isUnpackedStruct()) {
+            if (!type.unpackedDimensions().empty() || type.isUnpackedStruct()) {
                 throw CompilerError("Increment or decrement requires an integral target", at);
             }
             const auto current = readTarget(path).toBitVectorValue();

@@ -42,10 +42,10 @@ json constantJson(const mate::ConstantValue& c) {
 
 // Compact type for list rows.
 void addTypeFields(json& row, const mate::Type& t) {
-    row["width"] = t.width;
+    row["width"] = reportedTypeWidth(t);
     row["signed"] = t.integralSigned();
-    if (!t.packed_dims.empty() && t.packed_dims.size() > 1) row["packed_dims"] = dimsJson(t.packed_dims);
-    if (!t.unpacked_dims.empty()) row["unpacked_dims"] = dimsJson(t.unpacked_dims);
+    if (!t.packedDimensions().empty() && t.packedDimensions().size() > 1) row["packed_dims"] = dimsJson(t.packedDimensions());
+    if (!t.unpackedDimensions().empty()) row["unpacked_dims"] = dimsJson(t.unpackedDimensions());
 }
 
 json synchronizerJson(const std::optional<mate::SynchronizerOrigin>& s) {

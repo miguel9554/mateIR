@@ -1,4 +1,5 @@
 #include <sstream>
+#include "mateir/type_rules.h"
 #include "frontends/systemverilog/elaboration/hierarchy_elaboration.h"
 
 #include "frontends/systemverilog/elaboration/access_path.h"
@@ -42,10 +43,7 @@ ModuleNode resolveModuleNode(const UnresolvedSignal& signal, const ParameterCont
 
     if (signal.dimensions.syntax) {
         auto unpacked = ResolveDimensions(*signal.dimensions.syntax, ctx, pkgRegistry, sm, scope);
-        // ResolveDimensions returns [{0,0}] for empty dims; clear it for scalars
-        if (unpacked.size() == 1 && unpacked[0].left == 0 && unpacked[0].right == 0) {
-            unpacked.clear();
-        }
+        dropLegacySingletonUnpackedDimension(unpacked);
         resolved.type = composeType(std::move(resolved.type), {}, unpacked);
     }
 
@@ -78,7 +76,7 @@ static DFGNode* createAggregateLeafNode(DFG& graph,
             node = graph.signal("", name);
             break;
     }
-    node->value_width = type.width;
+    node->value_width = type.packedElementWidth();
     return node;
 }
 
@@ -142,11 +140,11 @@ void prePopulateFlopNodes(DFG& graph, FlopInfo& flop) {
     collectAggregateLeafPlan(type, name, {}, flop.binding.aggregate_leaves);
     for (auto& leaf : flop.binding.aggregate_leaves) {
         auto* dElem = graph.createGraphOutput("", leaf.name + ".d");
-        dElem->value_width = leaf.leaf_type.width;
+        dElem->value_width = leaf.leaf_type.packedElementWidth();
         flop.binding.d_leaves.push_back(dElem);
 
         auto* qElem = graph.createGraphInput("", leaf.name + ".q");
-        qElem->value_width = leaf.leaf_type.width;
+        qElem->value_width = leaf.leaf_type.packedElementWidth();
         flop.binding.q_leaves.push_back(qElem);
     }
 }
@@ -353,7 +351,7 @@ static DFGNode* getOrCreateOutputPlaceholder(DFG& graph,
         }
     }
     auto* placeholder = graph.placeholderSignal("");
-    placeholder->value_width = leafType.width;
+    placeholder->value_width = leafType.packedElementWidth();
     binding.output_bindings.push_back(ModuleInstanceOutputBinding{
         .port_name = portName,
         .leaf_name = leafName,
@@ -641,7 +639,7 @@ static void resolveInterfacePortConnection(
                     "' not found in submodule '" + resolvedSub.name + "'", loc);
             }
             ExprValue value = exprValueFromIdentifier(parentName, loc, ctx);
-            if (port->type.isStruct() || !port->type.unpacked_dims.empty()) {
+            if (port->type.usesAggregateStorage()) {
                 bindInputPortLeaves(binding, *port, value, loc);
             } else {
                 binding.inputs.push_back(ModuleInstanceInputBinding{
@@ -681,7 +679,7 @@ static void resolveInterfacePortConnection(
                         "port '" + parentBase + "' marks it as an input", loc);
                 }
             }
-            if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
+            if (outputPort->type.usesAggregateStorage()) {
                 const Type* parentType = lookupDeclaredType(parentName, ctx, loc);
                 if (!parentType) {
                     throw CompilerError(
@@ -722,10 +720,10 @@ static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* im
     if (!expr) {
         if (!implicitDriver)
             throw CompilerError("[BUG] implicit input connection '" + portName + "' has no driver", loc);
-        if (implicitDriver->hasWidth() && implicitDriver->width() != port.type.width)
+        if (implicitDriver->hasWidth() && implicitDriver->width() != port.type.packedElementWidth())
             throw CompilerError(
                 "Implicit port connection of input port '" + portName + "' (width " +
-                std::to_string(port.type.width) + ") to a signal of width " +
+                std::to_string(port.type.packedElementWidth()) + ") to a signal of width " +
                 std::to_string(implicitDriver->width()) +
                 ": implicit .name / .* connections require equivalent types (IEEE 1800-2023 "
                 "23.3.2.3); use an explicit connection", loc);
@@ -735,18 +733,18 @@ static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* im
     if (port.type.isEnum()) {
         // An enum port accepts an integral actual as before (no enum assignment check here);
         // width and sign still follow the port.
-        const Type portInt = Type::makeInteger(port.type.width, port.type.integralSigned());
+        const Type portInt = Type::makeInteger(port.type.packedElementWidth(), port.type.integralSigned());
         value = isContextChainRoot(expr) ? buildScalarInContext(expr, portInt, ctx)
                                          : buildScalarExprValue(expr, ctx);
-        const bool valueSigned = value.type.isSigned();
-        value = convertScalarWidth(std::move(value), port.type.width, valueSigned, ctx, loc);
+        const bool valueSigned = isSigned(value.type);
+        value = convertScalarWidth(std::move(value), port.type.packedElementWidth(), valueSigned, ctx, loc);
     } else {
         value = buildValueForTargetType(expr, port.type, ctx, loc);
     }
-    if (!value.scalar || value.scalar->width() != port.type.width)
+    if (!value.scalar || value.scalar->width() != port.type.packedElementWidth())
         throw CompilerError(
             "Input port '" + portName + "' connection could not be converted to the "
-            "port width " + std::to_string(port.type.width), loc);
+            "port width " + std::to_string(port.type.packedElementWidth()), loc);
     return value.scalar;
 }
 
@@ -766,17 +764,17 @@ static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
         std::format("module-output:{}:{}", binding.instance_name, portName);
 
     const Type* parentType = lookupDeclaredType(netName, ctx, loc);
-    if (parentType && parentType->isStruct() && !parentType->isPackedStruct()) {
+    if (parentType && parentType->hasStructBase() && !parentType->hasPackedStructBase()) {
         throw CompilerError("output port '" + portName + "' is an integral value and cannot drive unpacked struct '" +
                                 parentType->structInfo().type_name + "' '" + netName +
                                 "' (IEEE 1800-2023 7.2.1)",
                             loc);
     }
     std::optional<Type> netType;  // the net viewed as one integral vector
-    if (parentType && parentType->isPackedStruct())
-        netType = Type::makeInteger(parentType->width, false);
-    else if (parentType && !parentType->isStruct() && parentType->unpacked_dims.empty() &&
-             parentType->width > 0)
+    if (parentType && parentType->hasPackedStructBase())
+        netType = Type::makeInteger(parentType->packedElementWidth(), false);
+    else if (parentType && !parentType->hasStructBase() && parentType->unpackedDimensions().empty() &&
+             parentType->packedElementWidth() > 0)
         netType = *parentType;
 
     auto notDrivable = [&]() {
@@ -788,11 +786,11 @@ static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
 
     DFGNode* driven = placeholder;
     if (netType) {
-        if (implicit && netType->width != outputPort.type.width)
+        if (implicit && netType->packedElementWidth() != outputPort.type.packedElementWidth())
             throw CompilerError(
                 "Implicit port connection of output port '" + portName + "' (width " +
-                std::to_string(outputPort.type.width) + ") to signal '" + netName + "' of width " +
-                std::to_string(netType->width) +
+                std::to_string(outputPort.type.packedElementWidth()) + ") to signal '" + netName + "' of width " +
+                std::to_string(netType->packedElementWidth()) +
                 ": implicit .name / .* connections require equivalent types (IEEE 1800-2023 "
                 "23.3.2.3); use an explicit connection", loc);
         driven = coerceAssignmentExprToWidth(
@@ -801,7 +799,7 @@ static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
             *netType, loc).scalar;
     }
 
-    if (parentType && parentType->isPackedStruct()) {
+    if (parentType && parentType->hasPackedStructBase()) {
         // Reinterpret the scalar port output into the struct's field signals via SLICE nodes,
         // mirroring buildAggregateLeavesFromScalar on the input side.
         ExprValue aggrValue = buildAggregateLeavesFromScalar(
@@ -846,7 +844,7 @@ void resolveNamedPortConnection(
     if (subInputNames.contains(portName)) {
         const auto* port = findInputNode(resolvedSub, portName);
         if (!port) throw CompilerError("Input port '" + portName + "' not found");
-        const bool aggregate = port->type.isStruct() || !port->type.unpacked_dims.empty();
+        const bool aggregate = port->type.usesAggregateStorage();
         if (!named.expr && named.openParen.kind != slang::parsing::TokenKind::Unknown) {
             throw CompilerError(
                 "Input port '" + portName + "' requires a connection expression",
@@ -925,7 +923,7 @@ void resolveNamedPortConnection(
             auto* outputPort = findOutputNode(resolvedSub, portName);
             if (!outputPort) throw CompilerError("Output port '" + portName + "' not found");
             auto loc = resolveSourceLoc(named, ctx.sm);
-            if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
+            if (outputPort->type.usesAggregateStorage()) {
                 const Type* parentType = lookupDeclaredType(portName, ctx, loc);
                 if (!parentType) {
                     throw CompilerError(
@@ -941,7 +939,7 @@ void resolveNamedPortConnection(
         auto* outputPort = findOutputNode(resolvedSub, portName);
         if (!outputPort) throw CompilerError("Output port '" + portName + "' not found");
         std::string connectName;
-        if ((outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) &&
+        if ((outputPort->type.usesAggregateStorage()) &&
             expr->kind == SyntaxKind::IdentifierName) {
             connectName = std::string(expr->as<IdentifierNameSyntax>().identifier.valueText());
             auto eloc = resolveSourceLoc(*expr, ctx.sm);
@@ -982,7 +980,7 @@ void resolveNamedPortConnection(
                     "' elaborated inside a procedural block", eloc);
             ExprValue value{.type = outputPort->type, .scalar = nullptr,
                             .leaves = {}, .leaf_paths = {}};
-            if (outputPort->type.isStruct() || !outputPort->type.unpacked_dims.empty()) {
+            if (outputPort->type.usesAggregateStorage()) {
                 for (const auto& leaf : outputPort->binding.aggregate_leaves) {
                     auto* placeholder = getOrCreateOutputPlaceholder(
                         graph, binding, portName, leaf.name, leaf.path, leaf.leaf_type);
@@ -1036,7 +1034,7 @@ void resolveWildcardPortConnection(
     forEachInputNode(resolvedSub, [&](const ModuleNode& inp) {
         const std::string& name = inp.name;
         if (!subInputNames.contains(name) || explicitPorts.contains(name)) return;
-        if (inp.type.isStruct() || !inp.type.unpacked_dims.empty()) {
+        if (inp.type.usesAggregateStorage()) {
             if (!lookupDeclaredType(name, ctx, binding.loc)) {
                 throw CompilerError(
                     "Implicit port connection '.*': input port '" + name + "' of '" +
@@ -1077,7 +1075,7 @@ void resolveWildcardPortConnection(
     forEachOutputNode(resolvedSub, [&](const ModuleNode& out) {
         const std::string& name = out.name;
         if (!subOutputNames.contains(name) || explicitPorts.contains(name)) return;
-        if (out.type.isStruct() || !out.type.unpacked_dims.empty()) {
+        if (out.type.usesAggregateStorage()) {
             const Type* parentType = lookupDeclaredType(name, ctx, binding.loc);
             if (!parentType) {
                 throw CompilerError(

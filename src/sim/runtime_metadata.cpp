@@ -1,4 +1,5 @@
 #include "sim/runtime_metadata.h"
+#include "mateir/type_rules.h"
 
 #include "mateir/debug.h"
 
@@ -27,7 +28,7 @@ Type checkedLeafType(const std::string& context,
     }
     // Type comes from the Module leaf binding, never the DFG node.
     Type type = leaf_type;
-    if (type.width <= 0) {
+    if (type.packedElementWidth() <= 0) {
         throw CompilerError(std::format(
             "Simulator metadata: '{}' has no resolved type width", context));
     }
@@ -234,10 +235,9 @@ void collectParamLeaves(const Type& type,
                         const ConstantValue& value,
                         const std::string& base_name,
                         std::vector<std::pair<std::string, ConstantValue>>& out) {
-    if (!type.unpacked_dims.empty()) {
-        Type elem_type = type;
-        const auto dim = elem_type.unpacked_dims.front();
-        elem_type.unpacked_dims.erase(elem_type.unpacked_dims.begin());
+    if (!type.unpackedDimensions().empty()) {
+        const auto dim = indexRange(type);
+        const Type elem_type = indexedType(type);
         const int step = dim.left <= dim.right ? 1 : -1;
         size_t position = 0;
         for (int i = dim.left; step > 0 ? i <= dim.right : i >= dim.right; i += step, ++position) {
@@ -392,10 +392,10 @@ void collectModuleMetadata(const MateIR& ir,
             Type q_type = checkedLeafType(
                 std::format("flop '{}' Q leaf '{}'", runtime_flop.name, q.leaf_name),
                 q.leaf_type, q.node);
-            if (d_type.width != q_type.width) {
+            if (d_type.packedElementWidth() != q_type.packedElementWidth()) {
                 throw CompilerError(std::format(
                     "Simulator metadata: flop '{}' D/Q leaf '{}' width mismatch ({} vs {})",
-                    runtime_flop.name, d.leaf_name, d_type.width, q_type.width));
+                    runtime_flop.name, d.leaf_name, d_type.packedElementWidth(), q_type.packedElementWidth()));
             }
             runtime_flop.leaves.push_back(RuntimeFlopLeafMetadata{
                 .leaf_name = flop.binding.aggregate_leaves.empty()

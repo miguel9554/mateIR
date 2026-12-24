@@ -108,7 +108,7 @@ struct Builder {
         if (agg.size() != leaf_count) {
             throw IRError(std::format("{}: {} aggregate_leaves but {} bound leaves", what, agg.size(), leaf_count));
         }
-        for (const auto& a : agg) out.push_back({a.name, nullptr, nullptr, a.leaf_type.width});
+        for (const auto& a : agg) out.push_back({a.name, nullptr, nullptr, reportedTypeWidth(a.leaf_type)});
         aggregate = !(agg.size() == 1 && agg[0].name == name);
     }
 
@@ -147,7 +147,7 @@ struct Builder {
                 for (size_t i = 0; i < o.leaves.size(); ++i) {
                     if (!mn.binding.leaves[i]) throw IRError(what + ": null leaf");
                     o.leaves[i].node = mn.binding.leaves[i];
-                    if (o.leaves[i].width == 0) o.leaves[i].width = mn.type.width;
+                    if (o.leaves[i].width == 0) o.leaves[i].width = reportedTypeWidth(mn.type);
                 }
                 addObject(std::move(o), path);
             }
@@ -174,7 +174,7 @@ struct Builder {
                     if (!b.q_leaves[i] || !b.d_leaves[i]) throw IRError(what + ": null flop leaf");
                     o.leaves[i].node = b.q_leaves[i];
                     o.leaves[i].d_node = b.d_leaves[i];
-                    if (o.leaves[i].width == 0) o.leaves[i].width = f->type.width;
+                    if (o.leaves[i].width == 0) o.leaves[i].width = reportedTypeWidth(f->type);
                 }
                 addObject(std::move(o), path);
             }
@@ -197,7 +197,7 @@ struct Builder {
                 o.name = p->name;
                 o.param = p;
                 o.is_localparam = local;
-                o.leaves.push_back({p->name, nullptr, nullptr, p->type.width});
+                o.leaves.push_back({p->name, nullptr, nullptr, reportedTypeWidth(p->type)});
                 addObject(std::move(o), path);
             }
         }

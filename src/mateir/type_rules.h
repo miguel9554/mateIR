@@ -1,0 +1,21 @@
+#pragma once
+
+#include "mateir/types.h"
+#include "util/source_loc.h"
+
+#include <string_view>
+
+namespace mate {
+
+Type indexedType(const Type& type, const std::optional<SourceLoc>& loc = std::nullopt);
+Type slicedType(const Type& type, Dimension range, bool indexed = false,
+                const std::optional<SourceLoc>& loc = std::nullopt);
+const Type& fieldType(const Type& type, std::string_view name,
+                      const std::optional<SourceLoc>& loc = std::nullopt);
+const StructField* findField(const Type& type, std::string_view name);
+int width(const Type& type, const std::optional<SourceLoc>& loc = std::nullopt);
+int arrayWidth(int elementWidth, Dimension range, const std::optional<SourceLoc>& loc);
+Dimension indexRange(const Type& type, const std::optional<SourceLoc>& loc = std::nullopt);
+bool isSigned(const Type& type);
+
+} // namespace mate

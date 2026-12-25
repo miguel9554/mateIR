@@ -676,7 +676,7 @@ void requireComparableStructs(const Type* lhs, const Type* rhs,
 void requireBitstreamCastSize(const Type& from, int64_t fromBits, const Type& to, int64_t toBits,
                               const std::optional<SourceLoc>& loc) {
     if (fromBits == toBits) return;
-    if (to.isUnpackedStruct()) {
+    if (to.isUnpackedStruct() || to.hasUnpackedDimensions()) {
         throwConstantError("bit-stream cast to " + describeOperandType(&to) + " needs exactly " +
                                std::to_string(toBits) + " bits, the operand has " +
                                std::to_string(fromBits) + " (IEEE 1800-2023 6.24.3)",
@@ -1032,8 +1032,10 @@ public:
     }
     // The type and the value of an expression of unpacked struct (or unpacked array) type: a name,
     // a cast to an unpacked struct, or a `?:` of those; nullopt for any other expression.
-    std::optional<Type> aggregateType(const ExpressionSyntax* expr) const;
-    std::optional<ConstantValue> aggregateValue(const ExpressionSyntax* expr) const;
+    std::optional<Type> aggregateType(const ExpressionSyntax* expr,
+                                      const Type* patternType = nullptr) const;
+    std::optional<ConstantValue> aggregateValue(const ExpressionSyntax* expr,
+                                                const Type* patternType = nullptr) const;
     ConstantValue namedConstant(const ExpressionSyntax* expr, std::string& what,
                                 bool typeOnly = false) const;
 
@@ -1057,6 +1059,8 @@ private:
     BitVectorValue primaryValue(const ExpressionSyntax* expr) const;
 
     const ExpressionSyntax* conditionOf(const ConditionalExpressionSyntax& cond) const;
+    ConstantValue typedPatternValue(const ExpressionSyntax* expr, const Type& type) const;
+    Type arrayCastSourceType(const ExpressionSyntax* operand, const Type& target) const;
     int concatWidth(const ExpressionSyntax* expr) const;
     BitVectorValue concatValue(const ExpressionSyntax* expr) const;
     ConstantValue memberBase(const ExpressionSyntax* expr, bool typeOnly) const;
@@ -1395,7 +1399,8 @@ bool concatElementCompatible(const Type& given, const Type& target) {
     return !given.isUnpackedStruct();
 }
 
-std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr) const {
+std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr,
+                                                 const Type* patternType) const {
     expr = strip(expr);
     switch (expr->kind) {
         case SyntaxKind::InvocationExpression: {
@@ -1417,8 +1422,8 @@ std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr) 
         }
         case SyntaxKind::ConditionalExpression: {
             const auto& cond = expr->as<ConditionalExpressionSyntax>();
-            const auto left = aggregateType(cond.left);
-            const auto right = aggregateType(cond.right);
+            const auto left = aggregateType(cond.left, patternType);
+            const auto right = aggregateType(cond.right, patternType);
             if (!left && !right) return std::nullopt;
             // Rejects an arm that is not a constant (NotConstant) before calling it integral.
             if (!left) (void)selfType(cond.left);
@@ -1432,16 +1437,31 @@ std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr) 
         case SyntaxKind::CastExpression: {
             const Type type = resolveCastTarget(*expr->as<CastExpressionSyntax>().left, ctx_,
                                                 pkgRegistry_, scope_, sm_).type;
+            if (type.hasUnpackedDimensions()) {
+                const ExpressionSyntax* operand = expr->as<CastExpressionSyntax>().right->expression;
+                const Type source = arrayCastSourceType(operand, type);
+                requireBitstreamCastSize(source, bitstreamWidth(source, loc(operand)), type,
+                                         bitstreamWidth(type, loc(expr)), loc(expr));
+                return type;
+            }
             return type.isUnpackedStruct() ? std::optional<Type>(type) : std::nullopt;
+        }
+        case SyntaxKind::AssignmentPatternExpression: {
+            const auto* prefix = expr->as<AssignmentPatternExpressionSyntax>().type;
+            if (!prefix) return patternType ? std::optional<Type>(*patternType) : std::nullopt;
+            const Type type = resolveType(*prefix, ctx_, scope_, pkgRegistry_, sm_);
+            if (type.hasUnpackedDimensions() || type.isUnpackedStruct()) return type;
+            return std::nullopt;
         }
         default:
             return std::nullopt;
     }
 }
 
-std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSyntax* expr) const {
+std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSyntax* expr,
+                                                           const Type* patternType) const {
     expr = strip(expr);
-    const auto type = aggregateType(expr);
+    const auto type = aggregateType(expr, patternType);
     if (!type) return std::nullopt;
     if (expr->kind == SyntaxKind::InvocationExpression) {
         return evaluateConstantFunction(expr->as<InvocationExpressionSyntax>(), ctx_,
@@ -1450,13 +1470,18 @@ std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSynt
     if (expr->kind == SyntaxKind::ConditionalExpression) {
         const auto& cond = expr->as<ConditionalExpressionSyntax>();
         return convertConstantToType(
-            *aggregateValue(selfValue(conditionOf(cond)).isZero() ? cond.right : cond.left),
+            *aggregateValue(selfValue(conditionOf(cond)).isZero() ? cond.right : cond.left, patternType),
             *type, loc(expr));
     }
+    if (expr->kind == SyntaxKind::AssignmentPatternExpression) return typedPatternValue(expr, *type);
     if (expr->kind == SyntaxKind::CastExpression) {
         const ExpressionSyntax* operand = expr->as<CastExpressionSyntax>().right->expression;
         const auto inner = aggregateValue(operand);
-        if (inner && sameAggregateStructTypedefShape(inner->type(), *type)) return inner;
+        if (inner && type->isUnpackedStruct() && !inner->type().hasUnpackedDimensions() &&
+            sameAggregateStructTypedefShape(inner->type(), *type)) return inner;
+        if (inner && type->isUnpackedStruct() && inner->type().hasUnpackedDimensions()) {
+            throwUnsupported("Constant cast of an unpacked array is not supported", loc(expr));
+        }
         const BitVectorValue bits =
             inner ? unpackedStructBits(*inner, loc(expr)) : selfValue(operand);
         requireBitstreamCastSize(inner ? inner->type() : Type::makeInteger(bits.width(), false),
@@ -1467,9 +1492,38 @@ std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSynt
     return namedConstant(expr, what);
 }
 
+ConstantValue ConstEvaluator::typedPatternValue(const ExpressionSyntax* expr, const Type& type) const {
+    if (!sm_) throwUnsupported("Typed assignment pattern requires source context", loc(expr));
+    static const PackageRegistry emptyRegistry;
+    return evaluateConstantValue(expr, type, ctx_, pkgRegistry_ ? *pkgRegistry_ : emptyRegistry, scope_, *sm_);
+}
+
+Type ConstEvaluator::arrayCastSourceType(const ExpressionSyntax* operand, const Type& target) const {
+    operand = strip(operand);
+    if (operand->kind == SyntaxKind::ConcatenationExpression ||
+        operand->kind == SyntaxKind::MultipleConcatenationExpression) {
+        const auto message = "cast with array concatenation requires one exact-width item per element";
+        if (operand->kind != SyntaxKind::ConcatenationExpression) throwConstantError(message, loc(operand));
+        const auto& items = operand->as<ConcatenationExpressionSyntax>().expressions;
+        if (items.size() != static_cast<size_t>(indexRange(target).size())) {
+            throwConstantError(message, loc(operand));
+        }
+        const int width = bitstreamWidth(target.arrayElementType(), loc(operand));
+        for (const auto* item : items) {
+            if (aggregateType(item) || strip(item)->kind == SyntaxKind::UnbasedUnsizedLiteralExpression ||
+                bitstreamWidth(selfType(item), loc(item)) != width) {
+                throwConstantError(message, loc(item));
+            }
+        }
+        return Type::makeInteger(bitstreamWidth(target, loc(operand)), false);
+    }
+    if (auto type = aggregateType(operand)) return *type;
+    return selfType(operand);
+}
+
 BitVectorValue ConstEvaluator::unpackedStructBits(const ConstantValue& value,
                                                   const std::optional<SourceLoc>& at) {
-    if (!value.type().isUnpackedStruct()) {
+    if (!value.type().isUnpackedStruct() && !value.type().hasUnpackedDimensions()) {
         throwUnsupported("Constant cast of an unpacked array is not supported", at);
     }
     std::vector<BitVectorValue> parts;
@@ -1801,7 +1855,24 @@ Type ConstEvaluator::primaryType(const ExpressionSyntax* expr) const {
         }
         case SyntaxKind::CastExpression: {
             bool sizeCast = false;
-            return castTargetType(expr->as<CastExpressionSyntax>(), sizeCast);
+            const auto& cast = expr->as<CastExpressionSyntax>();
+            const Type target = castTargetType(cast, sizeCast);
+            if (!sizeCast) {
+                if (const auto source = aggregateType(cast.right->expression);
+                    source && source->hasUnpackedDimensions()) {
+                    requireBitstreamCastSize(*source, bitstreamWidth(*source, loc(expr)), target,
+                                             bitstreamWidth(target, loc(expr)), loc(expr));
+                }
+            }
+            return target;
+        }
+        case SyntaxKind::AssignmentPatternExpression: {
+            const auto* prefix = expr->as<AssignmentPatternExpressionSyntax>().type;
+            if (prefix) {
+                const Type type = resolveType(*prefix, ctx_, scope_, pkgRegistry_, sm_);
+                if (!type.hasUnpackedDimensions() && !type.isUnpackedStruct()) return type;
+            }
+            throwUnsupported("Assignment pattern requires an integral type in this context", loc(expr));
         }
         case SyntaxKind::SignedCastExpression: {
             const auto& cast = expr->as<SignedCastExpressionSyntax>();
@@ -1871,6 +1942,8 @@ BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr) const 
             const Type target = castTargetType(cast, sizeCast);
             return castValue(cast, target);
         }
+        case SyntaxKind::AssignmentPatternExpression:
+            return typedPatternValue(expr, primaryType(expr)).toBitVectorValue();
         case SyntaxKind::SignedCastExpression: {
             const auto& cast = expr->as<SignedCastExpressionSyntax>();
             const BitVectorValue inner = selfValue(cast.inner->expression);
@@ -2354,12 +2427,27 @@ static std::vector<const ExpressionSyntax*> replicatedPatternItems(
     return result;
 }
 
-ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
+static ConstantValue convertUnpackedArrayConstant(const ConstantValue& value, const Type& target,
+                                                  const std::optional<SourceLoc>& loc) {
+    if (!target.hasUnpackedDimensions()) {
+        if (target.isUnpackedStruct()) return convertConstantToType(value, target, loc);
+        return ConstantValue::resizedBits(value.flattenToBits(), target);
+    }
+    const Type elementType = target.arrayElementType();
+    std::vector<ConstantValue> elements;
+    for (const auto& element : value.asAggregate().elements) {
+        elements.push_back(convertUnpackedArrayConstant(element, elementType, loc));
+    }
+    return ConstantValue::array(target, std::move(elements));
+}
+
+static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
                                            const Type& expectedType,
                                            const ParameterContext& ctx,
                                            const PackageRegistry& pkgRegistry,
                                     const ConstScope& callerScope,
-                                           const slang::SourceManager& sm) {
+                                    const slang::SourceManager& sm,
+                                    bool usePatternPrefix) {
     ConstantBudget budget;
     ConstScope scope = callerScope;
     if (!scope.budget) scope.budget = &budget;
@@ -2454,47 +2542,69 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
         }
         case SyntaxKind::AssignmentPatternExpression: {
             const auto& assignment = expr->as<AssignmentPatternExpressionSyntax>();
+            if (usePatternPrefix && assignment.type) {
+                const Type explicitType = resolveType(*assignment.type, ctx, scope, &pkgRegistry, &sm);
+                const auto loc = resolveSourceLoc(*expr, sm);
+                const bool array = expectedType.hasUnpackedDimensions() || explicitType.hasUnpackedDimensions();
+                if ((array && !equivalentUnpackedArrayAssignmentTypes(explicitType, expectedType)) ||
+                    (!array && (expectedType.isUnpackedStruct() || explicitType.isUnpackedStruct()) &&
+                     !sameAggregateStructTypedefShape(explicitType, expectedType))) {
+                    throwConstantError("assignment pattern prefix does not match the target type",
+                                       loc);
+                }
+                const auto value = evaluateConstantValueImpl(expr, explicitType, ctx, pkgRegistry, scope, sm, false);
+                if (array) return convertUnpackedArrayConstant(value, expectedType, loc);
+                if (expectedType.isUnpackedStruct() ||
+                    (value.isAggregate() && sameAggregateStructTypedefShape(explicitType, expectedType) &&
+                     isSigned(explicitType) == isSigned(expectedType))) {
+                    return convertConstantToType(value, expectedType, loc);
+                }
+                return convertConstantToType(value.flattenToBits(), expectedType, loc);
+            }
             if (expectedType.usesElementLeaves()) {
                 // Unpacked array, or packed array of structs (elements are
                 // struct constants, first item in the most significant slot).
                 const Type elementType = expectedType.arrayElementType();
                 const auto dim = indexRange(expectedType);
                 if (assignment.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
-                    // '{default: <expr>}: replicate the default value across
-                    // every element of this dimension.
-                    const auto& pattern =
-                        assignment.pattern->as<StructuredAssignmentPatternSyntax>();
-                    if (pattern.items.size() != 1 ||
-                        pattern.items[0]->key->kind != SyntaxKind::DefaultPatternKeyExpression) {
-                        throwConstantError(
-                            "Only a single default key is supported in array "
-                            "assignment patterns for constants",
-                            resolveSourceLoc(*expr, sm));
+                    const auto& pattern = assignment.pattern->as<StructuredAssignmentPatternSyntax>();
+                    const auto loc = resolveSourceLoc(*expr, sm);
+                    std::map<int64_t, const ExpressionSyntax*> indexed;
+                    const ExpressionSyntax* defaultExpr = nullptr;
+                    for (const auto* item : pattern.items) {
+                        if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression) {
+                            if (defaultExpr) throwConstantError("Assignment pattern has multiple default keys", loc);
+                            defaultExpr = item->expr;
+                            continue;
+                        }
+                        const int64_t index = evaluateConstantExpr(item->key, ctx, sm, *item->key,
+                                                                    &pkgRegistry, scope);
+                        if (index < std::min(dim.left, dim.right) || index > std::max(dim.left, dim.right)) {
+                            throwConstantError(std::format("Assignment pattern index {} is out of bounds", index), loc);
+                        }
+                        if (!indexed.emplace(index, item->expr).second) {
+                            throwConstantError(std::format("Assignment pattern has multiple keys for index {}", index), loc);
+                        }
                     }
-                    // '{default: <expr>} descends only into unpacked aggregates
-                    // (unpacked arrays and unpacked structs), re-applying the
-                    // pattern one dimension down. A packed element (integral,
-                    // packed struct, packed array of structs) takes the default
-                    // expression as its whole value, coerced to its width.
-                    const bool descend = elementType.hasUnpackedDimensions() ||
-                        (elementType.hasStructBase() && !elementType.hasPackedStructBase());
-                    // An item that is itself a pattern is already the pattern
-                    // for the next level; only a non-pattern default is
-                    // re-applied one dimension down.
-                    const bool itemIsPattern = pattern.items[0]->expr->kind ==
-                                               SyntaxKind::AssignmentPatternExpression;
-                    ConstantValue element = elementType.isUnpackedStruct()
-                        ? evaluateAggregateDefault(pattern.items[0]->expr, elementType, ctx,
-                                                pkgRegistry, scope, sm)
-                        : (descend && !itemIsPattern)
-                        ? evaluateConstantValue(expr, elementType, ctx,
-                                                pkgRegistry, scope, sm)
-                        : evaluateConstantValue(pattern.items[0]->expr,
-                                                elementType, ctx, pkgRegistry,
-                                                scope, sm);
-                    const size_t count =
-                        static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
-                    std::vector<ConstantValue> values(count, element);
+                    std::optional<ConstantValue> defaultValue;
+                    std::vector<ConstantValue> values;
+                    const int64_t step = dim.left <= dim.right ? 1 : -1;
+                    for (int64_t index = dim.left;; index += step) {
+                        if (auto it = indexed.find(index); it != indexed.end()) {
+                            values.push_back(evaluateConstantValue(it->second, elementType, ctx,
+                                                                   pkgRegistry, scope, sm));
+                        } else {
+                            if (!defaultExpr) {
+                                throwConstantError(std::format("Assignment pattern does not cover index {}", index), loc);
+                            }
+                            if (!defaultValue) {
+                                defaultValue = evaluateAggregateDefault(defaultExpr, elementType, ctx,
+                                                                        pkgRegistry, scope, sm);
+                            }
+                            values.push_back(*defaultValue);
+                        }
+                        if (index == dim.right) break;
+                    }
                     return ConstantValue::array(expectedType, std::move(values));
                 }
                 if (assignment.pattern->kind == SyntaxKind::ReplicatedAssignmentPattern) {
@@ -2684,8 +2794,19 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
     }
     if (expectedType.hasUnpackedDimensions()) {
         const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
-        if (auto value = evaluator.aggregateValue(expr)) {
-            return convertConstantToType(*value, expectedType, resolveSourceLoc(*expr, sm));
+        if (auto value = evaluator.aggregateValue(expr, &expectedType)) {
+            const auto loc = resolveSourceLoc(*expr, sm);
+            if (value->type().hasUnpackedDimensions() && hasExplicitAggregateArm(expr)) {
+                if (!equivalentUnpackedArrayAssignmentTypes(value->type(), expectedType)) {
+                    throwConstantError(expr->kind == SyntaxKind::CastExpression
+                                           ? "unpacked array cast does not match the target type"
+                                           : "unpacked array conditional does not match the target type", loc);
+                }
+                if (expr->kind == SyntaxKind::CastExpression) {
+                    return convertUnpackedArrayConstant(*value, expectedType, loc);
+                }
+            }
+            return convertConstantToType(*value, expectedType, loc);
         }
         throwConstantError(
             "Unsupported aggregate package constant expression: " +
@@ -2702,6 +2823,15 @@ ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
     return ConstantValue::bitWords(expectedType, flat.asBits().words);
 }
 
+
+ConstantValue evaluateConstantValue(const ExpressionSyntax* expr,
+                                    const Type& expectedType,
+                                    const ParameterContext& ctx,
+                                    const PackageRegistry& pkgRegistry,
+                                    const ConstScope& scope,
+                                    const slang::SourceManager& sm) {
+    return evaluateConstantValueImpl(expr, expectedType, ctx, pkgRegistry, scope, sm, true);
+}
 
 // Evaluate the next genvar value from a for-loop iteration expression.
 // Supports: i = expr, i++, i--, ++i, --i

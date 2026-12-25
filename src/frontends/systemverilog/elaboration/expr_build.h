@@ -199,6 +199,10 @@ ExprValue buildAssignmentPatternExprValueForTarget(
     const std::optional<SourceLoc>& loc);
 
 bool expressionNeedsAssignmentPatternContext(const slang::syntax::ExpressionSyntax* expr);
+bool equivalentUnpackedArrayAssignmentTypes(const Type& lhs, const Type& rhs);
+bool hasExplicitAggregateArm(const slang::syntax::ExpressionSyntax* expr);
+void checkUnpackedExpressionTarget(const slang::syntax::ExpressionSyntax* expr, const Type& target,
+                                   ExprValue& value, ResolutionContext& ctx, bool targetSlice = false);
 
 ExprValue buildExprScalarImpl(
         const slang::syntax::ExpressionSyntax* expr,

@@ -322,7 +322,8 @@ InstanceParamOverrides parseParameterValueAssignment(
             }
             result.valueParams.values[paramName] =
                 evaluateParamOverride(named.expr, evalCtx, pkgRegistry, sm, scope);
-            result.valueSites.emplace(paramName, resolveSourceLoc(*named.expr, sm));
+            result.valueSites.emplace(paramName, ParamOverrideSite{
+                resolveSourceLoc(*named.expr, sm), hasExplicitAggregateArm(named.expr)});
         } else {
             throw CompilerError(
                 "Unsupported parameter assignment kind: " +

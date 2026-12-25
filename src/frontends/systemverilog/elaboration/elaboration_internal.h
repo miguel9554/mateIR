@@ -538,7 +538,11 @@ void resolveProceduralTimingInPlace(
         ResolutionContext& ctx);
 // Where each #(...) override of an instantiation was written, by parameter name, so an override
 // that cannot convert to the child's declared type is reported at the override.
-using ParamOverrideSites = std::map<std::string, SourceLoc>;
+struct ParamOverrideSite {
+    SourceLoc loc;
+    bool hasExplicitAggregateArm;
+};
+using ParamOverrideSites = std::map<std::string, ParamOverrideSite>;
 using TypeParamOverrides = std::map<std::string, Type>;
 using InterfacePortDimensions = std::map<std::string, std::vector<Dimension>>;
 

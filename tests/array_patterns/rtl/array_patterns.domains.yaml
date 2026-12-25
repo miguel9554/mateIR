@@ -1,0 +1,11 @@
+module_name: array_patterns
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [a, b, c, y, z, extra]

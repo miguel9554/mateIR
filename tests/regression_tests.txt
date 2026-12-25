@@ -880,3 +880,32 @@ external_struct_array_parameter_fail FAIL bb.sv:1: && parameter 'P' has a non-in
 enum_input_formal_resize PASS
 inferred_single_bit_parameter PASS
 constant_single_bit_array_conversion PASS
+array_patterns PASS
+array_casts PASS
+array_pattern_prefix_hw_fail FAIL array_pattern_prefix_hw_fail.sv:5: && assignment pattern prefix does not match
+array_pattern_prefix_const_fail FAIL array_pattern_prefix_const_fail.sv:4: && assignment pattern prefix does not match
+array_cond_sign_fail FAIL array_cond_sign_fail.sv:5: && the arms of ?: are not values of the same unpacked type
+array_cond_width_fail FAIL array_cond_width_fail.sv:5: && the arms of ?: are not values of the same unpacked type
+array_cond_bounds_fail FAIL array_cond_bounds_fail.sv:5: && the arms of ?: are not values of the same unpacked type
+array_cast_size_hw_fail FAIL array_cast_size_hw_fail.sv:4: && bit-stream cast
+array_cast_size_const_fail FAIL array_cast_size_const_fail.sv:3: && bit-stream cast
+array_cast_size_bits_fail FAIL array_cast_size_bits_fail.sv:3: && bit-stream cast
+array_cast_braces_fail FAIL array_cast_braces_fail.sv:4: && cast with array concatenation requires one exact-width item per element
+array_untyped_equality_fail FAIL array_untyped_equality_fail.sv:5: && assignment context
+array_direct_pattern_select_fail FAIL array_direct_pattern_select_fail.sv:4:
+array_untyped_cond_equality_fail FAIL array_untyped_cond_equality_fail.sv:5: && assignment context
+array_vector_concat_fail FAIL array_vector_concat_fail.sv:5: && Array-valued expression used where scalar expression is required
+array_cond_target_shape_fail FAIL array_cond_target_shape_fail.sv:4: && unpacked array conditional does not match the target type
+array_cond_target_width_fail FAIL array_cond_target_width_fail.sv:4: && unpacked array conditional does not match the target type
+array_cond_target_sign_fail FAIL array_cond_target_sign_fail.sv:4: && unpacked array conditional does not match the target type
+array_cond_target_port_fail FAIL array_cond_target_port_fail.sv:4: && unpacked array conditional does not match the target type
+array_cond_enum_vector_fail FAIL array_cond_enum_vector_fail.sv:4: && the arms of ?: are not values of the same unpacked type
+array_equality_enum_vector_fail FAIL array_equality_enum_vector_fail.sv:4: && unpacked array equality requires equivalent operand types
+array_macro_location_fail FAIL array_macro_location_fail.sv:4:16: && Syntax errors found
+array_cast_target_width_fail FAIL array_cast_target_width_fail.sv:4: && unpacked array cast does not match the target type
+array_cast_target_sign_fail FAIL array_cast_target_sign_fail.sv:4: && unpacked array cast does not match the target type
+array_cast_target_port_fail FAIL array_cast_target_port_fail.sv:3: && unpacked array cast does not match the target type
+array_cast_target_item_fail FAIL array_cast_target_item_fail.sv:4: && unpacked array cast does not match the target type
+array_pattern_prefix_enum_fail FAIL array_pattern_prefix_enum_fail.sv:4: && assignment pattern prefix does not match
+array_cond_const_cast_sign_fail FAIL array_cond_const_cast_sign_fail.sv:4: && unpacked array conditional does not match the target type
+array_cond_const_pattern_sign_fail FAIL array_cond_const_pattern_sign_fail.sv:4: && unpacked array conditional does not match the target type

@@ -146,15 +146,14 @@ MateIR SystemVerilogFrontend::compile(const FrontendOptions& options) const {
     }
 
     auto& diagnostics = tree->diagnostics();
-    bool hasErrors = false;
     for (const auto& diag : diagnostics) {
         if (diag.isError()) {
-            hasErrors = true;
-            break;
+            const auto loc = sourceManager.getFullyExpandedLoc(diag.location);
+            throw CompilerError("Syntax errors found: " + std::to_string(diagnostics.size()) + " diagnostic(s)",
+                                SourceLoc{.file = std::string(sourceManager.getFileName(loc)),
+                                          .line = sourceManager.getLineNumber(loc),
+                                          .column = sourceManager.getColumnNumber(loc)});
         }
-    }
-    if (hasErrors) {
-        throw CompilerError("Syntax errors found: " + std::to_string(diagnostics.size()) + " diagnostic(s)");
     }
 
     std::set<std::string> externalModules = loadExternalModuleNames(

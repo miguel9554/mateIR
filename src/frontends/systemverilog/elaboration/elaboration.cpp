@@ -2739,16 +2739,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         connectNode(key, driver);
     };
 
-    auto enumerateIndices = [](const Dimension& dim) {
-        std::vector<int64_t> indices;
-        int64_t step = dim.left <= dim.right ? 1 : -1;
-        for (int64_t idx = dim.left;; idx += step) {
-            indices.push_back(idx);
-            if (idx == dim.right) break;
-        }
-        return indices;
-    };
-
     auto connectWholeUnpackedArray = [&](const std::string& baseName,
                                          const Type& arrayType,
                                          const std::vector<ExprValue>& elementDrivers) {
@@ -2769,140 +2759,6 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
         }
     };
-
-    if (right && right->kind == SyntaxKind::AssignmentPatternExpression) {
-        // A slice of an unpacked array is an array target too: it is handled below, after the
-        // target is resolved.
-        bool sliceTarget = false;
-        if (left && left->kind != SyntaxKind::IdentifierName) {
-            const auto target = parseAccessPath(*left, ctx);
-            sliceTarget = !target.steps.empty() &&
-                          target.steps.back().kind != AccessStep::Kind::Index &&
-                          target.steps.back().kind != AccessStep::Kind::Member;
-            if (!sliceTarget) {
-                throw CompilerError(
-                    "Assignment patterns are only supported for whole-array assignments",
-                    assignLoc);
-            }
-        }
-
-        std::string baseName = sliceTarget ? std::string()
-            : left ? std::string(left->as<IdentifierNameSyntax>().identifier.valueText())
-                   : *netTarget;
-        const auto* declaredType = sliceTarget ? nullptr
-            : lookupDeclaredType(baseName, ctx, assignLoc);
-        if (!declaredType || !declaredType->hasUnpackedDimensions() || typeContainsStructValue(*declaredType)) {
-            // Struct-literal assignment patterns are handled below after full LHS normalization.
-        } else {
-
-            const auto suffixes = unpackedIndexSuffixes(*declaredType);
-            const auto indices = enumerateIndices(declaredType->outerRange());
-            std::vector<ExprValue> elementDrivers;
-            auto& patternExpr = right->as<AssignmentPatternExpressionSyntax>();
-
-            if (patternExpr.pattern->kind == SyntaxKind::SimpleAssignmentPattern) {
-                // Multi-dimensional arrays use nested ordered patterns
-                // ('{'{...}, '{...}}); recurse one dimension at a time and
-                // flatten into leaf order.
-                std::vector<ExprValue> collected;
-                std::function<void(const ExpressionSyntax*, const Type&)> collectLeafDrivers =
-                    [&](const ExpressionSyntax* elemExpr, const Type& elemType) {
-                        if (!elemType.hasUnpackedDimensions()) {
-                            collected.push_back(buildScalarExprValue(elemExpr, ctx));
-                            return;
-                        }
-                        if (elemExpr->kind != SyntaxKind::AssignmentPatternExpression) {
-                            throw CompilerError(
-                                "Nested assignment pattern expected for unpacked array dimension",
-                                assignLoc);
-                        }
-                        const auto& nestedExpr = elemExpr->as<AssignmentPatternExpressionSyntax>();
-                        if (nestedExpr.pattern->kind != SyntaxKind::SimpleAssignmentPattern) {
-                            throw CompilerError(
-                                "Only ordered patterns are supported in nested array assignment patterns",
-                                assignLoc);
-                        }
-                        const auto& nested = nestedExpr.pattern->as<SimpleAssignmentPatternSyntax>();
-                        const auto dim = indexRange(elemType);
-                        const Type innerType = indexedType(elemType);
-                        const size_t count =
-                            static_cast<size_t>(std::abs(dim.right - dim.left)) + 1;
-                        if (nested.items.size() != count) {
-                            throw CompilerError(
-                                std::format("Assignment pattern for '{}' requires {} elements but {} were provided",
-                                            baseName, count, nested.items.size()),
-                                assignLoc);
-                        }
-                        for (const auto* item : nested.items) {
-                            collectLeafDrivers(item, innerType);
-                        }
-                    };
-                collectLeafDrivers(right, *declaredType);
-                if (collected.size() != suffixes.size()) {
-                    throw CompilerError(
-                        std::format("Assignment pattern for '{}' requires {} elements but {} were provided",
-                                    baseName, suffixes.size(), collected.size()),
-                        assignLoc);
-                }
-                elementDrivers = std::move(collected);
-            } else if (patternExpr.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
-                if (declaredType->unpackedRanges().size() != 1) {
-                    throw CompilerError(
-                        "Keyed assignment patterns are currently supported only for 1-D unpacked arrays",
-                        assignLoc);
-                }
-                auto& pattern = patternExpr.pattern->as<StructuredAssignmentPatternSyntax>();
-                std::map<int64_t, ExprValue> keyedDrivers;
-                std::optional<ExprValue> defaultDriver;
-
-                for (const auto* item : pattern.items) {
-                    if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression ||
-                        (item->key->kind == SyntaxKind::IdentifierName &&
-                         item->key->as<IdentifierNameSyntax>().identifier.valueText() == "default")) {
-                        if (defaultDriver) {
-                            throw CompilerError("Assignment pattern has multiple default keys",
-                                                assignLoc);
-                        }
-                        defaultDriver = buildScalarExprValue(item->expr, ctx);
-                        continue;
-                    }
-
-                    int64_t idx = evaluateConstantExpr(item->key, ctx.params, ctx.sm, *item->key,
-                                                       &ctx.pkgRegistry, ctx.constScope());
-                    if (keyedDrivers.contains(idx)) {
-                        throw CompilerError(
-                            std::format("Assignment pattern has multiple keys for index {}", idx),
-                            assignLoc);
-                    }
-                    keyedDrivers.insert_or_assign(idx, buildScalarExprValue(item->expr, ctx));
-                }
-
-                if (indices.size() != suffixes.size()) {
-                    throw CompilerError("Whole-array assignment element count mismatch", assignLoc);
-                }
-                elementDrivers.reserve(indices.size());
-                for (size_t i = 0; i < indices.size(); ++i) {
-                    auto it = keyedDrivers.find(indices[i]);
-                    if (it != keyedDrivers.end()) {
-                        elementDrivers.push_back(it->second);
-                    } else if (defaultDriver) {
-                        elementDrivers.push_back(*defaultDriver);
-                    } else {
-                        throw CompilerError(
-                            std::format("Assignment pattern for '{}' does not cover index {}",
-                                        baseName, indices[i]),
-                            assignLoc);
-                    }
-                }
-            } else {
-                throw CompilerError("Replicated assignment patterns are not yet supported",
-                                    assignLoc);
-            }
-
-            connectWholeUnpackedArray(baseName, *declaredType, elementDrivers);
-            return;
-        }
-    }
 
     // Build the expression value of the RHS. Expressions with untyped assignment
     // patterns may need the LHS type, so defer them until LHS normalization below.
@@ -3067,6 +2923,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 RHSvalue = buildExprValue(right, ctx);
                 RHSexprNode = RHSvalue.value().scalar;
             }
+            checkUnpackedExpressionTarget(right, *declaredType, *RHSvalue, ctx);
             if (!sameUnpackedShape(declaredType->unpackedRanges(), RHSvalue.value().type.unpackedRanges(),
                                    RHSvalue.value().range_value) ||
                     RHSvalue.value().leaves.size() != aggregateValueLeafCount(*declaredType)) {
@@ -3179,6 +3036,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         if (isPackedArrayTarget() ||
             ((!hasRangeSelect || inUnionView) && assignmentTargetType &&
              (typeContainsStructValue(*assignmentTargetType) ||
+              assignmentTargetType->hasUnpackedDimensions() ||
               unpackedArrayRange || assignmentTargetType->isUnion()))) {
             RHSvalue = buildValueForTargetType(
                 right,
@@ -3215,6 +3073,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             RHSvalue = buildExprValue(right, ctx);
         }
         RHSexprNode = RHSvalue.value().scalar;
+    }
+    if (assignmentTargetType) {
+        checkUnpackedExpressionTarget(right, *assignmentTargetType, *RHSvalue, ctx, unpackedArrayRange);
     }
     if (dynamicPlace && !hasDynamicBitSelect && !hasDynamicRangeSelect) {
         writeRuntimePlace(*dynamicRoot, *dynamicPlace, baseName, RHSvalue.value(),

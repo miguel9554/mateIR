@@ -84,6 +84,8 @@ static Type mergeFrontendDataTypes(const ExprValue& lhs,
                                    const ExprValue& rhs,
                                    const std::optional<SourceLoc>& loc);
 static bool aggregatePathElemEqual(const AggregatePathElem& lhs, const AggregatePathElem& rhs);
+static const ExpressionSyntax* stripParens(const ExpressionSyntax* expr);
+
 static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
                                            ResolutionContext& ctx);
 static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
@@ -870,14 +872,16 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
     ExprValue trueValue = buildExprValue(cond.left, ctx);
     ExprValue falseValue = buildExprValue(cond.right, ctx);
 
+    if (trueValue.type.hasUnpackedDimensions() || falseValue.type.hasUnpackedDimensions()) {
+        return muxAggregates(condNode, trueValue, falseValue, ctx, loc);
+    }
     bool trueHasStruct = typeContainsStructValue(trueValue.type);
     bool falseHasStruct = typeContainsStructValue(falseValue.type);
     if (trueHasStruct != falseHasStruct) {
         throw CompilerError("struct/vector assignment is not supported", loc);
     }
     if (!trueHasStruct) {
-        if ((trueValue.type.hasUnpackedDimensions() || falseValue.type.hasUnpackedDimensions()) ||
-            !trueValue.scalar || !falseValue.scalar) {
+        if (!trueValue.scalar || !falseValue.scalar) {
             throw CompilerError("Array-valued expression used where scalar expression is required", loc);
         }
         Type mergedType = mergeFrontendDataTypes(trueValue, falseValue, loc);
@@ -892,12 +896,112 @@ static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& co
     return muxAggregates(condNode, trueValue, falseValue, ctx, loc);
 }
 
-// `c ? a : b` between two values of the same struct type: one MUX per leaf.
+static bool equivalentUnpackedArrays(const Type& lhs, const Type& rhs, bool exactBounds) {
+    const auto left = lhs.unpackedRanges();
+    const auto right = rhs.unpackedRanges();
+    if (left.empty() || left.size() != right.size()) return false;
+    for (size_t i = 0; i < left.size(); ++i) {
+        if (exactBounds ? left[i] != right[i] : left[i].size() != right[i].size()) return false;
+    }
+    const Type a = lhs.withoutUnpackedDimensions();
+    const Type b = rhs.withoutUnpackedDimensions();
+    if (a.isEnum() || b.isEnum()) {
+        if (!a.isEnum() || !b.isEnum() || a.enumInfo().type_identity != b.enumInfo().type_identity) {
+            return false;
+        }
+    }
+    return isSigned(a) == isSigned(b) && sameAggregateStructTypedefShape(a, b);
+}
+
+bool equivalentUnpackedArrayAssignmentTypes(const Type& lhs, const Type& rhs) {
+    if (!lhs.hasUnpackedDimensions() || !rhs.hasUnpackedDimensions()) return false;
+    const auto left = lhs.unpackedRanges();
+    const auto right = rhs.unpackedRanges();
+    if (left.size() != right.size()) return false;
+    for (size_t i = 0; i < left.size(); ++i) {
+        if (left[i].size() != right[i].size()) return false;
+    }
+    const Type a = lhs.withoutUnpackedDimensions();
+    const Type b = rhs.withoutUnpackedDimensions();
+    if (a.isUnpackedStruct() || b.isUnpackedStruct() ||
+        a.isEnum() || b.isEnum()) {
+        return equivalentUnpackedArrays(lhs, rhs, false);
+    }
+    return a.packedElementWidth() == b.packedElementWidth() && isSigned(a) == isSigned(b);
+}
+
+bool hasExplicitAggregateArm(const ExpressionSyntax* expr) {
+    expr = stripParens(expr);
+    switch (expr->kind) {
+        case SyntaxKind::CastExpression:
+            return true;
+        case SyntaxKind::AssignmentPatternExpression:
+            return expr->as<AssignmentPatternExpressionSyntax>().type != nullptr;
+        case SyntaxKind::ConditionalExpression: {
+            const auto& cond = expr->as<ConditionalExpressionSyntax>();
+            return hasExplicitAggregateArm(cond.left) || hasExplicitAggregateArm(cond.right);
+        }
+        default:
+            return false;
+    }
+}
+
+static ExprValue structBits(const ExprValue& value, ResolutionContext& ctx,
+                            const std::optional<SourceLoc>& loc);
+
+static ExprValue convertUnpackedArray(ExprValue value, const Type& target, ResolutionContext& ctx,
+                                      const std::optional<SourceLoc>& loc) {
+    std::vector<AggregateLeafBinding> plan;
+    collectAggregateLeafPlan(target, "", {}, plan);
+    const bool sameLayout = std::ranges::equal(plan, value.leaf_types,
+        [](const AggregateLeafBinding& leaf, const Type& type) {
+            return leaf.leaf_type.packedElementWidth() == type.packedElementWidth();
+        });
+    if (!sameLayout) {
+        const ExprValue bits = structBits(value, ctx, loc);
+        return buildAggregateLeavesFromScalar(bits, target, ctx, loc);
+    }
+    value.type = target;
+    value.leaf_paths.clear();
+    value.leaf_types.clear();
+    for (const auto& leaf : plan) {
+        value.leaf_paths.push_back(leaf.path);
+        value.leaf_types.push_back(leaf.leaf_type);
+    }
+    return value;
+}
+
+void checkUnpackedExpressionTarget(const ExpressionSyntax* expr, const Type& target,
+                                   ExprValue& value, ResolutionContext& ctx, bool targetSlice) {
+    if (!expr || !target.hasUnpackedDimensions()) return;
+    expr = stripParens(expr);
+    if (expr->kind == SyntaxKind::ConditionalExpression &&
+        !equivalentUnpackedArrays(target, value.type, false)) {
+        throw CompilerError("unpacked array conditional does not match the target type",
+                            resolveSourceLoc(*expr, ctx.sm));
+    }
+    if (expr->kind == SyntaxKind::CastExpression && value.type.hasUnpackedDimensions()) {
+        const auto loc = resolveSourceLoc(*expr, ctx.sm);
+        if (!equivalentUnpackedArrayAssignmentTypes(value.type, target) ||
+            !sameUnpackedShape(value.type.unpackedRanges(), target.unpackedRanges(), targetSlice)) {
+            throw CompilerError("unpacked array cast does not match the target type", loc);
+        }
+        value = convertUnpackedArray(std::move(value), target, ctx, loc);
+    }
+}
+
+// One MUX per leaf between two equivalent aggregate values.
 static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
                                const ExprValue& falseValue, ResolutionContext& ctx,
                                const std::optional<SourceLoc>& loc) {
     const bool rangeArm = trueValue.range_value || falseValue.range_value;
-    if (!sameAggregateStructTypedefShape(trueValue.type, falseValue.type, rangeArm)) {
+    const bool array = trueValue.type.hasUnpackedDimensions() || falseValue.type.hasUnpackedDimensions();
+    if (array && (!equivalentUnpackedArrays(trueValue.type, falseValue.type, !rangeArm) ||
+                  !sameUnpackedShape(trueValue.type.unpackedRanges(), falseValue.type.unpackedRanges(),
+                                     rangeArm))) {
+        throw CompilerError("the arms of ?: are not values of the same unpacked type", loc);
+    }
+    if (!array && !sameAggregateStructTypedefShape(trueValue.type, falseValue.type, rangeArm)) {
         throw CompilerError("whole-struct conditional requires matching typedef names", loc);
     }
     if (trueValue.leaves.size() != falseValue.leaves.size() ||
@@ -942,6 +1046,27 @@ ExprValue buildConditionalExprValueForTarget(
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc,
     bool allowAggregateScalarBroadcast) {
+    if (targetType.hasUnpackedDimensions()) {
+        const auto conditionalLoc = resolveSourceLoc(cond, ctx.sm);
+        DFGNode* predicate = buildConditionalPredicate(cond, ctx, conditionalLoc);
+        auto buildArm = [&](const ExpressionSyntax* arm) {
+            arm = stripParens(arm);
+            if (arm->kind == SyntaxKind::AssignmentPatternExpression &&
+                !arm->as<AssignmentPatternExpressionSyntax>().type) {
+                return buildValueForTargetType(arm, targetType, ctx, conditionalLoc, false);
+            }
+            if (arm->kind == SyntaxKind::ConditionalExpression) {
+                return buildConditionalExprValueForTarget(arm->as<ConditionalExpressionSyntax>(),
+                                                          targetType, ctx, conditionalLoc, false);
+            }
+            return buildExprValue(arm, ctx);
+        };
+        const ExprValue trueValue = buildArm(cond.left);
+        const ExprValue falseValue = buildArm(cond.right);
+        ExprValue value = muxAggregates(predicate, trueValue, falseValue, ctx, conditionalLoc);
+        checkUnpackedExpressionTarget(&cond, targetType, value, ctx);
+        return value;
+    }
     if (!targetType.hasStructBaseWithoutUnpackedDimensions()) {
         throw CompilerError("struct/vector assignment is not supported", loc);
     }
@@ -1906,11 +2031,9 @@ std::vector<DFGNode*> buildInsideMatches(
 static DFGNode* emitAggregateEquality(const ExprValue* lhs, const ExprValue* rhs, bool negate,
                                       ResolutionContext& ctx,
                                       const std::optional<SourceLoc>& loc) {
-    const bool structArrays = lhs && rhs && lhs->type.isArrayOfStructs() &&
-                              rhs->type.isArrayOfStructs();
-    if (structArrays) {
-        if (!sameAggregateStructTypedefShape(lhs->type, rhs->type)) {
-            throw CompilerError("struct-array equality requires matching types and shapes", loc);
+    if ((lhs && lhs->type.hasUnpackedDimensions()) || (rhs && rhs->type.hasUnpackedDimensions())) {
+        if (!lhs || !rhs || !equivalentUnpackedArrays(lhs->type, rhs->type, false)) {
+            throw CompilerError("unpacked array equality requires equivalent operand types", loc);
         }
     } else {
         requireComparableStructs(lhs ? &lhs->type : nullptr, rhs ? &rhs->type : nullptr, loc);
@@ -2133,20 +2256,50 @@ static ExprValue structBits(const ExprValue& value, ResolutionContext& ctx,
 static ExprValue buildUnpackedStructCast(const ExpressionSyntax* operand, const Type& castType,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc) {
+    operand = stripParens(operand);
+    const int targetWidth = bitstreamWidth(castType, loc);
+    if (castType.hasUnpackedDimensions() &&
+        (operand->kind == SyntaxKind::ConcatenationExpression ||
+         operand->kind == SyntaxKind::MultipleConcatenationExpression)) {
+        const auto message = "cast with array concatenation requires one exact-width item per element";
+        if (operand->kind != SyntaxKind::ConcatenationExpression) throw CompilerError(message, loc);
+        const auto& items = operand->as<ConcatenationExpressionSyntax>().expressions;
+        if (items.size() != static_cast<size_t>(indexRange(castType).size())) {
+            throw CompilerError(message, loc);
+        }
+        const int width = bitstreamWidth(castType.arrayElementType(), loc);
+        std::vector<DFGNode*> parts;
+        for (const auto* item : items) {
+            ExprValue value = buildExprValue(item, ctx);
+            if (value.type.hasUnpackedDimensions() || value.type.isUnpackedStruct() ||
+                value.fill_literal || bitstreamWidth(value.type, loc) != width) {
+                throw CompilerError(message, loc);
+            }
+            parts.push_back(structBits(value, ctx, loc).scalar);
+        }
+        auto* bits = parts.size() == 1 ? parts.front() : ctx.graph.concat(parts);
+        if (parts.size() > 1) {
+            bits->value_width = targetWidth;
+            bits->loc = loc;
+        }
+        return buildAggregateLeavesFromScalar(scalarValue(Type::makeInteger(targetWidth, false), bits),
+                                              castType, ctx, loc);
+    }
     ExprValue inner = buildCastOperand(operand, std::nullopt, ctx);
-    if (sameAggregateStructTypedefShape(inner.type, castType) && !inner.leaves.empty()) {
+    if (castType.isUnpackedStruct() && sameAggregateStructTypedefShape(inner.type, castType) &&
+        !inner.leaves.empty()) {
         return inner;
     }
     const Type from = inner.type;
-    if (from.hasStructBase() && !from.hasUnpackedDimensions()) inner = structBits(inner, ctx, loc);
-    if (!inner.scalar || inner.type.hasUnpackedDimensions()) {
+    if (from.hasUnpackedDimensions() && castType.isUnpackedStruct()) {
         throw CompilerError("cast to unpacked struct '" + castType.structInfo().type_name +
                                 "' requires an integral or struct value",
                             loc);
     }
+    if (from.usesAggregateStorage()) inner = structBits(inner, ctx, loc);
     // A fill literal has no width of its own (a 1-bit self type): it never matches.
-    requireBitstreamCastSize(from, inner.fill_literal ? 1 : inner.type.packedElementWidth(), castType,
-                             bitstreamWidth(castType, loc), loc);
+    requireBitstreamCastSize(from, inner.fill_literal ? 1 : bitstreamWidth(from, loc),
+                             castType, targetWidth, loc);
     inner.fill_literal = false;
     return buildAggregateLeavesFromScalar(inner, castType, ctx, loc);
 }
@@ -2177,7 +2330,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
             *castExpr.left, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm);
         Type castType = castTarget.type;
         const bool typeCast = castTarget.kind == CastTargetResolution::Kind::NamedType;
-        if (typeCast && castType.isUnpackedStruct()) {
+        if (typeCast && (castType.isUnpackedStruct() || castType.hasUnpackedDimensions())) {
             return buildUnpackedStructCast(castExpr.right->expression, castType, ctx, loc);
         }
         // A chain operand is evaluated at the cast width (§6.24.1 casts convert as an assignment
@@ -2187,7 +2340,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
         ExprValue inner = [&]() -> ExprValue {
             if (typeCast && inContext) {
                 ExprValue built = buildCastOperand(operand, castType.packedElementWidth(), ctx);
-                if (!built.type.isUnpackedStruct()) {
+                if (!built.type.isUnpackedStruct() && !built.type.hasUnpackedDimensions()) {
                     return scalarizeExprValue(std::move(built), resolveSourceLoc(*operand, ctx.sm), ctx);
                 }
                 // A bit-stream cast (§6.24.3): equal bit counts, no truncation or extension.
@@ -2307,7 +2460,8 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
         }
         Type targetType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(),
                                       &ctx.pkgRegistry, &ctx.sm);
-        if (!targetType.hasStructBaseWithoutUnpackedDimensions()) {
+        if (!targetType.hasStructBase() && !targetType.hasUnpackedDimensions() &&
+            !targetType.hasPackedDimensions()) {
             throw CompilerError("Only struct literals are supported for explicit typed assignment patterns", loc);
         }
         return buildAssignmentPatternExprValueForTarget(patternExpr, targetType, ctx, loc);
@@ -2544,8 +2698,12 @@ static ExprValue buildMemberDefault(const ExpressionSyntax* expr, const Type& ty
             leaves.insert(leaves.end(), element.leaves.begin(), element.leaves.end());
         }
     }
+    std::vector<AggregateLeafBinding> plan;
+    collectAggregateLeafPlan(type, "", {}, plan);
+    std::vector<AggregatePath> paths;
+    for (const auto& leaf : plan) paths.push_back(leaf.path);
     return ExprValue{.type = type, .scalar = nullptr, .leaves = std::move(leaves),
-                     .leaf_paths = {}, .leaf_types = aggregateLeafTypes(type)};
+                     .leaf_paths = std::move(paths), .leaf_types = aggregateLeafTypes(type)};
 }
 
 // `forcedDefault`: a `default:` expression descending into a nested unpacked struct member;
@@ -2685,7 +2843,7 @@ ExprValue buildAggregateLeavesFromScalar(const ExprValue& scalarValue,
                                                 const Type& targetType,
                                                 ResolutionContext& ctx,
                                                 const std::optional<SourceLoc>& loc) {
-    if (!targetType.hasStructBaseWithoutUnpackedDimensions()) {
+    if (!targetType.hasStructBaseWithoutUnpackedDimensions() && !targetType.hasUnpackedDimensions()) {
         throw CompilerError("Struct literal target type is invalid", loc);
     }
     if (!scalarValue.scalar) {
@@ -2772,6 +2930,7 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
                                          ResolutionContext& ctx,
                                          const std::optional<SourceLoc>& loc,
                                          bool allowAggregateScalarBroadcast) {
+    expr = stripParens(expr);
     if (targetType.isUnion() && expr->kind == SyntaxKind::AssignmentPatternExpression) {
         throw CompilerError("assignment patterns for unions are not supported; assign a member", loc);
     }
@@ -2780,7 +2939,8 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             return buildAssignmentPatternExprValueForTarget(
                 expr->as<AssignmentPatternExpressionSyntax>(), targetType, ctx, loc);
         }
-        if (targetType.hasStructBase() && expr->kind == SyntaxKind::ConditionalExpression &&
+        if ((targetType.hasStructBase() || targetType.hasUnpackedDimensions()) &&
+            expr->kind == SyntaxKind::ConditionalExpression &&
             !(targetType.hasPackedStructBase() && !targetType.hasUnpackedDimensions() &&
               conditionalHasChainArm(expr->as<ConditionalExpressionSyntax>()))) {
             return buildConditionalExprValueForTarget(
@@ -2801,6 +2961,7 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
         }
         ExprValue value = buildExprValue(expr, ctx);
+        checkUnpackedExpressionTarget(expr, targetType, value, ctx);
         if (!sameAggregateStructTypedefShape(value.type, targetType, value.range_value)) {
             bool rhsStructAggregate = typeContainsStructValue(value.type);
             if (rhsStructAggregate) {
@@ -2951,19 +3112,11 @@ static ExprValue buildPackedArrayPatternExprValue(
     return ExprValue{.type = targetType, .scalar = result, .leaves = {}, .leaf_paths = {}};
 }
 
-ExprValue buildAssignmentPatternExprValueForTarget(
+static ExprValue buildAssignmentPattern(
     const AssignmentPatternExpressionSyntax& patternExpr,
     const Type& targetType,
     ResolutionContext& ctx,
     const std::optional<SourceLoc>& loc) {
-    if (patternExpr.type) {
-        Type explicitType = resolveType(*patternExpr.type, ctx.params, ctx.constScope(),
-                                        &ctx.pkgRegistry, &ctx.sm);
-        if (!sameAggregateStructTypedefShape(explicitType, targetType)) {
-            throw CompilerError("whole-struct assignment requires matching typedef names", loc);
-        }
-    }
-
     if (targetType.isStructType()) {
         return buildStructLiteralExprValue(patternExpr, targetType, ctx, loc);
     }
@@ -3003,31 +3156,42 @@ ExprValue buildAssignmentPatternExprValueForTarget(
             }
         } else if (patternExpr.pattern->kind == SyntaxKind::StructuredAssignmentPattern) {
             const auto& pattern = patternExpr.pattern->as<StructuredAssignmentPatternSyntax>();
-            if (pattern.items.size() != 1 ||
-                pattern.items[0]->key->kind != SyntaxKind::DefaultPatternKeyExpression) {
-                throw CompilerError(
-                    "Only a single default key is supported in unpacked-array "
-                    "assignment patterns with struct elements",
-                    loc);
+            std::map<int64_t, const ExpressionSyntax*> indexed;
+            const ExpressionSyntax* defaultItem = nullptr;
+            for (const auto* item : pattern.items) {
+                if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression) {
+                    if (defaultItem) throw CompilerError("Assignment pattern has multiple default keys", loc);
+                    defaultItem = item->expr;
+                    continue;
+                }
+                const int64_t index = evaluateConstantExpr(item->key, ctx.params, ctx.sm, *item->key,
+                                                            &ctx.pkgRegistry, ctx.constScope());
+                if (index < std::min(dim.left, dim.right) || index > std::max(dim.left, dim.right)) {
+                    throw CompilerError(std::format("Assignment pattern index {} is out of bounds", index), loc);
+                }
+                if (!indexed.emplace(index, item->expr).second) {
+                    throw CompilerError(std::format("Assignment pattern has multiple keys for index {}", index), loc);
+                }
             }
-            // '{default: <expr>} descends only into unpacked aggregates; a
-            // packed element (integral, packed struct, packed array of
-            // structs) takes the default expression as its whole value.
-            const bool descend = elementType.hasUnpackedDimensions() ||
-                (elementType.hasStructBase() && !elementType.hasPackedStructBase());
-            // An item that is itself a pattern is already the pattern for the
-            // next level; a non-pattern default is re-applied one level down.
-            const ExpressionSyntax* defaultItem = pattern.items[0]->expr;
-            const bool itemIsPattern = defaultItem->kind == SyntaxKind::AssignmentPatternExpression;
-            std::optional<ExprValue> whole;
-            if (elementType.isUnpackedStruct()) {
-                whole = defaultOfStructType(defaultItem, elementType, ctx, loc);
+            std::optional<ExprValue> defaultValue;
+            const int64_t step = dim.left <= dim.right ? 1 : -1;
+            for (size_t i = 0; i < count; ++i) {
+                const int64_t index = dim.left + static_cast<int64_t>(i) * step;
+                if (auto it = indexed.find(index); it != indexed.end()) {
+                    elements.push_back(buildElement(it->second));
+                    continue;
+                }
+                if (!defaultItem) {
+                    throw CompilerError(std::format("Assignment pattern does not cover index {}", index), loc);
+                }
+                if (!defaultValue) {
+                    const bool descend = (elementType.hasUnpackedDimensions() || elementType.isUnpackedStruct()) &&
+                        !expressionNeedsAssignmentPatternContext(defaultItem);
+                    defaultValue = descend ? buildMemberDefault(defaultItem, elementType, patternExpr, ctx, loc)
+                                           : buildElement(defaultItem);
+                }
+                elements.push_back(*defaultValue);
             }
-            ExprValue element = whole ? *whole
-                : (descend && !itemIsPattern)
-                ? buildValueForTargetType(&patternExpr, elementType, ctx, loc, false)
-                : buildElement(defaultItem);
-            elements.assign(count, element);
         } else {
             throw CompilerError("Replicated assignment patterns are not yet supported", loc);
         }
@@ -3046,16 +3210,59 @@ ExprValue buildAssignmentPatternExprValueForTarget(
                 throw CompilerError("Assignment pattern element has no value", loc);
             }
         }
+        std::vector<AggregateLeafBinding> plan;
+        collectAggregateLeafPlan(targetType, "", {}, plan);
+        std::vector<AggregatePath> paths;
+        paths.reserve(plan.size());
+        for (const auto& leaf : plan) paths.push_back(leaf.path);
         return ExprValue{
             .type = targetType,
             .scalar = nullptr,
             .leaves = std::move(leaves),
-            .leaf_paths = {},
+            .leaf_paths = std::move(paths),
             .leaf_types = std::move(leafTypes),
         };
     }
 
     throw CompilerError("Assignment patterns are only supported for whole unpacked arrays or struct literals", loc);
+}
+
+ExprValue buildAssignmentPatternExprValueForTarget(
+    const AssignmentPatternExpressionSyntax& patternExpr,
+    const Type& targetType,
+    ResolutionContext& ctx,
+    const std::optional<SourceLoc>& loc) {
+    if (!patternExpr.type) return buildAssignmentPattern(patternExpr, targetType, ctx, loc);
+    const Type prefix = resolveType(*patternExpr.type, ctx.params, ctx.constScope(),
+                                    &ctx.pkgRegistry, &ctx.sm);
+    if (targetType.hasUnpackedDimensions() || prefix.hasUnpackedDimensions()) {
+        if (!equivalentUnpackedArrayAssignmentTypes(prefix, targetType)) {
+            throw CompilerError("assignment pattern prefix does not match the array type",
+                                resolveSourceLoc(patternExpr, ctx.sm));
+        }
+        return convertUnpackedArray(buildAssignmentPattern(patternExpr, prefix, ctx, loc),
+                                     targetType, ctx, loc);
+    }
+    if (sameAggregateStructTypedefShape(prefix, targetType)) {
+        ExprValue value = buildAssignmentPattern(patternExpr, prefix, ctx, loc);
+        value.type = targetType;
+        return value;
+    }
+    if (prefix.isUnpackedStruct() || targetType.isUnpackedStruct() ||
+        (!targetType.hasStructBase() && targetType.packedRanges().size() == 1)) {
+        throw CompilerError("whole-struct assignment requires matching typedef names", loc);
+    }
+    ExprValue value = buildAssignmentPattern(patternExpr, prefix, ctx, loc);
+    if (prefix.hasPackedStructBase()) {
+        value = structBits(value, ctx, loc);
+        value.type = value.type.integerWithSign(isSigned(prefix));
+    }
+    if (targetType.hasPackedStructBase()) {
+        const Type bits = Type::makeInteger(targetType.packedElementWidth(), isSigned(targetType));
+        value = coerceAssignmentExprToWidth(ctx, std::move(value), bits, loc);
+        return buildAggregateLeavesFromScalar(value, targetType, ctx, loc);
+    }
+    return coerceAssignmentExprToWidth(ctx, std::move(value), targetType, loc);
 }
 
 bool expressionNeedsAssignmentPatternContext(const ExpressionSyntax* expr) {

@@ -660,7 +660,12 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
         const SourceLoc* site = nullptr;
         if (overrideSites) {
             if (auto it = overrideSites->find(param.name); it != overrideSites->end()) {
-                site = &it->second;
+                site = &it->second.loc;
+                if (it->second.hasExplicitAggregateArm && resolved.type.hasUnpackedDimensions() &&
+                    overrideValue->type().hasUnpackedDimensions() &&
+                    !equivalentUnpackedArrayAssignmentTypes(overrideValue->type(), resolved.type)) {
+                    throw CompilerError("unpacked array override does not match the target type", *site);
+                }
             }
         }
         resolved.value = convertParamOverride(*overrideValue, resolved.type, param, sm, site);

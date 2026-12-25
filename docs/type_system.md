@@ -278,8 +278,8 @@ An unpacked struct is equivalent only to itself.
 | both unpacked | must be equivalent; never resized. Elements are assigned from left to right (7.6) |
 | one packed, one unpacked | error |
 
-Assignment patterns (`'{...}`) have no type of their own: they take the target's type, and each item is checked against the element
-or field it is assigned to.
+An untyped assignment pattern (`'{...}`) takes its type from the assignment context. A typed pattern such as `arr_t'{a, b}`
+supplies its own type. Each item is evaluated as an assignment to the corresponding element or field.
 
 ### Which operators accept what
 

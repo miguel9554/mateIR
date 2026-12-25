@@ -120,6 +120,19 @@ Prefer repo tools over ad hoc scripts:
 
 Shared workflow skills live under `skills/`. 
 
+## Verilator bugs
+
+Log every possible Verilator bug we run into (wrong value, generated C++ that does not compile, legal code
+rejected, illegal code accepted) in `docs/verilator_bugs/README.md`, to be analysed and reported upstream later.
+Log it in the same change that finds it, and keep it cheap:
+- A suspicion is enough: add an entry with status `possible`, the code or snippet, got versus expected, and
+  where it was found. Do not stop the current work to investigate or to look for more.
+- `confirmed` needs a repro with Verilator only, without mate (`docs/verilator_bugs/<slug>.sv`), and an expected
+  value derived from IEEE 1800-2023. That analysis is done later, when the user asks for it.
+- A mismatch is still a possible mate bug: never dismiss it as "Verilator is wrong" unless it is confirmed.
+- Subagents and reviewers that do not edit files list the bug in their report, and the main session logs it.
+- Do not report anything upstream without the user's permission.
+
 ## Verification tools
 
 Run from the host; they wrap docker themselves. Use these instead of hand-built worktrees and

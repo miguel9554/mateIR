@@ -7,6 +7,7 @@
 
 - [Type system](type_system.md): how SystemVerilog types are represented.
 - [mateq](mateq_spec.md): the MateIR query CLI.
+- [Verilator bugs](verilator_bugs/README.md): possible Verilator errors we ran into, to analyse and report upstream later.
 
 Next to the code: [replay](../src/replay/replay.md), [DPI recording format](../src/abi/dpi_recording_format.md).
 

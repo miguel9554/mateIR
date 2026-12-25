@@ -278,7 +278,7 @@ the step status. This supersedes the earlier "deferred" decision above.
 - `%m` in elaboration tasks uses mate's instance path: unnamed loops print `genblk[1]`, not the standard's `genblk1[1]`, and unnamed
   `if`/`case` blocks are left out.
 - Enum base ranges must be `[N-1:0]` (explicit error): the enum type keeps only the width.
-- `localparam A = B` with `B` declared `[0:7]`: mate keeps the range, Verilator uses `[7:0]`.
+- `localparam A = B` with `B` declared `[0:7]`: mate keeps the range, Verilator uses `[7:0]`, which is right (6.20.2). Probably fixed by `2dd79a15f`; not tested.
 - Verilator resolves some names declared or imported after their use differently from the standard (it takes the later one), so
   a DPI comparison does not catch mate doing the same. Those cases are FAIL tests.
 - Legal code mate rejects, found while reviewing `$bits` (not fixed): `v ? u : v` with a multi-bit condition (DFG validate

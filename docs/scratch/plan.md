@@ -54,6 +54,7 @@ Verilator 5.046 bugs behind the remaining mismatches, reproduced without mate: a
 
 **Old bugs found, not planned yet**
 
+- Uninitialized 4-state variables in constant functions read as 0 (`constant_function.cpp:408`); IEEE gives X (13.4.3, Table 6-7). `tests/const_function_zero` expects the 0. Can give a wrong known value: `if (!bits) return 1; else return 2;` takes the wrong branch. From reading only.
 - A multi-bit `?:` condition fails with `MUX has 1-bit keys`, even for scalars (`array_patterns/review/ok/r2_cw_sc`; probably the same cause as the `if (x)` item below).
 - `logic [31:0] v = pk_t'{...}` is rejected (`array_patterns/review/ok/o_pk_w`, `k6`).
 - A wrong override on an interface instance is reported at the parameter declaration, not at the override.

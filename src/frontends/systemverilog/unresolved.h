@@ -79,6 +79,8 @@ struct UnresolvedSignal {
     // Declarator that introduced the signal (source loc of the declaration); null for
     // synthesized signals.
     const slang::syntax::DeclaratorSyntax* declarator = nullptr;
+    // An explicit net kind, var keyword or data type completes a non-ANSI port declaration.
+    bool hasExplicitNonAnsiPortType = false;
 
     void print(std::ostream& os) const;
 };

@@ -5314,11 +5314,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             if (!param.defaultValue) {
                 throw CompilerError("localparam '" + param.name + "' has no value");
             }
-            resolved.localparams.push_back(resolveParameter(
-                param, topCtx, *localCtx, true, modScope, &pkgRegistry, &sourceManager));
-            const Param& declared = resolved.localparams.back();
-            symbolTable.declare(moduleScope, declared.name, SymKind::Localparam, declared.type,
-                                ParamRef{declared.name}, param.valueParamLoc);
+            resolved.localparams.push_back(declareBodyLocalparam(
+                param, topCtx, *localCtx, pkgRegistry, sourceManager, symbolTable, moduleScope));
             continue;
         }
         resolved.parameters.push_back(resolveParameter(
@@ -5345,17 +5342,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
     };
 
-    // === Body-local typedefs and localparams, in SOURCE order ===
-    // A later declaration may use an earlier one (a localparam sizing a typedef, a typedef
-    // sizing a localparam), and a local declaration hides a wildcard-imported name of the
-    // same name from its own position on (IEEE 1800-2023 26.3). The extractor groups members
-    // by kind, so each kind becomes items ordered by position here. Signals are not part of
-    // it: a constant expression cannot name a signal.
-    struct BodyItem {
-        SourceLoc loc;
-        std::function<void()> run;
-    };
-    std::vector<BodyItem> bodyItems;
+    // Body declarations are visible in source order, even when constant evaluation
+    // cannot provide a value for a declared name.
+    std::vector<OrderedDeclaration> bodyItems;
     // Where a signal is declared (its type, else its dimensions, else its initializer).
     auto signalLoc = [&](const UnresolvedSignal& sig) -> std::optional<SourceLoc> {
         if (sig.declarator) return resolveSourceLoc(*sig.declarator, sourceManager);
@@ -5367,54 +5356,16 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         return std::nullopt;
     };
 
-    for (const auto& td : unresolved.enumTypedefs) {
-        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
-            const auto& typeName = td.name;
-            auto* enumSyntax = &td.syntax->as<EnumTypeSyntax>();
-            requireFreshTypeName(typeName);
-            const Type enumType = resolveEnumType(*enumSyntax, typeName, enumScopeName + "::" + typeName, *localCtx, modScope,
-                                                  &pkgRegistry, &sourceManager);
-            namedTypeRegistry.insert_or_assign(typeName, composeType(
-                enumType, {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope),
-                resolveSourceLoc(*td.syntax, sourceManager)));
-            symbolTable.declareTypedef(moduleScope, typeName, namedTypeRegistry.at(typeName),
-                                       resolveSourceLoc(*td.syntax, sourceManager));
-
-            // Inject member names as integer constants (for evaluateConstantExpr in localparams)
-            // and as typed entries (for buildExprDFG)
-            for (const auto& member : enumType.enumInfo().members) {
-                localCtx->values[member.name] = enumMemberConstant(enumType, member);
-                symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
-                                    ParamRef{member.name}, resolveSourceLoc(*enumSyntax, sourceManager));
-            }
+    for (const auto* types : {&unresolved.enumTypedefs, &unresolved.structTypedefs, &unresolved.typedefs}) {
+        for (const auto& td : *types) {
+            const auto loc = resolveSourceLoc(*td.syntax, sourceManager);
+            bodyItems.push_back({loc, [&, loc]() {
+                requireFreshTypeName(td.name);
+                auto type = declareBodyTypedef(td, loc, enumScopeName + "::" + td.name, *localCtx,
+                                               pkgRegistry, sourceManager, symbolTable, moduleScope);
+                namedTypeRegistry.insert_or_assign(td.name, std::move(type));
             }});
-    }
-    for (const auto& td : unresolved.structTypedefs) {
-        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
-            requireFreshTypeName(td.name);
-            namedTypeRegistry.insert_or_assign(td.name, composeType(
-                td.syntax->kind == SyntaxKind::UnionType
-                    ? resolveUnionTypedef(td, *localCtx, modScope, enumScopeName + "::" + td.name,
-                                          &pkgRegistry, sourceManager)
-                    : resolveStructTypedef(
-                    td, *localCtx, modScope, enumScopeName + "::" + td.name, &pkgRegistry,
-                    &sourceManager),
-                {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope),
-                resolveSourceLoc(*td.syntax, sourceManager)));
-            symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry.at(td.name),
-                                       resolveSourceLoc(*td.syntax, sourceManager));
-            }});
-    }
-    for (const auto& td : unresolved.typedefs) {
-        bodyItems.push_back({resolveSourceLoc(*td.syntax, sourceManager), [&]() {
-            requireFreshTypeName(td.name);
-            namedTypeRegistry.insert_or_assign(td.name, composeType(
-                resolveType(*td.syntax, *localCtx, modScope, &pkgRegistry, &sourceManager),
-                {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope),
-                resolveSourceLoc(*td.syntax, sourceManager)));
-            symbolTable.declareTypedef(moduleScope, td.name, namedTypeRegistry.at(td.name),
-                                       resolveSourceLoc(*td.syntax, sourceManager));
-            }});
+        }
     }
     // Resolve localparams (cannot be overridden by instantiation context)
     // Pass enum registry so enum-typed localparams (e.g. localparam op_t X = OP_NOP) are handled
@@ -5435,26 +5386,11 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             throw CompilerError("localparam '" + param.name + "' has no value");
         }
         bodyItems.push_back({resolveSourceLoc(*param.defaultValue, sourceManager), [&]() {
-            resolved.localparams.push_back(resolveParameter(
-                param, topCtx, *localCtx, true, modScope, &pkgRegistry, &sourceManager));
-            const Param& declared = resolved.localparams.back();
-            symbolTable.declare(moduleScope, declared.name, SymKind::Localparam, declared.type,
-                                ParamRef{declared.name}, param.valueParamLoc);
-            }});
+            resolved.localparams.push_back(declareBodyLocalparam(
+                param, topCtx, *localCtx, pkgRegistry, sourceManager, symbolTable, moduleScope));
+        }});
     }
 
-    for (const auto& item : bodyItems) {
-        if (item.loc.member_path.empty()) {
-            throw CompilerError("Declaration in module '" + unresolved.name +
-                                "' is not a module-body member: cannot order it", item.loc);
-        }
-    }
-    // Syntax-tree member order is source order (includes and macros are already inlined);
-    // declarators of one member (localparam A = 1, B = A;) fall back to line/column.
-    std::stable_sort(bodyItems.begin(), bodyItems.end(), [](const BodyItem& x, const BodyItem& y) {
-        return SourceLoc::before(x.loc, y.loc);
-    });
-    auto nextBodyItem = bodyItems.begin();
     auto mergedCtx = mergeLocalCtx();
 
     if (resolved.external && !unresolved.interfacePorts.empty()) {
@@ -5493,17 +5429,17 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     if (!interfaceScopes.empty()) mergedCtx = mergeLocalCtx();
 
     std::set<const EnumTypeSyntax*> seenInlineEnums;
-    auto registerInlineEnum = [&](const UnresolvedSignal& sig) {
+    auto registerInlineEnum = [&](const UnresolvedSignal& sig, ParameterContext& values) {
         if (!sig.type.syntax || sig.type.syntax->kind != SyntaxKind::EnumType) return;
         auto* enumSyntax = &sig.type.syntax->as<EnumTypeSyntax>();
         if (!seenInlineEnums.insert(enumSyntax).second) return;
-        const Type enumType = resolveType(*enumSyntax, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
+        const Type enumType = resolveType(*enumSyntax, values, modScope, &pkgRegistry, &sourceManager);
         const auto& typeName = enumType.enumInfo().type_name;
         namedTypeRegistry.insert_or_assign(typeName, enumType);
         for (const auto& member : enumType.enumInfo().members) {
             // localCtx too: mergedCtx is rebuilt from it, and the body reads these members.
             localCtx->values[member.name] = enumMemberConstant(enumType, member);
-            mergedCtx->values[member.name] = localCtx->values[member.name];
+            values.values[member.name] = localCtx->values[member.name];
             symbolTable.declare(moduleScope, member.name, SymKind::EnumMember, enumType,
                                 ParamRef{member.name}, resolveSourceLoc(*enumSyntax, sourceManager));
         }
@@ -5521,29 +5457,104 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
                             ModuleNodeRef{node.name}, signalLoc(port));
     };
+    // The header identifies the ports. The first body occurrence registers the name,
+    // and the other occurrence checks the same declared type.
+    struct NonAnsiPortParts {
+        bool complete;
+        bool direction = false;
+        bool body = false;
+    };
+    std::map<std::string, NonAnsiPortParts> nonAnsiPortParts;
     std::map<const UnresolvedSignal*, ModuleNode> nonAnsiPorts;
-    // Resolve non-ANSI port types in body order, while keeping the header's port order.
-    if (unresolved.hasNonAnsiPorts) {
-        std::vector<std::pair<SourceLoc, const UnresolvedSignal*>> ports;
-        for (const auto& port : unresolved.inputs) ports.emplace_back(signalLoc(port).value(), &port);
-        for (const auto& port : unresolved.outputs) ports.emplace_back(signalLoc(port).value(), &port);
-        std::stable_sort(ports.begin(), ports.end(), [](const auto& a, const auto& b) {
-            return SourceLoc::before(a.first, b.first);
-        });
-        for (const auto& [loc, port] : ports) {
-            while (nextBodyItem != bodyItems.end() && SourceLoc::before(nextBodyItem->loc, loc)) {
-                nextBodyItem->run();
-                ++nextBodyItem;
-            }
-            mergedCtx = mergeLocalCtx();
-            registerInlineEnum(*port);
-            ModuleNode node = resolvePort(*port);
-            declarePort(*port, node);
-            nonAnsiPorts.emplace(port, std::move(node));
+    auto declareNonAnsiPart = [&](const std::string& name, const SourceLoc& loc,
+                                  NonAnsiPortParts& parts, bool direction, auto resolve) {
+        bool& seen = direction ? parts.direction : parts.body;
+        if (seen || (parts.complete && (parts.direction || parts.body))) {
+            throw CompilerError("Duplicate body declaration for port '" + name + "'", loc);
         }
+        auto node = resolve();
+        if (parts.direction || parts.body) {
+            const auto* previous = symbolTable.findInScope(moduleScope, node.name);
+            if (!previous || !previous->type) {
+                throw CompilerError("Missing declaration for port '" + node.name + "'", loc);
+            }
+            if (!sameType(*previous->type, node.type)) {
+                throw CompilerError("Body declaration of '" + node.name +
+                                    "' differs from its port type", loc);
+            }
+        } else {
+            symbolTable.declare(moduleScope, node.name, SymKind::Port, node.type,
+                                ModuleNodeRef{node.name}, loc);
+        }
+        seen = true;
+        return node;
+    };
+    if (unresolved.hasNonAnsiPorts) {
+        for (const auto* ports : {&unresolved.inputs, &unresolved.outputs}) {
+            for (const auto& port : *ports) {
+                nonAnsiPortParts.try_emplace(port.name, NonAnsiPortParts{port.hasExplicitNonAnsiPortType});
+                const auto loc = signalLoc(port).value();
+                bodyItems.push_back({loc, [&, loc]() {
+                    auto node = declareNonAnsiPart(port.name, loc, nonAnsiPortParts.at(port.name), true, [&] {
+                        mergedCtx = mergeLocalCtx();
+                        registerInlineEnum(port, *mergedCtx);
+                        return resolvePort(port);
+                    });
+                    nonAnsiPorts.emplace(&port, std::move(node));
+                }});
+            }
+        }
+    }
+
+    std::map<const UnresolvedSignal*, ModuleNode> bodySignals;
+    auto addSignalDeclaration = [&](const UnresolvedSignal& signal) {
+        const auto loc = signalLoc(signal);
+        if (!loc) throw CompilerError("Missing source location for signal '" + signal.name + "'");
+        bodyItems.push_back({*loc, [&, loc]() {
+            const auto resolve = [&]() {
+                registerInlineEnum(signal, *localCtx);
+                return resolveModuleNode(signal, *localCtx, modScope, &pkgRegistry, &sourceManager);
+            };
+            auto port = nonAnsiPortParts.find(signal.name);
+            auto node = port != nonAnsiPortParts.end()
+                ? declareNonAnsiPart(signal.name, *loc, port->second, false, resolve)
+                : resolve();
+            node.loc = loc;
+            if (port == nonAnsiPortParts.end()) {
+                if (const auto* previous = symbolTable.findInScope(moduleScope, node.name)) {
+                    if (previous->kind == SymKind::Port || previous->kind == SymKind::Var) {
+                        const auto* port = findNode(resolved, node.name);
+                        throw CompilerError(std::format(
+                            "module '{}' has duplicate named-value node '{}' across roles '{}' and 'internal'",
+                            resolved.name, node.name, port && isInputNode(*port) ? "input" :
+                                                     port ? "output" : "internal"));
+                    }
+                }
+                symbolTable.declare(moduleScope, node.name, SymKind::Var, node.type, SymbolTarget{}, loc);
+            }
+            bodySignals.emplace(&signal, std::move(node));
+        }});
+    };
+    for (const auto& signal : unresolved.signals) addSignalDeclaration(signal);
+    for (const auto& flop : unresolved.flops) {
+        const bool isOutputDeclaration = std::ranges::any_of(unresolved.outputs, [&](const auto& port) {
+            return port.name == flop.name && port.declarator == flop.declarator;
+        });
+        if (!isOutputDeclaration) addSignalDeclaration(flop);
+    }
+    for (const auto& item : bodyItems) {
+        if (item.loc.member_path.empty()) {
+            throw CompilerError("Declaration in module '" + unresolved.name +
+                                "' is not a module-body member: cannot order it", item.loc);
+        }
+    }
+    DeclarationPass declarations(std::move(bodyItems));
+
+    if (unresolved.hasNonAnsiPorts) {
+        declarations.finish();
     } else {
-        for (const auto& sig : unresolved.inputs) registerInlineEnum(sig);
-        for (const auto& sig : unresolved.outputs) registerInlineEnum(sig);
+        for (const auto& sig : unresolved.inputs) registerInlineEnum(sig, *mergedCtx);
+        for (const auto& sig : unresolved.outputs) registerInlineEnum(sig, *mergedCtx);
     }
     for (const auto& input : unresolved.inputs) {
         ModuleNode node = unresolved.hasNonAnsiPorts
@@ -5648,113 +5659,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         ifacePortViews.emplace(ip.port_name, std::move(view));
     }
 
-    for (; nextBodyItem != bodyItems.end(); ++nextBodyItem) nextBodyItem->run();
+    if (!unresolved.hasNonAnsiPorts) declarations.finish();
 
     mergedCtx = mergeLocalCtx();
-    for (const auto& sig : unresolved.signals) registerInlineEnum(sig);
-    for (const auto& sig : unresolved.flops)   registerInlineEnum(sig);
     resolved.named_types = namedTypeRegistry;
-
-    std::set<std::string> generateParentFlopNames;
-    for (const auto* genBlock : unresolved.generateBlocks) {
-        collectGenerateNBATargetsFromMember(
-            genBlock, *mergedCtx, sourceManager, pkgRegistry, symbolTable, moduleScope,
-            generateParentFlopNames);
-    }
-    for (const auto& flop : unresolved.flops) {
-        generateParentFlopNames.erase(flop.name);
-    }
-    auto isGenerateParentFlop = [&](const UnresolvedSignal& signal) {
-        return generateParentFlopNames.contains(signal.name);
-    };
-
-    // Resolve signals
-    for (const auto& signal : unresolved.signals) {
-        if (isGenerateParentFlop(signal)) continue;
-        if (signal.initializer) {
-            throw CompilerError(
-                "Initializer on variable declaration '" + signal.name +
-                "' is not supported: only flops (non-blocking assignment "
-                "targets) may have declaration initializers",
-                resolveSourceLoc(*signal.initializer, sourceManager));
-        }
-        auto sig = resolveModuleNode(signal, *mergedCtx, modScope, &pkgRegistry, &sourceManager);
-        sig.loc = signal.declarator ? std::optional<SourceLoc>(resolveSourceLoc(*signal.declarator, sourceManager))
-                                    : signalLoc(signal);
-        addInternalNode(resolved, sig);  // reports collisions before the table sees them
-        symbolTable.declare(moduleScope, sig.name, SymKind::Var, sig.type,
-                            ModuleNodeRef{sig.name}, signalLoc(signal));
-    }
-
-    // Resolve flops
-    auto addResolvedFlop = [&](const UnresolvedSignal& flop) {
-        const auto& resolvedModuleNode = (resolveModuleNode(flop, *mergedCtx, modScope, &pkgRegistry, &sourceManager));
-        std::vector<BitVectorValue> initialValues;
-        if (flop.initializer) {
-            const auto initLoc = resolveSourceLoc(*flop.initializer, sourceManager);
-            if (!allowFlopInitialValues) {
-                throw CompilerError(
-                    "Initializers on variable declarations are not supported "
-                    "in ASIC-strict mode (flop '" + flop.name + "'). "
-                    "Use an explicit reset instead.",
-                    initLoc);
-            }
-            const ConstantValue initValue = evaluateConstantValue(
-                flop.initializer, resolvedModuleNode.type, *mergedCtx,
-                pkgRegistry, modScope, sourceManager);
-            initialValues = flattenConstantToLeaves(
-                initValue, resolvedModuleNode.type, initLoc);
-        }
-        // A registered output is already declared as a port; promote it.
-        if (symbolTable.findInScope(moduleScope, resolvedModuleNode.name)) {
-            symbolTable.promoteToFlop(moduleScope, resolvedModuleNode.name,
-                                      resolvedModuleNode.type, resolved.flops.size());
-        } else {
-            symbolTable.declare(moduleScope, resolvedModuleNode.name, SymKind::Flop,
-                                resolvedModuleNode.type, FlopIndex{resolved.flops.size()},
-                                signalLoc(flop));
-        }
-        if (!flop.declarator) {
-            throw CompilerError("Flop '" + flop.name + "' has no declaration syntax for its source location");
-        }
-        resolved.flops.push_back(FlopInfo{
-                .name = resolvedModuleNode.name,
-                .loc = resolveSourceLoc(*flop.declarator, sourceManager),
-                .type = resolvedModuleNode.type,
-                .flop_type = FLOP_D,
-                .reset_value = std::nullopt,
-                .initial_values = std::move(initialValues),
-                .clock_domain = InvalidClockId,
-                .reset_domains = {},
-                .binding = {},
-                });
-    };
-    for (const auto& flop : unresolved.flops) {
-        addResolvedFlop(flop);
-    }
-    for (const auto& signal : unresolved.signals) {
-        if (isGenerateParentFlop(signal)) {
-            addResolvedFlop(signal);
-        }
-    }
-    for (const auto& output : unresolved.outputs) {
-        if (isGenerateParentFlop(output)) {
-            addResolvedFlop(output);
-        }
-    }
-    // Output ports may only carry declaration initializers when the port is
-    // a flop (registered output); combinational outputs have no storage to
-    // initialize.
-    for (const auto& output : unresolved.outputs) {
-        const Symbol* outSym = symbolTable.findInScope(moduleScope, output.name);
-        if (output.initializer && !(outSym && outSym->kind == SymKind::Flop)) {
-            throw CompilerError(
-                "Initializer on output port '" + output.name +
-                "' is not supported: only registered outputs (non-blocking "
-                "assignment targets) may have declaration initializers",
-                resolveSourceLoc(*output.initializer, sourceManager));
-        }
-    }
 
     // Interface instances declared in this module: lower each member to an
     // internal ModuleNode "<instance>.<member>". Port connections (e.g. the
@@ -5846,6 +5754,107 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         }
     }
     if (!ifaceInstanceViews.empty()) mergedCtx = mergeLocalCtx();
+
+    const std::string generateHierarchy = langMetaModulePath.empty()
+        ? std::string(topModuleName) : std::string(topModuleName) + "." + langMetaModulePath;
+    GenerateNBATargets generateTargets;
+    std::vector<ElaboratedGenerate> generated;
+    for (const auto* genBlock : unresolved.generateBlocks) {
+        generated.push_back(elaborateGenerate(genBlock, *mergedCtx, sourceManager,
+                                              pkgRegistry, symbolTable, moduleScope, resolved.name,
+                                              generateHierarchy));
+        collectGenerateNBATargets(generated.back(), sourceManager, symbolTable, moduleScope, generateTargets);
+    }
+    auto& generateParentFlopNames = generateTargets[moduleScope];
+    for (const auto& flop : unresolved.flops) {
+        generateParentFlopNames.erase(flop.name);
+    }
+    auto isGenerateParentFlop = [&](const UnresolvedSignal& signal) {
+        return generateParentFlopNames.contains(signal.name);
+    };
+
+    // Resolve signals
+    for (const auto& signal : unresolved.signals) {
+        if (isGenerateParentFlop(signal)) continue;
+        if (signal.initializer) {
+            throw CompilerError(
+                "Initializer on variable declaration '" + signal.name +
+                "' is not supported: only flops (non-blocking assignment "
+                "targets) may have declaration initializers",
+                resolveSourceLoc(*signal.initializer, sourceManager));
+        }
+        if (unresolved.hasNonAnsiPorts && findNode(resolved, signal.name)) continue;
+        const auto& sig = bodySignals.at(&signal);
+        addInternalNode(resolved, sig);
+        symbolTable.bindVariable(moduleScope, sig.name, ModuleNodeRef{sig.name});
+    }
+
+    // Resolve flops
+    auto addResolvedFlop = [&](const UnresolvedSignal& flop) {
+        const auto body = bodySignals.find(&flop);
+        const auto* node = body == bodySignals.end() ? findOutputNode(resolved, flop.name) : &body->second;
+        if (!node) throw CompilerError("Missing declaration for flop '" + flop.name + "'");
+        const auto& resolvedModuleNode = *node;
+        std::vector<BitVectorValue> initialValues;
+        if (flop.initializer) {
+            const auto initLoc = resolveSourceLoc(*flop.initializer, sourceManager);
+            if (!allowFlopInitialValues) {
+                throw CompilerError(
+                    "Initializers on variable declarations are not supported "
+                    "in ASIC-strict mode (flop '" + flop.name + "'). "
+                    "Use an explicit reset instead.",
+                    initLoc);
+            }
+            const ConstantValue initValue = evaluateConstantValue(
+                flop.initializer, resolvedModuleNode.type, *mergedCtx,
+                pkgRegistry, modScope, sourceManager);
+            initialValues = flattenConstantToLeaves(
+                initValue, resolvedModuleNode.type, initLoc);
+        }
+        symbolTable.promoteToFlop(moduleScope, resolvedModuleNode.name,
+                                  resolvedModuleNode.type, resolved.flops.size());
+        if (!flop.declarator) {
+            throw CompilerError("Flop '" + flop.name + "' has no declaration syntax for its source location");
+        }
+        resolved.flops.push_back(FlopInfo{
+                .name = resolvedModuleNode.name,
+                .loc = resolveSourceLoc(*flop.declarator, sourceManager),
+                .type = resolvedModuleNode.type,
+                .flop_type = FLOP_D,
+                .reset_value = std::nullopt,
+                .initial_values = std::move(initialValues),
+                .clock_domain = InvalidClockId,
+                .reset_domains = {},
+                .binding = {},
+                });
+    };
+    for (const auto& flop : unresolved.flops) {
+        addResolvedFlop(flop);
+    }
+    for (const auto& signal : unresolved.signals) {
+        if (isGenerateParentFlop(signal)) {
+            addResolvedFlop(signal);
+        }
+    }
+    for (const auto& output : unresolved.outputs) {
+        if (isGenerateParentFlop(output) &&
+            symbolTable.findInScope(moduleScope, output.name)->kind != SymKind::Flop) {
+            addResolvedFlop(output);
+        }
+    }
+    // Output ports may only carry declaration initializers when the port is
+    // a flop (registered output); combinational outputs have no storage to
+    // initialize.
+    for (const auto& output : unresolved.outputs) {
+        const Symbol* outSym = symbolTable.findInScope(moduleScope, output.name);
+        if (output.initializer && !(outSym && outSym->kind == SymKind::Flop)) {
+            throw CompilerError(
+                "Initializer on output port '" + output.name +
+                "' is not supported: only registered outputs (non-blocking "
+                "assignment targets) may have declaration initializers",
+                resolveSourceLoc(*output.initializer, sourceManager));
+        }
+    }
 
     // === Module-local functions are Function symbols of the module scope ===
     // A function's body resolves names and constants in the scope that declares it.
@@ -5987,9 +5996,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         resolveNetDeclAssign(signal.name, signal.netInitializer, resCtx);
     }
 
-    for (const auto& genBlock : unresolved.generateBlocks) {
-        resolveGenerateMemberInPlace(genBlock, resCtx);
-    }
+    for (const auto& genBlock : generated) lowerGenerate(genBlock, generateTargets, resCtx);
 
     // Resolve submodules and record instance bindings for downstream DFG inlining
     for (const auto& moduleInst: unresolved.hierarchyInstantiation){

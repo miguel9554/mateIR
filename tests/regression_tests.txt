@@ -973,3 +973,13 @@ type_d_cond_matrix PASS
 type_d_cond_enum_or_fail FAIL type_d_cond_enum_or_fail.sv:6: && without cast
 type_d_cond_enum_not_fail FAIL type_d_cond_enum_not_fail.sv:6: && without cast
 type_d_const_shared PASS
+gen_shadow_variable_const_fail FAIL gen_shadow_variable_const_fail.sv:9:28: $bits argument is not a known type
+gen_shadow_net_const_fail FAIL gen_shadow_net_const_fail.sv:9:32: $bits argument is not a known type
+gen_nested_selector PASS
+gen_nonansi_selected_flop PASS
+gen_task_guard_fail FAIL gen_task_guard_fail.sv:6:24: $error: DEPTH must be at least 1, got 0
+gen_task_warning_fail FAIL gen_task_warning_fail.sv:5:5: check W=0 && gen_task_warning_fail.sv:7: && Division by zero
+nonansi_duplicate_body_fail FAIL nonansi_duplicate_body_fail.sv:5:10: Duplicate body declaration for port 'q'
+nonansi_duplicate_flop_body_fail FAIL nonansi_duplicate_flop_body_fail.sv:6:10: Duplicate body declaration for port 'q'
+gen_scoped_declarations PASS
+nonansi_body_declarations PASS

@@ -140,154 +140,6 @@ static void collectNBAFromStatement(const StatementSyntax* stmt, const slang::So
     }
 }
 
-// Scan a member list for all non-blocking assignment targets (= flop base names)
-static std::set<std::string> collectNBATargets(const SyntaxList<MemberSyntax>& members,
-                                               const slang::SourceManager& sm) {
-    std::set<std::string> result;
-    for (const auto* m : members) {
-        if (m->kind == SyntaxKind::AlwaysBlock ||
-            m->kind == SyntaxKind::AlwaysFFBlock ||
-            m->kind == SyntaxKind::AlwaysCombBlock) {
-            auto& block = m->as<ProceduralBlockSyntax>();
-            collectNBAFromStatement(block.statement.get(), sm, result);
-        }
-        // Do NOT recurse into nested generate blocks — they have their own scopes
-    }
-    return result;
-}
-
-void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
-                                                const ParameterContext& ctx,
-                                                const slang::SourceManager& sm,
-                                                const PackageRegistry& pkgRegistry,
-                                                SymbolTable& symbols,
-                                                ScopeId scope,
-                                                std::set<std::string>& out);
-static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
-                                        SymbolTable& symbols, ScopeId scope,
-                                        const slang::SourceManager& sm,
-                                        const PackageRegistry& pkgRegistry,
-                                        const std::string& structScopeName,
-                                        ParameterContext& scopeParams);
-
-static void collectGenerateNBATargetsFromMembers(const SyntaxList<MemberSyntax>& members,
-                                                 const ParameterContext& ctx,
-                                                 const slang::SourceManager& sm,
-                                                 const PackageRegistry& pkgRegistry,
-                                                 SymbolTable& symbols,
-                                                ScopeId scope,
-                                                 std::set<std::string>& out) {
-    auto directTargets = collectNBATargets(members, sm);
-    out.insert(directTargets.begin(), directTargets.end());
-    for (const auto* member : members) {
-        collectGenerateNBATargetsFromMember(member, ctx, sm, pkgRegistry, symbols, scope, out);
-    }
-}
-
-static void collectGenerateNBATargetsFromSelectedBlock(const MemberSyntax* block,
-                                                       const ParameterContext& ctx,
-                                                       const slang::SourceManager& sm,
-                                                       const PackageRegistry& pkgRegistry,
-                                                       SymbolTable& symbols,
-                                                ScopeId scope,
-                                                       std::set<std::string>& out) {
-    if (!block) return;
-    if (block->kind == SyntaxKind::GenerateBlock) {
-        collectGenerateNBATargetsFromMembers(
-            block->as<GenerateBlockSyntax>().members, ctx, sm, pkgRegistry, symbols, scope, out);
-    } else {
-        collectGenerateNBATargetsFromMember(block, ctx, sm, pkgRegistry, symbols, scope, out);
-    }
-}
-
-void collectGenerateNBATargetsFromMember(const MemberSyntax* member,
-                                                const ParameterContext& ctx,
-                                                const slang::SourceManager& sm,
-                                                const PackageRegistry& pkgRegistry,
-                                                SymbolTable& symbols,
-                                                ScopeId scope,
-                                                std::set<std::string>& out) {
-    switch (member->kind) {
-        case SyntaxKind::GenerateRegion: {
-            collectGenerateNBATargetsFromMembers(
-                member->as<GenerateRegionSyntax>().members, ctx, sm, pkgRegistry, symbols, scope, out);
-            break;
-        }
-        case SyntaxKind::GenerateBlock: {
-            collectGenerateNBATargetsFromMembers(
-                member->as<GenerateBlockSyntax>().members, ctx, sm, pkgRegistry, symbols, scope, out);
-            break;
-        }
-        case SyntaxKind::IfGenerate: {
-            const auto& ifGen = member->as<IfGenerateSyntax>();
-            const bool cond = evaluateConstantCondition(ifGen.condition, ctx, sm, ifGen, &pkgRegistry, ConstScope{&symbols, scope});
-            const MemberSyntax* selectedBlock = cond ? ifGen.block
-                : (ifGen.elseClause
-                   ? static_cast<const MemberSyntax*>(ifGen.elseClause->clause.get()) : nullptr);
-            collectGenerateNBATargetsFromSelectedBlock(selectedBlock, ctx, sm, pkgRegistry, symbols, scope, out);
-            break;
-        }
-        case SyntaxKind::LoopGenerate: {
-            const auto& loopGen = member->as<LoopGenerateSyntax>();
-            std::string genvarName(loopGen.identifier.valueText());
-            // The genvar and the body's localparams are declared in transient scopes of the
-            // module's table, where the loop's constant expressions resolve them.
-            const ScopeId loopScope = symbols.addScope(scope, ScopeKind::Block, "");
-            symbols.declare(loopScope, genvarName, SymKind::Genvar, genvarType, SymbolTarget{});
-            const ConstScope loopConst{&symbols, loopScope};
-            ParameterContext iterCtx = ctx;
-            iterCtx.values[genvarName] = genvarInitialValue(
-                loopGen, ctx, pkgRegistry, ConstScope{&symbols, scope}, sm);
-            LoopUnrollGuard guard(genvarName, resolveSourceLoc(loopGen, sm));
-
-            while (evaluateConstantCondition(loopGen.stopExpr, iterCtx, sm, loopGen, &pkgRegistry, loopConst)) {
-                guard.enter(iterCtx.values.at(genvarName));
-                const ScopeId iterScope = symbols.addScope(loopScope, ScopeKind::Block, "");
-                // Inject the typedefs and localparams declared in the loop body before scanning
-                // the block, in source order and at their declared types, as the elaboration
-                // pass declares them (registerGenerateLocalDecls). The scan scope is transient;
-                // a struct typedef here is qualified by the genvar name.
-                if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
-                    for (const auto* m : loopGen.block->as<GenerateBlockSyntax>().members) {
-                        if (m->kind == SyntaxKind::TypedefDeclaration) {
-                            declareGenerateLocalTypedef(m->as<TypedefDeclarationSyntax>(), symbols,
-                                                        iterScope, sm, pkgRegistry, genvarName,
-                                                        iterCtx);
-                            continue;
-                        }
-                        if (m->kind != SyntaxKind::ParameterDeclarationStatement) continue;
-                        for (const auto& param : extractParameter(
-                                m->as<ParameterDeclarationStatementSyntax>().parameter, {}, sm)) {
-                            if (param.defaultValue) {
-                                const Param resolved = resolveParameter(
-                                    param, ParameterContext{}, iterCtx, true,
-                                    ConstScope{&symbols, iterScope}, &pkgRegistry, &sm);
-                                symbols.declare(iterScope, param.name, SymKind::Localparam,
-                                                resolved.type, ParamRef{param.name},
-                                                param.valueParamLoc);
-                            }
-                        }
-                    }
-                }
-                collectGenerateNBATargetsFromSelectedBlock(loopGen.block, iterCtx, sm, pkgRegistry, symbols, iterScope, out);
-                iterCtx.values[genvarName] = evaluateStepExpr(
-                    loopGen.iterationExpr, genvarName, genvarType, iterCtx, &pkgRegistry, loopConst, &sm);
-            }
-            break;
-        }
-        case SyntaxKind::CaseGenerate: {
-            const auto& caseGen = member->as<CaseGenerateSyntax>();
-            const MemberSyntax* selectedBlock = selectCaseGenerateBlock(
-                caseGen, ctx, sm, &pkgRegistry, ConstScope{&symbols, scope});
-            collectGenerateNBATargetsFromSelectedBlock(
-                selectedBlock, ctx, sm, pkgRegistry, symbols, scope, out);
-            break;
-        }
-        default:
-            break;
-    }
-}
-
 // Pre-populate DFG nodes for all DataDeclaration/NetDeclaration members in a
 // generate scope.  Must be called before any assignments in the same scope are
 // elaborated so that all local nodes exist when expressions reference them.
@@ -297,16 +149,14 @@ static void resolveGenerateScopeDecls(
     ResolutionContext& ctx)
 {
     // Helper: process one declarator from a DataDeclaration or NetDeclaration
-    auto processDeclarator = [&](const DataTypeSyntax& typeSyntax,
-                                  const DeclaratorSyntax& decl,
-                                  bool isFlop) {
+    auto processDeclarator = [&](const DeclaratorSyntax& decl, bool isFlop) {
         std::string name(decl.name.valueText());
-        Type type = resolveType(
-            typeSyntax, ctx.params, ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
-
-        // Resolve unpacked dimensions from the declarator
-        auto unpacked = ResolveDimensions(decl.dimensions, ctx.params, &ctx.pkgRegistry, &ctx.sm, ctx.constScope());
-        type = composeType(std::move(type), {}, unpacked, resolveSourceLoc(decl, ctx.sm));
+        const auto* symbol = ctx.symbols->findInScope(ctx.current_scope, name);
+        if (!symbol || !symbol->type) {
+            throw CompilerError("Missing generate declaration for '" + name + "'",
+                                resolveSourceLoc(decl, ctx.sm));
+        }
+        const Type type = *symbol->type;
 
         if (isFlop) {
             if (type.hasUnpackedDimensions())
@@ -358,8 +208,7 @@ static void resolveGenerateScopeDecls(
                 .aggregate_leaves = std::move(localLeafPlan),
                 .leaves = flop.binding.q_leaves,
             };
-            ctx.declareSymbol(name, SymKind::Flop, type,
-                              FlopIndex{ctx.thisModule->flops.size()}, resolveSourceLoc(decl, ctx.sm));
+            ctx.symbols->promoteToFlop(ctx.current_scope, name, type, ctx.thisModule->flops.size());
             ctx.thisModule->flops.push_back(std::move(flop));
         } else {
             // Wire / internal signal
@@ -378,13 +227,9 @@ static void resolveGenerateScopeDecls(
                 ctx.local_nodes[leaf.name] = leaf.leaf;
             }
 
-            ctx.declareSymbol(
-                name, SymKind::Var, type,
-                ctx.instance_path.empty()
-                    ? SymbolTarget{}
-                    : SymbolTarget{ModuleNodeRef{ctx.instance_path + "." + name}},
-                resolveSourceLoc(decl, ctx.sm));
             if (!ctx.instance_path.empty()) {
+                ctx.symbols->bindVariable(ctx.current_scope, name,
+                                          ModuleNodeRef{ctx.instance_path + "." + name});
                 std::string qualName = ctx.instance_path + "." + name;
                 ModuleNode genSig{{qualName, type}};
                 genSig.loc = resolveSourceLoc(decl, ctx.sm);
@@ -412,12 +257,12 @@ static void resolveGenerateScopeDecls(
                         "assignment targets) may have declaration initializers",
                         resolveSourceLoc(*decl, ctx.sm));
                 }
-                processDeclarator(*dataDecl.type, *decl, isFlop);
+                processDeclarator(*decl, isFlop);
             }
         } else if (m->kind == SyntaxKind::NetDeclaration) {
             auto& netDecl = m->as<NetDeclarationSyntax>();
             for (auto* decl : netDecl.declarators) {
-                processDeclarator(*netDecl.type, *decl, false);
+                processDeclarator(*decl, false);
             }
         }
     }
@@ -439,166 +284,282 @@ static void resolveGenerateScopeDecls(
     }
 }
 
-// Forward declaration
-void resolveGenerateMemberInPlace(
-        const MemberSyntax* member,
-        ResolutionContext& ctx);
-
-// Forward declaration of helpers defined below
-static void resolveGenerateScopeDecls(
-    const SyntaxList<MemberSyntax>& members,
-    const std::set<std::string>& nbaTargets,
-    ResolutionContext& ctx);
-
-// Declares one typedef (and the members of an enum typedef) of a generate scope in `scope` of
-// `symbols`, which `scopeParams` is the parameter context of. A struct typedef is qualified by
-// `structScopeName`.
-static void declareGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
-                                        SymbolTable& symbols, ScopeId scope,
-                                        const slang::SourceManager& sm,
-                                        const PackageRegistry& pkgRegistry,
-                                        const std::string& structScopeName,
-                                        ParameterContext& scopeParams) {
-    const ConstScope constScope{&symbols, scope};
-    {
-        std::string typeName(syntax.name.valueText());
-        if (symbols.findInScope(scope, typeName)) {
-            throw CompilerError(
-                "Duplicate typedef in generate scope: " + typeName,
-                resolveSourceLoc(syntax, sm));
+Type declareBodyTypedef(const UnresolvedTypedef& declaration, const SourceLoc& loc,
+    const std::string& identity, ParameterContext& values, const PackageRegistry& packages,
+    const slang::SourceManager& sm, SymbolTable& symbols, ScopeId scope) {
+    const ConstScope constantScope{&symbols, scope};
+    const auto& name = declaration.name;
+    const auto& syntax = *declaration.syntax;
+    auto base = [&]() {
+        switch (syntax.kind) {
+            case SyntaxKind::EnumType:
+                return resolveEnumType(syntax.as<EnumTypeSyntax>(), name, identity, values,
+                                       constantScope, &packages, &sm);
+            case SyntaxKind::StructType:
+                return resolveStructTypedef(declaration, values, constantScope, identity, &packages, &sm);
+            case SyntaxKind::UnionType:
+                return resolveUnionTypedef(declaration, values, constantScope, identity, &packages, sm);
+            default:
+                return resolveType(syntax, values, constantScope, &packages, &sm);
         }
-
-        const auto typedefUnpackedDims = [&]() -> std::vector<Dimension> {
-            if (syntax.dimensions.empty()) return {};
-            return ResolveDimensions(
-                syntax.dimensions, scopeParams, &pkgRegistry, &sm, constScope);
-        };
-        const auto typedefLoc = std::optional<SourceLoc>(resolveSourceLoc(syntax, sm));
-
-        if (syntax.type->kind == SyntaxKind::EnumType) {
-            const Type enumType = resolveEnumType(
-                syntax.type->as<EnumTypeSyntax>(), typeName, enumTypeIdentity(constScope, typeName),
-                scopeParams, constScope, &pkgRegistry, &sm);
-            symbols.declareTypedef(
-                scope, typeName,
-                composeType(enumType, {}, typedefUnpackedDims(), typedefLoc), typedefLoc);
-            for (const auto& enumMember : enumType.enumInfo().members) {
-                scopeParams.values[enumMember.name] = enumMemberConstant(enumType, enumMember);
-                symbols.declare(scope, enumMember.name, SymKind::EnumMember,
-                                     enumType, ParamRef{enumMember.name}, typedefLoc);
-            }
-            return;
+    }();
+    const auto dims = declaration.dimensions
+        ? ResolveDimensions(*declaration.dimensions, values, &packages, &sm, constantScope)
+        : std::vector<Dimension>{};
+    auto type = composeType(base, {}, dims, loc);
+    symbols.declareTypedef(scope, name, type, loc);
+    if (syntax.kind == SyntaxKind::EnumType) {
+        for (const auto& member : base.enumInfo().members) {
+            values.values[member.name] = enumMemberConstant(base, member);
+            symbols.declare(scope, member.name, SymKind::EnumMember, base, ParamRef{member.name}, loc);
         }
+    }
+    return type;
+}
 
-        if (syntax.type->kind == SyntaxKind::StructType) {
-            const auto& structSyntax = syntax.type->as<StructUnionTypeSyntax>();
-            const std::string typeIdentity = std::format("{}::{}", structScopeName, typeName);
-            auto fields = resolveStructFields(
-                structSyntax, typeName, typeIdentity, scopeParams, constScope, &pkgRegistry, &sm);
+DeclarationPass::DeclarationPass(std::vector<OrderedDeclaration> declarations)
+    : declarations_(std::move(declarations)) {
+    std::stable_sort(declarations_.begin(), declarations_.end(),
+        [](const OrderedDeclaration& a, const OrderedDeclaration& b) {
+            return SourceLoc::before(a.loc, b.loc);
+        });
+}
 
-            symbols.declareTypedef(
-                scope, typeName,
-                composeType(
-                    buildStructType(
-                        typeName,
-                        typeIdentity,
-                        structSyntax,
-                        std::move(fields),
-                        typedefLoc),
-                    {}, typedefUnpackedDims(), typedefLoc),
-                typedefLoc);
-            return;
-        }
-
-        if (syntax.type->kind == SyntaxKind::UnionType) {
-            const UnresolvedTypedef td{.name = typeName, .syntax = syntax.type};
-            const Type type = resolveUnionTypedef(td, scopeParams, constScope,
-                std::format("{}::{}", structScopeName, typeName), &pkgRegistry, sm);
-            symbols.declareTypedef(scope, typeName,
-                composeType(type, {}, typedefUnpackedDims(), typedefLoc), typedefLoc);
-            return;
-        }
-        throw CompilerError(
-            "Only enum and struct typedefs are supported in generate scope",
-            resolveSourceLoc(syntax, sm));
+void DeclarationPass::runBefore(const SourceLoc& boundary) {
+    while (next_ < declarations_.size() && SourceLoc::before(declarations_[next_].loc, boundary)) {
+        declarations_[next_++].run();
     }
 }
 
-// Declares one typedef of a generate scope in `ctx`'s current scope, which `ctx.params` is the
-// parameter context of (`scopeParams`).
-static void registerGenerateLocalTypedef(const TypedefDeclarationSyntax& syntax,
-                                         const ResolutionContext& ctx,
-                                         ParameterContext& scopeParams) {
-    declareGenerateLocalTypedef(
-        syntax, *ctx.symbols, ctx.current_scope, ctx.sm, ctx.pkgRegistry,
-        ctx.instance_path.empty() ? ctx.thisModule->name : ctx.instance_path, scopeParams);
+void DeclarationPass::finish() {
+    while (next_ < declarations_.size()) declarations_[next_++].run();
 }
 
-// Resolves one localparam declaration of a generate scope and declares its names in `ctx`'s
-// current scope under their unqualified names; the Module records them qualified by the
-// generate path.
-static void registerGenerateLocalParam(
-        const ParameterDeclarationStatementSyntax& statement,
-        const ResolutionContext& ctx,
-        ParameterContext& scopeParams) {
-    {
-        auto unresolved = extractParameter(statement.parameter, {}, ctx.sm);
-        for (const auto& param : unresolved) {
-            if (!param.defaultValue)
-                throw CompilerError("localparam '" + param.name + "' must have a default value",
-                                    resolveSourceLoc(statement, ctx.sm));
-            Param resolved = resolveParameter(
-                param, ctx.params, scopeParams, true,
-                ctx.constScope(), &ctx.pkgRegistry, &ctx.sm);
-            const std::string localName = resolved.name;
-            if (!ctx.instance_path.empty())
-                resolved.name = ctx.instance_path + "." + resolved.name;
-            ctx.symbols->declare(ctx.current_scope, localName, SymKind::Localparam,
-                                 resolved.type, ParamRef{resolved.name},
-                                 param.valueParamLoc);
-            ctx.thisModule->localparams.push_back(std::move(resolved));
+Param declareBodyLocalparam(const UnresolvedParam& param,
+    const ParameterContext& outer, ParameterContext& values,
+    const PackageRegistry& packages, const slang::SourceManager& sm,
+    SymbolTable& symbols, ScopeId scope, const std::string& path) {
+    auto declared = resolveParameter(param, outer, values, true,
+                                    ConstScope{&symbols, scope}, &packages, &sm);
+    if (!path.empty()) declared.name = path + "." + declared.name;
+    symbols.declare(scope, param.name, SymKind::Localparam, declared.type,
+                    ParamRef{declared.name}, param.valueParamLoc);
+    return declared;
+}
+
+static ElaboratedGenerate elaborateGenerateMember(const MemberSyntax* member,
+    const ParameterContext& params, const slang::SourceManager& sm,
+    const PackageRegistry& packages, SymbolTable& symbols, ScopeId scope,
+    const std::string& path, const std::string& moduleName,
+    const std::string& hierarchy);
+
+static ElaboratedGenerate elaborateGenerateList(
+    const SyntaxList<MemberSyntax>& members, const MemberSyntax* syntax,
+    const ParameterContext& params, const slang::SourceManager& sm,
+    const PackageRegistry& packages, SymbolTable& symbols, ScopeId scope,
+    const std::string& path, const std::string& moduleName,
+    const std::string& hierarchy) {
+    ElaboratedGenerate result;
+    result.syntax = syntax;
+    result.path = path;
+    result.scope = symbols.addScope(scope, ScopeKind::GenBlock, path);
+    result.params = params;
+    result.memberList = true;
+    result.propagateBindings = true;
+    auto& values = *result.params;
+    const ConstScope constantScope{&symbols, result.scope};
+    std::vector<OrderedDeclaration> declarations;
+    auto addSignals = [&](const auto& declaration) {
+        for (const auto* declarator : declaration.declarators) {
+            auto loc = resolveSourceLoc(*declarator, sm);
+            declarations.push_back({loc, [&, declarator, loc, syntax = &*declaration.type] {
+                UnresolvedSignal signal{.name = std::string(declarator->name.valueText()),
+                    .type = extractDataType(*syntax), .dimensions = {&declarator->dimensions},
+                    .declarator = declarator};
+                auto node = resolveModuleNode(signal, values, constantScope, &packages, &sm);
+                symbols.declare(result.scope, node.name, SymKind::Var, std::move(node.type),
+                                SymbolTarget{}, loc);
+            }});
         }
-    }
-}
-
-// Declares the typedefs and localparams of a generate scope in member (source) order, so a
-// declaration only sees the names declared before it in the scope (IEEE 1800-2023 6.20, 23.9);
-// a use of a name declared later in the scope is rejected by SymbolTable::declare.
-static void registerGenerateLocalDecls(const SyntaxList<MemberSyntax>& members,
-                                       const ResolutionContext& ctx,
-                                       ParameterContext& scopeParams) {
+    };
     for (const auto* member : members) {
-        if (member->kind == SyntaxKind::TypedefDeclaration) {
-            registerGenerateLocalTypedef(member->as<TypedefDeclarationSyntax>(), ctx, scopeParams);
-        } else if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
-            registerGenerateLocalParam(
-                member->as<ParameterDeclarationStatementSyntax>(), ctx, scopeParams);
+        switch (member->kind) {
+            case SyntaxKind::TypedefDeclaration:
+                declarations.push_back({resolveSourceLoc(*member, sm), [&, member] {
+                    const auto& td = member->as<TypedefDeclarationSyntax>();
+                    const auto loc = resolveSourceLoc(td, sm);
+                    const std::string name(td.name.valueText());
+                    if (symbols.findInScope(result.scope, name)) {
+                        throw CompilerError("Duplicate typedef in generate scope: " + name, loc);
+                    }
+                    const auto identity = td.type->kind == SyntaxKind::EnumType
+                        ? enumTypeIdentity(constantScope, name)
+                        : (path.empty() ? moduleName : path) + "::" + name;
+                    declareBodyTypedef({name, td.type, &td.dimensions}, loc, identity,
+                                       values, packages, sm, symbols, result.scope);
+                }});
+                break;
+            case SyntaxKind::ParameterDeclarationStatement:
+                declarations.push_back({resolveSourceLoc(*member, sm), [&, member] {
+                    const auto& statement = member->as<ParameterDeclarationStatementSyntax>();
+                    for (const auto& param : extractParameter(statement.parameter, {}, sm)) {
+                        if (!param.defaultValue) {
+                            throw CompilerError("localparam '" + param.name + "' must have a default value",
+                                                resolveSourceLoc(statement, sm));
+                        }
+                        result.localparams.push_back(declareBodyLocalparam(
+                            param, params, values, packages, sm, symbols, result.scope, path));
+                    }
+                }});
+                break;
+            case SyntaxKind::DataDeclaration:
+                addSignals(member->as<DataDeclarationSyntax>());
+                break;
+            case SyntaxKind::NetDeclaration:
+                addSignals(member->as<NetDeclarationSyntax>());
+                break;
+            default:
+                break;
         }
     }
+    DeclarationPass declarationPass(std::move(declarations));
+    for (const auto* member : members) {
+        declarationPass.runBefore(resolveSourceLoc(*member, sm));
+        result.children.push_back(elaborateGenerateMember(member, values, sm, packages,
+            symbols, result.scope, path, moduleName, hierarchy));
+    }
+    declarationPass.finish();
+    return result;
 }
 
-// Resolve a list of generate-block members into the current ResolutionContext
-void resolveGenerateMembersInPlace(
-        const SyntaxList<MemberSyntax>& members,
-        ResolutionContext& ctx) {
-    ParameterContext scopeParams = ctx.params;
-    ResolutionContext scopeCtx = ctx.child(scopeParams);
-    scopeCtx.enterScope(ScopeKind::GenBlock, scopeCtx.instance_path);
-    registerGenerateLocalDecls(members, scopeCtx, scopeParams);
-    // Only locally-declared signals with NBA assignments are generate-local flops; the
-    // declarations below record them in the symbol table.
-    auto nbaTargets = collectNBATargets(members, scopeCtx.sm);
-    // Pre-populate DFG nodes for all signal/net declarations
-    resolveGenerateScopeDecls(members, nbaTargets, scopeCtx);
-    // Process all members
-    for (auto* m : members)
-        resolveGenerateMemberInPlace(m, scopeCtx);
-    ctx.local_nodes = std::move(scopeCtx.local_nodes);
-    ctx.local_aggregate_bindings = std::move(scopeCtx.local_aggregate_bindings);
-    ctx.current_write_origin = std::move(scopeCtx.current_write_origin);
-    ctx.currently_inlining = std::move(scopeCtx.currently_inlining);
-    ctx.is_subroutine_scope = scopeCtx.is_subroutine_scope;
-    ctx.current_return_var = std::move(scopeCtx.current_return_var);
+static std::string childGeneratePath(const std::string& path, std::string name) {
+    return path.empty() ? name : path + "." + name;
+}
+
+static ElaboratedGenerate elaborateGenerateMember(const MemberSyntax* member,
+    const ParameterContext& params, const slang::SourceManager& sm,
+    const PackageRegistry& packages, SymbolTable& symbols, ScopeId scope,
+    const std::string& path, const std::string& moduleName,
+    const std::string& hierarchy) {
+    ElaboratedGenerate result;
+    result.syntax = member;
+    const ConstScope constantScope{&symbols, scope};
+    auto elaborateChild = [&](const MemberSyntax* child) {
+        if (child) result.children.push_back(elaborateGenerateMember(
+            child, params, sm, packages, symbols, scope, path, moduleName, hierarchy));
+    };
+
+    switch (member->kind) {
+        case SyntaxKind::ElabSystemTask: {
+            const auto& task = member->as<ElabSystemTaskSyntax>();
+            evaluateElabSystemTask(std::string(task.name.valueText()), task.arguments,
+                resolveSourceLoc(task, sm), params, packages, constantScope, sm,
+                path.empty() ? hierarchy : hierarchy + "." + path);
+            break;
+        }
+        case SyntaxKind::GenerateRegion:
+            return elaborateGenerateList(member->as<GenerateRegionSyntax>().members, member,
+                                         params, sm, packages, symbols, scope, path, moduleName, hierarchy);
+        case SyntaxKind::GenerateBlock: {
+            const auto& block = member->as<GenerateBlockSyntax>();
+            if (!block.beginName) {
+                return elaborateGenerateList(block.members, member, params, sm, packages,
+                                             symbols, scope, path, moduleName, hierarchy);
+            }
+            auto childPath = childGeneratePath(path, std::string(block.beginName->name.valueText()));
+            auto childScope = symbols.addScope(scope, ScopeKind::GenBlock, childPath);
+            auto blockResult = elaborateGenerateList(block.members, member, params, sm,
+                packages, symbols, childScope, childPath, moduleName, hierarchy);
+            blockResult.propagateBindings = false;
+            return blockResult;
+        }
+        case SyntaxKind::IfGenerate: {
+            const auto& node = member->as<IfGenerateSyntax>();
+            if (evaluateConstantCondition(node.condition, params, sm, node, &packages, constantScope)) {
+                elaborateChild(node.block);
+            } else if (node.elseClause) {
+                elaborateChild(static_cast<const MemberSyntax*>(node.elseClause->clause.get()));
+            }
+            break;
+        }
+        case SyntaxKind::CaseGenerate:
+            elaborateChild(selectCaseGenerateBlock(member->as<CaseGenerateSyntax>(),
+                                                   params, sm, &packages, constantScope));
+            break;
+        case SyntaxKind::LoopGenerate: {
+            const auto& loop = member->as<LoopGenerateSyntax>();
+            std::string name(loop.identifier.valueText());
+            const auto loopScope = symbols.addScope(scope, ScopeKind::Block, "");
+            symbols.declare(loopScope, name, SymKind::Genvar, genvarType, SymbolTarget{});
+            const ConstScope loopConstants{&symbols, loopScope};
+            ParameterContext iteration = params;
+            iteration.values[name] = genvarInitialValue(loop, params, packages, constantScope, sm);
+            const auto* block = loop.block->kind == SyntaxKind::GenerateBlock
+                ? &loop.block->as<GenerateBlockSyntax>() : nullptr;
+            const std::string blockName = block && block->beginName
+                ? std::string(block->beginName->name.valueText()) : "genblk";
+            LoopUnrollGuard guard(name, resolveSourceLoc(loop, sm));
+            while (evaluateConstantCondition(loop.stopExpr, iteration, sm, loop, &packages, loopConstants)) {
+                const auto& value = iteration.values.at(name);
+                guard.enter(value);
+                auto iterationPath = childGeneratePath(path, blockName + "[" +
+                    std::to_string(value.requireInt64("Generate loop variable '" + name + "'")) + "]");
+                auto iterationScope = symbols.addScope(scope, ScopeKind::GenIter, iterationPath);
+                symbols.declare(iterationScope, name, SymKind::Genvar, genvarType, SymbolTarget{});
+                ElaboratedGenerate child;
+                if (block) {
+                    child = elaborateGenerateList(block->members, block, iteration, sm, packages,
+                                                 symbols, iterationScope, iterationPath, moduleName, hierarchy);
+                    child.propagateBindings = false;
+                } else {
+                    child.scope = iterationScope;
+                    child.path = iterationPath;
+                    child.params = iteration;
+                    child.children.push_back(elaborateGenerateMember(loop.block, iteration, sm,
+                        packages, symbols, iterationScope, iterationPath, moduleName, hierarchy));
+                }
+                result.children.push_back(std::move(child));
+                iteration.values[name] = evaluateStepExpr(
+                    loop.iterationExpr, name, genvarType, iteration, &packages, loopConstants, &sm);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return result;
+}
+
+ElaboratedGenerate elaborateGenerate(const MemberSyntax* member,
+    const ParameterContext& params, const slang::SourceManager& sm,
+    const PackageRegistry& packages, SymbolTable& symbols, ScopeId scope,
+    const std::string& moduleName, const std::string& hierarchy) {
+    return elaborateGenerateMember(member, params, sm, packages, symbols, scope, "", moduleName, hierarchy);
+}
+
+void collectGenerateNBATargets(const ElaboratedGenerate& generate,
+    const slang::SourceManager& sm, const SymbolTable& symbols, ScopeId scope,
+    GenerateNBATargets& targets) {
+    if (generate.scope != InvalidScope) scope = generate.scope;
+    if (generate.syntax && (generate.syntax->kind == SyntaxKind::AlwaysBlock ||
+                            generate.syntax->kind == SyntaxKind::AlwaysFFBlock ||
+                            generate.syntax->kind == SyntaxKind::AlwaysCombBlock)) {
+        std::set<std::string> names;
+        collectNBAFromStatement(generate.syntax->as<ProceduralBlockSyntax>().statement.get(), sm, names);
+        for (const auto& name : names) {
+            for (auto at = scope; at != InvalidScope; at = symbols.scope(at).parent) {
+                if (const auto* symbol = symbols.findInScope(at, name)) {
+                    if (symbol->kind == SymKind::Var || symbol->kind == SymKind::Port) {
+                        targets[at].insert(name);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for (const auto& child : generate.children) {
+        collectGenerateNBATargets(child, sm, symbols, scope, targets);
+    }
 }
 
 static std::string packedTaskString(const BitVectorValue& bits) {
@@ -713,169 +674,11 @@ void evaluateElabSystemTask(const std::string& name, const ArgumentListSyntax* a
     std::cerr << (warning ? "WARNING: " : "INFO: ") << loc.str() << ": " << message << '\n';
 }
 
-static void resolveElabSystemTask(const ElabSystemTaskSyntax& task, ResolutionContext& ctx) {
-    std::string hierarchy(ctx.top_module_name);
-    for (const auto& elem : ctx.occurrence.instance_path.elems) hierarchy += "." + elem;
-    if (!ctx.instance_path.empty()) hierarchy += "." + ctx.instance_path;
-    evaluateElabSystemTask(std::string(task.name.valueText()), task.arguments,
-                           resolveSourceLoc(task, ctx.sm), ctx.params, ctx.pkgRegistry,
-                           ctx.constScope(), ctx.sm, hierarchy);
-}
-
-void resolveGenerateMemberInPlace(
-        const MemberSyntax* member,
-        ResolutionContext& ctx) {
+static void lowerGenerateMember(const MemberSyntax* member, ResolutionContext& ctx) {
     switch (member->kind) {
         case SyntaxKind::ElabSystemTask:
-            resolveElabSystemTask(member->as<ElabSystemTaskSyntax>(), ctx);
+            // Evaluated while elaborating the selected generate member.
             break;
-
-        case SyntaxKind::GenerateRegion: {
-            auto& region = member->as<GenerateRegionSyntax>();
-            resolveGenerateMembersInPlace(region.members, ctx);
-            break;
-        }
-
-        case SyntaxKind::GenerateBlock: {
-            auto& block = member->as<GenerateBlockSyntax>();
-            if (block.beginName) {
-                std::string blockName = std::string(block.beginName->name.valueText());
-                std::string childPath = (ctx.instance_path.empty() ? "" : ctx.instance_path + ".")
-                                        + blockName;
-                ResolutionContext childCtx = ctx;
-                childCtx.instance_path = childPath;
-                childCtx.enterScope(ScopeKind::GenBlock, childPath);
-                resolveGenerateMembersInPlace(block.members, childCtx);
-            } else {
-                resolveGenerateMembersInPlace(block.members, ctx);
-            }
-            break;
-        }
-
-        case SyntaxKind::IfGenerate: {
-            auto& ifGen = member->as<IfGenerateSyntax>();
-            const bool cond = evaluateConstantCondition(ifGen.condition, ctx.params, ctx.sm, ifGen, &ctx.pkgRegistry, ctx.constScope());
-            const MemberSyntax* selectedBlock = cond ? ifGen.block
-                : (ifGen.elseClause
-                   ? static_cast<const MemberSyntax*>(ifGen.elseClause->clause.get()) : nullptr);
-            if (!selectedBlock) break;
-
-            // Extract block name for instance path
-            std::string blockName;
-            if (selectedBlock->kind == SyntaxKind::GenerateBlock) {
-                auto& blk = selectedBlock->as<GenerateBlockSyntax>();
-                if (blk.beginName)
-                    blockName = std::string(blk.beginName->name.valueText());
-            }
-
-            if (!blockName.empty()) {
-                // Named block: create child context with updated instance_path
-                std::string childPath = (ctx.instance_path.empty() ? "" : ctx.instance_path + ".")
-                                        + blockName;
-                ResolutionContext childCtx = ctx;
-                childCtx.instance_path = childPath;
-                childCtx.enterScope(ScopeKind::GenBlock, childPath);
-
-                if (selectedBlock->kind == SyntaxKind::GenerateBlock) {
-                    resolveGenerateMembersInPlace(
-                        selectedBlock->as<GenerateBlockSyntax>().members, childCtx);
-                } else {
-                    resolveGenerateMemberInPlace(selectedBlock, childCtx);
-                }
-            } else {
-                // Unnamed block: process without new scope
-                resolveGenerateMemberInPlace(selectedBlock, ctx);
-            }
-            break;
-        }
-
-        case SyntaxKind::LoopGenerate: {
-            auto& loopGen = member->as<LoopGenerateSyntax>();
-            std::string genvarName(loopGen.identifier.valueText());
-
-            // Extract block name for instance path
-            std::string blockName;
-            if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
-                auto& blk = loopGen.block->as<GenerateBlockSyntax>();
-                if (blk.beginName)
-                    blockName = std::string(blk.beginName->name.valueText());
-            }
-            if (blockName.empty()) blockName = "genblk";
-
-            // The loop's own scope declares the genvar, where the init / stop / step
-            // expressions resolve it.
-            const ScopeId loopScope =
-                ctx.symbols->addScope(ctx.current_scope, ScopeKind::Block, "");
-            ctx.symbols->declare(loopScope, genvarName, SymKind::Genvar, genvarType,
-                                 SymbolTarget{});
-            const ConstScope loopConst{ctx.symbols, loopScope};
-
-            // Build per-iteration context with the genvar bound
-            ParameterContext iterCtx = ctx.params;
-            iterCtx.values[genvarName] = genvarInitialValue(
-                loopGen, ctx.params, ctx.pkgRegistry, ctx.constScope(), ctx.sm);
-            LoopUnrollGuard guard(genvarName, resolveSourceLoc(loopGen, ctx.sm));
-
-            while (evaluateConstantCondition(loopGen.stopExpr, iterCtx, ctx.sm, loopGen, &ctx.pkgRegistry, loopConst)) {
-                guard.enter(iterCtx.values.at(genvarName));
-                int64_t genval =
-                    iterCtx.values.at(genvarName).requireInt64("Generate loop variable '" + genvarName + "'");
-                std::string childPath = (ctx.instance_path.empty() ? "" : ctx.instance_path + ".")
-                                        + blockName + "[" + std::to_string(genval) + "]";
-
-                // Per-iteration context: inherits parent local_nodes for outer-scope access
-                ResolutionContext iterResCtx = ctx.child(iterCtx);
-                iterResCtx.instance_path = childPath;
-                iterResCtx.enterScope(ScopeKind::GenIter, childPath);
-                iterResCtx.declareSymbol(genvarName, SymKind::Genvar, genvarType, SymbolTarget{});
-                iterResCtx.is_sequential = false;
-                iterResCtx.triggers = {};
-
-                if (loopGen.block->kind == SyntaxKind::GenerateBlock) {
-                    resolveGenerateMembersInPlace(
-                        loopGen.block->as<GenerateBlockSyntax>().members, iterResCtx);
-                } else {
-                    resolveGenerateMemberInPlace(loopGen.block, iterResCtx);
-                }
-
-                iterCtx.values[genvarName] = evaluateStepExpr(
-                    loopGen.iterationExpr, genvarName, genvarType, iterCtx, &ctx.pkgRegistry,
-                    loopConst, &ctx.sm);
-            }
-            break;
-        }
-
-        case SyntaxKind::CaseGenerate: {
-            auto& caseGen = member->as<CaseGenerateSyntax>();
-            const MemberSyntax* selectedBlock = selectCaseGenerateBlock(
-                caseGen, ctx.params, ctx.sm, &ctx.pkgRegistry, ctx.constScope());
-            if (!selectedBlock) break;  // no match, no default: zero blocks instantiated
-
-            std::string blockName;
-            if (selectedBlock->kind == SyntaxKind::GenerateBlock) {
-                auto& blk = selectedBlock->as<GenerateBlockSyntax>();
-                if (blk.beginName)
-                    blockName = std::string(blk.beginName->name.valueText());
-            }
-
-            if (!blockName.empty()) {
-                std::string childPath = (ctx.instance_path.empty() ? "" : ctx.instance_path + ".")
-                                        + blockName;
-                ResolutionContext childCtx = ctx;
-                childCtx.instance_path = childPath;
-                childCtx.enterScope(ScopeKind::GenBlock, childPath);
-
-                if (selectedBlock->kind == SyntaxKind::GenerateBlock) {
-                    resolveGenerateMembersInPlace(
-                        selectedBlock->as<GenerateBlockSyntax>().members, childCtx);
-                } else {
-                    resolveGenerateMemberInPlace(selectedBlock, childCtx);
-                }
-            } else {
-                resolveGenerateMemberInPlace(selectedBlock, ctx);
-            }
-            break;
-        }
 
         case SyntaxKind::ContinuousAssign: {
             resolveAssignInPlace(&member->as<ContinuousAssignSyntax>(), ctx);
@@ -947,7 +750,7 @@ void resolveGenerateMemberInPlace(
             break;
 
         case SyntaxKind::TypedefDeclaration:
-            // Declared in the scope by registerGenerateLocalDecls.
+            // Declared during generate elaboration.
             break;
 
         case SyntaxKind::GenvarDeclaration:
@@ -960,7 +763,7 @@ void resolveGenerateMemberInPlace(
             break;
 
         case SyntaxKind::ParameterDeclarationStatement:
-            // Pre-scanned by registerGenerateLocalDecls — nothing to do here
+            // Declared during generate elaboration.
             break;
 
         default:
@@ -968,6 +771,43 @@ void resolveGenerateMemberInPlace(
                 "Unsupported member inside generate block: " +
                 std::string(toString(member->kind)),
                 resolveSourceLoc(*member, ctx.sm));
+    }
+}
+
+void lowerGenerate(const ElaboratedGenerate& generate,
+                   const GenerateNBATargets& targets, ResolutionContext& ctx) {
+    if (generate.params) {
+        auto child = ctx.child(*generate.params);
+        child.current_scope = generate.scope;
+        child.instance_path = generate.path;
+        if (generate.memberList) {
+            const auto& members = generate.syntax->kind == SyntaxKind::GenerateRegion
+                ? generate.syntax->as<GenerateRegionSyntax>().members
+                : generate.syntax->as<GenerateBlockSyntax>().members;
+            for (const auto& parameter : generate.localparams) child.thisModule->localparams.push_back(parameter);
+            const auto it = targets.find(generate.scope);
+            const std::set<std::string> emptyTargets;
+            resolveGenerateScopeDecls(members, it == targets.end() ? emptyTargets : it->second, child);
+        }
+        for (const auto& node : generate.children) lowerGenerate(node, targets, child);
+        if (generate.propagateBindings) {
+            ctx.local_nodes = std::move(child.local_nodes);
+            ctx.local_aggregate_bindings = std::move(child.local_aggregate_bindings);
+            ctx.current_write_origin = std::move(child.current_write_origin);
+            ctx.currently_inlining = std::move(child.currently_inlining);
+            ctx.is_subroutine_scope = child.is_subroutine_scope;
+            ctx.current_return_var = std::move(child.current_return_var);
+        }
+        return;
+    }
+    switch (generate.syntax->kind) {
+        case SyntaxKind::IfGenerate:
+        case SyntaxKind::CaseGenerate:
+        case SyntaxKind::LoopGenerate:
+            for (const auto& child : generate.children) lowerGenerate(child, targets, ctx);
+            return;
+        default:
+            lowerGenerateMember(generate.syntax, ctx);
     }
 }
 

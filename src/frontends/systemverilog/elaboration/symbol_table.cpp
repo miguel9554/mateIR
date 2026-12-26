@@ -236,8 +236,9 @@ void SymbolTable::promoteToFlop(ScopeId scopeId, const std::string& name, const 
                                 size_t flopIndex) {
     const Scope& sc = scopes_.at(scopeId);
     auto it = sc.names.find(name);
-    if (it == sc.names.end() || syms_[it->second].kind != SymKind::Port) {
-        throw CompilerError("Flop '" + name + "' redeclares a name that is not a port");
+    if (it == sc.names.end() ||
+        (syms_[it->second].kind != SymKind::Port && syms_[it->second].kind != SymKind::Var)) {
+        throw CompilerError("Flop '" + name + "' has no port or variable declaration");
     }
     Symbol& sym = syms_[it->second];
     if (!sameType(sym.type.value(), type)) {
@@ -246,6 +247,15 @@ void SymbolTable::promoteToFlop(ScopeId scopeId, const std::string& name, const 
     }
     sym.kind = SymKind::Flop;
     sym.target = FlopIndex{flopIndex};
+}
+
+void SymbolTable::bindVariable(ScopeId scope, const std::string& name, ModuleNodeRef target) {
+    const Symbol* declared = findInScope(scope, name);
+    if (!declared || declared->kind != SymKind::Var ||
+        !std::holds_alternative<std::monostate>(declared->target)) {
+        throw CompilerError("Cannot bind variable '" + name + "'");
+    }
+    syms_[declared->id].target = std::move(target);
 }
 
 const Symbol* SymbolTable::findInScope(ScopeId scopeId, const std::string& name) const {

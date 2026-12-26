@@ -153,6 +153,8 @@ static void extractOnePort(UnresolvedModule& info,
                 ? declarator.initializer->expr.get()
                 : nullptr,
             .declarator = &declarator,
+            .hasExplicitNonAnsiPortType = !allowInherit &&
+                (varHeader.varKeyword || dtSyn->kind != SyntaxKind::ImplicitType),
         };
 
         if (dir == TokenKind::InputKeyword) {
@@ -190,6 +192,8 @@ static void extractOnePort(UnresolvedModule& info,
             .type = typeInfo,
             .dimensions = {&(declarator.dimensions)},
             .declarator = &declarator,
+            .hasExplicitNonAnsiPortType = !allowInherit &&
+                (netHeader.netType || dtSyn->kind != SyntaxKind::ImplicitType),
         };
 
         if (dir == TokenKind::InputKeyword) {

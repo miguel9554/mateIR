@@ -193,10 +193,10 @@ public:
     // Names of the packages of `scope`'s wildcard imports that declare `name`.
     std::vector<std::string> wildcardProviders(ScopeId scope, const std::string& name) const;
 
-    // A flop declared for a name that is already a port in the same scope (a registered
-    // output): the symbol becomes a Flop with the flop index as target. Throws if the
-    // name is not a Port in that scope or the declared types differ.
+    // Bind a declared port or variable in this scope to its flop index.
+    // The type must match the earlier declaration.
     void promoteToFlop(ScopeId scope, const std::string& name, const Type& type, size_t flopIndex);
+    void bindVariable(ScopeId scope, const std::string& name, ModuleNodeRef target);
 
     // The symbol declared in `scope` itself (imports are not consulted).
     const Symbol* findInScope(ScopeId scope, const std::string& name) const;

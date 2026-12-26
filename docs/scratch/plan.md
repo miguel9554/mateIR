@@ -17,7 +17,7 @@ co-author lines. Previous plan (complete): `docs/scratch/plan_unnamed_types.md`.
 | 3. Cheshire rerun | rerun 2026-12-23 on `80d1ae08` (job `chs-redesign-step3`, script `build/snippets/chs-step3.sh`, log `build/cheshire-probe/redesign-step3-full.log`): the range select at `0583:881` passes; next stop `flat/0582_cheshire_pkg.sv:281:12`, "DIV operation requires constant operands", from `get_llc_size(Cfg)` called in hardware at `0583:1083`. It is survey row 2a: the inliner drops the constancy of actual arguments. Survey: `docs/scratch/cheshire/elaboration-survey.md` (36 rows, ends inside CVA6 `ex_stage`; serial link is a design change). Next: batch 1 |
 | Cheshire batch 1: survey rows 2a, 2b, 2c, 3, 4, 6, with type system step 1 (real ranges for predefined types) | done, commit `d7c088e0`; Codex session `01a2a3c5-80a8-71f1-9715-a927753120d6`; job `chs-int-range-final`: 847/847, DFG identical, fuzz clean, perf 12.90 s vs 12.93 s; Opus accepted (fourth round). Cheshire stops at `0294_axi_riscv_lrsc.sv:1047` (row 5, blocking assignment). Known gaps, located errors: computed results of nested calls, `n *= -3`, partial constant writes and task outputs lose constancy. |
 | Type system step 2: DFG nodes store a width instead of a `Type` | done, commit `a1e24ff6`; Codex session `01a2a442-6192-74b0-93bc-291b24345990`; jobs `dfg-width-final`, `dfg-width-dpi`, `dfg-width-newtest`: 847/847 plus the new test, DFG, JSON and generated C++ identical on 7 designs, fuzz clean, perf 12.82 s vs 12.89 s; review accepted. Later, optional: most builders (input, output, signal, unary, binary, concat; slice and mux sometimes) leave the width unset until inference, so it is `std::optional<int>`; and the `Signed` parameter of `FixedValue` is always false for DFG values, so it could go if nothing else uses it |
-| Type system step 3: packed and unpacked types per `docs/type_system.md` | approved 2026-12-23 as four commits; inventory in `docs/scratch/type_class_inventory.md`. **A**: done, commit `124ca44f`; Codex session `01a2a4d6-06c3-7da1-9eb4-ef4fa77c6f09`; job `type-a-final6`: 848/848, 382 designs with identical DFG and JSON, 465 error outputs identical, 7 with identical C++, fuzz clean, perf 12.88 s in both; Opus accepted (second round). A was: rule functions (`indexedType`, `slicedType`, `fieldType`, `width`) over today's struct, fields private, type questions separated from storage questions; output identical. **B**: done, commit `567b3da5`; Codex session `01a2a89a-eb13-7a51-bca4-5571f5c2e222`, review fixes by the Sonnet `implementer`; jobs `type-b-final2` and `type-b-probes3`: 850/850, 382 DFGs identical, C++ and mateq identical on 7 designs, fuzz clean, perf 12.82 s vs 12.88 s; Opus accepted (second round). JSON format version 3. Two diagnostics changed: oversized unpacked types are an error at their declaration, and an enum with an unpacked base is a located error. Today's sign, `[0:0]` and enum range rules are imitated until C. **C**: done, commit `d003b33b`; Codex session `01a2a979-19fc-7151-8521-0e717f50fcfd`; brief `build/snippets/type_c/brief.md`; jobs `type-c-final` and `type-c-tests-final`: 865/865, DFGs of existing designs identical (debug text of 1-bit flops `[1]` instead of `[0:0]`), C++ differs only in the sign metadata of `int` enum parameters on ibex, fuzz clean, perf 12.82 s vs 12.79 s; Opus rejected once (three regressions, fixed and tested), then accepted. JSON format version 4. Before it, `474fd7c5`: arrays of module instances are an error (they silently built one instance). **D**: one `sameType`, `equivalent` and `checkAssign` instead of 8 matching rules; rejects RTL accepted today, so count the cases in Cheshire first |
+| Type system step 3: packed and unpacked types per `docs/type_system.md` | approved 2026-12-23 as four commits; inventory in `docs/scratch/type_class_inventory.md`. **A**: done, commit `124ca44f`; Codex session `01a2a4d6-06c3-7da1-9eb4-ef4fa77c6f09`; job `type-a-final6`: 848/848, 382 designs with identical DFG and JSON, 465 error outputs identical, 7 with identical C++, fuzz clean, perf 12.88 s in both; Opus accepted (second round). A was: rule functions (`indexedType`, `slicedType`, `fieldType`, `width`) over today's struct, fields private, type questions separated from storage questions; output identical. **B**: done, commit `567b3da5`; Codex session `01a2a89a-eb13-7a51-bca4-5571f5c2e222`, review fixes by the Sonnet `implementer`; jobs `type-b-final2` and `type-b-probes3`: 850/850, 382 DFGs identical, C++ and mateq identical on 7 designs, fuzz clean, perf 12.82 s vs 12.88 s; Opus accepted (second round). JSON format version 3. Two diagnostics changed: oversized unpacked types are an error at their declaration, and an enum with an unpacked base is a located error. Today's sign, `[0:0]` and enum range rules are imitated until C. **C**: done, commit `d003b33b`; Codex session `01a2a979-19fc-7151-8521-0e717f50fcfd`; brief `build/snippets/type_c/brief.md`; jobs `type-c-final` and `type-c-tests-final`: 865/865, DFGs of existing designs identical (debug text of 1-bit flops `[1]` instead of `[0:0]`), C++ differs only in the sign metadata of `int` enum parameters on ibex, fuzz clean, perf 12.82 s vs 12.79 s; Opus rejected once (three regressions, fixed and tested), then accepted. JSON format version 4. Before it, `474fd7c5`: arrays of module instances are an error (they silently built one instance). **D**: done, commit `6aac4828`: one `sameType`, `equivalent` and `checkAssign`. Job `type-d-gate` (full gate, 956 tests, fuzz clean, C++ of 7 designs identical, perf 12.88 s vs 12.86 s), then `type-d-const2` and `type-d-const3` for the last fix: 957/957 with one new test rerun alone, 199 of 200 differing DFGs end with the same structure, `port_select_targets` has one more SLICE. Opus reviews: two rejections and a third one on constants changed in place, all fixed |
 | Typed patterns, `?:` and `==` on unpacked arrays, casts to array types | done, commit `25d907c7`; Codex session `01a2abd8-2bc5-73c0-8b44-c3ac0423773e`; brief and follow-ups in `build/snippets/array_patterns/`; job `array-patterns-final4`: 894/894, 470 FAIL outputs and C++ of 7 designs identical, 392 of 394 DFGs identical and two with renumbered nodes only, fuzz clean, perf 12.82 s in both; Opus accepted (fourth review). The "carry lost" case of "Operator findings" is fixed here |
 | Operand sizing and `'1` | order approved 2026-12-24: small step after type system step 3 is committed (same files). Findings and scope: "Operator findings" below |
 | Spec `docs/operators.md` | after the step above: how operators compute values, shared between constants and hardware. Needs the user's decision on `inside` |
@@ -25,35 +25,23 @@ co-author lines. Previous plan (complete): `docs/scratch/plan_unnamed_types.md`.
 
 Update this table and `HANDOFF.md` after every step.
 
-## Next session: type system commit D (written 2026-12-25)
+## Next session: operand sizing and `'1` (written 2026-12-25)
 
-Next step: count in Cheshire how much RTL D would reject, bring the user the numbers and the FAIL/PASS tests that change, then write the brief. Array patterns are committed (`25d907c7`); nothing is running and nothing in `src` or `tests` is uncommitted.
+Type system commit D is committed (`6aac4828`); nothing is running and nothing in `src` or `tests` is uncommitted. Next step: write the brief for the sizing step from "Operator findings", with the design below, and bring it to the user.
 
-**Array patterns, result.** Four Codex rounds and four Opus reviews. Most rejections had one cause, several separate type-matching rules that disagree, which D replaces with one. Reuse in D's gate: `build/snippets/array_patterns/cross_matrix.py` (640 cells: source and target element kind, form, hardware and constants), `review/`, `review2/`, `review3/` (generators) and `review4/`; differences explained in `gate-differences*.md`.
-Verilator 5.046 bugs behind the remaining mismatches, reproduced without mate: an array pattern nested in a struct pattern (`s = '{'{a, b}, c}`) stores unmasked elements, and `?:` of typed patterns inside a struct pattern generates C++ that does not compile. Write such tests with per-element assigns on the Verilator side.
+**Design direction (from the `?:` discussion with the user, 2026-12-25).** One function returns an expression's type and width without building nodes; every operator uses it, then builds. An operator is recursive over its operands' typed values and never looks at what is inside them. The context gives an operand only a width and a sign. `emitContextChain` (`expr_build.cpp`) already works this way since D.
 
-**Decisions for array patterns (2026-12-25).** Made by Claude and reported to the user, who asked to record them:
+**Lessons from D.** Three reviews found: a `?:` that guessed its arms' types from all operands, a sign bug hidden behind a target no test crossed, and constants changed in place while other expressions read them. A DFG node that may be shared is never changed: make a new one. Cross arm or operand kind, operator and context in one test instead of adding single examples.
 
-- `arr_t'({a, b})` reads as an unpacked array concatenation (10.8, 10.10.2; inferred). Accepted only with one item per element, no replication and items of exactly the element width; otherwise a located error.
-- `?:` arms must have the same shape, element width and sign as each other and as the target (11.4.11). An X condition stays today's mux, without the element merge of 11.4.11.
-- A typed pattern whose bounds differ from the target is copied left to right (7.6). Verilator maps by index.
-- Array casts put the leftmost element in the MSBs, for ascending and descending ranges.
-
-**Left for D by the array patterns**
-
-- Legal, located errors today: whole arrays with other bounds as `?:` arms or as the target of a hardware cast; `c ? p : '{...}` into a slice `[1:2]` with a named `[0:1]` arm; equivalent packed elements of another kind under `default:`, as `?:` arms, as parameter overrides and in constant `==`. In 34 matrix cells hardware accepts and constants reject.
-- Illegal, accepted today: plain array assignment ignores element width and sign (`q = n9` truncates; a constant `K = N` of another sign reads wrong when extended); under `default:`, sign and enum identity of `?:` and casts are not checked (`review2/err/t_def`); a named row of another sign as a pattern item (`review/err/h_9`); `localparam en_t K = b2_t'{...}` without a cast.
-- Older enum checks with `baseKind() == TypeKind::Enum`, also true for packed arrays of enums: `equivalentConstantTypes` (`constant_eval.cpp`) and `convertParamOverride` (`type_resolve.cpp`).
-
-**For D**
-
-- An unnamed enum in an interface gets a different identity on each side of a connection (`x::enum [...]`, `y::enum [...]`), because `elaboration.cpp:122` passes the local name to `setModuleDefinition`. From reading only: two modules that each have an instance `b` would share one identity. Fix it before D compares identities.
-- A constant array keeps the source's sign: `localparam logic signed S[2]='{1,0}; localparam logic V[2]=S;`, `V[0]` gives `ffffffff` in 32 bits instead of 1 (`constant_eval.cpp` near 2286).
-- C lets a scalar and a `[0:0]` element of the same sign match in constant unpacked arrays, at two places only (`type_resolve.cpp` near 429, `constant_eval.cpp` near 2270). `equivalent` must cover it.
-- An array of packed structs assigned to an equivalent `logic [7:0]` array is rejected (`type_c/sites/eq_*.sv`); `localparam v_t V = P` with an array `P` is accepted (`ill_param.sv`).
+**D, result.** Brief and follow-ups in `build/snippets/type_d/`; Codex session `01a2aef3-c756-7ba1-876a-06171bfa8779` (out of quota until 2026-12-28 02:04), finished by the `implementer`. Measured with pyslang before starting: no violation in the RTL that `chs_top` reaches (3047 instances), 2 outside it (`spi_host_reg_top_intf`, `0526:2414-2415`). `checkAssign` does not apply to explicit casts (6.24.3).
 
 **Old bugs found, not planned yet**
 
+- Legal implicit connections rejected, explicit ones work (found in D's review, older than D): `.*` between equivalent packed structs with other field layouts (internal `[dfg-check]` width error), `.*` from a vector to a struct port (`leaf count mismatch`), `.name` or `.*` from a struct to a vector port (`Cannot find signal`).
+- `.P(C ? '1 : '0)` into a 40-bit parameter gives 1 (sizing step, with `f('1)`).
+- `{x, y} = d` into enums is accepted without a cast.
+- `struct packed signed` is rejected at its declaration.
+- `tools/gen_tb.py` crashes on `modport m(input a, b)`: a comma inside one direction group.
 - Uninitialized 4-state variables in constant functions read as 0 (`constant_function.cpp:408`); IEEE gives X (13.4.3, Table 6-7). `tests/const_function_zero` expects the 0. Can give a wrong known value: `if (!bits) return 1; else return 2;` takes the wrong branch. From reading only.
 - A multi-bit `?:` condition fails with `MUX has 1-bit keys`, even for scalars (`array_patterns/review/ok/r2_cw_sc`; probably the same cause as the `if (x)` item below).
 - `logic [31:0] v = pk_t'{...}` is rejected (`array_patterns/review/ok/o_pk_w`, `k6`).
@@ -79,12 +67,12 @@ Verilator 5.046 bugs behind the remaining mismatches, reproduced without mate: a
 **Running the gate**
 
 - Server: `export MATE_REMOTE_HOST=miguel@arch-server` (Tailscale; the IP fails outside the LAN), `MATE_RSYNC=/home/miguel/dev/asic/compiler/build/tools-local/rsync`, `MATE_REMOTE_WS=cheshire-finish-49c9f2ab`. Its login shell is fish: put commands in a script file and run it with `bash`.
-- Scripts of C's gate, not in git: `build/snippets/type_c/final_gate.sh` and the scripts it calls; `gate_details.py` and `gate_details2.py` classify the differences. Newer copies: `build/snippets/array_patterns/final_gate4.sh`, compared against `d003b33b`; D needs a reference from `25d907c7` (git archive).
+- Use `tools/gate/gate.sh` (see "Rules for every step"; usage in its header). Old gate scripts, not in git and not to be reused: `build/snippets/type_c/final_gate.sh` and the scripts it calls; `gate_details.py` and `gate_details2.py` classify the differences. Newer copies: `build/snippets/array_patterns/final_gate4.sh`, compared against `d003b33b`; D needs a reference from `25d907c7` (git archive).
 - Never delete or overwrite files in `build/snippets/`. A sync deletes files there that exist only on the server, so create them locally.
 - `dfg_diff.py` fails on manifest names with a variant (`ibex_top:coremark`) under `--all-pass`: pass a list without the suffix, as `final_gate.sh` does. Tool bug, not fixed.
 - Snippets that catch what the test suite does not: `build/snippets/type_a_review/` (246), `build/snippets/type_c/review/` (224, results in `review_results.tsv`) and `review2/`.
 
-**After D:** operand sizing, `docs/operators.md`, then blocking assignments and the Cheshire rerun.
+**After sizing:** `docs/operators.md`, then blocking assignments and the Cheshire rerun.
 
 ## Scope
 
@@ -136,9 +124,9 @@ Mate interprets event controls at elaboration, so modules that are not instantia
 - Builds and tests only on the build server through `scripts/remote.sh`, one `--job` and one `--wait`, no polling; workspace
   `cheshire-finish-49c9f2ab`; `export MATE_RSYNC=/home/miguel/dev/asic/compiler/build/tools-local/rsync`; touch edited sources
   inside the job; `/usr/local/bin/wake-server` if unreachable.
-- Plain `tests/regression.py` once before each commit; no existing expected result may change. New tests follow skills
+- Gate (user, 2026-12-25): `tools/gate/gate.sh`, one script for every step; never copy it or add phases per step. `--ref <rev>` once per commit, on the final tree; after a small fix only `--quick` (build and regression). Review probes run once, in the review: those that find a real bug become regression tests, the rest are not rerun. A re-review reads the fix's diff and runs a few targeted probes, no gate and no matrix.
+- No existing expected result may change without the user's approval. New tests follow skills
   `add-testcase` and `testcase-rules`. FAIL tests check file and line.
-- `tools/dfg_diff.py --tests ibex_core,func_test` against the previous commit is identical.
 - A failure in an unrelated construct is reported, not fixed.
 
 ## Step 1: casts to built-in types

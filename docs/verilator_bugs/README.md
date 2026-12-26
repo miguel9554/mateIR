@@ -650,9 +650,41 @@ t(wide);
 Reported by Verilator as unsupported or unimplemented. Seen on 5.046 in probes; no repro kept.
 
 - Static cast to an unpacked array (6.24.3): `Unsupported: static cast to ...`.
+  Reproduced during the type-query redesign with `$bits(row_t'(16'h12ab))`,
+  where `row_t` is `logic [7:0] [2]` with an unpacked outer dimension. Expected
+  width is 16. See `unpacked-array-static-cast.sv` and `type_query_unevaluated_pass`.
 - Static cast to an unpacked struct (6.24.3): `Internal Error: ... Unimplemented: Casting non-simple data type`.
+- Bit-stream cast from an unpacked struct to a packed struct or union (6.24.3),
+  even under `$bits` with matching widths: `Unsupported: Size-changing cast on
+  non-basic data type`. Seen in `review_a3/a3_const.json`, cases `k133` and `k138`.
 - `==` between a `?:` of unpacked arrays or structs and an unpacked value (11.2.2), `(c ? v1 : v2) == v1`: `Comparison requires matching data types`.
 - Bit-stream cast of such a `?:` to a vector (6.24.3), `l_t'(c ? v1 : v2)`: `Unsupported: Size-changing cast on non-basic data type`.
 - Multidimensional instance or interface arrays: `Unsupported: Multidimensional instances/interfaces.`
 - Unpacked array slice with a variable position, `mem[i +: 2]` (7.4.5): `Unsupported: Slice of non-constant bounds`,
   followed by an internal error.
+
+## Unbased fill used as a bit-select index
+
+- Status: possible, seen in Verilator 5.046.
+- Repro: `verilator --binary -Wno-fatal --top-module repro fill-bit-select.sv`.
+- Got: `fill=0 index1=1 index7=0` with `a = 8'h02`.
+- Expected: the self-determined literal `'1` is one unsigned bit, and `a['1]`
+  reads bit 1 (IEEE 1800-2023 5.7.1, 11.5.1 and 11.6).
+- Found in `type_query_fill`, whose reference side uses the explicit index 1.
+
+## Internal fault after rejecting a task as an operand
+
+- Status: possible, seen in Verilator 5.046.
+- Repro: lint `tests/const_function_nonconstant_name_fail/rtl/const_function_nonconstant_name_fail.sv`.
+- Got: the expected error for `return n + t` where `t` names a task, followed by
+  an internal fault and exit 139.
+- Expected: a regular diagnostic and nonzero exit (IEEE 1800-2023 13.4 and 13.4.3).
+
+## Internal error for an unpacked array in an integral concatenation
+
+- Status: possible, seen in Verilator 5.046.
+- Repro: lint `tests/packed_array_of_structs_unpacked_concat_fail/rtl/packed_array_of_structs_unpacked_concat_fail.sv`.
+- Got: a width warning for `{UA}`, then `InitArray on non-array` at the preceding
+  unpacked array initializer.
+- Expected: rejection of the unpacked operand in an integral concatenation
+  (IEEE 1800-2023 11.2.2 and 11.4.12).

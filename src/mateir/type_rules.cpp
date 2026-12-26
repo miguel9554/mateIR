@@ -67,4 +67,48 @@ bool isSigned(const Type& type) {
     return type.integralSigned();
 }
 
+bool sameType(const Type& lhs, const Type& rhs) {
+    if (const auto* packed = lhs.packed()) {
+        if (!rhs.packed()) return false;
+        if (*packed == *rhs.packed()) return true;
+        if ((*packed)->shape.index() != (*rhs.packed())->shape.index() ||
+            (*packed)->is_signed != (*rhs.packed())->is_signed) return false;
+    } else {
+        if (!rhs.unpacked()) return false;
+        if (*lhs.unpacked() == *rhs.unpacked()) return true;
+        if ((*lhs.unpacked())->shape.index() != (*rhs.unpacked())->shape.index()) return false;
+    }
+
+    if (lhs.hasUnpackedDimensions() || lhs.hasPackedDimensions()) {
+        return lhs.outerRange() == rhs.outerRange() &&
+               sameType(lhs.arrayElementType(), rhs.arrayElementType());
+    }
+    const auto* name = lhs.baseName();
+    return !name || name->type_identity == rhs.baseName()->type_identity;
+}
+
+bool equivalent(const Type& lhs, const Type& rhs) {
+    if (lhs.packed() && rhs.packed() && !lhs.isEnum() && !rhs.isEnum()) {
+        return lhs.width() == rhs.width() && isSigned(lhs) == isSigned(rhs);
+    }
+    if (lhs.hasUnpackedDimensions() && rhs.hasUnpackedDimensions()) {
+        return lhs.outerRange().size() == rhs.outerRange().size() &&
+               equivalent(lhs.arrayElementType(), rhs.arrayElementType());
+    }
+    return sameType(lhs, rhs);
+}
+
+void checkAssign(const Type& target, const Type& source,
+                 const std::optional<SourceLoc>& loc, std::string_view message) {
+    if (target.packed() && source.packed() && !target.isEnum()) return;
+    if (equivalent(target, source)) return;
+    if (!message.empty()) throw CompilerError(std::string(message), loc);
+    if (target.packed() && target.isEnum()) {
+        throw CompilerError(std::format("assignment to enum '{}' requires an explicit cast "
+                                        "(IEEE 1800-2023 6.19.3)",
+                                        target.enumInfo().type_name), loc);
+    }
+    throw CompilerError("assignment requires equivalent unpacked types (IEEE 1800-2023 7.6)", loc);
+}
+
 } // namespace mate

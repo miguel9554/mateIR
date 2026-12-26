@@ -362,6 +362,7 @@ static void bindInputPortLeaves(ModuleInstanceBinding& binding,
                                 const ModuleNode& inputPort,
                                 const ExprValue& value,
                                 const std::optional<SourceLoc>& loc) {
+    checkAssign(inputPort.type, value.type, loc);
     if (inputPort.binding.aggregate_leaves.size() != value.leaves.size()) {
         throw CompilerError("Input port connection leaf count mismatch", loc);
     }
@@ -398,30 +399,35 @@ static void connectOutputPortLeaves(DFG& graph,
                                     const Type& parentType,
                                     ResolutionContext& ctx,
                                     const std::optional<SourceLoc>& loc) {
-    if (!sameAggregateStructTypedefShape(parentType, outputPort.type)) {
-        throw CompilerError("whole-struct assignment requires matching typedef names", loc);
-    }
-
+    checkAssign(parentType, outputPort.type, loc, "whole-struct assignment requires matching typedef names");
     std::vector<AggregateLeafBinding> parentPlan;
     collectAggregateLeafPlan(parentType, parentBaseName, {}, parentPlan);
-    if (parentPlan.size() != outputPort.binding.aggregate_leaves.size()) {
-        throw CompilerError("Output port connection leaf count mismatch", loc);
-    }
 
-    for (size_t i = 0; i < outputPort.binding.aggregate_leaves.size(); ++i) {
-        const auto& outLeaf = outputPort.binding.aggregate_leaves[i];
-        const auto& parentLeaf = parentPlan[i];
-        if (!aggregatePathEqual(outLeaf.path, parentLeaf.path)) {
-            throw CompilerError("Output port connection leaf path mismatch", loc);
-        }
+    ExprValue value{.type = outputPort.type, .scalar = nullptr, .leaves = {}, .leaf_paths = {}};
+    for (const auto& outLeaf : outputPort.binding.aggregate_leaves) {
         auto* placeholder = getOrCreateOutputPlaceholder(
             graph, binding, outputPort.name, outLeaf.name, outLeaf.path, outLeaf.leaf_type);
         placeholder->loc = loc;
+        value.leaves.push_back(placeholder);
+        value.leaf_types.push_back(outLeaf.leaf_type);
+    }
+    if (parentType.usesAggregateStorage()) {
+        value = convertAggregateAssignment(std::move(value), parentType, ctx, loc, {});
+    } else {
+        auto* bits = graph.concat(value.leaves);
+        bits->value_width = outputPort.type.width();
+        bits->loc = loc;
+        value.scalar = bits;
+        value = coerceAssignmentExprToWidth(ctx, std::move(value), parentType, loc);
+        value.leaves = {value.scalar};
+    }
+    for (size_t i = 0; i < parentPlan.size(); ++i) {
+        const auto& parentLeaf = parentPlan[i];
         recordFullWrite(
             ctx, parentLeaf.name, loc,
             std::format("module-output:{}:{}", binding.instance_name, outputPort.name));
         if (auto* target = lookupTargetNode(ctx, parentLeaf.name)) {
-            graph.connectDriver(target, DFGOutput(placeholder));
+            graph.connectDriver(target, DFGOutput(value.leaves.at(i)));
         } else {
             throw CompilerError("Cannot assign to undeclared: " + parentLeaf.name, loc);
         }
@@ -705,6 +711,16 @@ static void resolveInterfacePortConnection(
     for (const auto& sig : info.idef->signal_decls) wireMember(sig.name, childDrives.at(sig.name));
 }
 
+// An implicit `.x` / `.*` connection of a port held as leaves (IEEE 1800-2023 23.3.2.3, 23.3.2.4).
+static void requireImplicitEquivalent(const ModuleNode& port, const std::string& portName,
+                                      const Type* signalType,
+                                      const std::optional<SourceLoc>& loc) {
+    if (!signalType || equivalent(port.type, *signalType)) return;
+    throw CompilerError("Implicit port connection of port '" + portName +
+                        "': implicit .name / .* connections require equivalent types "
+                        "(IEEE 1800-2023 23.3.2.3); use an explicit connection", loc);
+}
+
 // Scalar (non-aggregate) input port connection, shared by `.x(expr)`, `.x` and `.*`.
 // IEEE 1800-2023 23.3.3: an explicit actual is assigned to the port, so it is sized in the port's
 // type context and converted to it. 23.3.2.3 / 23.3.2.4: an implicit `.x` / `.*` connection
@@ -717,7 +733,9 @@ static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* im
     if (!expr) {
         if (!implicitDriver)
             throw CompilerError("[BUG] implicit input connection '" + portName + "' has no driver", loc);
-        if (implicitDriver->hasWidth() && implicitDriver->width() != port.type.packedElementWidth())
+        const auto* actualType = lookupDeclaredType(portName, ctx, loc);
+        if ((actualType && !equivalent(port.type, *actualType)) ||
+            (implicitDriver->hasWidth() && implicitDriver->width() != port.type.packedElementWidth()))
             throw CompilerError(
                 "Implicit port connection of input port '" + portName + "' (width " +
                 std::to_string(port.type.packedElementWidth()) + ") to a signal of width " +
@@ -726,16 +744,7 @@ static DFGNode* buildScalarInputDriver(const ExpressionSyntax* expr, DFGNode* im
                 "23.3.2.3); use an explicit connection", loc);
         return implicitDriver;
     }
-    const ExprValue value = [&]() -> ExprValue {
-        if (!port.type.isEnum()) return buildValueForTargetType(expr, port.type, ctx, loc);
-        // An enum port accepts an integral actual as before (no enum assignment check here);
-        // width and sign still follow the port.
-        const Type portInt = Type::makeInteger(port.type.packedElementWidth(), port.type.integralSigned());
-        ExprValue actual = isContextChainRoot(expr) ? buildScalarInContext(expr, portInt, ctx)
-                                                    : buildScalarExprValue(expr, ctx);
-        const bool actualSigned = isSigned(actual.type);
-        return convertScalarWidth(std::move(actual), port.type.packedElementWidth(), actualSigned, ctx, loc);
-    }();
+    const ExprValue value = buildValueForTargetType(expr, port.type, ctx, loc);
     if (!value.scalar || value.scalar->width() != port.type.packedElementWidth())
         throw CompilerError(
             "Input port '" + portName + "' connection could not be converted to the "
@@ -765,6 +774,7 @@ static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
                                 "' (IEEE 1800-2023 7.2.1)",
                             loc);
     }
+    if (parentType) checkAssign(*parentType, outputPort.type, loc);
     std::optional<Type> netType;  // the net viewed as one integral vector
     if (parentType && parentType->hasPackedStructBase())
         netType = Type::makeInteger(parentType->packedElementWidth(), false);
@@ -781,7 +791,7 @@ static void connectScalarOutputToNet(DFG& graph, ModuleInstanceBinding& binding,
 
     DFGNode* driven = placeholder;
     if (netType) {
-        if (implicit && netType->packedElementWidth() != outputPort.type.packedElementWidth())
+        if (implicit && !equivalent(*parentType, outputPort.type))
             throw CompilerError(
                 "Implicit port connection of output port '" + portName + "' (width " +
                 std::to_string(outputPort.type.packedElementWidth()) + ") to signal '" + netName + "' of width " +
@@ -877,6 +887,11 @@ void resolveNamedPortConnection(
         const ExpressionSyntax* expr = named.expr ? extractPortExpr(*named.expr) : &implicitExpr;
 
         if (aggregate) {
+            if (!named.expr) {
+                const auto loc = resolveSourceLoc(named, ctx.sm);
+                requireImplicitEquivalent(*port, portName, lookupDeclaredType(portName, ctx, loc),
+                                          loc);
+            }
             ExprValue value = buildValueForTargetType(
                 expr, port->type, ctx, resolveSourceLoc(*expr, ctx.sm));
             bindInputPortLeaves(binding, *port, value, resolveSourceLoc(*expr, ctx.sm));
@@ -924,6 +939,7 @@ void resolveNamedPortConnection(
                     throw CompilerError(
                         "Cannot find signal '" + portName + "' for output port connection", loc);
                 }
+                requireImplicitEquivalent(*outputPort, portName, parentType, loc);
                 connectOutputPortLeaves(graph, binding, *outputPort, portName, *parentType, ctx, loc);
                 return;
             }
@@ -1036,6 +1052,8 @@ void resolveWildcardPortConnection(
                     resolvedSub.name + "' has no same-named signal in the instantiating scope",
                     binding.loc);
             }
+            requireImplicitEquivalent(inp, name, lookupDeclaredType(name, ctx, binding.loc),
+                                      binding.loc);
             ExprValue value = exprValueFromIdentifier(name, binding.loc, ctx);
             bindInputPortLeaves(binding, inp, value, binding.loc);
         } else {
@@ -1076,6 +1094,7 @@ void resolveWildcardPortConnection(
                 throw CompilerError(
                     "Cannot find signal '" + name + "' for output port connection", binding.loc);
             }
+            requireImplicitEquivalent(out, name, parentType, binding.loc);
             connectOutputPortLeaves(graph, binding, out, name, *parentType, ctx, binding.loc);
             return;
         }
@@ -1168,6 +1187,7 @@ void instantiateSubmoduleInstance(
             wildcard = conn;
     }
     ParameterContext effectiveCtx = overrides.valueParams;
+    InterfacePortOccurrences interfacePortOccurrences;
     auto forwardParams = [&](const std::string& portName, const SubIfacePortInfo& info,
                              const std::string& parentBase, const std::optional<SourceLoc>& loc) {
         const auto parentName = parentIfaceNameOrThrow(ctx, parentBase, portName, loc);
@@ -1178,10 +1198,12 @@ void instantiateSubmoduleInstance(
                 parentName + "'", loc);
         }
         if (const auto* inst = lookupIfaceInstanceView(ctx, parentBase)) {
+            interfacePortOccurrences.emplace(portName, inst->occurrence);
             for (const auto& [pname, value] : inst->param_values) {
                 effectiveCtx.values[portName + "." + pname] = value;
             }
         } else {
+            interfacePortOccurrences.emplace(portName, lookupIfacePortView(ctx, parentBase)->occurrence);
             // Pass-through of this module's own interface port: forward its
             // qualified parameter values under the child port's name.
             for (const auto& p : info.idef->parameters) {
@@ -1220,7 +1242,8 @@ void instantiateSubmoduleInstance(
                                      childOccurrencePath, ctx.top_module_name,
                                      ctx.domain_facts, ctx.lang_meta,
                                      ctx.allow_flop_initial_values, &overrides.valueSites,
-                                     overrides.typeParams, &interfacePortDimensions);
+                                     overrides.typeParams, &interfacePortDimensions,
+                                     interfacePortOccurrences);
     for (auto& [name, info] : subIfacePorts) {
         info.dimensions = std::move(interfacePortDimensions.at(name));
     }

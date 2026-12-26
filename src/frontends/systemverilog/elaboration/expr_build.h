@@ -42,11 +42,6 @@ ExprValue exprValueFromIdentifier(const std::string& baseName,
 
 bool typeContainsStructValue(const Type& type);
 
-bool sameUnpackedShape(const std::vector<Dimension>& lhs, const std::vector<Dimension>& rhs,
-                       bool outerSizeOnly);
-bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs,
-                                     bool outerPackedSizeOnly = false);
-
 // Member views share their parent's packed storage.
 std::pair<Type, int64_t> packedMemberView(const Type& type, const std::string& name,
                                          const std::optional<SourceLoc>& loc);
@@ -108,9 +103,6 @@ ExprValue convertOperandToContext(ExprValue value,
                                   ResolutionContext& ctx,
                                   const std::optional<SourceLoc>& loc);
 
-// True for a conditional whose arms (through parentheses and nested conditionals) include an
-// arithmetic, bitwise or shift operator: its arms share one context width.
-bool conditionalHasChainArm(const slang::syntax::ConditionalExpressionSyntax& cond);
 
 // A chain root with no context: built at its own self-determined chain type (width = widest
 // leaf, signed iff every leaf is), so nested chains size as one expression (§11.6.1).
@@ -199,10 +191,13 @@ ExprValue buildAssignmentPatternExprValueForTarget(
     const std::optional<SourceLoc>& loc);
 
 bool expressionNeedsAssignmentPatternContext(const slang::syntax::ExpressionSyntax* expr);
-bool equivalentUnpackedArrayAssignmentTypes(const Type& lhs, const Type& rhs);
 bool hasExplicitAggregateArm(const slang::syntax::ExpressionSyntax* expr);
+ExprValue convertAggregateAssignment(ExprValue value, const Type& target,
+                                     ResolutionContext& ctx,
+                                     const std::optional<SourceLoc>& loc,
+                                     std::string_view message);
 void checkUnpackedExpressionTarget(const slang::syntax::ExpressionSyntax* expr, const Type& target,
-                                   ExprValue& value, ResolutionContext& ctx, bool targetSlice = false);
+                                   ExprValue& value, ResolutionContext& ctx);
 
 ExprValue buildExprScalarImpl(
         const slang::syntax::ExpressionSyntax* expr,

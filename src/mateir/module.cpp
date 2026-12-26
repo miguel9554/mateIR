@@ -777,20 +777,6 @@ void validateBoundLeafInvariants(const Module& top) {
 
 namespace {
 
-bool sameFlopLeafType(const Type& a, const Type& b) {
-    if (a.baseKind() != b.baseKind() || a.packedElementWidth() != b.packedElementWidth() || a.packedRanges() != b.packedRanges() ||
-        a.unpackedRanges() != b.unpackedRanges() || a.integralSigned() != b.integralSigned()) {
-        return false;
-    }
-    if (a.baseKind() == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
-    if (a.hasStructBase()) {
-        return a.hasPackedStructBase() == b.hasPackedStructBase() &&
-               a.structInfo().type_identity == b.structInfo().type_identity;
-    }
-    if (a.baseKind() == TypeKind::Enum) return a.enumInfo().type_name == b.enumInfo().type_name;
-    return true;
-}
-
 bool sameAggregatePath(const AggregatePath& a, const AggregatePath& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -834,8 +820,8 @@ void validateFlopDeclarationsIn(const Module& m, const std::string& path) {
         if (!sameAggregatePath(match->path, leaf.path)) {
             fail(std::format("leaf path does not resolve to this leaf inside declaration '{}'", decl.name));
         }
-        if (!sameFlopLeafType(match->leaf_type, flop.type) ||
-            !sameFlopLeafType(match->leaf_type, leaf.leaf_type)) {
+        if (!sameType(match->leaf_type, flop.type) ||
+            !sameType(match->leaf_type, leaf.leaf_type)) {
             fail(std::format("type does not match the leaf type declared by '{}'", decl.name));
         }
         auto& seen = byDeclName[decl.name];

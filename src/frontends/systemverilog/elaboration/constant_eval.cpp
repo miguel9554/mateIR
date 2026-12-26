@@ -665,7 +665,7 @@ void requireComparableStructs(const Type* lhs, const Type* rhs,
                                " (only two unpacked structs of the same type can be compared)",
                            loc);
     }
-    if (!sameAggregateStructTypedefShape(*lhs, *rhs)) {
+    if (!equivalent(*lhs, *rhs)) {
         throwConstantError("cannot compare unpacked structs of different types '" +
                                lhs->structInfo().type_name + "' and '" +
                                rhs->structInfo().type_name + "'",
@@ -1123,7 +1123,7 @@ Type ConstEvaluator::selfType(const ExpressionSyntax* expr) const {
             const Type left = selfType(cond.left);
             const Type right = selfType(cond.right);
             if (left.isEnum() && right.isEnum() &&
-                left.enumInfo().type_name == right.enumInfo().type_name) return left;
+                sameType(left, right)) return left;
             return ieee::selfArithmetic(op, left, right, loc(expr));
         }
         case ieee::OperatorForm::Compare:
@@ -1373,28 +1373,10 @@ BitVectorValue ConstEvaluator::concatValue(const ExpressionSyntax* expr) const {
     return result;
 }
 
-// Fixed unpacked arrays match by dimension sizes and equivalent element types (§6.22.2).
-bool equivalentConstantTypes(Type lhs, Type rhs) {
-    if (lhs.unpackedRanges().size() != rhs.unpackedRanges().size()) return false;
-    for (size_t i = 0; i < lhs.unpackedRanges().size(); ++i) {
-        if (lhs.unpackedRanges()[i].size() != rhs.unpackedRanges()[i].size()) return false;
-    }
-    lhs = lhs.withoutUnpackedDimensions();
-    rhs = rhs.withoutUnpackedDimensions();
-    if (lhs.baseKind() != rhs.baseKind() || lhs.packedElementWidth() != rhs.packedElementWidth() ||
-        lhs.integralSigned() != rhs.integralSigned()) return false;
-    if (lhs.hasStructBase()) return sameAggregateStructTypedefShape(lhs, rhs);
-    if (lhs.baseKind() == TypeKind::Enum) return lhs.enumInfo().type_name == rhs.enumInfo().type_name;
-    if (lhs.baseKind() == TypeKind::Union) {
-        return lhs.unionInfo().type_identity == rhs.unionInfo().type_identity;
-    }
-    return true;
-}
-
 bool concatElementCompatible(const Type& given, const Type& target) {
     if (given.hasUnpackedDimensions() || target.hasUnpackedDimensions() ||
         target.isUnpackedStruct() || target.isEnum()) {
-        return equivalentConstantTypes(given, target);
+        return equivalent(given, target);
     }
     return !given.isUnpackedStruct();
 }
@@ -1428,7 +1410,7 @@ std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr,
             // Rejects an arm that is not a constant (NotConstant) before calling it integral.
             if (!left) (void)selfType(cond.left);
             if (!right) (void)selfType(cond.right);
-            if (!left || !right || !equivalentConstantTypes(*left, *right)) {
+            if (!left || !right || !equivalent(*left, *right)) {
                 throwConstantError("the arms of ?: are not values of the same unpacked type",
                                    loc(expr));
             }
@@ -1478,7 +1460,7 @@ std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSynt
         const ExpressionSyntax* operand = expr->as<CastExpressionSyntax>().right->expression;
         const auto inner = aggregateValue(operand);
         if (inner && type->isUnpackedStruct() && !inner->type().hasUnpackedDimensions() &&
-            sameAggregateStructTypedefShape(inner->type(), *type)) return inner;
+            sameType(inner->type(), *type)) return inner;
         if (inner && type->isUnpackedStruct() && inner->type().hasUnpackedDimensions()) {
             throwUnsupported("Constant cast of an unpacked array is not supported", loc(expr));
         }
@@ -1572,7 +1554,7 @@ std::optional<bool> ConstEvaluator::aggregateEquality(const ExpressionSyntax* ex
     if (!rhs) (void)selfType(binary.right);
     if ((lhs && lhs->type().hasUnpackedDimensions()) ||
         (rhs && rhs->type().hasUnpackedDimensions())) {
-        if (!lhs || !rhs || !equivalentConstantTypes(lhs->type(), rhs->type())) {
+        if (!lhs || !rhs || !equivalent(lhs->type(), rhs->type())) {
             throwConstantError("unpacked array equality requires equivalent operand types", loc(expr));
         }
     } else {
@@ -1581,6 +1563,10 @@ std::optional<bool> ConstEvaluator::aggregateEquality(const ExpressionSyntax* ex
     }
     const auto leftLeaves = lhs->scalarLeaves();
     const auto rightLeaves = rhs->scalarLeaves();
+    if (lhs->type().hasUnpackedDimensions() && !std::ranges::equal(leftLeaves, rightLeaves,
+            [](const auto* left, const auto* right) { return left->type().width() == right->type().width(); })) {
+        return unpackedStructBits(*lhs, loc(expr)).eq(unpackedStructBits(*rhs, loc(expr))) != negate;
+    }
     const bool same = std::ranges::equal(leftLeaves, rightLeaves, [](auto* left, auto* right) {
         if (left->isReal() && right->isReal()) return left->asReal().value == right->asReal().value;
         return left->toBitVectorValue().eq(right->toBitVectorValue());
@@ -2287,9 +2273,8 @@ static ConstantValue evaluateAggregateDefault(const ExpressionSyntax* defaultExp
         (!structType.isUnpackedStruct() && !structType.hasUnpackedDimensions())) {
         return evaluateConstantValue(defaultExpr, structType, ctx, pkgRegistry, scope, sm);
     }
-    if (auto value = evaluateUnpackedConstant(defaultExpr, ctx, &pkgRegistry, scope, &sm);
-        value && sameAggregateStructTypedefShape(value->type(), structType)) {
-        return *value;
+    if (auto value = evaluateUnpackedConstant(defaultExpr, ctx, &pkgRegistry, scope, &sm)) {
+        return convertConstantToType(*value, structType, resolveSourceLoc(*defaultExpr, sm));
     }
     if (structType.hasUnpackedDimensions()) {
         auto element = evaluateAggregateDefault(defaultExpr, structType.arrayElementType(),
@@ -2305,96 +2290,31 @@ static ConstantValue evaluateAggregateDefault(const ExpressionSyntax* defaultExp
     return ConstantValue::namedStruct(structType, std::move(values));
 }
 
-bool scalarVectorConstantArrayMatch(const Type& lhs, const Type& rhs) {
-    if (!lhs.hasUnpackedDimensions() || !rhs.hasUnpackedDimensions() ||
-        lhs.baseKind() != TypeKind::Integer || rhs.baseKind() != TypeKind::Integer ||
-        lhs.packedElementWidth() != 1 || rhs.packedElementWidth() != 1 ||
-        isSigned(lhs) != isSigned(rhs)) return false;
-    const auto left = lhs.packedRanges();
-    const auto right = rhs.packedRanges();
-    const std::vector<Dimension> singleton{{0, 0}};
-    return (left.empty() && right == singleton) || (right.empty() && left == singleton);
-}
-
-// IEEE 1800-2023 10.7 / 10.8: `value` converted to the declared type `target`. An integral
-// value (bit vector, packed aggregate, enum) is truncated, or extended by the SOURCE's
-// signedness, and the result has the target's type. An enum target takes an integral value or
-// a member of the same enum (another enum type is an error). An unpacked struct or array
-// target takes only an aggregate of the same shape and struct type. A packed struct target
-// takes an aggregate of the same struct type as is. A real value is kept. Anything else
-// throws a CompilerError at `loc`.
 ConstantValue convertConstantToType(const ConstantValue& value, const Type& target,
                                     const std::optional<SourceLoc>& loc) {
     if (value.isReal()) return value;
     const Type& given = value.type();
-    if (target.isEnum() && given.isEnum() &&
-        given.enumInfo().type_name != target.enumInfo().type_name) {
-        throwConstantError("enum '" + given.enumInfo().type_name + "' cannot be assigned to enum '" +
-                               target.enumInfo().type_name +
-                               "'; an explicit cast is required (IEEE 1800-2023 6.19.3)",
-                           loc);
+    if (target.packed() && target.isEnum()) {
+        checkAssign(target, given, loc,
+                    "Type error: cannot assign integer to enum type '" +
+                        target.enumInfo().type_name + "' without cast");
+    } else if (!target.packed() || !given.packed()) {
+        checkAssign(target, given, loc,
+                    std::string(value.isAggregate() ? "an aggregate of another type"
+                                                   : "an integral value") +
+                        " cannot be assigned to " + describeOperandType(&target) +
+                        " (IEEE 1800-2023 10.9)");
     }
-    const bool packedTarget = !target.hasUnpackedDimensions() &&
-                              !(target.hasStructBase() && !target.hasPackedStructBase());
-    if (!packedTarget) {
-        bool same = value.isAggregate() && given.hasStructBase() == target.hasStructBase() &&
-                    given.unpackedRanges().size() == target.unpackedRanges().size() &&
-                    (given.packedRanges() == target.packedRanges() ||
-                     scalarVectorConstantArrayMatch(given, target));
-        for (size_t i = 0; same && i < given.unpackedRanges().size(); ++i) {
-            same = given.unpackedRanges()[i].size() == target.unpackedRanges()[i].size();
+    if (sameType(target, given)) return value;
+    if (target.hasUnpackedDimensions()) {
+        const Type elementType = target.arrayElementType();
+        std::vector<ConstantValue> elements;
+        for (const auto& element : value.asAggregate().elements) {
+            elements.push_back(convertConstantToType(element, elementType, loc));
         }
-        if (same && target.hasStructBase()) {
-            same = given.structInfo().type_identity == target.structInfo().type_identity;
-        } else if (same) {
-            same = given.baseKind() == target.baseKind() && given.packedElementWidth() == target.packedElementWidth();
-        }
-        if (!same) {
-            throwConstantError(std::string(value.isAggregate() ? "an aggregate of another type"
-                                                               : "an integral value") +
-                                   " cannot be assigned to " + describeOperandType(&target) +
-                                   " (IEEE 1800-2023 10.9)",
-                               loc);
-        }
-        if (target.hasUnpackedDimensions() &&
-            (given.unpackedRanges() != target.unpackedRanges() ||
-             given.packedRanges() != target.packedRanges())) {
-            std::vector<ConstantValue> elements;
-            const Type elementType = target.arrayElementType();
-            for (const auto& element : value.asAggregate().elements) {
-                elements.push_back(convertConstantToType(element, elementType, loc));
-            }
-            return ConstantValue::array(target, std::move(elements));
-        }
-        return value;
+        return ConstantValue::array(target, std::move(elements));
     }
-    if (value.isAggregate() && target.hasStructBase()) {
-        if (!given.hasStructBase() || given.structInfo().type_identity != target.structInfo().type_identity) {
-            throwConstantError("an aggregate of another type cannot be assigned to " +
-                                   describeOperandType(&target) + " (IEEE 1800-2023 10.9)",
-                               loc);
-        }
-        if (given.packedRanges() != target.packedRanges() &&
-            sameAggregateStructTypedefShape(given, target, true)) {
-            // A one-element range of a struct array is also a single struct.
-            if (given.packedRanges().size() > target.packedRanges().size()) {
-                return convertConstantToType(value.element(0), target, loc);
-            }
-            if (given.packedRanges().size() < target.packedRanges().size()) {
-                return ConstantValue::aggregate(target, {value});
-            }
-            return ConstantValue::aggregate(target, value.asAggregate().elements);
-        }
-        return value;
-    }
-    try {
-        return ConstantValue::resizedBits(value.flattenToBits(), target);
-    } catch (const CompilerError& error) {
-        if (error.loc) throw;
-        throwConstantError(std::string("a value cannot be converted to its declared type: ") +
-                               error.what(),
-                           loc);
-    }
+    return ConstantValue::resizedBits(value.flattenToBits(), target);
 }
 
 ConstantValue namedConstantValue(const ExpressionSyntax* expr,
@@ -2427,20 +2347,6 @@ static std::vector<const ExpressionSyntax*> replicatedPatternItems(
     return result;
 }
 
-static ConstantValue convertUnpackedArrayConstant(const ConstantValue& value, const Type& target,
-                                                  const std::optional<SourceLoc>& loc) {
-    if (!target.hasUnpackedDimensions()) {
-        if (target.isUnpackedStruct()) return convertConstantToType(value, target, loc);
-        return ConstantValue::resizedBits(value.flattenToBits(), target);
-    }
-    const Type elementType = target.arrayElementType();
-    std::vector<ConstantValue> elements;
-    for (const auto& element : value.asAggregate().elements) {
-        elements.push_back(convertUnpackedArrayConstant(element, elementType, loc));
-    }
-    return ConstantValue::array(target, std::move(elements));
-}
-
 static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
                                            const Type& expectedType,
                                            const ParameterContext& ctx,
@@ -2464,12 +2370,18 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
         expr->kind != SyntaxKind::AssignmentPatternExpression) {
         const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
         auto value = evaluator.aggregateValue(expr);
-        if (value && sameAggregateStructTypedefShape(value->type(), expectedType)) return *value;
+        if (value && equivalent(value->type(), expectedType)) return *value;
         if (!value) (void)evaluator.selfType(expr);  // rejects what is not a constant
         throwConstantError((value ? "a value of another type" : "an integral value") +
                                std::string(" cannot initialize ") +
                                describeOperandType(&expectedType) + " (IEEE 1800-2023 7.2.1)",
                            resolveSourceLoc(*expr, sm));
+    }
+    if (expectedType.packed() && expectedType.isEnum() &&
+        expr->kind != SyntaxKind::AssignmentPatternExpression &&
+        expr->kind != SyntaxKind::ParenthesizedExpression) {
+        const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
+        checkAssign(expectedType, evaluator.selfType(expr), resolveSourceLoc(*expr, sm));
     }
     switch (expr->kind) {
         case SyntaxKind::IdentifierName:
@@ -2545,21 +2457,10 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
             if (usePatternPrefix && assignment.type) {
                 const Type explicitType = resolveType(*assignment.type, ctx, scope, &pkgRegistry, &sm);
                 const auto loc = resolveSourceLoc(*expr, sm);
-                const bool array = expectedType.hasUnpackedDimensions() || explicitType.hasUnpackedDimensions();
-                if ((array && !equivalentUnpackedArrayAssignmentTypes(explicitType, expectedType)) ||
-                    (!array && (expectedType.isUnpackedStruct() || explicitType.isUnpackedStruct()) &&
-                     !sameAggregateStructTypedefShape(explicitType, expectedType))) {
-                    throwConstantError("assignment pattern prefix does not match the target type",
-                                       loc);
-                }
+                checkAssign(expectedType, explicitType, loc,
+                            "assignment pattern prefix does not match the target type");
                 const auto value = evaluateConstantValueImpl(expr, explicitType, ctx, pkgRegistry, scope, sm, false);
-                if (array) return convertUnpackedArrayConstant(value, expectedType, loc);
-                if (expectedType.isUnpackedStruct() ||
-                    (value.isAggregate() && sameAggregateStructTypedefShape(explicitType, expectedType) &&
-                     isSigned(explicitType) == isSigned(expectedType))) {
-                    return convertConstantToType(value, expectedType, loc);
-                }
-                return convertConstantToType(value.flattenToBits(), expectedType, loc);
+                return convertConstantToType(value, expectedType, loc);
             }
             if (expectedType.usesElementLeaves()) {
                 // Unpacked array, or packed array of structs (elements are
@@ -2797,14 +2698,10 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
         if (auto value = evaluator.aggregateValue(expr, &expectedType)) {
             const auto loc = resolveSourceLoc(*expr, sm);
             if (value->type().hasUnpackedDimensions() && hasExplicitAggregateArm(expr)) {
-                if (!equivalentUnpackedArrayAssignmentTypes(value->type(), expectedType)) {
-                    throwConstantError(expr->kind == SyntaxKind::CastExpression
-                                           ? "unpacked array cast does not match the target type"
-                                           : "unpacked array conditional does not match the target type", loc);
-                }
-                if (expr->kind == SyntaxKind::CastExpression) {
-                    return convertUnpackedArrayConstant(*value, expectedType, loc);
-                }
+                checkAssign(expectedType, value->type(), loc,
+                            expr->kind == SyntaxKind::CastExpression
+                                ? "unpacked array cast does not match the target type"
+                                : "unpacked array conditional does not match the target type");
             }
             return convertConstantToType(*value, expectedType, loc);
         }
@@ -2815,6 +2712,10 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
     }
     if (expectedType.packedElementWidth() <= 0) {
         throwConstantError("Integral constant type must have a positive width");
+    }
+    const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
+    if (const auto actual = evaluator.aggregateType(expr)) {
+        checkAssign(expectedType, *actual, resolveSourceLoc(*expr, sm));
     }
     // Assignment context: the declared type (IEEE 1800-2023 §11.6.1).
     const ConstantValue flat = evaluateConstant(

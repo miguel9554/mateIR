@@ -169,6 +169,7 @@ struct InlineFormalValues {
 // Params ("<port>.<param>").
 struct IfacePortView {
     std::string interface_name;
+    std::string occurrence;
     std::string modport_name;
     std::vector<Dimension> dimensions;
     // member base name -> true if this module drives it (modport output).
@@ -180,6 +181,7 @@ struct IfacePortView {
 // Members become internal ModuleNodes named "<instance>.<member>".
 struct IfaceInstanceView {
     std::string interface_name;
+    std::string occurrence;
     std::vector<Dimension> dimensions;
     // interface parameter name (unqualified) -> resolved value
     std::map<std::string, ConstantValue> param_values;
@@ -545,6 +547,7 @@ struct ParamOverrideSite {
 using ParamOverrideSites = std::map<std::string, ParamOverrideSite>;
 using TypeParamOverrides = std::map<std::string, Type>;
 using InterfacePortDimensions = std::map<std::string, std::vector<Dimension>>;
+using InterfacePortOccurrences = std::map<std::string, std::string>;
 
 struct InstanceParamOverrides {
     ParameterContext valueParams;
@@ -565,6 +568,7 @@ Module resolveModule(const UnresolvedModule& unresolved,
                      bool allowFlopInitialValues,
                      const ParamOverrideSites* overrideSites = nullptr,
                      const TypeParamOverrides& typeOverrides = {},
-                     InterfacePortDimensions* interfacePortDimensions = nullptr);
+                     InterfacePortDimensions* interfacePortDimensions = nullptr,
+                     const InterfacePortOccurrences& interfacePortOccurrences = {});
 
 } // namespace mate

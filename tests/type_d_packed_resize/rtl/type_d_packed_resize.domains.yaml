@@ -1,0 +1,11 @@
+module_name: type_d_packed_resize
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [x, y, z, filled, mixed, argument, constant_argument]

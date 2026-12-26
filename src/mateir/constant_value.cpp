@@ -54,23 +54,6 @@ size_t aggregateElementCount(const Type& type) {
     throw CompilerError("Expected aggregate constant type");
 }
 
-bool sameType(const Type& lhs, const Type& rhs) {
-    if (lhs.baseKind() != rhs.baseKind() || lhs.packedElementWidth() != rhs.packedElementWidth() ||
-        lhs.packedRanges() != rhs.packedRanges() || lhs.unpackedRanges() != rhs.unpackedRanges()) {
-        return false;
-    }
-    if (lhs.hasStructBase()) {
-        return lhs.structInfo().type_identity == rhs.structInfo().type_identity;
-    }
-    if (lhs.baseKind() == TypeKind::Union) {
-        return lhs.unionInfo().type_identity == rhs.unionInfo().type_identity;
-    }
-    if (lhs.isEnum()) {
-        return lhs.enumInfo().type_name == rhs.enumInfo().type_name;
-    }
-    return isSigned(lhs) == isSigned(rhs);
-}
-
 void validateElementType(const Type& expected, const ConstantValue& value) {
     if (!sameType(expected, value.type())) {
         throw CompilerError("Aggregate constant element type does not match its declared type");

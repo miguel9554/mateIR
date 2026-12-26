@@ -262,7 +262,6 @@ private:
 };
 
 // Structural comparison of declared types (kind, width, signedness, dims, enum/struct identity).
-bool sameDeclaredType(const Type& a, const Type& b);
 std::string describeType(const Type& t);
 
 }  // namespace mate

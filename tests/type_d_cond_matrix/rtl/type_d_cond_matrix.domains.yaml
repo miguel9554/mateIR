@@ -1,0 +1,11 @@
+module_name: type_d_cond_matrix
+
+resets:
+  rst_n:
+    polarity: negative
+
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs: [c, c2, a, b, d, tt, to, tv, tg, vg, gg, ee, uu, ut, cases]

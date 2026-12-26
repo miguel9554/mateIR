@@ -79,15 +79,12 @@ static ExprValue exprValueFromConstantParam(const std::string& baseName,
                                             const ConstantValue& cv,
                                             const std::optional<SourceLoc>& loc,
                                             DFG& graph);
-static std::string frontendTypeName(const Type& type);
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
                                    const ExprValue& rhs,
                                    const std::optional<SourceLoc>& loc);
 static bool aggregatePathElemEqual(const AggregatePathElem& lhs, const AggregatePathElem& rhs);
 static const ExpressionSyntax* stripParens(const ExpressionSyntax* expr);
 
-static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
-                                           ResolutionContext& ctx);
 static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
                                const ExprValue& falseValue, ResolutionContext& ctx,
                                const std::optional<SourceLoc>& loc);
@@ -730,24 +727,13 @@ static ExprValue applyRuntimeSelector(ExprValue value, const AccessStep& access,
 }
 
 
-static std::string frontendTypeName(const Type& type) {
-    if (type.isEnum()) return type.enumInfo().type_name;
-    if (type.hasStructBase()) return type.structInfo().type_name;
-    return "integer";
-}
-
 static Type mergeFrontendDataTypes(const ExprValue& lhs,
                                    const ExprValue& rhs,
                                    const std::optional<SourceLoc>& loc) {
     bool lhsEnum = lhs.type.isEnum();
     bool rhsEnum = rhs.type.isEnum();
     if (lhsEnum || rhsEnum) {
-        if (lhsEnum && rhsEnum) {
-            if (lhs.type.enumInfo().type_name != rhs.type.enumInfo().type_name) {
-                throw CompilerError(std::format(
-                    "Type error: MUX branches have incompatible types '{}' and '{}'",
-                    frontendTypeName(lhs.type), frontendTypeName(rhs.type)), loc);
-            }
+        if (lhsEnum && rhsEnum && sameType(lhs.type, rhs.type)) {
             return lhs.type;
         }
     }
@@ -758,60 +744,6 @@ bool typeContainsStructValue(const Type& type) {
     if (type.hasStructBase()) return true;
     if (!type.hasUnpackedDimensions()) return false;
     return typeContainsStructValue(indexedType(type));
-}
-
-bool sameUnpackedShape(const std::vector<Dimension>& lhs, const std::vector<Dimension>& rhs,
-                       bool outerSizeOnly) {
-    if (lhs == rhs) return true;
-    return outerSizeOnly && !lhs.empty() && lhs.size() == rhs.size() &&
-           lhs.front().size() == rhs.front().size() &&
-           std::equal(lhs.begin() + 1, lhs.end(), rhs.begin() + 1);
-}
-
-bool sameAggregateStructTypedefShape(const Type& lhs, const Type& rhs, bool outerSizeOnly) {
-    if (lhs.packedElementWidth() != rhs.packedElementWidth() ||
-        !sameUnpackedShape(lhs.unpackedRanges(), rhs.unpackedRanges(), outerSizeOnly)) {
-        return false;
-    }
-    // Integral elements (a union is one) connect by width even when their packed ranges or
-    // signs differ.
-    if (!lhs.hasStructBase() && !rhs.hasStructBase()) return true;
-    if (!lhs.hasStructBase() || !rhs.hasStructBase()) return false;
-    if (outerSizeOnly && !lhs.hasUnpackedDimensions() && lhs.packedRanges() != rhs.packedRanges()) {
-        // Both ranges of equal size, or a one-element range against a single struct (the widths
-        // are equal, so the extra outer dimension has size one).
-        const auto& longer = lhs.packedRanges().size() >= rhs.packedRanges().size() ? lhs : rhs;
-        const auto& shorter = &longer == &lhs ? rhs : lhs;
-        const size_t extra = longer.packedRanges().size() - shorter.packedRanges().size();
-        if (extra > 1 || !longer.hasPackedDimensions()) return false;
-        if (!extra && indexRange(longer).size() != indexRange(shorter).size()) return false;
-        const auto longerRanges = longer.packedRanges();
-        const auto shorterRanges = shorter.packedRanges();
-        if (!std::equal(longerRanges.begin() + 1, longerRanges.end(),
-                        shorterRanges.begin() + (extra ? 0 : 1))) return false;
-    } else if (lhs.packedRanges() != rhs.packedRanges()) {
-        return false;
-    }
-
-    const auto& left = lhs.structInfo();
-    const auto& right = rhs.structInfo();
-    if (left.type_identity != right.type_identity || left.is_packed != right.is_packed ||
-        left.fields.size() != right.fields.size()) return false;
-    for (size_t i = 0; i < left.fields.size(); ++i) {
-        const Type& leftField = left.fields[i].type;
-        const Type& rightField = right.fields[i].type;
-        if (left.fields[i].name != right.fields[i].name ||
-            !sameAggregateStructTypedefShape(leftField, rightField)) {
-            return false;
-        }
-        if ((leftField.baseKind() == TypeKind::Union || rightField.baseKind() == TypeKind::Union) &&
-            (leftField.baseKind() != rightField.baseKind() ||
-             leftField.packedRanges() != rightField.packedRanges() ||
-             leftField.unionInfo().type_identity != rightField.unionInfo().type_identity)) {
-            return false;
-        }
-    }
-    return true;
 }
 
 static bool aggregatePathElemEqual(const AggregatePathElem& lhs, const AggregatePathElem& rhs) {
@@ -854,7 +786,7 @@ static DFGNode* buildConditionalPredicate(const ConditionalExpressionSyntax& con
     return buildBooleanConditionNode(cond.predicate->conditions[0]->expr, ctx, loc);
 }
 
-// A ?: arm at the merged result width: IEEE 1800-2023 11.4.11 gives the arms the result type,
+// A ?: leaf at the merged result width: IEEE 1800-2023 11.4.11 gives the arms the result type,
 // so a narrower arm is extended by the RESULT sign (an unsigned result zero-extends). The DFG MUX
 // requires arms of the result width.
 static DFGNode* muxArmAtMergedWidth(ExprValue arm, const Type& merged,
@@ -863,71 +795,6 @@ static DFGNode* muxArmAtMergedWidth(ExprValue arm, const Type& merged,
     if (arm.type.packedElementWidth() == merged.packedElementWidth()) return arm.scalar;
     return convertScalarWidth(std::move(arm), merged.packedElementWidth(), isSigned(merged), ctx, loc,
                               isSigned(merged)).scalar;
-}
-
-static ExprValue buildConditionalExprValue(const ConditionalExpressionSyntax& cond,
-                                           ResolutionContext& ctx) {
-    auto loc = resolveSourceLoc(cond, ctx.sm);
-    DFGNode* condNode = buildConditionalPredicate(cond, ctx, loc);
-    ExprValue trueValue = buildExprValue(cond.left, ctx);
-    ExprValue falseValue = buildExprValue(cond.right, ctx);
-
-    if (trueValue.type.hasUnpackedDimensions() || falseValue.type.hasUnpackedDimensions()) {
-        return muxAggregates(condNode, trueValue, falseValue, ctx, loc);
-    }
-    bool trueHasStruct = typeContainsStructValue(trueValue.type);
-    bool falseHasStruct = typeContainsStructValue(falseValue.type);
-    if (trueHasStruct != falseHasStruct) {
-        throw CompilerError("struct/vector assignment is not supported", loc);
-    }
-    if (!trueHasStruct) {
-        if (!trueValue.scalar || !falseValue.scalar) {
-            throw CompilerError("Array-valued expression used where scalar expression is required", loc);
-        }
-        Type mergedType = mergeFrontendDataTypes(trueValue, falseValue, loc);
-        auto* node = ctx.graph.mux(condNode,
-                                   muxArmAtMergedWidth(trueValue, mergedType, ctx, loc),
-                                   muxArmAtMergedWidth(falseValue, mergedType, ctx, loc));
-        node->loc = loc;
-        node->value_width = mergedType.packedElementWidth();
-        return ExprValue{.type = mergedType, .scalar = node, .leaves = {}, .leaf_paths = {}};
-    }
-
-    return muxAggregates(condNode, trueValue, falseValue, ctx, loc);
-}
-
-static bool equivalentUnpackedArrays(const Type& lhs, const Type& rhs, bool exactBounds) {
-    const auto left = lhs.unpackedRanges();
-    const auto right = rhs.unpackedRanges();
-    if (left.empty() || left.size() != right.size()) return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        if (exactBounds ? left[i] != right[i] : left[i].size() != right[i].size()) return false;
-    }
-    const Type a = lhs.withoutUnpackedDimensions();
-    const Type b = rhs.withoutUnpackedDimensions();
-    if (a.isEnum() || b.isEnum()) {
-        if (!a.isEnum() || !b.isEnum() || a.enumInfo().type_identity != b.enumInfo().type_identity) {
-            return false;
-        }
-    }
-    return isSigned(a) == isSigned(b) && sameAggregateStructTypedefShape(a, b);
-}
-
-bool equivalentUnpackedArrayAssignmentTypes(const Type& lhs, const Type& rhs) {
-    if (!lhs.hasUnpackedDimensions() || !rhs.hasUnpackedDimensions()) return false;
-    const auto left = lhs.unpackedRanges();
-    const auto right = rhs.unpackedRanges();
-    if (left.size() != right.size()) return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        if (left[i].size() != right[i].size()) return false;
-    }
-    const Type a = lhs.withoutUnpackedDimensions();
-    const Type b = rhs.withoutUnpackedDimensions();
-    if (a.isUnpackedStruct() || b.isUnpackedStruct() ||
-        a.isEnum() || b.isEnum()) {
-        return equivalentUnpackedArrays(lhs, rhs, false);
-    }
-    return a.packedElementWidth() == b.packedElementWidth() && isSigned(a) == isSigned(b);
 }
 
 bool hasExplicitAggregateArm(const ExpressionSyntax* expr) {
@@ -971,37 +838,48 @@ static ExprValue convertUnpackedArray(ExprValue value, const Type& target, Resol
     return value;
 }
 
+ExprValue convertAggregateAssignment(ExprValue value, const Type& target,
+                                     ResolutionContext& ctx,
+                                     const std::optional<SourceLoc>& loc,
+                                     std::string_view message) {
+    checkAssign(target, value.type, loc, message);
+    if (!target.packed()) return convertUnpackedArray(std::move(value), target, ctx, loc);
+    if (!value.leaves.empty() && value.type.width() == target.width()) {
+        return convertUnpackedArray(std::move(value), target, ctx, loc);
+    }
+    const bool sign = isSigned(value.type);
+    if (!value.scalar) value = structBits(value, ctx, loc);
+    if (value.type.integralSigned() != sign) value.type = value.type.withSign(sign);
+    const Type bits = Type::makeInteger(target.width(), isSigned(target));
+    value = coerceAssignmentExprToWidth(ctx, std::move(value), bits, loc);
+    return buildAggregateLeavesFromScalar(value, target, ctx, loc);
+}
+
 void checkUnpackedExpressionTarget(const ExpressionSyntax* expr, const Type& target,
-                                   ExprValue& value, ResolutionContext& ctx, bool targetSlice) {
+                                   ExprValue& value, ResolutionContext& ctx) {
     if (!expr || !target.hasUnpackedDimensions()) return;
     expr = stripParens(expr);
-    if (expr->kind == SyntaxKind::ConditionalExpression &&
-        !equivalentUnpackedArrays(target, value.type, false)) {
-        throw CompilerError("unpacked array conditional does not match the target type",
-                            resolveSourceLoc(*expr, ctx.sm));
-    }
-    if (expr->kind == SyntaxKind::CastExpression && value.type.hasUnpackedDimensions()) {
-        const auto loc = resolveSourceLoc(*expr, ctx.sm);
-        if (!equivalentUnpackedArrayAssignmentTypes(value.type, target) ||
-            !sameUnpackedShape(value.type.unpackedRanges(), target.unpackedRanges(), targetSlice)) {
-            throw CompilerError("unpacked array cast does not match the target type", loc);
-        }
-        value = convertUnpackedArray(std::move(value), target, ctx, loc);
-    }
+    const bool conditional = expr->kind == SyntaxKind::ConditionalExpression;
+    if (!conditional && !(expr->kind == SyntaxKind::CastExpression && value.type.hasUnpackedDimensions())) return;
+    const auto loc = resolveSourceLoc(*expr, ctx.sm);
+    checkAssign(target, value.type, loc,
+                conditional ? "unpacked array conditional does not match the target type"
+                            : "unpacked array cast does not match the target type");
+    value = convertUnpackedArray(std::move(value), target, ctx, loc);
 }
 
 // One MUX per leaf between two equivalent aggregate values.
 static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
-                               const ExprValue& falseValue, ResolutionContext& ctx,
+                               const ExprValue& falseArm, ResolutionContext& ctx,
                                const std::optional<SourceLoc>& loc) {
+    ExprValue falseValue = falseArm;
     const bool rangeArm = trueValue.range_value || falseValue.range_value;
     const bool array = trueValue.type.hasUnpackedDimensions() || falseValue.type.hasUnpackedDimensions();
-    if (array && (!equivalentUnpackedArrays(trueValue.type, falseValue.type, !rangeArm) ||
-                  !sameUnpackedShape(trueValue.type.unpackedRanges(), falseValue.type.unpackedRanges(),
-                                     rangeArm))) {
+    if (array && !equivalent(trueValue.type, falseValue.type)) {
         throw CompilerError("the arms of ?: are not values of the same unpacked type", loc);
     }
-    if (!array && !sameAggregateStructTypedefShape(trueValue.type, falseValue.type, rangeArm)) {
+    if (array) falseValue = convertUnpackedArray(std::move(falseValue), trueValue.type, ctx, loc);
+    if (!array && !equivalent(trueValue.type, falseValue.type)) {
         throw CompilerError("whole-struct conditional requires matching typedef names", loc);
     }
     if (trueValue.leaves.size() != falseValue.leaves.size() ||
@@ -1013,8 +891,9 @@ static ExprValue muxAggregates(DFGNode* condNode, const ExprValue& trueValue,
     std::vector<Type> leafTypes;
     leaves.reserve(trueValue.leaves.size());
     for (size_t i = 0; i < trueValue.leaves.size(); ++i) {
-        // The arms of a range keep their own numbering; leaves pair by position.
-        if (!rangeArm && !aggregatePathEqual(trueValue.leaf_paths[i], falseValue.leaf_paths[i])) {
+        // Ranges keep their own numbering and packed arms their own member names; both pair
+        // by position.
+        if (!rangeArm && !trueValue.type.packed() && !aggregatePathEqual(trueValue.leaf_paths[i], falseValue.leaf_paths[i])) {
             throw CompilerError("whole-struct conditional leaf path mismatch", loc);
         }
         ExprValue lhsLeaf{.type = trueValue.leaf_types.at(i), .scalar = trueValue.leaves[i],
@@ -1067,7 +946,7 @@ ExprValue buildConditionalExprValueForTarget(
         checkUnpackedExpressionTarget(&cond, targetType, value, ctx);
         return value;
     }
-    if (!targetType.hasStructBaseWithoutUnpackedDimensions()) {
+    if (!targetType.isUnpackedStruct()) {
         throw CompilerError("struct/vector assignment is not supported", loc);
     }
     if (cond.predicate->conditions.size() != 1) {
@@ -1084,7 +963,7 @@ ExprValue buildConditionalExprValueForTarget(
         cond.right, targetType, ctx, loc, allowAggregateScalarBroadcast);
 
     const bool rangeArm = trueValue.range_value || falseValue.range_value;
-    if (!sameAggregateStructTypedefShape(trueValue.type, falseValue.type, rangeArm)) {
+    if (!equivalent(trueValue.type, falseValue.type)) {
         throw CompilerError("whole-struct conditional requires matching typedef names", loc);
     }
     if (trueValue.leaves.size() != falseValue.leaves.size() ||
@@ -1163,16 +1042,19 @@ ExprValue convertScalarWidth(ExprValue value,
 
 // Retypes CONST `node`, typed `from`, to `to` as a conversion: its value, read at `from` with
 // its integral sign (an enum's base sign, IEEE 1800-2023 6.19.3), is truncated or extended to
-// `to`'s width (the node type is width-only). The node keeps its name.
-static void retypeConst(DFGNode* node, const Type& from, const Type& to) {
+// `to`'s width (the node type is width-only). Returns a new node with the same name: `node` may
+// have other readers.
+static DFGNode* retypeConst(const DFGNode* node, const Type& from, const Type& to,
+                            ResolutionContext& ctx) {
     const bool fromSigned = from.integralSigned();
     const BitVectorValue value = node->constValue()
                                      .resized(from.packedElementWidth(), fromSigned)
                                      .resized(to.packedElementWidth(), fromSigned);
-    const std::string name = node->name;
-    node->rewriteToConst(value);
-    node->name = name;
-    node->value_width = to.packedElementWidth();
+    auto* retyped = ctx.graph.constant(value);
+    retyped->name = node->name;
+    retyped->loc = node->loc;
+    retyped->value_width = to.packedElementWidth();
+    return retyped;
 }
 
 static ExprValue retagConstOrReturnValue(ExprValue value,
@@ -1183,9 +1065,9 @@ static ExprValue retagConstOrReturnValue(ExprValue value,
         throw CompilerError("Named-type cast requires a scalar expression", loc);
     }
     if (value.scalar->kind() == DFGOp::CONST && value.type.packedElementWidth() >= targetType.packedElementWidth()) {
-        // A constant at least as wide as the target is retyped in place; the payload is
-        // truncated to the target width so no stale high bits remain.
-        retypeConst(value.scalar, value.type, targetType);
+        // The payload of a constant at least as wide as the target is truncated to the target
+        // width, so no stale high bits remain.
+        value.scalar = retypeConst(value.scalar, value.type, targetType, ctx);
     } else {
         value = convertScalarWidth(std::move(value), targetType.packedElementWidth(), isSigned(targetType),
                                    ctx, loc);
@@ -1227,21 +1109,6 @@ static bool isContextChainKind(SyntaxKind kind) {
 static bool isFoldedLeafKind(SyntaxKind kind) {
     return kind == SyntaxKind::DivideExpression || kind == SyntaxKind::ModExpression ||
            kind == SyntaxKind::PowerExpression;
-}
-
-// A conditional whose arms (through parentheses and nested conditionals) include an arithmetic,
-// bitwise or shift operator, or a constant `/ % **`: its arms share one context width (§11.6.1). A conditional of plain
-// leaves keeps the leaf path (also used for enum and whole-struct arms).
-bool conditionalHasChainArm(const ConditionalExpressionSyntax& cond) {
-    auto armHasChain = [](const ExpressionSyntax* arm) {
-        arm = stripParens(arm);
-        if (arm->kind == SyntaxKind::ConditionalExpression) {
-            return conditionalHasChainArm(arm->as<ConditionalExpressionSyntax>());
-        }
-        return arm->kind != SyntaxKind::UnaryPlusExpression &&
-               (isContextChainKind(arm->kind) || isFoldedLeafKind(arm->kind));
-    };
-    return armHasChain(cond.left) || armHasChain(cond.right);
 }
 
 bool isContextChainRoot(const ExpressionSyntax* expr) {
@@ -1301,11 +1168,13 @@ struct ContextChain {
     std::unordered_map<const ExpressionSyntax*, DFGNode*> conditions;
     std::unordered_map<const ExpressionSyntax*, DFGNode*> shiftCounts;  // self-determined
     std::set<const ExpressionSyntax*> runtimeDivisions;
-    // The context accepts an unpacked aggregate operand (== / !=, a type cast): such a leaf, the
-    // root itself or an arm of a root `?:`, is kept whole in `aggregates` instead of being
-    // rejected as non-integral (emitAggregate). The operand's type is known only once it is built.
+    // The context accepts an unpacked operand (== / !=, a type cast): such a leaf, the root itself
+    // or an arm of a root `?:`, is kept instead of being rejected as non-integral. It has no
+    // width and does not take part in `self`; `hasUnpacked` tells that there is one.
     bool keepAggregates = false;
-    std::unordered_map<const ExpressionSyntax*, ExprValue> aggregates;
+    bool hasUnpacked = false;
+    // The target type of untyped assignment pattern arms.
+    const Type* patternType = nullptr;
     bool chainSigned = false;
     bool hasRightShift = false;
     // The leaves' combined self type (ieee::selfArithmetic over every leaf): its width is the
@@ -1350,8 +1219,7 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, bool
                 return;
             }
             case ieee::OperatorForm::Unary:
-                collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain,
-                                    expr->kind != SyntaxKind::UnaryPlusExpression);
+                collectContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain, true);
                 return;
             case ieee::OperatorForm::Conditional: {
                 const auto& cond = expr->as<ConditionalExpressionSyntax>();
@@ -1429,13 +1297,21 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, bool
             return;
         }
         default: {
-            ExprValue leaf = buildExprValue(expr, ctx);
-            if (chain.keepAggregates && !scalarOperands &&
-                (leaf.type.isUnpackedStruct() || leaf.type.hasUnpackedDimensions())) {
-                chain.aggregates.emplace(expr, std::move(leaf));
+            const bool pattern = !scalarOperands && chain.patternType &&
+                expr->kind == SyntaxKind::AssignmentPatternExpression &&
+                !expr->as<AssignmentPatternExpressionSyntax>().type;
+            ExprValue leaf = pattern
+                ? buildValueForTargetType(expr, *chain.patternType, ctx,
+                                          resolveSourceLoc(*expr, ctx.sm), false)
+                : buildExprValue(expr, ctx);
+            if (!leaf.type.packed()) {
+                if (!chain.keepAggregates || scalarOperands) {
+                    leaf = scalarizeExprValue(std::move(leaf), resolveSourceLoc(*expr, ctx.sm), ctx);
+                }
+                chain.hasUnpacked = true;
+                chain.leaves.emplace(expr, ContextChain::Leaf{std::move(leaf), std::nullopt});
                 return;
             }
-            leaf = scalarizeExprValue(std::move(leaf), resolveSourceLoc(*expr, ctx.sm), ctx);
             const Type leafSelf = Type::makeInteger(leaf.type.packedElementWidth(), leaf.type.integralSigned());
             chain.addLeaf(expr, ContextChain::Leaf{std::move(leaf), std::nullopt}, leafSelf);
             return;
@@ -1453,15 +1329,24 @@ BitVectorValue foldedLeafValue(const ExpressionSyntax* expr, const ContextChain&
         .resized(chain.width, chain.chainSigned);
 }
 
-DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
+// The value of `expr` with its type. The context gives an operand only a width and a sign
+// (§11.6.1, §11.8.1): an operator returns a vector of them, a leaf that already has the width and a
+// `?:` over two values of one type keep that type.
+ExprValue emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
     expr = stripParens(expr);
     auto& ctx = chain.ctx;
     const auto loc = resolveSourceLoc(*expr, ctx.sm);
-    const Type opType = Type::makeInteger(chain.width, chain.chainSigned);
+    // Not built for a chain of unpacked values only, which has no width.
+    auto opType = [&] { return Type::makeVector(chain.width, chain.chainSigned); };
     auto finish = [&](DFGNode* node) {
-        node->value_width = opType.packedElementWidth();
+        node->value_width = chain.width;
         node->loc = loc;
         return node;
+    };
+    auto vector = [&](DFGNode* node) { return scalarValue(opType(), finish(node)); };
+    auto bits = [&](const ExpressionSyntax* operand) {
+        return scalarizeExprValue(emitContextChain(operand, chain),
+                                  resolveSourceLoc(*stripParens(operand), ctx.sm), ctx).scalar;
     };
     if (chain.runtimeDivisions.contains(expr)) {
         const auto& binary = expr->as<BinaryExpressionSyntax>();
@@ -1486,14 +1371,14 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
         }
         int shift = 0;
         while (!divisor.getBit(shift)) ++shift;
-        DFGNode* lhs = emitContextChain(binary.left, chain);
+        DFGNode* lhs = bits(binary.left);
         if (shift == 0) {
-            return divide ? lhs : finish(ctx.graph.constant(mask));
+            return scalarValue(opType(), divide ? lhs : finish(ctx.graph.constant(mask)));
         }
         auto* maskNode = finish(ctx.graph.constant(mask));
         auto* count = ctx.graph.constant(shift);
         if (!chain.chainSigned) {
-            return finish(divide ? ctx.graph.shr(lhs, count)
+            return vector(divide ? ctx.graph.shr(lhs, count)
                                  : ctx.graph.bitwiseAnd(lhs, maskNode));
         }
         // Arithmetic shift rounds down. Bias negative dividends by 2**shift - 1
@@ -1505,67 +1390,70 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
         auto* bias = finish(ctx.graph.mux(negative, maskNode, zero));
         auto* adjusted = finish(ctx.graph.add(lhs, bias));
         auto* quotient = finish(ctx.graph.asr(adjusted, count));
-        if (divide) return quotient;
-        return finish(ctx.graph.sub(lhs, finish(ctx.graph.shl(quotient, count))));
+        if (divide) return scalarValue(opType(), quotient);
+        return vector(ctx.graph.sub(lhs, finish(ctx.graph.shl(quotient, count))));
     }
     if (isContextChainKind(expr->kind)) {
         switch (*ieee::operatorForm(expr->kind)) {
             case ieee::OperatorForm::Arithmetic: {
                 const auto& binary = expr->as<BinaryExpressionSyntax>();
-                DFGNode* lhs = emitContextChain(binary.left, chain);
-                DFGNode* rhs = emitContextChain(binary.right, chain);
+                DFGNode* lhs = bits(binary.left);
+                DFGNode* rhs = bits(binary.right);
                 switch (expr->kind) {
-                    case SyntaxKind::AddExpression: return finish(ctx.graph.add(lhs, rhs));
-                    case SyntaxKind::SubtractExpression: return finish(ctx.graph.sub(lhs, rhs));
-                    case SyntaxKind::MultiplyExpression: return finish(ctx.graph.mul(lhs, rhs));
-                    case SyntaxKind::BinaryAndExpression: return finish(ctx.graph.bitwiseAnd(lhs, rhs));
-                    case SyntaxKind::BinaryOrExpression: return finish(ctx.graph.bitwiseOr(lhs, rhs));
-                    case SyntaxKind::BinaryXorExpression: return finish(ctx.graph.bitwiseXor(lhs, rhs));
-                    case SyntaxKind::BinaryXnorExpression: return finish(ctx.graph.bitwiseXnor(lhs, rhs));
+                    case SyntaxKind::AddExpression: return vector(ctx.graph.add(lhs, rhs));
+                    case SyntaxKind::SubtractExpression: return vector(ctx.graph.sub(lhs, rhs));
+                    case SyntaxKind::MultiplyExpression: return vector(ctx.graph.mul(lhs, rhs));
+                    case SyntaxKind::BinaryAndExpression: return vector(ctx.graph.bitwiseAnd(lhs, rhs));
+                    case SyntaxKind::BinaryOrExpression: return vector(ctx.graph.bitwiseOr(lhs, rhs));
+                    case SyntaxKind::BinaryXorExpression: return vector(ctx.graph.bitwiseXor(lhs, rhs));
+                    case SyntaxKind::BinaryXnorExpression: return vector(ctx.graph.bitwiseXnor(lhs, rhs));
                     default: break;
                 }
                 break;
             }
             case ieee::OperatorForm::Shift: {
                 const auto& binary = expr->as<BinaryExpressionSyntax>();
-                DFGNode* lhs = emitContextChain(binary.left, chain);
+                DFGNode* lhs = bits(binary.left);
                 DFGNode* count = chain.shiftCounts.at(expr);
                 switch (expr->kind) {
                     case SyntaxKind::LogicalShiftLeftExpression:
                     case SyntaxKind::ArithmeticShiftLeftExpression:
-                        return finish(ctx.graph.shl(lhs, count));
+                        return vector(ctx.graph.shl(lhs, count));
                     case SyntaxKind::LogicalShiftRightExpression:
-                        return finish(ctx.graph.shr(lhs, count));
+                        return vector(ctx.graph.shr(lhs, count));
                     default:
                         // `>>>` is arithmetic only in a signed chain (§11.4.10).
-                        return finish(chain.chainSigned ? ctx.graph.asr(lhs, count)
+                        return vector(chain.chainSigned ? ctx.graph.asr(lhs, count)
                                                         : ctx.graph.shr(lhs, count));
                 }
             }
             case ieee::OperatorForm::Unary: {
-                DFGNode* operand =
-                    emitContextChain(expr->as<PrefixUnaryExpressionSyntax>().operand, chain);
+                DFGNode* operand = bits(expr->as<PrefixUnaryExpressionSyntax>().operand);
                 switch (expr->kind) {
                     case SyntaxKind::UnaryMinusExpression:
-                        return finish(ctx.graph.unaryNegate(operand));
+                        return vector(ctx.graph.unaryNegate(operand));
                     case SyntaxKind::UnaryBitwiseNotExpression:
-                        return finish(ctx.graph.bitwiseNot(operand));
+                        return vector(ctx.graph.bitwiseNot(operand));
                     default:
-                        return operand;  // unary plus
+                        return scalarValue(opType(), operand);  // unary plus
                 }
             }
             case ieee::OperatorForm::Conditional: {
                 const auto& cond = expr->as<ConditionalExpressionSyntax>();
-                auto lit = chain.leaves.find(stripParens(cond.left));
-                auto rit = chain.leaves.find(stripParens(cond.right));
-                if (lit != chain.leaves.end() && rit != chain.leaves.end() &&
-                    lit->second.value && rit->second.value) {
-                    // Arms of mismatched enum types are an error, as in the self-determined build.
-                    (void)mergeFrontendDataTypes(lit->second.value.value(), rit->second.value.value(), loc);
+                const ExprValue t = emitContextChain(cond.left, chain);
+                const ExprValue f = emitContextChain(cond.right, chain);
+                DFGNode* condition = chain.conditions.at(expr);
+                // How equivalent packed values are split into leaves is a storage question.
+                const bool sameSplit = !t.leaves.empty() && equivalent(t.type, f.type) &&
+                    std::ranges::equal(t.leaf_types, f.leaf_types, {}, &Type::packedElementWidth,
+                                       &Type::packedElementWidth);
+                if (sameSplit || !t.type.packed() || !f.type.packed()) {
+                    return muxAggregates(condition, t, f, ctx, loc);
                 }
-                DFGNode* t = emitContextChain(cond.left, chain);
-                DFGNode* f = emitContextChain(cond.right, chain);
-                return finish(ctx.graph.mux(chain.conditions.at(expr), t, f));
+                ExprValue value = vector(ctx.graph.mux(condition,
+                    scalarizeExprValue(t, loc, ctx).scalar, scalarizeExprValue(f, loc, ctx).scalar));
+                if (sameType(t.type, f.type)) value.type = t.type;
+                return value;
             }
             default:
                 break;
@@ -1579,10 +1467,7 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
                 throw CompilerError("[BUG] context chain leaf was not built", loc);
             }
             if (it->second.folded) {
-                auto* node = ctx.graph.constant(foldedLeafValue(expr, chain));
-                node->value_width = opType.packedElementWidth();
-                node->loc = loc;
-                return node;
+                return vector(ctx.graph.constant(foldedLeafValue(expr, chain)));
             }
             if (it->second.literal) {
                 const BitVectorValue& own = *it->second.literal;
@@ -1590,31 +1475,14 @@ DFGNode* emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
                     ? (own.isZero() ? BitVectorValue::zero(chain.width, chain.chainSigned)
                                     : BitVectorValue::ones(chain.width, chain.chainSigned))
                     : own.resized(chain.width, chain.chainSigned);
-                auto* node = ctx.graph.constant(wanted);
-                node->value_width = opType.packedElementWidth();
-                node->loc = loc;
-                return node;
+                return vector(ctx.graph.constant(wanted));
             }
-            return convertOperandToContext(it->second.value.value(), chain.width, chain.chainSigned, ctx,
-                                           loc).scalar;
+            ExprValue value = it->second.value.value();
+            if (!value.type.packed() || (!value.fill_literal && value.type.width() == chain.width)) return value;
+            return convertOperandToContext(scalarizeExprValue(std::move(value), loc, ctx),
+                                           chain.width, chain.chainSigned, ctx, loc);
         }
     }
-}
-
-// The value of a collected chain that has aggregate leaves: the leaf itself, or the `?:` over
-// them. Anything else mixes an unpacked aggregate with an integral value.
-ExprValue emitAggregate(const ExpressionSyntax* expr, ContextChain& chain) {
-    expr = stripParens(expr);
-    if (auto it = chain.aggregates.find(expr); it != chain.aggregates.end()) return it->second;
-    const auto loc = resolveSourceLoc(*expr, chain.ctx.sm);
-    if (expr->kind != SyntaxKind::ConditionalExpression) {
-        throw CompilerError("an unpacked struct or array cannot be combined with an integral "
-                            "operand (IEEE 1800-2023 7.2.1)", loc);
-    }
-    const auto& cond = expr->as<ConditionalExpressionSyntax>();
-    const ExprValue trueValue = emitAggregate(cond.left, chain);
-    const ExprValue falseValue = emitAggregate(cond.right, chain);
-    return muxAggregates(chain.conditions.at(expr), trueValue, falseValue, chain.ctx, loc);
 }
 
 // Builds `expr` as one chain. `contextWidth` is the width of the context; without one the chain is
@@ -1623,32 +1491,26 @@ ExprValue emitAggregate(const ExpressionSyntax* expr, ContextChain& chain) {
 // `keepAggregates`: the context accepts an unpacked aggregate, returned as such.
 static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> contextWidth,
                             ResolutionContext& ctx, bool operandsSigned,
-                            bool keepAggregates = false) {
+                            bool keepAggregates = false, const Type* patternType = nullptr) {
     const auto loc = resolveSourceLoc(*expr, ctx.sm);
     ContextChain chain{.ctx = ctx, .width = 0};
     chain.keepAggregates = keepAggregates;
+    chain.patternType = patternType;
     collectContextChain(expr, chain, false);
-    if (!chain.aggregates.empty()) return emitAggregate(expr, chain);
     chain.chainSigned = operandsSigned && chain.allSigned();
     const int resultWidth = contextWidth ? *contextWidth : chain.maxWidth();
-    if (resultWidth <= 0) {
+    if (resultWidth <= 0 && !chain.hasUnpacked) {
         throw CompilerError("context-determined expression has no width", loc);
     }
     // +-*&|^~ and left shifts are exact at the context width (their low bits depend only on low
     // operand bits). A right shift needs the operand bits above it, so a chain with one is
     // evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
     chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
-    DFGNode* root = emitContextChain(expr, chain);
-    const Type result = Type::makeVector(resultWidth, chain.chainSigned);
-    if (!root->hasWidth() || root->width() != result.packedElementWidth()) {
-        // A right-shift chain is truncated to the context width (a passthrough leaf is already
-        // W wide; node types are width-only, so a sign difference needs no node).
-        auto* truncated = ctx.graph.slice(root, result.packedElementWidth() - 1, 0);
-        truncated->value_width = result.packedElementWidth();
-        if (root->loc) truncated->loc = root->loc;
-        root = truncated;
-    }
-    return ExprValue{.type = result, .scalar = root, .leaves = {}, .leaf_paths = {}};
+    ExprValue root = emitContextChain(expr, chain);
+    if (!root.type.packed() || root.type.width() == resultWidth) return root;
+    // A right-shift chain is truncated to the context width.
+    const auto rootLoc = root.scalar->loc;
+    return convertScalarWidth(std::move(root), resultWidth, chain.chainSigned, ctx, rootLoc);
 }
 
 }  // namespace
@@ -1683,7 +1545,14 @@ static size_t addRoot(SharedContextState& st, const ExpressionSyntax* root, bool
     r.chain.reset(new ContextChain{.ctx = st.ctx, .width = 0});
     r.chain->keepAggregates = keepAggregates;
     collectContextChain(root, *r.chain, false);
-    if (!r.chain->aggregates.empty()) r.aggregate = emitAggregate(root, *r.chain);
+    if (r.chain->hasUnpacked) {
+        r.chain->width = r.chain->maxWidth();
+        r.aggregate = emitContextChain(root, *r.chain);
+    } else if (auto it = r.chain->leaves.find(stripParens(root));
+               it != r.chain->leaves.end() && it->second.value && it->second.value->type.hasPackedStructBase()) {
+        // A comparison reads the bits of its operands (bareLeaf, constantValue).
+        it->second.value = scalarizeExprValue(*it->second.value, resolveSourceLoc(*it->first, st.ctx.sm), st.ctx);
+    }
     st.roots.push_back(std::move(r));
     return st.roots.size() - 1;
 }
@@ -1861,26 +1730,18 @@ DFGNode* SharedContext::emit(size_t i) {
     type();
     auto& r = state_->roots.at(i);
     if (!r.chain) throw CompilerError("[BUG] SharedContext::emit of a typed root", std::nullopt);
-    if (!r.emitted) r.emitted = emitContextChain(r.expr, *r.chain);
+    if (!r.emitted) {
+        r.emitted = scalarizeExprValue(emitContextChain(r.expr, *r.chain),
+                                       resolveSourceLoc(*r.expr, state_->ctx.sm), state_->ctx).scalar;
+    }
     return r.emitted;
 }
 
 enum class CompareKind { Eq, Ne, Lt, Le, Gt, Ge };
 
-static const char* compareSymbol(CompareKind kind) {
-    switch (kind) {
-        case CompareKind::Eq: return "==";
-        case CompareKind::Ne: return "!=";
-        case CompareKind::Lt: return "<";
-        case CompareKind::Le: return "<=";
-        case CompareKind::Gt: return ">";
-        default: return ">=";
-    }
-}
-
 // One comparison between roots `li` and `ri` of `sc`, evaluated in the shared context (W, S): both
 // operands are converted to W by S (§11.8.2) and compared as S says. Enum operands compare by
-// value, as their base integral type (§6.19.3); two different enum types are rejected.
+// value, as their base integral type (§6.19.4).
 // A leaf compared with a constant that fits the leaf's own width is compared at that width: the
 // extension by S is order-preserving, so the result is the same with no extension node. A
 // constant that does not fit never equals the leaf (== is 0, != is 1).
@@ -1891,12 +1752,6 @@ static DFGNode* emitComparison(SharedContext& sc, CompareKind kind, size_t li, s
     const ExprValue* rleaf = sc.bareLeaf(ri);
     const bool lEnum = lleaf && lleaf->type.isEnum();
     const bool rEnum = rleaf && rleaf->type.isEnum();
-    if (lEnum && rEnum && lleaf->type.enumInfo().type_name != rleaf->type.enumInfo().type_name) {
-        throw CompilerError(std::format("Type error: cannot compare '{}' and '{}' with {}",
-                                        lleaf->type.enumInfo().type_name,
-                                        rleaf->type.enumInfo().type_name, compareSymbol(kind)),
-                            loc);
-    }
     const bool enumInvolved = lEnum || rEnum;
     const bool equality = kind == CompareKind::Eq || kind == CompareKind::Ne;
     const Type one = ieee::selfOneBit();
@@ -2032,11 +1887,19 @@ static DFGNode* emitAggregateEquality(const ExprValue* lhs, const ExprValue* rhs
                                       ResolutionContext& ctx,
                                       const std::optional<SourceLoc>& loc) {
     if ((lhs && lhs->type.hasUnpackedDimensions()) || (rhs && rhs->type.hasUnpackedDimensions())) {
-        if (!lhs || !rhs || !equivalentUnpackedArrays(lhs->type, rhs->type, false)) {
+        if (!lhs || !rhs || !equivalent(lhs->type, rhs->type)) {
             throw CompilerError("unpacked array equality requires equivalent operand types", loc);
         }
     } else {
         requireComparableStructs(lhs ? &lhs->type : nullptr, rhs ? &rhs->type : nullptr, loc);
+    }
+    std::optional<ExprValue> reshaped;
+    if (lhs->type.hasUnpackedDimensions() &&
+        !std::ranges::equal(lhs->leaf_types, rhs->leaf_types, [](const Type& a, const Type& b) {
+            return a.width() == b.width();
+        })) {
+        reshaped = convertUnpackedArray(*rhs, lhs->type, ctx, loc);
+        rhs = &*reshaped;
     }
     if (lhs->leaves.empty() || lhs->leaves.size() != rhs->leaves.size()) {
         throw CompilerError("[BUG] unpacked struct comparison operands have different leaf shapes",
@@ -2074,7 +1937,7 @@ ExprValue buildScalarInContext(const ExpressionSyntax* expr, const Type& W,
         throw CompilerError("[BUG] buildScalarInContext on an expression that is not a "
                             "context-determined chain", loc);
     }
-    return buildChain(expr, W.packedElementWidth(), ctx, operandsSigned);
+    return scalarizeExprValue(buildChain(expr, W.packedElementWidth(), ctx, operandsSigned), loc, ctx);
 }
 
 ExprValue buildSelfDeterminedChain(const ExpressionSyntax* expr, ResolutionContext& ctx) {
@@ -2098,27 +1961,26 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
     int targetWidth = targetType ? targetType->packedElementWidth() : 0;
     bool targetSigned = targetType ? isSigned(*targetType) : false;
     if (!expr || targetWidth <= 0) return value;
+    if (targetType) {
+        if (targetType->packed() && targetType->isEnum()) {
+            checkAssign(*targetType, value.type, loc, std::format(
+                "Type error: cannot assign integer to enum type '{}' without cast",
+                targetType->enumInfo().type_name));
+        } else {
+            checkAssign(*targetType, value.type, loc);
+        }
+    }
 
     if (expr->kind() == DFGOp::CONST) {
-        if (targetType && targetType->isEnum()) {
-            if (!value.type.isEnum() ||
-                value.type.enumInfo().type_name != targetType->enumInfo().type_name) {
-                throw CompilerError(std::format(
-                    "Type error: cannot assign integer to enum type '{}' without cast",
-                    targetType->enumInfo().type_name), loc);
-            }
-        }
-        // The value is resized by the constant's OWN sign (§10.7); retyping in place reads the
-        // raw bits at the new width (zero-extended). When the two agree the node is retyped
-        // as before; otherwise a fresh CONST carries the correct value (the original may be
-        // shared with other readers, so it is left untouched).
+        // The value is resized by the constant's OWN sign (§10.7). The node is reused only if it
+        // already has the target width and value; otherwise a fresh CONST carries the value (the
+        // original may be shared with other readers, so it is never changed).
         const Type newType = targetType ? *targetType : Type::makeInteger(targetWidth, targetSigned);
         const bool ownSigned = value.type.integralSigned();
         // Read at the value's visible width: the stored payload may carry stale high bits.
         const BitVectorValue own = value.type.packedElementWidth() > 0
             ? expr->constValue().resized(value.type.packedElementWidth(), false)
             : expr->constValue();
-        const BitVectorValue inPlace = own.resized(targetWidth, false);
         // A fill literal ('0/'1) fills the target at its full width (its width is
         // context-determined). Identified by the syntax-set flag, never by the stored bits (a
         // cast can leave stale high bits).
@@ -2126,13 +1988,14 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
             ? (own.isZero() ? BitVectorValue::zero(targetWidth, false)
                             : BitVectorValue::ones(targetWidth, false))
             : own.resized(targetWidth, ownSigned);
-        if (wanted.toHexString() == inPlace.toHexString()) {
-            expr->value_width = newType.packedElementWidth();
+        if (expr->hasWidth() && expr->width() == targetWidth &&
+            wanted.toHexString() == own.resized(targetWidth, false).toHexString()) {
             value.type = newType;
             return value;
         }
         auto* fresh = ctx.graph.constant(wanted);
         fresh->value_width = newType.packedElementWidth();
+        fresh->name = expr->name;
         fresh->loc = expr->loc;
         value.scalar = fresh;
         value.type = newType;
@@ -2162,22 +2025,6 @@ ExprValue coerceAssignmentExprToWidth(ResolutionContext& ctx,
         expr = truncated;
         value.scalar = expr;
         value.type = Type::makeInteger(targetWidth, targetSigned);
-    }
-
-    if (targetType && targetType->isEnum()) {
-        if (value.type.packedElementWidth() != targetWidth) {
-            throw CompilerError(std::format(
-                "Type error: cast width mismatch: source is {} bits, target '{}' is {} bits",
-                value.type.packedElementWidth(), targetType->enumInfo().type_name, targetWidth), loc);
-        }
-        if (!value.type.isEnum() ||
-            value.type.enumInfo().type_name != targetType->enumInfo().type_name) {
-            throw CompilerError(std::format(
-                "Type error: cannot assign integer to enum type '{}' without cast",
-                targetType->enumInfo().type_name), loc);
-        }
-        value.type = *targetType;
-        return value;
     }
 
     if (targetType && value.type.packedElementWidth() > 0 && value.type.packedElementWidth() < targetWidth) {
@@ -2286,7 +2133,7 @@ static ExprValue buildUnpackedStructCast(const ExpressionSyntax* operand, const 
                                               castType, ctx, loc);
     }
     ExprValue inner = buildCastOperand(operand, std::nullopt, ctx);
-    if (castType.isUnpackedStruct() && sameAggregateStructTypedefShape(inner.type, castType) &&
+    if (castType.isUnpackedStruct() && sameType(inner.type, castType) &&
         !inner.leaves.empty()) {
         return inner;
     }
@@ -2389,7 +2236,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
 
         const int sourceWidth = inner.type.packedElementWidth();
         if (inner.scalar->kind() == DFGOp::CONST) {
-            retypeConst(inner.scalar, inner.type, castType);
+            inner.scalar = retypeConst(inner.scalar, inner.type, castType, ctx);
         } else if (sourceWidth > castType.packedElementWidth()) {
             auto* highNode = ctx.graph.constant(castType.packedElementWidth() - 1);
             auto* lowNode = ctx.graph.constant(0);
@@ -2421,7 +2268,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
         inner.fill_literal = false;
         Type newType = inner.type.integerWithSign(makeSigned);
         if (inner.scalar->kind() == DFGOp::CONST) {
-            retypeConst(inner.scalar, inner.type, newType);
+            inner.scalar = retypeConst(inner.scalar, inner.type, newType, ctx);
         }
         inner.type = newType;
         return inner;
@@ -2438,7 +2285,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                 ExprValue inner = buildScalarExprValue(arg, ctx);
                 Type newType = inner.type.integerWithSign(makeSigned);
                 if (inner.scalar->kind() == DFGOp::CONST) {
-                    retypeConst(inner.scalar, inner.type, newType);
+                    inner.scalar = retypeConst(inner.scalar, inner.type, newType, ctx);
                 }
                 inner.type = newType;
                 return inner;
@@ -2448,8 +2295,7 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
 
     if (expr->kind == SyntaxKind::ConditionalExpression) {
         const auto& cond = expr->as<ConditionalExpressionSyntax>();
-        if (conditionalHasChainArm(cond)) return buildSelfDeterminedChain(expr, ctx);
-        return buildConditionalExprValue(cond, ctx);
+        return buildChain(expr, std::nullopt, ctx, true, true);
     }
 
     if (expr->kind == SyntaxKind::AssignmentPatternExpression) {
@@ -2671,8 +2517,9 @@ static std::optional<ExprValue> defaultOfStructType(const ExpressionSyntax* defa
         return buildValueForTargetType(defaultExpr, type, ctx, loc, true);
     }
     ExprValue value = buildExprValue(defaultExpr, ctx);
-    if (!sameAggregateStructTypedefShape(value.type, type, value.range_value)) return std::nullopt;
-    return value;
+    if (value.type.packed()) return std::nullopt;
+    checkAssign(type, value.type, loc);
+    return convertUnpackedArray(std::move(value), type, ctx, loc);
 }
 
 static ExprValue buildMemberDefault(const ExpressionSyntax* expr, const Type& type,
@@ -2686,7 +2533,10 @@ static ExprValue buildMemberDefault(const ExpressionSyntax* expr, const Type& ty
         return buildValueForTargetType(expr, type, ctx, loc, true);
     }
     ExprValue whole = buildExprValue(expr, ctx);
-    if (sameAggregateStructTypedefShape(whole.type, type, whole.range_value)) return whole;
+    if (!whole.type.packed()) {
+        checkAssign(type, whole.type, loc);
+        return convertUnpackedArray(std::move(whole), type, ctx, loc);
+    }
 
     const ExprValue element = buildMemberDefault(expr, type.arrayElementType(), patternExpr, ctx, loc);
     std::vector<DFGNode*> leaves;
@@ -2939,10 +2789,9 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             return buildAssignmentPatternExprValueForTarget(
                 expr->as<AssignmentPatternExpressionSyntax>(), targetType, ctx, loc);
         }
-        if ((targetType.hasStructBase() || targetType.hasUnpackedDimensions()) &&
-            expr->kind == SyntaxKind::ConditionalExpression &&
-            !(targetType.hasPackedStructBase() && !targetType.hasUnpackedDimensions() &&
-              conditionalHasChainArm(expr->as<ConditionalExpressionSyntax>()))) {
+        // Only unpacked arms take the target type one by one; a packed `?:` is one value below.
+        if ((targetType.isUnpackedStruct() || targetType.hasUnpackedDimensions()) &&
+            expr->kind == SyntaxKind::ConditionalExpression) {
             return buildConditionalExprValueForTarget(
                 expr->as<ConditionalExpressionSyntax>(),
                 targetType,
@@ -2954,58 +2803,41 @@ ExprValue buildValueForTargetType(const ExpressionSyntax* expr,
             isContextChainRoot(expr)) {
             // An arithmetic / bitwise chain is an integral value: evaluated at the struct's
             // width as an unsigned vector (§11.6.1), as the cast path does.
-            ExprValue inContext = buildScalarInContext(
-                expr, Type::makeInteger(targetType.packedElementWidth(), false), ctx);
+            ExprValue inContext = buildChain(expr, targetType.packedElementWidth(), ctx, true,
+                                             false, &targetType);
+            if (!inContext.leaves.empty()) {
+                return convertAggregateAssignment(std::move(inContext), targetType, ctx, loc,
+                                                  "struct/vector assignment is not supported");
+            }
             ExprValue coerced = coerceAssignmentExprToWidth(
                 ctx, std::move(inContext), Type::makeInteger(targetType.packedElementWidth(), false), loc);
             return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
         }
         ExprValue value = buildExprValue(expr, ctx);
         checkUnpackedExpressionTarget(expr, targetType, value, ctx);
-        if (!sameAggregateStructTypedefShape(value.type, targetType, value.range_value)) {
-            bool rhsStructAggregate = typeContainsStructValue(value.type);
-            if (rhsStructAggregate) {
-                throw CompilerError("whole-struct assignment requires matching typedef names", loc);
-            }
-            if (targetType.hasPackedStructBase() && !targetType.hasUnpackedDimensions() &&
-                (allowAggregateScalarBroadcast || targetType.hasPackedDimensions()) &&
-                value.scalar && value.leaves.empty() && !value.type.usesAggregateStorage()) {
-                // Packed aggregate (packed struct or packed array of structs):
-                // an integral value is the whole member value, coerced to its
-                // width, never broadcast per leaf. The flag marks an assignment
-                // pattern item context; a plain scalar assigned to a packed
-                // struct (e.g. a port connection) is still rejected below.
-                ExprValue coerced = coerceAssignmentExprToWidth(
-                    ctx, std::move(value), Type::makeInteger(targetType.packedElementWidth(), false), loc);
-                return buildAggregateLeavesFromScalar(coerced, targetType, ctx, loc);
-            }
-            if (targetType.isUnpackedStruct()) {
-                // No bit pattern: only a `default:` item descends (buildStructLiteralExprValue).
-                throw CompilerError(
-                    "an integral value cannot initialize unpacked struct '" +
-                        targetType.structInfo().type_name + "' (IEEE 1800-2023 7.2.1)",
-                    loc);
-            }
-            if (allowAggregateScalarBroadcast && targetType.hasStructBase() && !targetType.hasUnpackedDimensions()) {
-                return buildBroadcastValueFromScalar(value, targetType, ctx, loc);
-            }
-            throw CompilerError("struct/vector assignment is not supported", loc);
+        if (targetType.isUnpackedStruct()) {
+            checkAssign(targetType, value.type, loc,
+                        value.type.packed()
+                            ? "an integral value cannot initialize unpacked struct '" +
+                                  targetType.structInfo().type_name + "' (IEEE 1800-2023 7.2.1)"
+                            : "whole-struct assignment requires matching typedef names");
+        } else {
+            checkAssign(targetType, value.type, loc, "struct/vector assignment is not supported");
         }
-        if (targetType.hasStructBase() && value.scalar && value.leaves.empty()) {
-            return buildAggregateLeavesFromScalar(value, targetType, ctx, loc);
+        if (!targetType.packed()) {
+            if (sameType(value.type, targetType) && !value.range_value) return value;
+            return convertUnpackedArray(std::move(value), targetType, ctx, loc);
         }
-        if (value.range_value) {
-            // The value takes the target's numbering.
-            if (!value.leaves.empty()) {
-                std::vector<AggregateLeafBinding> plan;
-                collectAggregateLeafPlan(targetType, "", {}, plan);
-                value.leaf_paths.clear();
-                for (const auto& leaf : plan) value.leaf_paths.push_back(leaf.path);
-            }
-            value.type = targetType;
-            value.range_value = false;
+        // Leaves split as the target's are stay leaves.
+        if (!value.leaves.empty() && value.type.width() == targetType.width()) {
+            return convertUnpackedArray(std::move(value), targetType, ctx, loc);
         }
-        return value;
+        const bool sourceSigned = isSigned(value.type);
+        if (!value.scalar) value = structBits(value, ctx, loc);
+        value.type = value.type.withSign(sourceSigned);
+        const Type bits = Type::makeInteger(targetType.packedElementWidth(), isSigned(targetType));
+        value = coerceAssignmentExprToWidth(ctx, std::move(value), bits, loc);
+        return buildAggregateLeavesFromScalar(value, targetType, ctx, loc);
     }
 
     if (targetType.hasPackedDimensions() && !targetType.hasStructBase() &&
@@ -3235,24 +3067,13 @@ ExprValue buildAssignmentPatternExprValueForTarget(
     if (!patternExpr.type) return buildAssignmentPattern(patternExpr, targetType, ctx, loc);
     const Type prefix = resolveType(*patternExpr.type, ctx.params, ctx.constScope(),
                                     &ctx.pkgRegistry, &ctx.sm);
-    if (targetType.hasUnpackedDimensions() || prefix.hasUnpackedDimensions()) {
-        if (!equivalentUnpackedArrayAssignmentTypes(prefix, targetType)) {
-            throw CompilerError("assignment pattern prefix does not match the array type",
-                                resolveSourceLoc(patternExpr, ctx.sm));
-        }
-        return convertUnpackedArray(buildAssignmentPattern(patternExpr, prefix, ctx, loc),
-                                     targetType, ctx, loc);
-    }
-    if (sameAggregateStructTypedefShape(prefix, targetType)) {
-        ExprValue value = buildAssignmentPattern(patternExpr, prefix, ctx, loc);
-        value.type = targetType;
-        return value;
-    }
-    if (prefix.isUnpackedStruct() || targetType.isUnpackedStruct() ||
-        (!targetType.hasStructBase() && targetType.packedRanges().size() == 1)) {
-        throw CompilerError("whole-struct assignment requires matching typedef names", loc);
-    }
+    checkAssign(targetType, prefix, resolveSourceLoc(patternExpr, ctx.sm),
+                "assignment pattern prefix does not match the target type");
     ExprValue value = buildAssignmentPattern(patternExpr, prefix, ctx, loc);
+    if (sameType(prefix, targetType)) return value;
+    if (targetType.hasUnpackedDimensions()) {
+        return convertUnpackedArray(std::move(value), targetType, ctx, loc);
+    }
     if (prefix.hasPackedStructBase()) {
         value = structBits(value, ctx, loc);
         value.type = value.type.integerWithSign(isSigned(prefix));
@@ -3618,8 +3439,7 @@ ExprValue buildExprScalarImpl(
 }
 
 
-// A CONST scalar is retyped in place by coerceAssignmentExprToWidth, so each field of a broadcast
-// takes its own copy; a non-constant node is only read.
+// Each field of a broadcast takes its own copy of a CONST; a non-constant node is only read.
 static ExprValue freshScalarCopy(const ExprValue& value, ResolutionContext& ctx) {
     ExprValue copy = value;
     if (copy.scalar && copy.scalar->kind() == DFGOp::CONST) {

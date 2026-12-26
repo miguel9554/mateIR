@@ -166,15 +166,15 @@ struct_array_field_access PASS
 struct_array_whole_assign PASS
 struct_unknown_field_fail FAIL Unknown field 'bad' on struct type
 struct_whole_assign_phase2_fail PASS
-struct_typedef_mismatch_fail FAIL whole-struct assignment requires matching typedef names
-struct_package_typedef_mismatch_fail FAIL whole-struct assignment requires matching typedef names
-struct_package_port_typedef_mismatch_fail FAIL whole-struct assignment requires matching typedef names
+struct_typedef_mismatch PASS
+struct_package_typedef_mismatch PASS
+struct_package_port_typedef_mismatch PASS
 struct_conditional_expr PASS
 struct_if_branch_merge PASS
 struct_case_branch_merge PASS
 struct_field_dq_comb PASS
 struct_field_dq_flop PASS
-struct_conditional_typedef_mismatch_fail FAIL whole-struct conditional requires matching typedef names
+struct_conditional_typedef_mismatch PASS
 struct_if_struct_condition_fail FAIL whole struct cannot be used as a boolean condition
 struct_ternary_struct_condition_fail FAIL whole struct cannot be used as a boolean condition
 struct_literal_collection PASS
@@ -220,8 +220,8 @@ struct_formal_member_read PASS
 struct_return_call_member PASS
 struct_task_output_formal PASS
 struct_formal_nested PASS
-struct_instance_port_typedef_mismatch_fail FAIL whole-struct assignment requires matching typedef names
-struct_port_scalar_assign_fail FAIL struct/vector assignment is not supported
+struct_instance_port_typedef_mismatch PASS
+struct_port_scalar_assign PASS
 struct_top_ports PASS
 struct_port_hierarchy PASS
 struct_flop_reset PASS
@@ -267,7 +267,7 @@ ibex_top:coremark PASS dir=ibex_top require=IBEX_HALT plusargs=+PROG=../../sw/co
 iface_params PASS
 iface_body_params PASS
 iface_struct_equal_params PASS
-iface_struct_different_params_fail FAIL iface_struct_different_params_fail.sv:10:12: whole-struct assignment requires matching typedef names
+iface_struct_different_params PASS
 iface_body_param_port_width PASS
 iface_body_enum_type PASS
 iface_body_struct_typedef PASS
@@ -537,7 +537,7 @@ enum_value_range_signed_fail FAIL enum value 15 is out of range for base type 'l
 loop_var_wrap_fail FAIL Loop never terminates: loop variable 'j' repeats the value 0
 const_eval_ieee PASS
 const_convert_declared_type PASS
-const_convert_aggregate_mismatch_fail FAIL cannot be assigned to packed struct 's2_t'
+const_convert_aggregate_mismatch PASS
 const_aggregate_expressions PASS
 const_aggregate_ternary_type_fail FAIL the arms of ?: are not values of the same unpacked type
 const_aggregate_index_fail FAIL const_aggregate_index_fail.v:6:24: Unpacked index 0 out of bounds [2:1]
@@ -570,7 +570,7 @@ param_override_typed_ok PASS
 param_override_localparam_fail FAIL is a localparam, which cannot be overridden
 param_override_unknown_name_fail FAIL has no parameter 'NOPE'
 param_override_enum_int_fail FAIL an explicit cast is required
-param_override_struct_mismatch_fail FAIL does not match the declared aggregate type
+param_override_struct_mismatch PASS
 param_override_array_shape_fail FAIL does not match the declared aggregate type
 ws_dynbit_after_slice_comb PASS
 ws_dynbit_after_slice_seq PASS
@@ -886,7 +886,7 @@ array_pattern_prefix_hw_fail FAIL array_pattern_prefix_hw_fail.sv:5: && assignme
 array_pattern_prefix_const_fail FAIL array_pattern_prefix_const_fail.sv:4: && assignment pattern prefix does not match
 array_cond_sign_fail FAIL array_cond_sign_fail.sv:5: && the arms of ?: are not values of the same unpacked type
 array_cond_width_fail FAIL array_cond_width_fail.sv:5: && the arms of ?: are not values of the same unpacked type
-array_cond_bounds_fail FAIL array_cond_bounds_fail.sv:5: && the arms of ?: are not values of the same unpacked type
+array_cond_bounds PASS
 array_cast_size_hw_fail FAIL array_cast_size_hw_fail.sv:4: && bit-stream cast
 array_cast_size_const_fail FAIL array_cast_size_const_fail.sv:3: && bit-stream cast
 array_cast_size_bits_fail FAIL array_cast_size_bits_fail.sv:3: && bit-stream cast
@@ -909,3 +909,67 @@ array_cast_target_item_fail FAIL array_cast_target_item_fail.sv:4: && unpacked a
 array_pattern_prefix_enum_fail FAIL array_pattern_prefix_enum_fail.sv:4: && assignment pattern prefix does not match
 array_cond_const_cast_sign_fail FAIL array_cond_const_cast_sign_fail.sv:4: && unpacked array conditional does not match the target type
 array_cond_const_pattern_sign_fail FAIL array_cond_const_pattern_sign_fail.sv:4: && unpacked array conditional does not match the target type
+
+type_d_enum_assign_fail FAIL type_d_enum_assign_fail.sv:6: && without cast
+type_d_enum_constant_fail FAIL type_d_enum_constant_fail.sv:4: && explicit cast
+type_d_enum_integer_constant_fail FAIL type_d_enum_integer_constant_fail.sv:4: && explicit cast
+type_d_enum_integer_arg_fail FAIL type_d_enum_integer_arg_fail.sv:5: && without cast
+type_d_enum_integer_const_arg_fail FAIL type_d_enum_integer_const_arg_fail.sv:5: && explicit cast
+type_d_enum_integer_const_return_fail FAIL type_d_enum_integer_const_return_fail.sv:4: && explicit cast
+type_d_enum_compound_fail FAIL type_d_enum_compound_fail.sv:7: && explicit cast
+type_d_enum_increment_fail FAIL type_d_enum_increment_fail.sv:7: && explicit cast
+type_d_enum_const_compound_fail FAIL type_d_enum_const_compound_fail.sv:6: && without cast
+type_d_enum_const_increment_fail FAIL type_d_enum_const_increment_fail.sv:6: && without cast
+type_d_enum_integer_port_fail FAIL type_d_enum_integer_port_fail.sv:8: && without cast
+type_d_enum_same_display_name_fail FAIL type_d_enum_same_display_name_fail.sv:11: && without cast
+type_d_array_width_fail FAIL type_d_array_width_fail.sv:6: && Whole-array assignment shape mismatch
+type_d_array_const_width_fail FAIL type_d_array_const_width_fail.sv:5: && cannot be assigned
+type_d_array_sign_fail FAIL type_d_array_sign_fail.sv:6: && Whole-array assignment shape mismatch
+type_d_array_const_sign_fail FAIL type_d_array_const_sign_fail.sv:5: && cannot be assigned
+type_d_array_count_fail FAIL type_d_array_count_fail.sv:6: && Whole-array assignment shape mismatch
+type_d_array_const_count_fail FAIL type_d_array_const_count_fail.sv:5: && cannot be assigned
+type_d_array_enum_fail FAIL type_d_array_enum_fail.sv:6: && Whole-array assignment shape mismatch
+type_d_array_const_enum_fail FAIL type_d_array_const_enum_fail.sv:5: && cannot be assigned
+type_d_array_packed_fail FAIL type_d_array_packed_fail.sv:6: && Whole-array assignment shape mismatch
+type_d_array_const_packed_fail FAIL type_d_array_const_packed_fail.sv:5: && cannot be assigned
+type_d_array_unpacked_fail FAIL type_d_array_unpacked_fail.sv:6: && Array
+type_d_array_const_unpacked_fail FAIL type_d_array_const_unpacked_fail.sv:5: && cannot be assigned
+type_d_packed_resize PASS
+type_d_parameter_type_ports PASS
+type_d_array_equivalence PASS
+type_d_interface_enum PASS
+type_d_hw_item_width_fail FAIL type_d_hw_item_width_fail.sv:10: && struct/vector assignment
+type_d_const_item_width_fail FAIL type_d_const_item_width_fail.sv:8: && cannot be assigned
+type_d_hw_default_width_fail FAIL type_d_hw_default_width_fail.sv:10: && assignment
+type_d_const_default_width_fail FAIL type_d_const_default_width_fail.sv:8: && cannot be assigned
+type_d_const_parameter_width_fail FAIL type_d_const_parameter_width_fail.sv:12: && does not match the declared aggregate type
+type_d_hw_item_sign_fail FAIL type_d_hw_item_sign_fail.sv:10: && struct/vector assignment
+type_d_const_item_sign_fail FAIL type_d_const_item_sign_fail.sv:8: && cannot be assigned
+type_d_hw_default_sign_fail FAIL type_d_hw_default_sign_fail.sv:10: && assignment
+type_d_const_default_sign_fail FAIL type_d_const_default_sign_fail.sv:8: && cannot be assigned
+type_d_const_parameter_sign_fail FAIL type_d_const_parameter_sign_fail.sv:12: && does not match the declared aggregate type
+type_d_hw_item_count_fail FAIL type_d_hw_item_count_fail.sv:10: && struct/vector assignment
+type_d_const_item_count_fail FAIL type_d_const_item_count_fail.sv:8: && cannot be assigned
+type_d_hw_default_count_fail FAIL type_d_hw_default_count_fail.sv:10: && assignment
+type_d_const_default_count_fail FAIL type_d_const_default_count_fail.sv:8: && cannot be assigned
+type_d_const_parameter_count_fail FAIL type_d_const_parameter_count_fail.sv:12: && does not match the declared aggregate type
+type_d_hw_item_enum_fail FAIL type_d_hw_item_enum_fail.sv:10: && struct/vector assignment
+type_d_const_item_enum_fail FAIL type_d_const_item_enum_fail.sv:8: && cannot be assigned
+type_d_hw_default_enum_fail FAIL type_d_hw_default_enum_fail.sv:10: && assignment
+type_d_const_default_enum_fail FAIL type_d_const_default_enum_fail.sv:8: && cannot be assigned
+type_d_const_parameter_enum_fail FAIL type_d_const_parameter_enum_fail.sv:12: && does not match the declared aggregate type
+type_d_enum_typed_pattern_fail FAIL type_d_enum_typed_pattern_fail.sv:4: && assignment pattern prefix does not match
+type_d_implicit_input_name_width_fail FAIL type_d_implicit_input_name_width_fail.sv:9: && require equivalent types
+type_d_implicit_input_name_sign_fail FAIL type_d_implicit_input_name_sign_fail.sv:9: && require equivalent types
+type_d_implicit_output_name_width_fail FAIL type_d_implicit_output_name_width_fail.sv:9: && require equivalent types
+type_d_implicit_output_name_sign_fail FAIL type_d_implicit_output_name_sign_fail.sv:9: && require equivalent types
+type_d_implicit_input_star_width_fail FAIL type_d_implicit_input_star_width_fail.sv:9: && require equivalent types
+type_d_implicit_input_star_sign_fail FAIL type_d_implicit_input_star_sign_fail.sv:9: && require equivalent types
+type_d_implicit_output_star_width_fail FAIL type_d_implicit_output_star_width_fail.sv:9: && require equivalent types
+type_d_implicit_output_star_sign_fail FAIL type_d_implicit_output_star_sign_fail.sv:9: && require equivalent types
+type_d_package_module_identity_fail FAIL type_d_package_module_identity_fail.sv:11: && requires matching typedef names
+type_d_cond_packed PASS
+type_d_cond_matrix PASS
+type_d_cond_enum_or_fail FAIL type_d_cond_enum_or_fail.sv:6: && without cast
+type_d_cond_enum_not_fail FAIL type_d_cond_enum_not_fail.sv:6: && without cast
+type_d_const_shared PASS

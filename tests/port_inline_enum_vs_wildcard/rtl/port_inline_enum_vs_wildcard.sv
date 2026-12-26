@@ -8,10 +8,11 @@ endpackage
 
 module port_inline_enum_vs_wildcard_child (
     input  wire [7:0] a,
-    input  enum logic [1:0] {D, E} mode,
+    output enum logic [1:0] {D, E} mode,
     output wire [7:0] y
 );
     import port_inline_enum_vs_wildcard_p::*;
+    assign mode = D;
     // E is the port enum's member (value 1), F is the package's constant.
     assign y = a + 8'(E) + F;
 endmodule
@@ -24,7 +25,7 @@ module port_inline_enum_vs_wildcard (
 );
     port_inline_enum_vs_wildcard_child u (
         .a(a),
-        .mode(2'd0),
+        .mode(),
         .y(y)
     );
 endmodule

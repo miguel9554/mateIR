@@ -240,7 +240,7 @@ void SymbolTable::promoteToFlop(ScopeId scopeId, const std::string& name, const 
         throw CompilerError("Flop '" + name + "' redeclares a name that is not a port");
     }
     Symbol& sym = syms_[it->second];
-    if (!sameDeclaredType(sym.type.value(), type)) {
+    if (!sameType(sym.type.value(), type)) {
         throw CompilerError("Flop '" + name + "' type " + describeType(type) +
                             " differs from its port type " + describeType(sym.type.value()));
     }
@@ -511,19 +511,6 @@ std::string SymbolTable::leafName(const TargetKey& key) const {
 std::string SymbolTable::qualifiedLeafName(const TargetKey& key) const {
     const Symbol& sym = syms_.at(key.sym);
     return withRoleSuffix(sym.qualified + key.leaf, key.role);
-}
-
-bool sameDeclaredType(const Type& a, const Type& b) {
-    if (a.baseKind() != b.baseKind() || a.packedElementWidth() != b.packedElementWidth() || a.packedRanges() != b.packedRanges() ||
-        a.unpackedRanges() != b.unpackedRanges() || isSigned(a) != isSigned(b)) {
-        return false;
-    }
-    if (a.baseKind() == TypeKind::Enum) return a.enumInfo().type_name == b.enumInfo().type_name;
-    if (a.baseKind() == TypeKind::Union) return a.unionInfo().type_identity == b.unionInfo().type_identity;
-    if (a.baseKind() == TypeKind::Struct) {
-        return a.structInfo().type_identity == b.structInfo().type_identity;
-    }
-    return true;
 }
 
 std::string describeType(const Type& t) {

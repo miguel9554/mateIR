@@ -498,7 +498,8 @@ private:
                                    expr.kind == SyntaxKind::PostincrementExpression;
             const auto next = increment ? current.add(one) : current.sub(one);
             writePath(frame_.locals.at(path.root), path.steps, convertConstantToType(
-                ConstantValue::bitWords(type, {next.words().begin(), next.words().end()}), type, at));
+                ConstantValue::bitWords(Type::makeInteger(next.width(), next.isSigned()),
+                                        {next.words().begin(), next.words().end()}), type, at));
             return;
         }
         if (expr.kind == SyntaxKind::AssignmentExpression) {

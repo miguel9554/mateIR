@@ -84,6 +84,7 @@ static std::vector<Dimension> typedefUnpackedDims(
 }
 
 struct ElaboratedInterfaceScope {
+    std::string occurrence;
     std::vector<Param> parameters;
     std::vector<Param> localparams;
     std::map<std::string, ModuleNode> members;
@@ -109,17 +110,19 @@ static void appendInterfaceParamIdentity(std::string& identity, const ConstantVa
 static ElaboratedInterfaceScope elaborateInterfaceScope(
         const UnresolvedInterface& iface,
         const std::string& useSiteName,
+        const std::string& occurrence,
         const std::map<std::string, ConstantValue>& overrides,
         const PackageRegistry& packages,
         const slang::SourceManager& sm) {
     ElaboratedInterfaceScope result;
+    result.occurrence = occurrence;
     SymbolTable table;
     ParameterContext values, overrideCtx;
     const ScopeId unit = table.addScope(InvalidScope, ScopeKind::CompilationUnit, "");
     declareFileScopeTypedefs(iface.fileScopeTypedefs, iface.unitImports, table, unit,
                              values, packages, sm);
     const ScopeId id = table.addScope(unit, ScopeKind::Module, "");
-    table.setModuleDefinition(id, iface.name, values, useSiteName);
+    table.setModuleDefinition(id, iface.name, values, occurrence);
     for (const auto* fn : iface.functions) {
         table.declareFunction(id, getFuncName(*fn), fn, resolveSourceLoc(*fn, sm));
     }
@@ -144,8 +147,11 @@ static ElaboratedInterfaceScope elaborateInterfaceScope(
     applyImports(iface.headerImports, packages, table, id);
     for (const auto& [name, value] : overrides) overrideCtx.values[name] = value;
     std::string specialization = iface.name + "#(";
-    auto typeIdentity = [&](const std::string& name) {
+    auto typeDisplayName = [&](const std::string& name) {
         return specialization + ")::" + name;
+    };
+    auto typeIdentity = [&](const std::string& name) {
+        return occurrence + "::" + name;
     };
 
     auto declareParameter = [&](const UnresolvedParam& param, bool local) {
@@ -204,7 +210,7 @@ static ElaboratedInterfaceScope elaborateInterfaceScope(
             const auto loc = resolveSourceLoc(decl, sm);
             const Type base = [&]() -> Type {
                 if (td.syntax->kind == SyntaxKind::EnumType) {
-                    return resolveEnumType(td.syntax->as<EnumTypeSyntax>(), typeIdentity(td.name),
+                    return resolveEnumType(td.syntax->as<EnumTypeSyntax>(), typeDisplayName(td.name),
                                            typeIdentity(td.name), values, scope, &packages, &sm);
                 }
                 if (td.syntax->kind == SyntaxKind::StructType) {
@@ -250,7 +256,8 @@ Module resolveModule(const UnresolvedModule& unresolved,
                                     bool allowFlopInitialValues,
                                     const ParamOverrideSites* overrideSites,
                                     const TypeParamOverrides& typeOverrides,
-                                    InterfacePortDimensions* interfacePortDimensions);
+                                    InterfacePortDimensions* interfacePortDimensions,
+                                    const InterfacePortOccurrences& interfacePortOccurrences);
 
 // (anonymous namespace removed: split across elaboration TUs)
 
@@ -2429,7 +2436,7 @@ static WriteSelection resolveWriteSelection(const AccessPath& access, const std:
 }
 
 static void writeRuntimePlace(const Type& root, const Place& place, const std::string& base,
-                              const ExprValue& rhs, bool outerBySize, bool inUnionView,
+                              const ExprValue& rhs, bool inUnionView,
                               const ExprValue* firstIndex,
                               const SourceLoc& loc, ResolutionContext& ctx) {
     std::vector<AggregateLeafBinding> plan;
@@ -2441,16 +2448,13 @@ static void writeRuntimePlace(const Type& root, const Place& place, const std::s
                                       : segments(place.type, valuePlace, &plan);
     std::vector<DFGNode*> values;
     if (aggregate && !rhs.leaves.empty()) {
-        const bool bySize = rhs.range_value || outerBySize;
-        bool compatible = sameAggregateStructTypedefShape(place.type, rhs.type, bySize);
-        if (!typeContainsStructValue(place.type) && !typeContainsStructValue(rhs.type)) {
-            compatible = sameUnpackedShape(place.type.unpackedRanges(), rhs.type.unpackedRanges(), bySize);
-        }
-        if (!compatible || rhs.leaves.size() != plan.size() || rhs.leaf_types.size() != plan.size()) {
+        const auto source = convertAggregateAssignment(rhs, place.type, ctx, loc,
+                                                       "Dynamic assignment shape mismatch");
+        if (source.leaves.size() != plan.size() || source.leaf_types.size() != plan.size()) {
             throw CompilerError("Dynamic assignment shape mismatch", loc);
         }
         for (size_t i = 0; i < plan.size(); ++i) {
-            ExprValue value{.type = rhs.leaf_types[i], .scalar = rhs.leaves[i], .leaves = {}, .leaf_paths = {}};
+            ExprValue value{.type = source.leaf_types[i], .scalar = source.leaves[i], .leaves = {}, .leaf_paths = {}};
             values.push_back(coerceAssignmentExprToWidth(ctx, value, plan[i].leaf_type, loc).scalar);
         }
     } else {
@@ -2924,9 +2928,9 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
                 RHSexprNode = RHSvalue.value().scalar;
             }
             checkUnpackedExpressionTarget(right, *declaredType, *RHSvalue, ctx);
-            if (!sameUnpackedShape(declaredType->unpackedRanges(), RHSvalue.value().type.unpackedRanges(),
-                                   RHSvalue.value().range_value) ||
-                    RHSvalue.value().leaves.size() != aggregateValueLeafCount(*declaredType)) {
+            RHSvalue = convertAggregateAssignment(*RHSvalue, *declaredType, ctx, assignLoc,
+                                                  "Whole-array assignment shape mismatch (dims/leaf count)");
+            if (RHSvalue.value().leaves.size() != aggregateValueLeafCount(*declaredType)) {
                 throw CompilerError("Whole-array assignment shape mismatch (dims/leaf count)", assignLoc);
             }
 
@@ -3060,10 +3064,7 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             !assignmentTargetType->isEnum()) {
             RHSvalue = buildScalarInContext(right, *assignmentTargetType, ctx);
         } else if (assignmentTargetType && (!hasRangeSelect || inUnionView) && assignmentTargetType->hasPackedStructBase() &&
-                   !assignmentTargetType->hasUnpackedDimensions() &&
-                   (right->kind != SyntaxKind::ConditionalExpression ||
-                    conditionalHasChainArm(right->as<ConditionalExpressionSyntax>()))) {
-            // (a bare `c ? x : y` of leaves keeps the struct-conditional path below)
+                   !assignmentTargetType->hasUnpackedDimensions()) {
             RHSvalue = buildValueForTargetType(right, *assignmentTargetType, ctx, assignLoc, false);
         } else if (!assignmentTargetType) {
             throw CompilerError("Cannot determine the assignment target type of '" + baseName +
@@ -3075,11 +3076,11 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
         RHSexprNode = RHSvalue.value().scalar;
     }
     if (assignmentTargetType) {
-        checkUnpackedExpressionTarget(right, *assignmentTargetType, *RHSvalue, ctx, unpackedArrayRange);
+        checkUnpackedExpressionTarget(right, *assignmentTargetType, *RHSvalue, ctx);
     }
     if (dynamicPlace && !hasDynamicBitSelect && !hasDynamicRangeSelect) {
         writeRuntimePlace(*dynamicRoot, *dynamicPlace, baseName, RHSvalue.value(),
-                          structArrayRange || unpackedArrayRange, inUnionView,
+                          inUnionView,
                           firstRuntimeIndex ? &*firstRuntimeIndex : nullptr, assignLoc, ctx);
         if (ctx.is_sequential) recordFlopTriggerFact(ctx, flopTriggersKey(baseName), assignLoc);
         return;
@@ -3100,85 +3101,34 @@ static void resolveAssignImpl(const ExpressionSyntax* left,
             for (const auto& segment : staticSegments) lhsPlan.push_back(segment.leaf);
         }
 
-        const bool outerBySize = structArrayRange || unpackedArrayRange || RHSvalue.value().range_value;
-        bool matches = sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.value().type, outerBySize);
-        if (assignmentTargetType->hasUnpackedDimensions()) {
-            const auto& lhsDims = assignmentTargetType->unpackedRanges();
-            const auto& rhsDims = RHSvalue.value().type.unpackedRanges();
-            if (!sameUnpackedShape(lhsDims, rhsDims, outerBySize) ||
-                    RHSvalue.value().leaves.size() != lhsPlan.size()) {
-                throw CompilerError("Whole-array assignment shape mismatch (dims/leaf count)", assignLoc);
-            }
-            if (!typeContainsStructValue(*assignmentTargetType) &&
-                !typeContainsStructValue(RHSvalue.value().type)) {
-                matches = true;
-                // A port or output argument needs equivalent element types (§7.6).
-                if (prebuiltRhs && assignmentTargetType->packedElementWidth() != RHSvalue.value().type.packedElementWidth()) {
-                    throw CompilerError(std::format(
-                        "Array element widths differ: {}-bit source, {}-bit target",
-                        RHSvalue.value().type.packedElementWidth(), assignmentTargetType->packedElementWidth()), assignLoc);
-                }
-            }
+        if (assignmentTargetType->hasUnpackedDimensions() && prebuiltRhs &&
+            RHSvalue->type.hasUnpackedDimensions() &&
+            assignmentTargetType->packedElementWidth() != RHSvalue->type.packedElementWidth()) {
+            checkAssign(*assignmentTargetType, RHSvalue->type, assignLoc, std::format(
+                "Array element widths differ: {}-bit source, {}-bit target",
+                RHSvalue->type.packedElementWidth(), assignmentTargetType->packedElementWidth()));
         }
-        if (!matches || RHSvalue.value().leaves.empty()) {
-            if (typeContainsStructValue(RHSvalue.value().type) &&
-                    !sameAggregateStructTypedefShape(*assignmentTargetType, RHSvalue.value().type, outerBySize)) {
+        if (right && !RHSvalue->type.hasStructBase() &&
+            assignmentTargetType->hasPackedStructBase() && assignmentTargetType->hasPackedDimensions() &&
+            RHSvalue->type.packedElementWidth() < assignmentTargetType->packedElementWidth()) {
+            const auto* operand = right;
+            while (operand->kind == SyntaxKind::ParenthesizedExpression) {
+                operand = operand->as<ParenthesizedExpressionSyntax>().expression;
+            }
+            if (operand->kind == SyntaxKind::ConcatenationExpression ||
+                operand->kind == SyntaxKind::MultipleConcatenationExpression) {
                 throw CompilerError(
-                    "whole-struct assignment requires matching typedef names",
+                    "Concatenation narrower than its packed struct-array target is not supported",
                     assignLoc);
             }
-            if (assignmentTargetType->hasStructBase() && !assignmentTargetType->hasPackedStructBase()) {
-                throw CompilerError(
-                    "an integral value cannot be assigned to unpacked struct '" +
-                        assignmentTargetType->structInfo().type_name + "' (IEEE 1800-2023 7.2.1)",
-                    assignLoc);
-            }
-            // RHS is a scalar (integer or struct cast) bit-compatible with a packed struct LHS.
-            // Slice it into per-field SLICE nodes, MSB-first (declaration order).
-            if (!RHSvalue.value().scalar) {
-                throw CompilerError("struct/vector assignment is not supported", assignLoc);
-            }
-            if (right && assignmentTargetType->hasPackedStructBase() && assignmentTargetType->hasPackedDimensions() &&
-                RHSvalue.value().type.packedElementWidth() < assignmentTargetType->packedElementWidth()) {
-                const auto* operand = right;
-                while (operand->kind == SyntaxKind::ParenthesizedExpression) {
-                    operand = operand->as<ParenthesizedExpressionSyntax>().expression;
-                }
-                if (operand->kind == SyntaxKind::ConcatenationExpression ||
-                    operand->kind == SyntaxKind::MultipleConcatenationExpression) {
-                    throw CompilerError(
-                        "Concatenation narrower than its packed struct-array target is not supported",
-                        assignLoc);
-                }
-            }
-            // A port or output argument narrower than its target is extended as by any
-            // assignment (IEEE 1800-2023 23.3.3).
-            if (prebuiltRhs && assignmentTargetType->hasPackedStructBase() &&
-                    RHSvalue.value().type.packedElementWidth() < assignmentTargetType->packedElementWidth()) {
-                RHSvalue = coerceAssignmentExprToWidth(
-                    ctx, RHSvalue.value(), Type::makeInteger(assignmentTargetType->packedElementWidth(), false), assignLoc);
-            }
-            // Compute each leaf's LSB offset inside the scalar.
-            int64_t cursor = 0; // accumulates from LSB end
-            std::vector<int64_t> lsbOffsets(lhsPlan.size());
-            for (int64_t i = static_cast<int64_t>(lhsPlan.size()) - 1; i >= 0; --i) {
-                lsbOffsets[i] = cursor;
-                cursor += lhsPlan[i].leaf_type.packedElementWidth();
-            }
-            RHSvalue.value().leaves.resize(lhsPlan.size());
-            RHSvalue.value().leaf_types.clear();
-            for (size_t i = 0; i < lhsPlan.size(); ++i) {
-                int64_t lo = lsbOffsets[i];
-                int64_t hi = lo + lhsPlan[i].leaf_type.packedElementWidth() - 1;
-                auto* loNode = ctx.graph.constant(lo);
-                auto* hiNode = ctx.graph.constant(hi);
-                auto* sliceNode = ctx.graph.slice(RHSvalue.value().scalar, hiNode, loNode);
-                sliceNode->value_width = lhsPlan[i].leaf_type.packedElementWidth();
-                sliceNode->loc = assignLoc;
-                RHSvalue.value().leaves[i] = sliceNode;
-                RHSvalue.value().leaf_types.push_back(lhsPlan[i].leaf_type);
-            }
         }
+        const std::string message = assignmentTargetType->hasUnpackedDimensions()
+            ? "Whole-array assignment shape mismatch (dims/leaf count)"
+            : RHSvalue->type.hasStructBase()
+                ? "whole-struct assignment requires matching typedef names"
+                : "an integral value cannot be assigned to unpacked struct '" +
+                      assignmentTargetType->structInfo().type_name + "' (IEEE 1800-2023 7.2.1)";
+        RHSvalue = convertAggregateAssignment(*RHSvalue, *assignmentTargetType, ctx, assignLoc, message);
 
         if (RHSvalue.value().leaves.size() != lhsPlan.size()) {
             throw CompilerError("Whole-array assignment shape mismatch (struct leaves)", assignLoc);
@@ -3738,14 +3688,11 @@ SubroutineResult inlineSubroutineCall(
         if (formal.direction == slang::parsing::TokenKind::InputKeyword &&
             formal.type.isStructType()) {
             // A struct formal is an aggregate local (leaf storage + leaf types). IEEE 1800-2023
-            // §13.5: the actual is assigned to the formal, so it must be the same struct type or a
-            // packed integral of the same width.
+            // §13.5: the actual is assigned to the formal (checkAssign).
             const auto actualLoc = resolveSourceLoc(*actual, ctx.sm);
             const bool needsTarget =
                 expressionNeedsAssignmentPatternContext(actual) ||
-                (isContextChainRoot(actual) && formal.type.hasPackedStructBase() &&
-                 (actual->kind != SyntaxKind::ConditionalExpression ||
-                  conditionalHasChainArm(actual->as<ConditionalExpressionSyntax>())));
+                (isContextChainRoot(actual) && formal.type.hasPackedStructBase());
             ExprValue actualValue = needsTarget
                 ? buildValueForTargetType(actual, formal.type, ctx, actualLoc, false)
                 : buildExprValue(actual, ctx);
@@ -3754,16 +3701,13 @@ SubroutineResult inlineSubroutineCall(
                     throw CompilerError("Cannot pass an array to struct formal '" + formal.name +
                                         "' of function '" + funcName + "'", actualLoc);
                 }
-            } else if (!actualValue.scalar || actualValue.type.hasUnpackedDimensions() ||
-                       actualValue.type.hasStructBase() || !formal.type.hasPackedStructBase() ||
-                       actualValue.type.packedElementWidth() != formal.type.packedElementWidth()) {
-                throw CompilerError(
-                    "Argument for struct formal '" + formal.name + "' of function '" + funcName +
-                    (formal.type.isUnpackedStruct()
-                         ? "' must be a value of unpacked struct '" +
-                               formal.type.structInfo().type_name + "'"
-                         : "' must be the same struct type or a packed integral of the same width (" +
-                               std::to_string(formal.type.packedElementWidth()) + " bits)"), actualLoc);
+            } else {
+                checkAssign(formal.type, actualValue.type, actualLoc,
+                            "Argument for struct formal '" + formal.name + "' of function '" + funcName +
+                            (formal.type.isUnpackedStruct()
+                                 ? "' must be a value of unpacked struct '" +
+                                       formal.type.structInfo().type_name + "'"
+                                 : "' must be a packed value"));
             }
             const auto id = sub.declareSymbol(
                 formal.name, SymKind::SubroutineLocal, formal.type, SymbolTarget{}, formal.loc);
@@ -3806,6 +3750,16 @@ SubroutineResult inlineSubroutineCall(
                  isContextChainRoot(actual))
                     ? buildScalarInContext(actual, formal.type, ctx)
                     : buildScalarExprValue(actual, ctx);
+            if (!formal.type.hasStructBase()) {
+                const auto actualLoc = resolveSourceLoc(*actual, ctx.sm);
+                if (formal.type.packed() && formal.type.isEnum()) {
+                    checkAssign(formal.type, actualValue.type, actualLoc,
+                                "Type error: cannot assign integer to enum type '" +
+                                    formal.type.enumInfo().type_name + "' without cast");
+                } else {
+                    checkAssign(formal.type, actualValue.type, actualLoc);
+                }
+            }
             Type boundType = formal.type;
             const bool integralScalar =
                 (formal.type.baseKind() == TypeKind::Integer || formal.type.baseKind() == TypeKind::Union) &&
@@ -4060,6 +4014,19 @@ void resolveExpressionStatementInPlace(
 
     const auto expectedKind = ctx.is_sequential ? SyntaxKind::NonblockingAssignmentExpression :
                                                   SyntaxKind::AssignmentExpression;
+    const bool preIncrement = expr->kind == SyntaxKind::UnaryPreincrementExpression ||
+                              expr->kind == SyntaxKind::UnaryPredecrementExpression;
+    const bool postIncrement = expr->kind == SyntaxKind::PostincrementExpression ||
+                               expr->kind == SyntaxKind::PostdecrementExpression;
+    if (preIncrement || postIncrement) {
+        const auto* operand = preIncrement ? expr->as<PrefixUnaryExpressionSyntax>().operand.get()
+                                            : expr->as<PostfixUnaryExpressionSyntax>().operand.get();
+        const auto loc = resolveSourceLoc(*expr, ctx.sm);
+        const auto value = buildScalarExprValue(operand, ctx);
+        if (value.type.packed() && value.type.isEnum()) {
+            checkAssign(value.type, Type::makeInteger(value.type.width(), isSigned(value.type)), loc);
+        }
+    }
 
     // Compound assignment: x op= y  →  x = x op y
     bool lhsDeclaredSigned = false;  // sign of the LHS's IEEE type, set before compoundOp runs
@@ -4102,6 +4069,9 @@ void resolveExpressionStatementInPlace(
         const auto& assignExpr = expr->as<slang::syntax::BinaryExpressionSyntax>();
         auto loc = resolveSourceLoc(*exprStatement, ctx.sm);
         ExprValue lhsValue = buildScalarExprValue(assignExpr.left, ctx);
+        if (lhsValue.type.packed() && lhsValue.type.isEnum()) {
+            checkAssign(lhsValue.type, Type::makeInteger(lhsValue.type.width(), isSigned(lhsValue.type)), loc);
+        }
         lhsDeclaredSigned = isSigned(lhsValue.type);
         const bool isShift =
             expr->kind == SyntaxKind::LogicalLeftShiftAssignmentExpression ||
@@ -5219,7 +5189,8 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                              bool allowFlopInitialValues,
                              const ParamOverrideSites* overrideSites,
                              const TypeParamOverrides& typeOverrides,
-                             InterfacePortDimensions* interfacePortDimensions) {
+                             InterfacePortDimensions* interfacePortDimensions,
+                             const InterfacePortOccurrences& interfacePortOccurrences) {
     const std::string langMetaModulePath = [&] {
         std::string path;
         for (const auto& elem : occurrencePath.elems) {
@@ -5423,10 +5394,10 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             requireFreshTypeName(td.name);
             namedTypeRegistry.insert_or_assign(td.name, composeType(
                 td.syntax->kind == SyntaxKind::UnionType
-                    ? resolveUnionTypedef(td, *localCtx, modScope, unresolved.name + "::" + td.name,
+                    ? resolveUnionTypedef(td, *localCtx, modScope, enumScopeName + "::" + td.name,
                                           &pkgRegistry, sourceManager)
                     : resolveStructTypedef(
-                    td, *localCtx, modScope, unresolved.name + "::" + td.name, &pkgRegistry,
+                    td, *localCtx, modScope, enumScopeName + "::" + td.name, &pkgRegistry,
                     &sourceManager),
                 {}, typedefUnpackedDims(td, *localCtx, pkgRegistry, sourceManager, modScope),
                 resolveSourceLoc(*td.syntax, sourceManager)));
@@ -5453,7 +5424,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             bodyItems.push_back({param.typeParamLoc.value(), [&]() {
                 requireFreshTypeName(param.name);
                 namedTypeRegistry.insert_or_assign(param.name, resolveLocalparamType(
-                    param, *localCtx, modScope, unresolved.name + "::" + param.name,
+                    param, *localCtx, modScope, enumScopeName + "::" + param.name,
                     pkgRegistry, sourceManager));
                 symbolTable.declareTypedef(moduleScope, param.name, namedTypeRegistry.at(param.name),
                                            param.typeParamLoc);
@@ -5509,7 +5480,12 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                 overrides.emplace(p.name, it->second);
             }
         }
-        auto iface = elaborateInterfaceScope(idef, ip.port_name, overrides, pkgRegistry,
+        const auto occurrence = interfacePortOccurrences.find(ip.port_name);
+        auto iface = elaborateInterfaceScope(idef, ip.port_name,
+                                             occurrence == interfacePortOccurrences.end()
+                                                 ? enumScopeName + "." + ip.port_name
+                                                 : occurrence->second,
+                                             overrides, pkgRegistry,
                                              sourceManager);
         publishInterfaceParams(ip.port_name, iface);
         interfaceScopes.emplace(ip.port_name, std::move(iface));
@@ -5620,6 +5596,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
         IfacePortView view;
         view.interface_name = ip.interface_name;
+        view.occurrence = iface.occurrence;
         view.modport_name = ip.modport_name;
         if (ip.dimensions.syntax && !ip.dimensions.syntax->empty()) {
             view.dimensions = ResolveDimensions(*ip.dimensions.syntax, *mergedCtx,
@@ -5811,11 +5788,13 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                     "Duplicate interface instance name: " + instName,
                     resolveSourceLoc(*inst, sourceManager));
             }
-            const auto iface = elaborateInterfaceScope(idef, instName, overrides, pkgRegistry,
+            const auto iface = elaborateInterfaceScope(idef, instName, enumScopeName + "." + instName,
+                                                       overrides, pkgRegistry,
                                                        sourceManager);
 
             IfaceInstanceView view;
             view.interface_name = typeName;
+            view.occurrence = iface.occurrence;
             if (!inst->decl->dimensions.empty()) {
                 view.dimensions = ResolveDimensions(inst->decl->dimensions, *mergedCtx,
                                                     &pkgRegistry, &sourceManager,

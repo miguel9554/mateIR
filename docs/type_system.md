@@ -281,6 +281,9 @@ An unpacked struct is equivalent only to itself.
 An untyped assignment pattern (`'{...}`) takes its type from the assignment context. A typed pattern such as `arr_t'{a, b}`
 supplies its own type. Each item is evaluated as an assignment to the corresponding element or field.
 
+Explicit casts use their own rules. Bit-stream casts between packed and unpacked types or between
+unpacked structs are legal when the total widths match (6.24.3).
+
 ### Which operators accept what
 
 | Operators | Operands |
@@ -353,8 +356,4 @@ not at whether its type is packed: `st [3:0]` is packed, but its bits are spread
 
 | Today | Design |
 |---|---|
-| enums have scoped identities, but comparisons use the display name | compare enum identities |
-| the same-type check is written separately in several files | one `sameType` |
 | Mate accepts a select after a range, such as `x[7:4][1]` | IEEE grammar ends a select sequence at the first range |
-| an enum port accepts any integral value | a cast is required (6.19.3) |
-| unpacked arrays connect when only their element signs differ | error (7.6, 6.22.2) |

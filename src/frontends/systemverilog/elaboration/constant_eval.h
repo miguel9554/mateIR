@@ -220,11 +220,10 @@ ConstantValue lookupConstantValue(const std::string& name,
                                   const slang::syntax::SyntaxNode& at);
 
 // IEEE 1800-2023 10.7 / 10.8: `value` converted to the declared type `target` (integral: truncate
-// or extend by the source's signedness; enum target: integral or the same enum; unpacked
-// aggregates: same shape and struct type). The one conversion for every constant declaration,
+// or extend by the source's signedness; enum target: the same enum; unpacked
+// aggregates: equivalent types). The conversion for constant declarations,
 // pattern member, override, and later every constant-function assignment. Throws CompilerError at
 // `loc` for an incompatible value.
-bool scalarVectorConstantArrayMatch(const Type& lhs, const Type& rhs);
 ConstantValue convertConstantToType(const ConstantValue& value, const Type& target,
                                     const std::optional<SourceLoc>& loc);
 

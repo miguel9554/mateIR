@@ -24,6 +24,7 @@ All entries: found on Verilator 5.046 2026-02-28 rev v5.046.
 | [array-pattern-swap](#array-pattern-swap) | wrong value | 5.046 | confirmed | no |
 | [reversed-bounds-mapping](#reversed-bounds-mapping) | wrong value | 5.046 | confirmed | no |
 | [signed-pattern-prefix](#signed-pattern-prefix) | wrong value | 5.046 | confirmed | no |
+| [signed-output-zero-extended](#signed-output-zero-extended) | wrong value | 5.046 | confirmed | no |
 | [struct-default-nested-ones](#struct-default-nested-ones) | wrong value | 5.046 | confirmed | no |
 | [struct-default-array-member](#struct-default-array-member) | wrong value | 5.046 | confirmed | no |
 | [constant-function-casez](#constant-function-casez) | wrong value | 5.046 | confirmed | no |
@@ -41,6 +42,7 @@ All entries: found on Verilator 5.046 2026-02-28 rev v5.046.
 | [recursive-package-function](#recursive-package-function) | compile failure | 5.046 | confirmed | no |
 | [struct-default-array-member-rejected](#struct-default-array-member-rejected) | rejects legal code | 5.046 | confirmed | no |
 | [enum-packed-pattern-item](#enum-packed-pattern-item) | rejects legal code | 5.046 | confirmed | no |
+| [enum-output-argument-rejected](#enum-output-argument-rejected) | rejects legal code | 5.046 | confirmed | no |
 | [constant-function-inside-range](#constant-function-inside-range) | rejects legal code | 5.046 | confirmed | no |
 | [constant-function-struct-write](#constant-function-struct-write) | rejects legal code | 5.046 | confirmed | no |
 | [constant-multidim-select](#constant-multidim-select) | rejects legal code | 5.046 | confirmed | no |
@@ -105,10 +107,31 @@ localparam down_t SOURCE = '{8'h91, 8'ha7};
 sub #(.P(SOURCE)) u(...);  // parameter logic [7:0] P [0:1]
 ```
 
-- Got: `{copied[0], copied[1]}` and `{P[0], P[1]}` are both `a791`, expected `91a7`: elements are matched by index. Only typed patterns, parameter overrides and `localparam up_t L = S` do this; copies to a variable (`=`, `<=`, `assign`) are correct.
+- Got: `{copied[0], copied[1]}` and `{P[0], P[1]}` are both `a791`, expected `91a7`: elements are matched by index. Typed patterns, parameter overrides, `localparam up_t L = S`, and in optimised builds also continuous `assign` copies of a variable array (`assign q = p;`, `plain_copy` in the repro, whether `p` is driven by a pattern or element by element; right with `-O0`). Procedural copies in the probes were correct.
 - IEEE 7.6: "Correspondence between elements is determined by the left-to-right order of elements in each array."
 - Workaround: Hand-written values for the Verilator side.
-- Hit by: `tests/param_unpacked_override_order`, `tests/array_patterns`.
+- Hit by: `tests/param_unpacked_override_order`, `tests/array_patterns`, `tests/type_d_array_equivalence`.
+
+### signed-output-zero-extended
+
+Version: Verilator 5.046 2026-02-28 rev v5.046. Status: confirmed.
+
+```sh
+verilator --binary --timing -Wno-fatal --top-module repro signed-output-zero-extended.sv && ./obj_dir/Vrepro
+```
+
+```systemverilog
+task automatic t(output logic signed [3:0] o);  // also a function output
+  o = -4'sd3;
+endtask
+logic [7:0] wide;
+t(wide);
+```
+
+- Got: `wide` is `0d`, expected `fd`: the signed output is zero-extended.
+- IEEE 13.5: an output formal is assigned to the actual on return; 10.7: the value is extended by the sign of the right-hand side.
+- Workaround: Copy to a variable of the output's width, then assign that to the wider one.
+- Hit by: `build/snippets/type_d/review`.
 
 ### signed-pattern-prefix
 
@@ -603,12 +626,33 @@ case (value) inside -1, 4'd3: as_case = 1; default: as_case = 0; endcase
 - Workaround: Avoid mixed signs.
 - Hit by: `docs/scratch/plan.md`, "Undecided: inside".
 
+### enum-output-argument-rejected
+
+Version: Verilator 5.046 2026-02-28 rev v5.046. Status: confirmed.
+
+```sh
+verilator --binary --timing -Wno-fatal --top-module repro enum-output-argument-rejected.sv && ./obj_dir/Vrepro
+```
+
+```systemverilog
+task automatic t(output e_t o);  // e_t is an enum
+logic [6:0] wide;
+t(wide);
+```
+
+- Got: `%Error-ENUMVALUE: Implicit conversion to enum`. Nothing is converted to the enum: the value is copied out of it.
+- IEEE 13.5: an output formal is assigned to the actual on return; 6.19.3 restricts only assignments to an enum.
+- Workaround: Pass a variable of the enum type and copy it.
+- Hit by: `build/snippets/type_d/review`.
+
 ## Unsupported features
 
 Reported by Verilator as unsupported or unimplemented. Seen on 5.046 in probes; no repro kept.
 
 - Static cast to an unpacked array (6.24.3): `Unsupported: static cast to ...`.
 - Static cast to an unpacked struct (6.24.3): `Internal Error: ... Unimplemented: Casting non-simple data type`.
+- `==` between a `?:` of unpacked arrays or structs and an unpacked value (11.2.2), `(c ? v1 : v2) == v1`: `Comparison requires matching data types`.
+- Bit-stream cast of such a `?:` to a vector (6.24.3), `l_t'(c ? v1 : v2)`: `Unsupported: Size-changing cast on non-basic data type`.
 - Multidimensional instance or interface arrays: `Unsupported: Multidimensional instances/interfaces.`
 - Unpacked array slice with a variable position, `mem[i +: 2]` (7.4.5): `Unsupported: Slice of non-constant bounds`,
   followed by an internal error.

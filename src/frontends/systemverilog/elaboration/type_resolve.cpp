@@ -208,6 +208,20 @@ static Type buildUnionType(const StructUnionTypeSyntax& syntax,
                            const ParameterContext& ctx, const ConstScope& scope,
                            const PackageRegistry* pkgRegistry, const slang::SourceManager* sm);
 
+// A package's and a module's declarations of one name stay apart when the two share a name.
+// Applied to the identity only: the name passed down to members stays as written.
+static std::string declarationIdentity(const ConstScope& scope, const std::string& name) {
+    if (scope.symbols) {
+        for (auto id = scope.scope; id != InvalidScope;) {
+            const auto& current = scope.symbols->scope(id);
+            if (!current.package.empty()) return "package " + name;
+            if (!current.occurrence.empty()) break;
+            id = current.view_of != InvalidScope ? current.view_of : current.parent;
+        }
+    }
+    return name;
+}
+
 std::string enumTypeIdentity(const ConstScope& scope, std::string_view declaration) {
     if (scope.symbols && scope.scope != InvalidScope) {
         const auto& path = scope.symbols->scope(scope.scope).path;
@@ -259,10 +273,11 @@ Type resolveType(
             "unnamed {} at {}", isStruct ? "struct" : "union",
             loc ? loc->str() : std::to_string(keywordLoc.offset()));
         // The raw token position distinguishes both macro expansions and tokens within one expansion.
-        const std::string identity = !memberIdentity.empty() ? memberIdentity : std::format(
-            "{} [buffer {}, offset {}]", typeName, keywordLoc.buffer().getId(), keywordLoc.offset());
+        const std::string identity = !memberIdentity.empty() ? memberIdentity : enumTypeIdentity(
+            scope, std::format("{} [buffer {}, offset {}]", isStruct ? "struct" : "union",
+                               keywordLoc.buffer().getId(), keywordLoc.offset()));
         Type type = isStruct
-            ? buildStructType(typeName, identity, aggregate,
+            ? buildStructType(typeName, declarationIdentity(scope, identity), aggregate,
                               resolveStructFields(aggregate, typeName, identity, ctx, scope, pkgRegistry, sm), loc)
             : buildUnionType(aggregate, typeName, identity, ctx, scope, pkgRegistry, sm);
         return composeType(std::move(type),
@@ -405,68 +420,17 @@ static ConstantValue convertParamOverride(const ConstantValue& value, const Type
         return resolveSourceLoc(*param.type.syntax, *sm);
     };
     if (value.isReal()) return value;
-    // An enum-typed parameter takes only a value of that enum (IEEE 1800-2023 6.19.3: any other
-    // integral value needs an explicit cast).
-    if (declared.isEnum()) {
-        const Type& given = value.type();
-        if (!given.isEnum() || given.enumInfo().type_name != declared.enumInfo().type_name) {
-            throw CompilerError("Parameter '" + param.name + "': override value " +
-                                    value.debugString() + " is not of enum type '" +
-                                    declared.enumInfo().type_name +
-                                    "'; an explicit cast is required (IEEE 1800-2023 6.19.3)",
-                                loc());
-        }
+    if (declared.packed() && declared.isEnum()) {
+        checkAssign(declared, value.type(), loc(), "Parameter '" + param.name +
+                    "': override value " + value.debugString() + " is not of enum type '" +
+                    declared.enumInfo().type_name +
+                    "'; an explicit cast is required (IEEE 1800-2023 6.19.3)");
+    } else if (!declared.packed() || !value.type().packed()) {
+        checkAssign(declared, value.type(), loc(), "Parameter '" + param.name +
+                    "': override value " + value.debugString() +
+                    " does not match the declared aggregate type");
     }
-    const bool packed = !declared.hasUnpackedDimensions() &&
-                        !(declared.hasStructBase() && !declared.hasPackedStructBase());
-    // An aggregate override must have the declared struct type or unpacked array shape.
-    if (value.isAggregate() && (declared.usesAggregateStorage())) {
-        const Type& given = value.type();
-        // A packed struct array of the same size is assignable whatever its numbering.
-        bool same = given.hasStructBase() == declared.hasStructBase() &&
-                    given.unpackedRanges().size() == declared.unpackedRanges().size() &&
-                    (given.packedRanges() == declared.packedRanges() ||
-                     scalarVectorConstantArrayMatch(given, declared) ||
-                     (given.hasStructBase() && !given.hasUnpackedDimensions() &&
-                      sameAggregateStructTypedefShape(given, declared, true)));
-        for (size_t i = 0; same && i < given.unpackedRanges().size(); ++i) {
-            same = given.unpackedRanges()[i].size() == declared.unpackedRanges()[i].size();
-        }
-        if (same && declared.hasStructBase()) {
-            same = given.structInfo().type_identity == declared.structInfo().type_identity;
-        } else if (same) {
-            same = given.baseKind() == declared.baseKind() && given.packedElementWidth() == declared.packedElementWidth();
-            if (same && declared.hasUnpackedDimensions()) {
-                if (declared.baseKind() == TypeKind::Enum) {
-                    same = given.enumInfo().type_name == declared.enumInfo().type_name;
-                } else if (declared.baseKind() == TypeKind::Union) {
-                    same = given.unionInfo().type_identity == declared.unionInfo().type_identity;
-                } else {
-                    same = isSigned(given) == isSigned(declared);
-                }
-            }
-        }
-        if (!same) {
-            throw CompilerError("Parameter '" + param.name + "': override value " +
-                                    value.debugString() +
-                                    " does not match the declared aggregate type",
-                                loc());
-        }
-    }
-    try {
-        if (packed || value.isAggregate()) {
-            return convertConstantToType(value, declared, loc());
-        }
-    } catch (const CompilerError& error) {
-        if (error.loc) throw;
-        throw CompilerError("Parameter '" + param.name + "': override value " +
-                                value.debugString() + " cannot convert to its declared type: " +
-                                error.what(),
-                            loc());
-    }
-    throw CompilerError("Parameter '" + param.name + "': override value " + value.debugString() +
-                            " cannot convert to its unpacked declared type",
-                        loc());
+    return convertConstantToType(value, declared, loc());
 }
 
 namespace {
@@ -589,7 +553,8 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName, std::st
         }
         members.push_back({name, std::move(value)});
     }
-    return Type::makeEnum({std::move(typeName), std::move(typeIdentity)}, base, std::move(members));
+    return Type::makeEnum({std::move(typeName), declarationIdentity(scope, typeIdentity)}, base,
+                          std::move(members));
 }
 
 ConstantValue enumMemberConstant(const Type& enumType, const EnumMember& member) {
@@ -662,9 +627,9 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
             if (auto it = overrideSites->find(param.name); it != overrideSites->end()) {
                 site = &it->second.loc;
                 if (it->second.hasExplicitAggregateArm && resolved.type.hasUnpackedDimensions() &&
-                    overrideValue->type().hasUnpackedDimensions() &&
-                    !equivalentUnpackedArrayAssignmentTypes(overrideValue->type(), resolved.type)) {
-                    throw CompilerError("unpacked array override does not match the target type", *site);
+                    overrideValue->type().hasUnpackedDimensions()) {
+                    checkAssign(resolved.type, overrideValue->type(), *site,
+                                "unpacked array override does not match the target type");
                 }
             }
         }
@@ -775,7 +740,8 @@ Type resolveStructTypedef(const UnresolvedTypedef& typedefDecl,
     }
     const auto& structSyntax = typedefDecl.syntax->as<StructUnionTypeSyntax>();
     auto fields = resolveStructFields(structSyntax, typedefDecl.name, typeIdentity, ctx, scope, pkgRegistry, sm);
-    return buildStructType(typedefDecl.name, typeIdentity, structSyntax, std::move(fields),
+    return buildStructType(typedefDecl.name, declarationIdentity(scope, typeIdentity), structSyntax,
+                           std::move(fields),
                            sm ? std::optional<SourceLoc>(resolveSourceLoc(*typedefDecl.syntax, *sm))
                               : std::nullopt);
 }
@@ -825,7 +791,7 @@ static Type buildUnionType(const StructUnionTypeSyntax& syntax,
         throw CompilerError("packed union must have a positive width",
                             sm ? std::optional(resolveSourceLoc(syntax, *sm)) : std::nullopt);
     }
-    return Type::makeUnion({typeName, typeIdentity}, std::move(members));
+    return Type::makeUnion({typeName, declarationIdentity(scope, typeIdentity)}, std::move(members));
 }
 
 Type resolveLocalparamType(const UnresolvedParam& param,

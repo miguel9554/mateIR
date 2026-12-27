@@ -1,4 +1,5 @@
 #include "frontends/systemverilog/passes/extractor.h"
+#include "frontends/systemverilog/elaboration/access_path.h"
 #include "frontends/systemverilog/syntax_helpers.h"
 
 #include "util/source_loc.h"
@@ -305,77 +306,6 @@ private:
             "Unsupported statement in an assertion branch (only $error, $fatal, $warning, $info, "
             "$display, $stop, $finish calls are allowed): " + std::string(toString(node.kind)),
             resolveSourceLoc(node, sm));
-    }
-};
-
-// Visitor to find flop names (LHS of non-blocking assignments)
-class FlopFinderVisitor : public SyntaxVisitor<FlopFinderVisitor> {
-public:
-    const slang::SourceManager& sm;
-    std::set<std::string> flopNames;
-
-    explicit FlopFinderVisitor(const slang::SourceManager& sm) : sm(sm) {}
-
-    // Stop traversal into generate blocks — their flops are discovered during elaboration
-    void handle(const LoopGenerateSyntax&) {}
-    void handle(const IfGenerateSyntax&) {}
-    void handle(const CaseGenerateSyntax&) {}
-    void handle(const GenerateRegionSyntax&) {}
-    void handle(const GenerateBlockSyntax&) {}
-    // Stop traversal into function/task bodies — their assignments are NOT module-level flops
-    void handle(const FunctionDeclarationSyntax&) {}
-    // Skipped assertions are never looked into (see AssertionScanner)
-    void handle(const ConcurrentAssertionStatementSyntax&) {}
-    void handle(const ImmediateAssertionStatementSyntax&) {}
-
-    void handle(const BinaryExpressionSyntax& node) {
-        if (node.kind == SyntaxKind::NonblockingAssignmentExpression) {
-            extractLhsName(node.left);
-        }
-        visitDefault(node);
-    }
-
-private:
-    void extractLhsName(const ExpressionSyntax* expr) {
-        if (!expr) return;
-
-        switch (expr->kind) {
-            case SyntaxKind::IdentifierName: {
-                auto& id = expr->as<IdentifierNameSyntax>();
-                flopNames.insert(std::string(id.identifier.valueText()));
-                break;
-            }
-            // TODO here we are assuming *all* elements are flops
-            // I guess we could catch later with structural checking: all
-            // d signals should be assigned.
-            case SyntaxKind::IdentifierSelectName: {
-                // e.g., arr[i] <= value; or sig[7:0] <= value;
-                // Extract the base identifier recursively
-                auto& select = expr->as<IdentifierSelectNameSyntax>();
-                flopNames.insert(std::string(select.identifier.valueText()));
-                break;
-            }
-            case SyntaxKind::MemberAccessExpression: {
-                auto& access = expr->as<MemberAccessExpressionSyntax>();
-                extractLhsName(access.left);
-                break;
-            }
-            case SyntaxKind::ScopedName: {
-                auto& scoped = expr->as<ScopedNameSyntax>();
-                extractLhsName(scoped.left);
-                break;
-            }
-            case SyntaxKind::ConcatenationExpression: {
-              auto& concat = expr->as<ConcatenationExpressionSyntax>();
-              for (auto* part : concat.expressions) {
-                  extractLhsName(part);
-              }
-                  break;
-            }
-            default:
-                throw CompilerError("Not supported in NB assign: " + std::string(toString(expr->kind)),
-                                    resolveSourceLoc(*expr, sm));
-        }
     }
 };
 
@@ -801,11 +731,9 @@ public:
         }
 
         // Find flops by scanning for non-blocking assignments
-        FlopFinderVisitor flopFinder(sm);
-        node.visit(flopFinder);
 
         // Process each found flop
-        for (const auto& flopName : flopFinder.flopNames) {
+        for (const auto& flopName : nonblockingTargetRoots(node, sm)) {
             // Try to find in signals
             auto sigIt = std::find_if(currentModule->signals.begin(),
                                        currentModule->signals.end(),

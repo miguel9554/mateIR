@@ -4,6 +4,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@ class SourceManager;
 namespace syntax {
 struct ExpressionSyntax;
 struct SelectorSyntax;
+class SyntaxNode;
 }
 }
 
@@ -56,6 +58,11 @@ inline AccessPath parseAccessPath(const slang::syntax::ExpressionSyntax& expr,
     return parseAccessPath(expr, &sm);
 }
 AccessPath parseAccessPath(const slang::syntax::ExpressionSyntax& expr, ResolutionContext& ctx);
+
+// The names at the root of every nonblocking-assignment target under `node`, which are its flops.
+// Generate constructs, subroutine declarations and skipped assertions are not looked into.
+std::set<std::string> nonblockingTargetRoots(const slang::syntax::SyntaxNode& node,
+                                             const slang::SourceManager& sm);
 
 // `base[i].param`: every element of an interface array has the same parameters, so the index
 // selects nothing. If the first member step of `path` follows indices and names a parameter of

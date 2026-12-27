@@ -93,55 +93,8 @@ static const MemberSyntax* selectCaseGenerateBlock(const CaseGenerateSyntax& cas
 }
 
 // ============================================================================
-// Generate-scope helpers: NBA scan + declaration pre-population
+// Generate-scope helpers: declaration pre-population
 // ============================================================================
-
-// Recursively collect LHS names of non-blocking assignments from a statement
-static void collectNBAFromStatement(const StatementSyntax* stmt, const slang::SourceManager& sm,
-                                    std::set<std::string>& out) {
-    if (!stmt) return;
-    switch (stmt->kind) {
-        case SyntaxKind::TimingControlStatement: {
-            auto& t = stmt->as<TimingControlStatementSyntax>();
-            collectNBAFromStatement(t.statement.get(), sm, out);
-            break;
-        }
-        case SyntaxKind::SequentialBlockStatement: {
-            auto& block = stmt->as<BlockStatementSyntax>();
-            for (const auto* item : block.items) {
-                if (item->kind == SyntaxKind::ExpressionStatement ||
-                    item->kind == SyntaxKind::ConditionalStatement ||
-                    item->kind == SyntaxKind::SequentialBlockStatement ||
-                    item->kind == SyntaxKind::TimingControlStatement) {
-                    collectNBAFromStatement(&item->as<StatementSyntax>(), sm, out);
-                }
-            }
-            break;
-        }
-        case SyntaxKind::ConditionalStatement: {
-            auto& cond = stmt->as<ConditionalStatementSyntax>();
-            collectNBAFromStatement(cond.statement, sm, out);
-            if (cond.elseClause) {
-                collectNBAFromStatement(
-                    &cond.elseClause->clause->as<StatementSyntax>(), sm, out);
-            }
-            break;
-        }
-        case SyntaxKind::ExpressionStatement: {
-            auto& exprStmt = stmt->as<ExpressionStatementSyntax>();
-            if (exprStmt.expr->kind == SyntaxKind::NonblockingAssignmentExpression) {
-                auto& assign = exprStmt.expr->as<BinaryExpressionSyntax>();
-                // The flop is the declaration at the root of the target: `s.f <= x` and
-                // `a[i].f <= x` register `s` / `a`.
-                const auto path = parseAccessPath(*assign.left, sm);
-                if (!path.root.name.empty() && path.root.package.empty()) out.insert(path.root.name);
-            }
-            break;
-        }
-        default:
-            break;
-    }
-}
 
 // Pre-populate DFG nodes for all DataDeclaration/NetDeclaration members in a
 // generate scope.  Must be called before any assignments in the same scope are
@@ -164,7 +117,8 @@ static void resolveGenerateScopeDecls(
         if (isFlop) {
             if (type.hasUnpackedDimensions())
                 throw CompilerError(
-                    "Generate-scope flop arrays not yet supported: " + name);
+                    "Generate-scope flop arrays not yet supported: " + name,
+                    resolveSourceLoc(decl, ctx.sm));
 
             std::vector<BitVectorValue> initialValues;
             if (decl.initializer) {
@@ -548,9 +502,7 @@ void collectGenerateNBATargets(const ElaboratedGenerate& generate,
     if (generate.syntax && (generate.syntax->kind == SyntaxKind::AlwaysBlock ||
                             generate.syntax->kind == SyntaxKind::AlwaysFFBlock ||
                             generate.syntax->kind == SyntaxKind::AlwaysCombBlock)) {
-        std::set<std::string> names;
-        collectNBAFromStatement(generate.syntax->as<ProceduralBlockSyntax>().statement.get(), sm, names);
-        for (const auto& name : names) {
+        for (const auto& name : nonblockingTargetRoots(*generate.syntax, sm)) {
             for (auto at = scope; at != InvalidScope; at = symbols.scope(at).parent) {
                 if (const auto* symbol = symbols.findInScope(at, name)) {
                     if (symbol->kind == SymKind::Var || symbol->kind == SymKind::Port) {

@@ -6,6 +6,7 @@
 #include "util/source_loc_resolve.h"
 
 #include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxVisitor.h"
 
 #include <algorithm>
 #include <format>
@@ -107,7 +108,62 @@ void parse(AccessPath& path, const ExpressionSyntax& expr, const slang::SourceMa
     }
 }
 
+class NonblockingTargetScan : public SyntaxVisitor<NonblockingTargetScan> {
+public:
+    const slang::SourceManager& sm;
+    std::set<std::string> roots;
+
+    explicit NonblockingTargetScan(const slang::SourceManager& sm) : sm(sm) {}
+
+    // Generate blocks find their own flops during elaboration.
+    void handle(const LoopGenerateSyntax&) {}
+    void handle(const IfGenerateSyntax&) {}
+    void handle(const CaseGenerateSyntax&) {}
+    void handle(const GenerateRegionSyntax&) {}
+    void handle(const GenerateBlockSyntax&) {}
+    // Also covers tasks. Their assignments are not module-level flops.
+    void handle(const FunctionDeclarationSyntax&) {}
+    // Skipped assertions are never looked into (see AssertionScanner)
+    void handle(const ConcurrentAssertionStatementSyntax&) {}
+    void handle(const ImmediateAssertionStatementSyntax&) {}
+
+    void handle(const BinaryExpressionSyntax& node) {
+        if (node.kind == SyntaxKind::NonblockingAssignmentExpression) addTarget(*node.left);
+        visitDefault(node);
+    }
+
+private:
+    // A select or member of a variable makes the whole variable a flop.
+    void addTarget(const ExpressionSyntax& target) {
+        if (target.kind == SyntaxKind::ConcatenationExpression) {
+            for (const auto* part : target.as<ConcatenationExpressionSyntax>().expressions) {
+                addTarget(*part);
+            }
+            return;
+        }
+        const auto root = parseAccessPath(target, &sm).root;
+        // Rejected here: an assignment that is never elaborated (dead branch) is still illegal.
+        if (!root.package.empty()) {
+            throw CompilerError("A package item cannot be the target of a nonblocking assignment "
+                                "(mate has no package variables): " + root.package + "::" + root.name,
+                                root.loc);
+        }
+        if (root.name.empty()) {
+            throw CompilerError("Not supported in NB assign: " +
+                                    std::string(toString(root.expression->kind)),
+                                resolveSourceLoc(*root.expression, sm));
+        }
+        roots.insert(root.name);
+    }
+};
+
 }  // namespace
+
+std::set<std::string> nonblockingTargetRoots(const SyntaxNode& node, const slang::SourceManager& sm) {
+    NonblockingTargetScan scan(sm);
+    node.visit(scan);
+    return std::move(scan.roots);
+}
 
 AccessPath parseAccessPath(const ExpressionSyntax& expr, const slang::SourceManager* sm) {
     AccessPath path;

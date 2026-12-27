@@ -61,7 +61,7 @@ Each is listed with the tests it affects and approved before its step: optional 
 - `SymbolTable::lookup` records references, so analysing more operands can add declaration-order errors.
 
 ## Known lookup differences, not fixed here
-Interface port shadowed by a local; `#(.P(pkg::ENUM_MEMBER))`; a loop index in `BlockWriteScan`; generate flop scan without `case`/`for`. From reading, not run.
+Interface port shadowed by a local; `#(.P(pkg::ENUM_MEMBER))`; a loop index in `BlockWriteScan`. From reading, not run.
 
 ## The parked work
 `build/snippets/sizing/commit_a_after_round4.patch` stays as reference. Its tests and probes are reused. Starting step 1 means returning `src/` and `tests/` in the worktree to the last commit.

@@ -1,0 +1,8 @@
+module_name: gen_nba_stream_target_fail
+clock_domains:
+  clk:
+    source: clk
+    polarity: posedge
+    inputs_outputs:
+    - a_i
+    - y_o

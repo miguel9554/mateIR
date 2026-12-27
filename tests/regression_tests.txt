@@ -997,3 +997,8 @@ nonansi_duplicate_body_fail FAIL nonansi_duplicate_body_fail.sv:5:10: Duplicate 
 nonansi_duplicate_flop_body_fail FAIL nonansi_duplicate_flop_body_fail.sv:6:10: Duplicate body declaration for port 'q'
 gen_scoped_declarations PASS
 nonansi_body_declarations PASS
+gen_nba_targets PASS
+gen_nba_stream_target_fail FAIL gen_nba_stream_target_fail.sv:8:31: Not supported in NB assign: StreamingConcatenationExpression
+nba_package_target_fail FAIL nba_package_target_fail.sv:14:21: A package item cannot be the target of a nonblocking assignment (mate has no package variables): nba_package_target_fail_pkg::Value
+nba_package_target_gen_fail FAIL nba_package_target_gen_fail.sv:16:25: A package item cannot be the target of a nonblocking assignment (mate has no package variables): nba_package_target_gen_fail_pkg::Value
+gen_flop_array_fail FAIL gen_flop_array_fail.sv:8:19: Generate-scope flop arrays not yet supported: r

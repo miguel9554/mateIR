@@ -151,6 +151,20 @@ ConstantValue evaluateConstant(const slang::syntax::ExpressionSyntax* expr,
                                const ConstScope& scope,
                                const slang::SourceManager* sm);
 
+// Evaluate for hardware elaboration. User function calls are left for inlining.
+std::optional<ConstantValue> fold(const slang::syntax::ExpressionSyntax* expr,
+                                  const std::optional<Type>& target,
+                                  const ParameterContext& ctx,
+                                  const PackageRegistry& registry,
+                                  const ConstScope& scope,
+                                  const slang::SourceManager& sm);
+
+std::optional<int64_t> foldIndex(const slang::syntax::ExpressionSyntax& expr,
+                                 const ParameterContext& ctx,
+                                 const PackageRegistry& registry,
+                                 const ConstScope& scope,
+                                 const slang::SourceManager& sm);
+
 // The value of a constant expression of unpacked struct (or unpacked array) type, which has no
 // bit-vector value: a name, a cast to an unpacked struct, or a `?:` of those. nullopt for any
 // other expression.

@@ -2425,14 +2425,11 @@ static ExprValue buildExprValueRaw(const ExpressionSyntax* expr, ResolutionConte
                 std::vector<Place> prefixes;
                 resolvePlace(value.type, remaining,
                     [&](const ExpressionSyntax* index, bool required) -> std::optional<int64_t> {
-                        try {
+                        if (required) {
                             return evaluateConstantExpr(index, ctx.params, ctx.sm, *index,
-                                &ctx.pkgRegistry, required ? ctx.constScope()
-                                                           : ctx.constScope().withoutFunctionCalls());
-                        } catch (const NotConstant&) {
-                            if (required) throw;
-                            return std::nullopt;
+                                                        &ctx.pkgRegistry, ctx.constScope());
                         }
+                        return foldIndex(*index, ctx.params, ctx.pkgRegistry, ctx.constScope(), ctx.sm);
                     }, &prefixes);
 
                 // Preserve the field slice nodes generated at scalar view boundaries.

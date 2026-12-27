@@ -1828,12 +1828,10 @@ static void mergeCaseBranches(ResolutionContext& ctx,
 
 // A constant expression's value at its self-determined type, of any width (no int64 step).
 // Errors are located at the expression.
-static BitVectorValue evaluateConstantBits(const ExpressionSyntax* expr, ResolutionContext& ctx,
-                                           bool readInlineValues = false) {
+static BitVectorValue evaluateConstantBits(const ExpressionSyntax* expr, ResolutionContext& ctx) {
     try {
-        const auto scope = readInlineValues ? ctx.inlineValueScope() : ctx.constScope();
         return evaluateConstant(expr, std::nullopt, ctx.params, &ctx.pkgRegistry,
-                                scope.withoutFunctionCalls(), &ctx.sm)
+                                ctx.constScope().withoutFunctionCalls(), &ctx.sm)
             .toBitVectorValue();
     } catch (const NotConstant& error) {
         if (error.loc) throw;
@@ -1844,17 +1842,22 @@ static BitVectorValue evaluateConstantBits(const ExpressionSyntax* expr, Resolut
     }
 }
 
-static std::optional<BitVectorValue> tryEvaluateCaseConstantExpr(const ExpressionSyntax* expr,
-                                                                 ResolutionContext& ctx) {
+static std::optional<BitVectorValue> foldConstantBits(const ExpressionSyntax* expr,
+                                                     const ResolutionContext& ctx,
+                                                     const ConstScope& scope) {
     try {
-        return evaluateConstantBits(expr, ctx);
-    } catch (const NotConstant&) {
+        if (const auto value = fold(expr, std::nullopt, ctx.params, ctx.pkgRegistry, scope, ctx.sm)) {
+            return value->toBitVectorValue();
+        }
         return std::nullopt;
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(*expr, ctx.sm));
     }
 }
 
 static CaseExpressionKind classifyCaseExpr(const ExpressionSyntax* expr, ResolutionContext& ctx) {
-    return tryEvaluateCaseConstantExpr(expr, ctx).has_value()
+    return foldConstantBits(expr, ctx, ctx.constScope()).has_value()
         ? CaseExpressionKind::Constant
         : CaseExpressionKind::Variable;
 }
@@ -2352,13 +2355,11 @@ static WriteSelection resolveWriteSelection(const AccessPath& access, const std:
         return result;
     }
     const auto evaluate = [&](const ExpressionSyntax* index, bool required) -> std::optional<int64_t> {
-        try {
+        if (required) {
             return evaluateConstantExpr(index, ctx.params, ctx.sm, *index, &ctx.pkgRegistry,
-                required ? ctx.constScope() : ctx.constScope().withoutFunctionCalls());
-        } catch (const NotConstant&) {
-            if (required) throw;
-            return std::nullopt;
+                                        ctx.constScope());
         }
+        return foldIndex(*index, ctx.params, ctx.pkgRegistry, ctx.constScope(), ctx.sm);
     };
     std::vector<Place> prefixes;
     std::optional<Place> location;
@@ -2645,12 +2646,8 @@ static void rememberInlineConstant(InlineFormalValues& values, const TargetKey& 
                                    const DFGNode* node, const ExpressionSyntax* expr,
                                    const Type& type, const ResolutionContext& ctx) {
     if (!expr || ctx.in_unevaluated_operand || node->kind() == DFGOp::CONST) return;
-    try {
-        auto value = evaluateConstant(expr, type, ctx.params, &ctx.pkgRegistry,
-                                      ctx.inlineValueScope().withoutFunctionCalls(), &ctx.sm);
-        values.constants.emplace(std::pair{key, node}, std::move(value));
-    } catch (const NotConstant&) {
-        // The expression is already lowered as a runtime value.
+    if (auto value = fold(expr, type, ctx.params, ctx.pkgRegistry, ctx.inlineValueScope(), ctx.sm)) {
+        values.constants.emplace(std::pair{key, node}, std::move(*value));
     }
 }
 
@@ -3718,10 +3715,9 @@ SubroutineResult inlineSubroutineCall(
                 (actualValue.leaves.empty() ||
                  std::ranges::any_of(actualValue.leaves,
                      [](const DFGNode* node) { return node->kind() != DFGOp::CONST; }))) {
-                try {
-                    const auto value = evaluateConstantValue(actual, formal.type, ctx.params,
-                        ctx.pkgRegistry, ctx.inlineValueScope().withoutFunctionCalls(), ctx.sm);
-                    const auto leaves = flattenConstantToLeaves(value, formal.type, actualLoc);
+                if (const auto value = fold(actual, formal.type, ctx.params, ctx.pkgRegistry,
+                                            ctx.inlineValueScope(), ctx.sm)) {
+                    const auto leaves = flattenConstantToLeaves(*value, formal.type, actualLoc);
                     std::vector<AggregateLeafBinding> plan;
                     collectAggregateLeafPlan(formal.type, "", {}, plan);
                     for (size_t leaf = 0; leaf < plan.size(); ++leaf) {
@@ -3732,8 +3728,6 @@ SubroutineResult inlineSubroutineCall(
                         inlineFormals.constants.emplace(std::pair{key, node},
                             ConstantValue::bitWords(plan[leaf].leaf_type, {words.begin(), words.end()}));
                     }
-                } catch (const NotConstant&) {
-                    // A runtime aggregate already has its per-leaf drivers.
                 }
             }
             continue;
@@ -4144,13 +4138,7 @@ void resolveConditionalStatementInPlace(
 
     // If the predicate is statically known in the current elaboration context,
     // only elaborate the reachable branch.
-    std::optional<BitVectorValue> staticPredicate;
-    try {
-        staticPredicate = evaluateConstantBits(predicateExpr, ctx, true);
-    } catch (const NotConstant&) {
-        // Non-constant predicate; fall through to structural branch merging.
-    }
-    if (staticPredicate) {
+    if (const auto staticPredicate = foldConstantBits(predicateExpr, ctx, ctx.inlineValueScope())) {
         if (!staticPredicate->isZero()) {
             resolveStatementInPlace(conditionalStatement->statement.get(), ctx);
         } else if (conditionalStatement->elseClause) {
@@ -4228,7 +4216,7 @@ void resolveCaseStatementInPlace(
     const CaseExpressionKind selectorKind = isInside ? CaseExpressionKind::Variable
         : classifyCaseExpr(caseStatement->expr, ctx);
     const auto selectorConstValue = selectorKind == CaseExpressionKind::Constant
-        ? tryEvaluateCaseConstantExpr(caseStatement->expr, ctx)
+        ? foldConstantBits(caseStatement->expr, ctx, ctx.constScope())
         : std::optional<BitVectorValue>{};
 
     if (isCasez && selectorKind == CaseExpressionKind::Constant) {

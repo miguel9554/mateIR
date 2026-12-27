@@ -1002,3 +1002,5 @@ gen_nba_stream_target_fail FAIL gen_nba_stream_target_fail.sv:8:31: Not supporte
 nba_package_target_fail FAIL nba_package_target_fail.sv:14:21: A package item cannot be the target of a nonblocking assignment (mate has no package variables): nba_package_target_fail_pkg::Value
 nba_package_target_gen_fail FAIL nba_package_target_gen_fail.sv:16:25: A package item cannot be the target of a nonblocking assignment (mate has no package variables): nba_package_target_gen_fail_pkg::Value
 gen_flop_array_fail FAIL gen_flop_array_fail.sv:8:19: Generate-scope flop arrays not yet supported: r
+
+structural_fold PASS

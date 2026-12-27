@@ -2724,6 +2724,20 @@ ConstantValue evaluateConstant(const ExpressionSyntax* expr, const std::optional
     return bitsToConstant(bits, Type::makeInteger(bits.width(), bits.isSigned()));
 }
 
+std::optional<ConstantValue> fold(const ExpressionSyntax* expr, const std::optional<Type>& target,
+                                  const ParameterContext& ctx, const PackageRegistry& registry,
+                                  const ConstScope& scope, const slang::SourceManager& sm) {
+    const auto foldScope = scope.withoutFunctionCalls();
+    try {
+        if (target && target->usesAggregateStorage()) {
+            return evaluateConstantValue(expr, *target, ctx, registry, foldScope, sm);
+        }
+        return evaluateConstant(expr, target, ctx, &registry, foldScope, &sm);
+    } catch (const NotConstant&) {
+        return std::nullopt;
+    }
+}
+
 BitVectorValue evaluateConstantAt(const ExpressionSyntax* expr, int width, bool isSigned,
                                   const ParameterContext& ctx, const PackageRegistry* pkgRegistry,
                                   const ConstScope& scope, const slang::SourceManager* sm) {
@@ -2736,17 +2750,7 @@ BitVectorValue evaluateConstantAt(const ExpressionSyntax* expr, int width, bool 
     return evaluator.at(expr, std::max(width, self.packedElementWidth()), isSigned).resized(width, isSigned);
 }
 
-// The int64 view of a self-determined constant. A signed value must fit int64_t; an unsigned
-// value's bits above 63 must be zero, and its low 64 bits are returned as a two's-complement
-// pattern (64'hFFFF_FFFF_0000_0000 round-trips). Anything else is a located CompilerError, not
-// NotConstant: the value is a constant, so a probe site must not take it as a dynamic one.
-static int64_t evaluateInt64(const ExpressionSyntax* expr, const ConstEvaluator& evaluator,
-                            const slang::SourceManager* sm, std::source_location caller) {
-    if (!expr) {
-        throwConstantError(
-            std::string("Cannot evaluate null expression (called from ") +
-            caller.file_name() + ":" + std::to_string(caller.line()) + ")");
-    }
+static std::optional<int64_t> int64Fill(const ExpressionSyntax* expr) {
     const ExpressionSyntax* stripped = expr;
     while (stripped->kind == SyntaxKind::ParenthesizedExpression) {
         stripped = stripped->as<ParenthesizedExpressionSyntax>().expression;
@@ -2759,7 +2763,13 @@ static int64_t evaluateInt64(const ExpressionSyntax* expr, const ConstEvaluator&
         if (ch == '0') return 0;
         if (ch == '1') return -1;
     }
-    const BitVectorValue bits = evaluateBits(expr, std::nullopt, evaluator, sm);
+    return std::nullopt;
+}
+
+// The int64 view of a self-determined constant. Signed values must fit int64_t.
+// Unsigned values must fit uint64_t and are returned as two's-complement bit patterns.
+static int64_t constantBitsToInt64(const BitVectorValue& bits, const ExpressionSyntax* expr,
+                                   const slang::SourceManager* sm) {
     const int width = bits.width();
     if (bits.isSigned()) {
         const bool negative = width > 0 && bits.getBit(width - 1);
@@ -2782,6 +2792,32 @@ static int64_t evaluateInt64(const ExpressionSyntax* expr, const ConstEvaluator&
         }
     }
     return static_cast<int64_t>(bits.lowU64());
+}
+
+static int64_t evaluateInt64(const ExpressionSyntax* expr, const ConstEvaluator& evaluator,
+                            const slang::SourceManager* sm, std::source_location caller) {
+    if (!expr) {
+        throwConstantError(
+            std::string("Cannot evaluate null expression (called from ") +
+            caller.file_name() + ":" + std::to_string(caller.line()) + ")");
+    }
+    if (const auto fill = int64Fill(expr)) return *fill;
+    return constantBitsToInt64(evaluateBits(expr, std::nullopt, evaluator, sm), expr, sm);
+}
+
+std::optional<int64_t> foldIndex(const ExpressionSyntax& expr, const ParameterContext& ctx,
+                                 const PackageRegistry& registry, const ConstScope& scope,
+                                 const slang::SourceManager& sm) {
+    try {
+        if (const auto fill = int64Fill(&expr)) return fill;
+        if (const auto value = fold(&expr, std::nullopt, ctx, registry, scope, sm)) {
+            return constantBitsToInt64(value->toBitVectorValue(), &expr, &sm);
+        }
+        return std::nullopt;
+    } catch (const CompilerError& error) {
+        if (error.loc) throw;
+        throw CompilerError(error.what(), resolveSourceLoc(expr, sm), error.notes);
+    }
 }
 
 int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContext& ctx,

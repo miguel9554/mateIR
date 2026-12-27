@@ -9,25 +9,17 @@ All section references below are to IEEE Std 1800-2023.
 
 ---
 
-## Fundamental model: automatic subroutines only
+## Fundamental model: stateless subroutines only
 
 The compiler supports subroutines exclusively as **stateless, combinational
-abstractions**. At every call site the subroutine body is **inlined** into the
-DFG: input arguments become bound expressions, and the return value (or output
-arguments for tasks) become DFG nodes in the calling context.
+abstractions**. In hardware the body is **inlined** into the DFG at every call
+site; where a constant is required it is interpreted. See
+[functions](../../functions.md).
 
-This model maps exactly onto subroutines with **`automatic` lifetime** (§13.3.1,
-§13.4.2). `automatic` means all declared items are allocated fresh on each
-invocation — no state survives across calls. That property is what makes inlining
-semantically correct.
-
-**`static` lifetime is not supported.** Static subroutines share a single copy
-of their local variables across all concurrent uses, which is a stateful
-simulation concept with no equivalent in a purely combinational DFG.
-
-The `automatic` keyword is **required** on every subroutine declaration; a
-subroutine that omits it defaults to `static` (per §13.3.1 / §13.4.2), which
-is rejected.
+**`static` lifetime** (§13.3.1, §13.4.2, the default without `automatic`) is
+accepted only if the subroutine behaves like an automatic one: nothing is read
+before it is written in the same call, and a static variable with an initializer
+is an error.
 
 ---
 
@@ -73,7 +65,7 @@ The `return` statement is supported to exit early.
 
 | Feature | Reason |
 |---|---|
-| `static` lifetime (default when `automatic` is absent) | Holds state across invocations — not synthesisable |
+| `static` storage that survives a call | Holds state across invocations — see the fundamental model above |
 | Timing controls inside task body (`#`, `@`, `wait`, `fork-join`) | No concept of time in the DFG |
 | Enabling (calling) other tasks from within a task body | Supported only when the called task is itself a valid automatic task per these rules |
 | `inout` arguments | Bidirectional copy-in/copy-out has no direct combinational equivalent |
@@ -83,8 +75,7 @@ The `return` statement is supported to exit early.
 
 ### 13.3.1 Static and automatic tasks
 
-Only `automatic` is supported. `static` is rejected. See the fundamental model
-section above.
+Both are accepted, under the rule of the fundamental model section above.
 
 ### 13.3.2 Task memory usage and concurrent activation
 
@@ -135,18 +126,12 @@ combinational depth is not implemented.
 
 ### 13.4.2 Static and automatic functions
 
-Only `automatic` is supported. `static` is rejected. See the fundamental model
-section above.
+Both are accepted, under the rule of the fundamental model section above.
 
 ### 13.4.3 Constant functions
 
-Constant functions (§13.4.3) are evaluated at elaboration time when all
-arguments are constant expressions, yielding a compile-time constant result.
-They are commonly used to compute parameter-derived widths (e.g. `clogb2`).
-
-**Not yet implemented.** A constant function call at elaboration time (e.g. in
-a `localparam` or dimension expression) is not yet supported. Calls to
-user-defined functions in non-runtime contexts will produce an error.
+Supported. See [functions](../../functions.md) for what the interpreter does
+not support.
 
 ### 13.4.4 Background processes spawned by function calls
 
@@ -175,14 +160,12 @@ declaration or call is an error.
 
 ### 13.5.3 Default argument values
 
-**Not yet implemented.** Declaring a formal with a default expression
-(`input int x = 0`) is not yet supported. All arguments at each call site must
-be supplied explicitly.
+**Not yet implemented.** A formal may declare a default, but every argument of
+a call must be supplied.
 
 ### 13.5.4 Argument binding by name
 
-**Not yet implemented.** Named argument passing (`.argname(expr)` syntax) is
-not yet supported. All arguments must be supplied positionally.
+Supported.
 
 ### 13.5.5 Optional argument list
 
@@ -231,21 +214,21 @@ in parameterized classes (§8.10, §8.25), and classes are not supported.
 | `return expr;` statement and implicit function-name variable | Both return mechanisms supported |
 | `input` and `output` arguments (pass by value) | Input bound at call site; output written back |
 | Package-qualified calls (`pkg::func(...)`) | Resolved via `PackageRegistry` |
+| Constant functions (§13.4.3) | Interpreted where a constant is required |
+| Named argument binding (§13.5.4) | |
 
 ### Deferred (not yet implemented)
 
 | Feature | Reason |
 |---|---|
-| Constant functions (§13.4.3) | Elaboration-time call evaluation not yet implemented |
-| Default argument values (§13.5.3) | No current test exercises this |
-| Named argument binding (§13.5.4) | No current test exercises this |
-| Recursive functions | Requires elaboration-time unrolling to a fixed depth |
+| Default argument values (§13.5.3) | An omitted argument is an error |
+| Recursive functions in hardware | Requires elaboration-time unrolling to a fixed depth |
 
 ### Not supported (out of scope)
 
 | Feature | Reason |
 |---|---|
-| `static` lifetime subroutines | Hold state — not synthesisable in this model |
+| `static` storage that survives a call | Holds state — not synthesisable in this model |
 | Time-controlling statements inside subroutines | No time model |
 | `inout` arguments | No equivalent in combinational DFG |
 | `ref` / `const ref` arguments | No reference semantics |

@@ -75,6 +75,9 @@ struct Symbol {
     ScopeId scope = InvalidScope;
     std::optional<SourceLoc> loc;
     SymbolTarget target;
+    // A parameter "<base>.<name>" of an interface: the dimensions of the array <base>, empty if it
+    // is not an array. Unset until they are resolved.
+    std::optional<std::vector<Dimension>> interfaceDims;
     uint32_t order = 0;
 };
 
@@ -237,6 +240,9 @@ public:
 
     const Scope& scope(ScopeId id) const { return scopes_.at(id); }
     const Symbol& symbol(SymbolId id) const { return syms_.at(id); }
+    void setInterfaceDims(SymbolId id, std::vector<Dimension> dims) {
+        syms_.at(id).interfaceDims = std::move(dims);
+    }
     // Symbols declared so far; ids at or above a recorded count were declared after it.
     size_t symbolCount() const { return syms_.size(); }
 

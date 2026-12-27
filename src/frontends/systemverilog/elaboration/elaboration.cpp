@@ -3672,7 +3672,7 @@ SubroutineResult inlineSubroutineCall(
 
     const auto formals = resolveFunctionFormals(*decl, sub.params, sub.constScope(),
                                                 sub.pkgRegistry, sub.sm, callLoc, false);
-    const auto actuals = matchFunctionArguments(invoc, *decl, formals, funcName, ctx.sm, false);
+    const auto actuals = matchFunctionArguments(invoc, *decl, formals, funcName, ctx.sm);
 
     for (size_t i = 0; i < formals.size(); ++i) {
         const auto& formal = formals[i];
@@ -5245,21 +5245,24 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
     // Constant evaluation and type resolution resolve names through the symbol table from the
     // module scope; the values stay in localCtx / mergedCtx and the package registry.
     const ConstScope modScope{&symbolTable, moduleScope};
+    // Returns the symbols of the published parameters.
     auto publishInterfaceParams = [&](const std::string& base,
                                       const ElaboratedInterfaceScope& iface) {
+        std::vector<SymbolId> ids;
         auto publish = [&](const std::vector<Param>& params, std::vector<Param>& destination,
                            SymKind kind) {
             for (const auto& param : params) {
                 Param qualified = param;
                 qualified.name = base + "." + param.name;
                 localCtx->values[qualified.name] = param.value;
-                symbolTable.declare(moduleScope, qualified.name, kind, qualified.type,
-                                    ParamRef{qualified.name});
+                ids.push_back(symbolTable.declare(moduleScope, qualified.name, kind,
+                                                  qualified.type, ParamRef{qualified.name}));
                 destination.push_back(std::move(qualified));
             }
         };
         publish(iface.parameters, resolved.parameters, SymKind::Param);
         publish(iface.localparams, resolved.localparams, SymKind::Localparam);
+        return ids;
     };
     auto bindInterfaceParams = [&](LangMetaRecord& record, const ElaboratedInterfaceScope& iface) {
         for (const auto* params : {&iface.parameters, &iface.localparams}) {
@@ -5400,6 +5403,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
 
     // Ordinary port types may refer to the connected interfaces' parameters.
     std::map<std::string, ElaboratedInterfaceScope> interfaceScopes;
+    std::map<std::string, std::vector<SymbolId>> interfacePortParams;
     for (const auto& ip : unresolved.interfacePorts) {
         const auto ifIt = interfaceLookup.find(ip.interface_name);
         if (ifIt == interfaceLookup.end()) {
@@ -5423,7 +5427,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
                                                  : occurrence->second,
                                              overrides, pkgRegistry,
                                              sourceManager);
-        publishInterfaceParams(ip.port_name, iface);
+        interfacePortParams.emplace(ip.port_name, publishInterfaceParams(ip.port_name, iface));
         interfaceScopes.emplace(ip.port_name, std::move(iface));
     }
     if (!interfaceScopes.empty()) mergedCtx = mergeLocalCtx();
@@ -5568,6 +5572,18 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         addOutputNode(resolved, node);  // reports name/role collisions before the table sees them
         if (!unresolved.hasNonAnsiPorts) declarePort(output, node);
     }
+    // After the ordinary ports: a dimension may name one of them or a member of its enum.
+    std::map<std::string, std::vector<Dimension>> interfacePortArrays;
+    for (const auto& ip : unresolved.interfacePorts) {
+        auto& dims = interfacePortArrays[ip.port_name];
+        if (ip.dimensions.syntax && !ip.dimensions.syntax->empty()) {
+            dims = ResolveDimensions(*ip.dimensions.syntax, *mergedCtx,
+                                     &pkgRegistry, &sourceManager, modScope);
+        }
+        for (const SymbolId id : interfacePortParams.at(ip.port_name)) {
+            symbolTable.setInterfaceDims(id, dims);
+        }
+    }
 
     // External modules carry packed ports: scalars, vectors and packed
     // structs (the DPI wrapper connects a packed struct as one packed net and
@@ -5609,11 +5625,7 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
         view.interface_name = ip.interface_name;
         view.occurrence = iface.occurrence;
         view.modport_name = ip.modport_name;
-        if (ip.dimensions.syntax && !ip.dimensions.syntax->empty()) {
-            view.dimensions = ResolveDimensions(*ip.dimensions.syntax, *mergedCtx,
-                                                &pkgRegistry, &sourceManager,
-                                                modScope);
-        }
+        view.dimensions = interfacePortArrays.at(ip.port_name);
         if (interfacePortDimensions) {
             interfacePortDimensions->emplace(ip.port_name, view.dimensions);
         }
@@ -5711,7 +5723,9 @@ Module resolveModule(const UnresolvedModule& unresolved, const ParameterContext&
             for (const auto& param : iface.parameters) {
                 view.param_values.emplace(param.name, param.value);
             }
-            publishInterfaceParams(instName, iface);
+            for (const SymbolId id : publishInterfaceParams(instName, iface)) {
+                symbolTable.setInterfaceDims(id, view.dimensions);
+            }
 
             auto addMember = [&](const UnresolvedSignal& sig) {
                 ModuleNode memberNode = resolveInterfaceMemberNode(

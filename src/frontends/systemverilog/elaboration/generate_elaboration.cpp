@@ -40,6 +40,7 @@ static ConstantValue genvarInitialValue(const LoopGenerateSyntax& loopGen,
                                         const ConstScope& scope,
                                         const slang::SourceManager& sm) {
     try {
+        requireConstantExpression(loopGen.initialExpr, ctx, &pkgRegistry, scope, &sm, &genvarType);
         return ConstantValue::resizedBits(
             evaluateConstant(loopGen.initialExpr, genvarType, ctx, &pkgRegistry, scope, &sm),
             genvarType);
@@ -58,10 +59,12 @@ static const MemberSyntax* selectCaseGenerateBlock(const CaseGenerateSyntax& cas
                                                    const slang::SourceManager& sm,
                                                    const PackageRegistry* pkgRegistry,
                                                    const ConstScope& scope) {
+    requireConstantExpression(caseGen.condition, params, pkgRegistry, scope, &sm);
     Type context = constantSelfType(caseGen.condition, params, pkgRegistry, scope, &sm);
     for (const auto* item : caseGen.items) {
         if (item->kind != SyntaxKind::StandardCaseItem) continue;
         for (const auto* e : item->as<StandardCaseItemSyntax>().expressions) {
+            requireConstantExpression(e, params, pkgRegistry, scope, &sm);
             context = ieee::compareContext(
                 "case", context, constantSelfType(e, params, pkgRegistry, scope, &sm),
                 resolveSourceLoc(*e, sm));
@@ -475,6 +478,7 @@ static ElaboratedGenerate elaborateGenerateMember(const MemberSyntax* member,
         }
         case SyntaxKind::IfGenerate: {
             const auto& node = member->as<IfGenerateSyntax>();
+            requireConstantExpression(node.condition, params, &packages, constantScope, &sm);
             if (evaluateConstantCondition(node.condition, params, sm, node, &packages, constantScope)) {
                 elaborateChild(node.block);
             } else if (node.elseClause) {

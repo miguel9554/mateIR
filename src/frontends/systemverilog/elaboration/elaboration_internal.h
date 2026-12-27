@@ -52,7 +52,6 @@ struct ConstScope {
     struct ConstantBudget* budget = nullptr;
     bool allowFunctionCalls = true;
     const SourceLoc* moduleConstantCall = nullptr;
-    bool checkSelfDeterminedOperands = false;
     const ResolutionContext* inlineContext = nullptr;
 
     ConstScope withoutFunctionCalls() const {

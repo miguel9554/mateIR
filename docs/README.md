@@ -6,6 +6,7 @@
 | `docs/scratch/` | Plans, handoffs, investigations and design notes. A record of the work, not kept up to date |
 
 - [Type system](type_system.md): how SystemVerilog types are represented.
+- [Functions](functions.md): constant calls, inlining, `/ % **`, lifetime.
 - [mateq](mateq_spec.md): the MateIR query CLI.
 - [Verilator bugs](verilator_bugs/README.md): possible Verilator errors we ran into, to analyse and report upstream later.
 

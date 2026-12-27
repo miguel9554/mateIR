@@ -154,10 +154,6 @@ std::vector<FormalArg> resolveFunctionFormals(const FunctionDeclarationSyntax& d
                 throw CompilerError("Constant functions require input formals",
                                     resolveSourceLoc(port, sm));
             }
-            if (constant && port.declarator->initializer) {
-                throw CompilerError("Default arguments in constant functions are not supported",
-                                    resolveSourceLoc(port, sm));
-            }
 
             // Formal data type (IEEE 1800-2023 §13.3, §13.4): declared, else `logic` for the
             // first formal or one with an explicit direction, else inherited from the previous
@@ -186,7 +182,9 @@ std::vector<FormalArg> resolveFunctionFormals(const FunctionDeclarationSyntax& d
                                     callLoc);
             }
             formals.push_back({formalName, curDir, std::move(formalType),
-                               resolveSourceLoc(*port.declarator, sm)});
+                               resolveSourceLoc(*port.declarator, sm),
+                               port.declarator->initializer
+                                   ? std::optional(resolveSourceLoc(port, sm)) : std::nullopt});
         }
     }
 
@@ -195,7 +193,7 @@ std::vector<FormalArg> resolveFunctionFormals(const FunctionDeclarationSyntax& d
 
 std::vector<const ExpressionSyntax*> matchFunctionArguments(const InvocationExpressionSyntax& invoc,
         const FunctionDeclarationSyntax& decl, const std::vector<FormalArg>& formals,
-        const std::string& funcName, const slang::SourceManager& sm, bool constant) {
+        const std::string& funcName, const slang::SourceManager& sm) {
     const auto* portList = decl.prototype->portList;
     std::vector<const ExpressionSyntax*> actuals(formals.size(), nullptr);
     if (invoc.arguments) {
@@ -220,10 +218,6 @@ std::vector<const ExpressionSyntax*> matchFunctionArguments(const InvocationExpr
                 }
                 actuals[orderedIdx++] = extractPortExpr(*arg->as<OrderedArgumentSyntax>().expr);
             } else if (arg->kind == SyntaxKind::NamedArgument) {
-                if (constant) {
-                    throw CompilerError("Named arguments in constant functions are not supported",
-                                        resolveSourceLoc(*arg, sm));
-                }
                 seenNamed = true;
                 const auto& named = arg->as<NamedArgumentSyntax>();
                 std::string actualName(named.name.valueText());
@@ -545,6 +539,15 @@ private:
         tick(node);
         switch (node.kind) {
             case SyntaxKind::EmptyStatement:
+            // Assertions are skipped, as the inliner skips them.
+            case SyntaxKind::AssertPropertyStatement:
+            case SyntaxKind::AssumePropertyStatement:
+            case SyntaxKind::CoverPropertyStatement:
+            case SyntaxKind::CoverSequenceStatement:
+            case SyntaxKind::RestrictPropertyStatement:
+            case SyntaxKind::ImmediateAssertStatement:
+            case SyntaxKind::ImmediateAssumeStatement:
+            case SyntaxKind::ImmediateCoverStatement:
                 return Flow::Next;
             case SyntaxKind::SequentialBlockStatement: {
                 const ScopeId saved = scope_.scope;
@@ -659,6 +662,35 @@ static const SourceLoc* moduleCallPosition(const SubroutineInfo& info, const Con
     return scope.moduleConstantCall ? scope.moduleConstantCall : &at;
 }
 
+bool constantSystemFunction(std::string_view name) {
+    // IEEE 1800-2023 11.2.1 and 20.4–20.9. The evaluator supports a subset.
+    static constexpr std::string_view names[] = {
+        "$timescale", "$timeprecision", "$rtoi", "$itor", "$realtobits", "$bitstoreal",
+        "$shortrealtobits", "$bitstoshortreal", "$signed", "$unsigned", "$cast",
+        "$bits", "$typename", "$isunbounded", "$dimensions", "$unpacked_dimensions",
+        "$left", "$right", "$low", "$high", "$increment", "$size", "$clog2",
+        "$ln", "$log10", "$exp", "$sqrt", "$pow", "$floor", "$ceil", "$sin", "$cos",
+        "$tan", "$asin", "$acos", "$atan", "$atan2", "$hypot", "$sinh", "$cosh",
+        "$tanh", "$asinh", "$acosh", "$atanh", "$countbits", "$countones", "$onehot",
+        "$onehot0", "$isunknown", "$sformatf",
+    };
+    return std::ranges::find(names, name) != std::end(names);
+}
+
+std::vector<FormalArg> functionArgumentTypes(const Symbol& function,
+        const PackageRegistry& registry, SymbolTable& symbols, const slang::SourceManager& sm,
+        const SourceLoc& callLoc) {
+    const auto& binding = symbols.scope(function.scope);
+    const auto* params = binding.kind == ScopeKind::Package ? &registry.at(binding.package).paramCtx
+                                                            : binding.instance_params;
+    if (!params) return {};
+    const auto lexical = binding.kind == ScopeKind::Package ? symbols.packageFunctionScope(function.id)
+        : binding.kind == ScopeKind::Module ? symbols.moduleFunctionScope(function.id) : function.scope;
+    const ConstScope scope{&symbols, lexical};
+    return resolveFunctionFormals(*std::get<FunctionRef>(function.target).decl, *params, scope,
+                                  registry, sm, callLoc, false);
+}
+
 Type constantFunctionType(const InvocationExpressionSyntax& invocation,
                           const PackageRegistry* registry, const ConstScope& scope,
                           const slang::SourceManager* sm) {
@@ -694,12 +726,16 @@ ConstantValue evaluateConstantFunction(const InvocationExpressionSyntax& invocat
         ConstScope signature{scope.symbols, info.decl_scope.scope, &signatureFrame, &budget, false, moduleCall};
         const auto formals = resolveFunctionFormals(*info.decl, *info.decl_scope.params,
                                                      signature, *registry, *sm, at, true);
-        const auto actuals = matchFunctionArguments(invocation, *info.decl, formals, name, *sm, true);
+        const auto actuals = matchFunctionArguments(invocation, *info.decl, formals, name, *sm);
         ConstScope actualScope = scope;
         actualScope.budget = &budget;
         ConstantInterpreter body(info, *registry, *sm, *scope.symbols, budget, name, moduleCall);
         for (size_t i = 0; i < formals.size(); ++i) {
             if (!actuals[i]) {
+                if (formals[i].defaultLoc) {
+                    throw CompilerError("Default arguments in constant functions are not supported",
+                                        formals[i].defaultLoc);
+                }
                 throw CompilerError("Missing argument '" + formals[i].name + "' in call to " + name, at);
             }
             body.bind(formals[i], evaluateConstantValue(actuals[i], formals[i].type, params,

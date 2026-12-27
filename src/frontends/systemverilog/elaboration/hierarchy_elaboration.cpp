@@ -154,6 +154,7 @@ static ConstantValue evaluateParamOverride(const ExpressionSyntax* expr,
                                            const PackageRegistry& pkgRegistry,
                                            const slang::SourceManager& sm,
                                            const ConstScope& scope) {
+    requireConstantExpression(expr, evalCtx, &pkgRegistry, scope, &sm);
     const ExpressionSyntax* stripped = expr;
     while (stripped->kind == SyntaxKind::ParenthesizedExpression) {
         stripped = stripped->as<ParenthesizedExpressionSyntax>().expression;

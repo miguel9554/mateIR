@@ -688,3 +688,20 @@ Reported by Verilator as unsupported or unimplemented. Seen on 5.046 in probes; 
   unpacked array initializer.
 - Expected: rejection of the unpacked operand in an integral concatenation
   (IEEE 1800-2023 11.2.2 and 11.4.12).
+
+## Immediate assertion in a constant function
+
+- Status: possible, seen in Verilator 5.046.
+- Source: an immediate `assert (a == a);` before the return in `f`, called by
+  `localparam logic [15:0] K = f(4'd1, .c(4'd7), .b(4'd5));`.
+- Got: `Location of non-constant ASSERT: Unknown node type, perhaps missing visitor in SimulateVisitor`.
+- Expected: acceptance and the same value as the function without the always-true assertion.
+- Found while running `const_function_named` in job `step1-evaluator-support-recheck`.
+
+## Nested unpacked struct typedef in a package
+
+- Status: possible, seen in Verilator 5.046.
+- Repro: in a package, `typedef struct {logic [3:0] h;} us_t; typedef struct {us_t u; logic [7:0] m [2];} ns_t;`,
+  import both into a module and declare variables of them.
+- Got: the generated C++ does not compile (`'Vtb_ns_t__struct__0' does not name a type`).
+- Expected: the design builds; the declarations are legal (IEEE 1800-2023 7.2).

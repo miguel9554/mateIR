@@ -185,6 +185,13 @@ different widths, so it cannot be split into one node per member as a struct is.
 
 These functions take types and return types. They do not see values. A legality error is always thrown, never ignored.
 
+Expression analysis records the self-determined type and constant-expression status for each operand. A missing type carries a
+located error that is raised when a consumer needs that type. Name lookup errors are reported even in operands that short-circuit
+evaluation skips. `$bits` and `$high` use the operand's fixed type without reading its value.
+
+Assignment targets pass through parentheses and the value arms of `?:`, so a nested assignment pattern can use its target's
+layout. Arithmetic operands keep their self-determined types until expression sizing propagates the evaluation width and sign.
+
 ### Index: `indexedType`
 
 Indexing removes the outermost level. The result does not depend on the index value.

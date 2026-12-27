@@ -53,14 +53,14 @@ static Dimension resolveSelectorDimension(
     };
     if (selector.kind == SyntaxKind::BitSelect) {
         auto& bitSelect = selector.as<BitSelectSyntax>();
-        int64_t size = evaluateConstantExpr(bitSelect.expr, ctx, pkgRegistry, scope, sm);
+        int64_t size = evaluateRequiredConstantExpr(bitSelect.expr, ctx, pkgRegistry, scope, sm);
         const int checkedSize = bound(size, *bitSelect.expr);
         return Dimension{.left = 0, .right = bound(int64_t{checkedSize} - 1, *bitSelect.expr)};
     }
     if (selector.kind == SyntaxKind::SimpleRangeSelect) {
         auto& rangeSelect = selector.as<RangeSelectSyntax>();
-        int64_t left = evaluateConstantExpr(rangeSelect.left, ctx, pkgRegistry, scope, sm);
-        int64_t right = evaluateConstantExpr(rangeSelect.right, ctx, pkgRegistry, scope, sm);
+        int64_t left = evaluateRequiredConstantExpr(rangeSelect.left, ctx, pkgRegistry, scope, sm);
+        int64_t right = evaluateRequiredConstantExpr(rangeSelect.right, ctx, pkgRegistry, scope, sm);
         return Dimension{.left = bound(left, *rangeSelect.left),
                          .right = bound(right, *rangeSelect.right)};
     }
@@ -515,6 +515,7 @@ Type resolveEnumType(const EnumTypeSyntax& syntax, std::string typeName, std::st
                 }
             }
             // Assignment context: evaluated at max(base, self) width with its own sign.
+            requireConstantExpression(expr, ctx, pkgRegistry, scope, sm);
             const Type self = constantSelfType(expr, ctx, pkgRegistry, scope, sm);
             const BitVectorValue wide = evaluateConstantAt(
                 expr, std::max(width, self.packedElementWidth()), isSigned(self), ctx, pkgRegistry, scope, sm);
@@ -609,6 +610,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
             throw CompilerError("Typed localparam evaluation requires package registry and source manager");
         }
         try {
+            requireConstantExpression(param.defaultValue, mergedCtx, pkgRegistry, scope, sm, &resolved.type);
             resolved.value = evaluateConstantValue(
                 param.defaultValue, resolved.type, mergedCtx, *pkgRegistry, scope, *sm);
         } catch (const CompilerError& error) {
@@ -647,6 +649,7 @@ Param resolveParameter(const UnresolvedParam& param, const ParameterContext& top
             throw CompilerError("Typed parameter evaluation requires package registry and source manager");
         }
         try {
+            requireConstantExpression(param.defaultValue, mergedCtx, pkgRegistry, scope, sm, &resolved.type);
             resolved.value = evaluateConstantValue(
                 param.defaultValue, resolved.type, mergedCtx, *pkgRegistry, scope, *sm);
         } catch (const CompilerError& error) {

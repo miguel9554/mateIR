@@ -180,6 +180,16 @@ Type constantSelfType(const slang::syntax::ExpressionSyntax* expr,
                       const ConstScope& scope,
                       const slang::SourceManager* sm);
 
+// `a op b` at the context's width and sign; `**` takes its exponent self-determined.
+BitVectorValue arithmeticValue(slang::syntax::SyntaxKind kind, const BitVectorValue& a,
+    const BitVectorValue& b, int width, bool isSigned, const std::optional<SourceLoc>& where);
+void requireConstantExpression(const slang::syntax::ExpressionSyntax* expr,
+    const ParameterContext& ctx, const PackageRegistry* registry, const ConstScope& scope,
+    const slang::SourceManager* sm, const Type* target = nullptr);
+int64_t evaluateRequiredConstantExpr(const slang::syntax::ExpressionSyntax* expr,
+    const ParameterContext& ctx, const PackageRegistry* registry, const ConstScope& scope,
+    const slang::SourceManager* sm);
+
 // evaluateConstant with no context, as an int64_t: a signed value must fit int64_t; an unsigned
 // one must have no bits above 63 and is returned as its 64-bit two's-complement pattern. A value
 // that does not fit throws a located CompilerError (not NotConstant: the value is constant, only

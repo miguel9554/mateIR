@@ -10,6 +10,7 @@
 #include "frontends/systemverilog/syntax_helpers.h"
 #include "frontends/systemverilog/unresolved.h"
 #include "mateir/dfg.h"
+#include "mateir/dfg_eval.h"
 #include "mateir/module.h"
 #include "util/source_loc_resolve.h"
 
@@ -760,9 +761,9 @@ bool aggregatePathEqual(const AggregatePath& lhs, const AggregatePath& rhs) {
     return true;
 }
 
-DFGNode* buildBooleanConditionNode(const ExpressionSyntax* expr,
-                                          ResolutionContext& ctx,
-                                          const std::optional<SourceLoc>& loc) {
+static ExprValue buildBooleanConditionValue(const ExpressionSyntax* expr,
+                                            ResolutionContext& ctx,
+                                            const std::optional<SourceLoc>& loc) {
     ExprValue value = buildExprValue(expr, ctx);
     if (typeContainsStructValue(value.type)) {
         throw CompilerError("whole struct cannot be used as a boolean condition", loc);
@@ -770,7 +771,13 @@ DFGNode* buildBooleanConditionNode(const ExpressionSyntax* expr,
     if (value.type.hasUnpackedDimensions() || !value.scalar) {
         throw CompilerError("Array-valued expression used where scalar expression is required", loc);
     }
-    return value.scalar;
+    return value;
+}
+
+DFGNode* buildBooleanConditionNode(const ExpressionSyntax* expr,
+                                          ResolutionContext& ctx,
+                                          const std::optional<SourceLoc>& loc) {
+    return buildBooleanConditionValue(expr, ctx, loc).scalar;
 }
 
 // The condition of `c ? a : b`, built self-determined (§11.4.11).
@@ -783,7 +790,8 @@ static DFGNode* buildConditionalPredicate(const ConditionalExpressionSyntax& con
     if (cond.predicate->conditions[0]->matchesClause) {
         throw CompilerError("matches clause not supported in ternary expression", loc);
     }
-    return buildBooleanConditionNode(cond.predicate->conditions[0]->expr, ctx, loc);
+    // The MUX selector is the condition's truth value, one bit.
+    return lowerTruth(buildBooleanConditionValue(cond.predicate->conditions[0]->expr, ctx, loc), ctx, loc);
 }
 
 // A ?: leaf at the merged result width: IEEE 1800-2023 11.4.11 gives the arms the result type,
@@ -1084,20 +1092,18 @@ static const ExpressionSyntax* stripParens(const ExpressionSyntax* expr) {
 }
 
 // A context-determined chain is an operator whose context-determined operands the DFG can build
-// at one context width (operand roles: ieee::operatorForm). The DFG has no DIV/MOD/POW nodes, so
-// `/ % **` are not chain operators: a constant one is a folded chain leaf (isFoldedLeafKind),
-// evaluated by the constant evaluator at the chain's context.
+// at one context width (operand roles: ieee::operatorForm). The DFG has no DIV/MOD/POW nodes:
+// emitContextChain lowers `/ % **` from the operand nodes.
 static bool isContextChainKind(SyntaxKind kind) {
     const auto form = ieee::operatorForm(kind);
     if (!form) return false;
     switch (*form) {
         case ieee::OperatorForm::Arithmetic:
-            return kind != SyntaxKind::DivideExpression && kind != SyntaxKind::ModExpression;
+        case ieee::OperatorForm::Power:
         case ieee::OperatorForm::Unary:
         case ieee::OperatorForm::Shift:
         case ieee::OperatorForm::Conditional:
             return true;
-        case ieee::OperatorForm::Power:
         case ieee::OperatorForm::Compare:
         case ieee::OperatorForm::Logical:
         case ieee::OperatorForm::Concat:
@@ -1106,14 +1112,8 @@ static bool isContextChainKind(SyntaxKind kind) {
     return false;
 }
 
-static bool isFoldedLeafKind(SyntaxKind kind) {
-    return kind == SyntaxKind::DivideExpression || kind == SyntaxKind::ModExpression ||
-           kind == SyntaxKind::PowerExpression;
-}
-
 bool isContextChainRoot(const ExpressionSyntax* expr) {
-    const SyntaxKind kind = stripParens(expr)->kind;
-    return isContextChainKind(kind) || isFoldedLeafKind(kind);
+    return isContextChainKind(stripParens(expr)->kind);
 }
 
 ExprValue convertOperandToContext(ExprValue value,
@@ -1158,16 +1158,13 @@ struct ContextChain {
     ResolutionContext& ctx;
     int width;
     struct Leaf {
-        std::optional<ExprValue> value;        // empty for a runtime division's constant divisor
+        ExprValue value;
         std::optional<BitVectorValue> literal; // literal leaves: the parsed value
-        // A constant `/ % **` (the DFG has no such ops): value.type is its self type; its value
-        // is evaluated at the chain's (width, sign) when emitted (evaluateConstantAt).
-        bool folded = false;
     };
     std::unordered_map<const ExpressionSyntax*, Leaf> leaves;
     std::unordered_map<const ExpressionSyntax*, DFGNode*> conditions;
     std::unordered_map<const ExpressionSyntax*, DFGNode*> shiftCounts;  // self-determined
-    std::set<const ExpressionSyntax*> runtimeDivisions;
+    std::unordered_map<const ExpressionSyntax*, ExprValue> exponents;    // self-determined
     // The context accepts an unpacked operand (== / !=, a type cast): such a leaf, the root itself
     // or an arm of a root `?:`, is kept instead of being rejected as non-integral. It has no
     // width and does not take part in `self`; `hasUnpacked` tells that there is one.
@@ -1204,6 +1201,24 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, bool
                 const auto& binary = expr->as<BinaryExpressionSyntax>();
                 collectContextChain(binary.left, chain, true);
                 collectContextChain(binary.right, chain, true);
+                // A quotient depends on the high operand bits, like a right shift.
+                if (expr->kind == SyntaxKind::DivideExpression || expr->kind == SyntaxKind::ModExpression) {
+                    chain.hasRightShift = true;
+                }
+                return;
+            }
+            case ieee::OperatorForm::Power: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                collectContextChain(binary.left, chain, true);
+                // With a negative exponent the result depends on the high bits of the base.
+                chain.hasRightShift = true;
+                ExprValue exponent = buildScalarExprValue(binary.right, ctx);
+                // The exponent is self-determined: a fill literal is one bit (§5.7.1).
+                if (exponent.fill_literal) {
+                    exponent = convertOperandToContext(std::move(exponent), 1, false, ctx,
+                                                       resolveSourceLoc(*binary.right, ctx.sm));
+                }
+                chain.exponents.emplace(expr, std::move(exponent));
                 return;
             }
             case ieee::OperatorForm::Shift: {
@@ -1258,44 +1273,6 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, bool
                 Type::makeInteger(1, false));
             return;
         }
-        case SyntaxKind::DivideExpression:
-        case SyntaxKind::ModExpression:
-        case SyntaxKind::PowerExpression: {
-            // Preserve the constant path. A runtime quotient or remainder needs its
-            // operands in the same chain so the enclosing context determines their sign.
-            auto scope = ctx.inlineValueScope().withoutFunctionCalls();
-            scope.checkSelfDeterminedOperands = expr->kind != SyntaxKind::PowerExpression;
-            std::optional<Type> self;
-            try {
-                self = constantSelfType(expr, ctx.params, &ctx.pkgRegistry, scope, &ctx.sm);
-            } catch (const NotConstant&) {
-                const auto loc = resolveSourceLoc(*expr, ctx.sm);
-                if (expr->kind == SyntaxKind::PowerExpression) {
-                    throw CompilerError("POWER operation requires constant operands", loc);
-                }
-                const auto& binary = expr->as<BinaryExpressionSyntax>();
-                const bool divide = expr->kind == SyntaxKind::DivideExpression;
-                const Type divisor = [&]() -> Type {
-                    try {
-                        auto divisorScope = ctx.inlineValueScope();
-                        divisorScope.checkSelfDeterminedOperands = true;
-                        return constantSelfType(binary.right, ctx.params, &ctx.pkgRegistry,
-                                                divisorScope, &ctx.sm);
-                    } catch (const NotConstant&) {
-                        throw CompilerError(divide ? "DIV operation requires constant operands"
-                                                   : "MOD operation requires constant operands", loc);
-                    }
-                }();
-                chain.addLeaf(stripParens(binary.right), ContextChain::Leaf{}, divisor);
-                collectContextChain(binary.left, chain, true);
-                chain.runtimeDivisions.insert(expr);
-                chain.hasRightShift = true;
-                return;
-            }
-            ExprValue value{.type = self.value()};
-            chain.addLeaf(expr, ContextChain::Leaf{std::move(value), std::nullopt, true}, self.value());
-            return;
-        }
         default: {
             const bool pattern = !scalarOperands && chain.patternType &&
                 expr->kind == SyntaxKind::AssignmentPatternExpression &&
@@ -1319,14 +1296,48 @@ void collectContextChain(const ExpressionSyntax* expr, ContextChain& chain, bool
     }
 }
 
-// A folded leaf's value at the chain's (width, sign). Its operands are context-determined, so they
-// are evaluated at the full context width (max of the chain width and its widest leaf: a quotient
-// depends on the high operand bits), then truncated to the chain width.
-BitVectorValue foldedLeafValue(const ExpressionSyntax* expr, const ContextChain& chain) {
-    auto& ctx = chain.ctx;
-    return evaluateConstantAt(expr, std::max(chain.width, chain.maxWidth()), chain.chainSigned,
-                              ctx.params, &ctx.pkgRegistry, ctx.inlineValueScope(), &ctx.sm)
-        .resized(chain.width, chain.chainSigned);
+// The value of `root` if everything it depends on is constant, else nothing.
+std::optional<BitVectorValue> constantNodeValue(const DFGNode* root) {
+    std::unordered_map<const DFGNode*, BitVectorValue> values;
+    std::vector<const DFGNode*> pending{root};
+    while (!pending.empty()) {
+        const DFGNode* node = pending.back();
+        if (values.contains(node)) {
+            pending.pop_back();
+            continue;
+        }
+        switch (node->kind()) {
+            case DFGOp::INPUT:
+            case DFGOp::SIGNAL:
+            case DFGOp::OUTPUT:
+            case DFGOp::X:
+                return std::nullopt;
+            default:
+                break;
+        }
+        const size_t ready = pending.size();
+        const auto need = [&](const DFGNode* input) {
+            if (!values.contains(input)) pending.push_back(input);
+        };
+        if (node->kind() == DFGOp::MUX) {
+            // A MUX depends on its selector and the arm it selects, not on the other arms.
+            const DFGNode* selector = node->muxSelector().node;
+            need(selector);
+            if (pending.size() == ready) {
+                const DFGNode* selected = node->muxDataForValue(values.at(selector));
+                if (!selected) return std::nullopt;
+                need(selected);
+            }
+        } else {
+            DFGTraversal::forEachInput(node, [&](size_t, const DFGOutput& input) { need(input.node); });
+        }
+        if (pending.size() != ready) continue;
+        values.emplace(node, evaluateDFGNode(*node, [&](const DFGNode* operand) {
+            return values.at(operand);
+        }));
+        pending.pop_back();
+    }
+    return values.at(root);
 }
 
 // The value of `expr` with its type. The context gives an operand only a width and a sign
@@ -1348,18 +1359,37 @@ ExprValue emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
         return scalarizeExprValue(emitContextChain(operand, chain),
                                   resolveSourceLoc(*stripParens(operand), ctx.sm), ctx).scalar;
     };
-    if (chain.runtimeDivisions.contains(expr)) {
+    // The DFG has no DIV, MOD or POW nodes: constant operands give a constant, and a
+    // constant power of two divides by shift and mask.
+    if (const bool divide = expr->kind == SyntaxKind::DivideExpression,
+        power = expr->kind == SyntaxKind::PowerExpression;
+        divide || power || expr->kind == SyntaxKind::ModExpression) {
         const auto& binary = expr->as<BinaryExpressionSyntax>();
-        const bool divide = expr->kind == SyntaxKind::DivideExpression;
-        BitVectorValue divisor;
-        try {
-            divisor = evaluateConstantAt(binary.right, chain.width, chain.chainSigned,
-                                         ctx.params, &ctx.pkgRegistry,
-                                         ctx.inlineValueScope(), &ctx.sm);
-        } catch (const NotConstant&) {
+        DFGNode* lhs = bits(binary.left);
+        std::optional<BitVectorValue> right;
+        if (power) {
+            const ExprValue& exponent = chain.exponents.at(expr);
+            right = constantNodeValue(exponent.scalar);
+            if (right) right = right->resized(right->width(), isSigned(exponent.type));
+        } else {
+            right = constantNodeValue(bits(binary.right));
+            if (right) right = right->resized(chain.width, chain.chainSigned);
+        }
+        if (right) {
+            if (const auto left = constantNodeValue(lhs)) {
+                return vector(ctx.graph.constant(arithmeticValue(
+                    expr->kind, left->resized(chain.width, chain.chainSigned), *right,
+                    chain.width, chain.chainSigned, loc)));
+            }
+        }
+        if (power) {
+            throw CompilerError("POWER operation requires constant operands", loc);
+        }
+        if (!right) {
             throw CompilerError(divide ? "DIV operation requires constant operands"
                                        : "MOD operation requires constant operands", loc);
         }
+        const BitVectorValue& divisor = *right;
         if (divisor.isZero()) {
             throw CompilerError(divide ? "Division by zero" : "Modulo by zero", loc);
         }
@@ -1371,7 +1401,6 @@ ExprValue emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
         }
         int shift = 0;
         while (!divisor.getBit(shift)) ++shift;
-        DFGNode* lhs = bits(binary.left);
         if (shift == 0) {
             return scalarValue(opType(), divide ? lhs : finish(ctx.graph.constant(mask)));
         }
@@ -1466,18 +1495,15 @@ ExprValue emitContextChain(const ExpressionSyntax* expr, ContextChain& chain) {
             if (it == chain.leaves.end()) {
                 throw CompilerError("[BUG] context chain leaf was not built", loc);
             }
-            if (it->second.folded) {
-                return vector(ctx.graph.constant(foldedLeafValue(expr, chain)));
-            }
             if (it->second.literal) {
                 const BitVectorValue& own = *it->second.literal;
-                const BitVectorValue wanted = it->second.value.value().fill_literal
+                const BitVectorValue wanted = it->second.value.fill_literal
                     ? (own.isZero() ? BitVectorValue::zero(chain.width, chain.chainSigned)
                                     : BitVectorValue::ones(chain.width, chain.chainSigned))
                     : own.resized(chain.width, chain.chainSigned);
                 return vector(ctx.graph.constant(wanted));
             }
-            ExprValue value = it->second.value.value();
+            ExprValue value = it->second.value;
             if (!value.type.packed() || (!value.fill_literal && value.type.width() == chain.width)) return value;
             return convertOperandToContext(scalarizeExprValue(std::move(value), loc, ctx),
                                            chain.width, chain.chainSigned, ctx, loc);
@@ -1503,8 +1529,8 @@ static ExprValue buildChain(const ExpressionSyntax* expr, std::optional<int> con
         throw CompilerError("context-determined expression has no width", loc);
     }
     // +-*&|^~ and left shifts are exact at the context width (their low bits depend only on low
-    // operand bits). A right shift needs the operand bits above it, so a chain with one is
-    // evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
+    // operand bits). A right shift, `/ %` and `**` need the operand bits above it, so a chain with
+    // one is evaluated at max(context, widest leaf), as IEEE does, and truncated at the end.
     chain.width = chain.hasRightShift ? std::max(resultWidth, chain.maxWidth()) : resultWidth;
     ExprValue root = emitContextChain(expr, chain);
     if (!root.type.packed() || root.type.width() == resultWidth) return root;
@@ -1549,9 +1575,9 @@ static size_t addRoot(SharedContextState& st, const ExpressionSyntax* root, bool
         r.chain->width = r.chain->maxWidth();
         r.aggregate = emitContextChain(root, *r.chain);
     } else if (auto it = r.chain->leaves.find(stripParens(root));
-               it != r.chain->leaves.end() && it->second.value && it->second.value->type.hasPackedStructBase()) {
+               it != r.chain->leaves.end() && it->second.value.type.hasPackedStructBase()) {
         // A comparison reads the bits of its operands (bareLeaf, constantValue).
-        it->second.value = scalarizeExprValue(*it->second.value, resolveSourceLoc(*it->first, st.ctx.sm), st.ctx);
+        it->second.value = scalarizeExprValue(it->second.value, resolveSourceLoc(*it->first, st.ctx.sm), st.ctx);
     }
     st.roots.push_back(std::move(r));
     return st.roots.size() - 1;
@@ -1699,29 +1725,39 @@ static const ContextChain::Leaf* rootLeaf(const SharedContextState::Root& r) {
 
 bool SharedContext::isFill(size_t i) const {
     const auto* leaf = rootLeaf(state_->roots.at(i));
-    return leaf && leaf->value && leaf->value->fill_literal;
+    return leaf && leaf->value.fill_literal;
 }
 
 const ExprValue* SharedContext::bareLeaf(size_t i) const {
     const auto* leaf = rootLeaf(state_->roots.at(i));
-    if (!leaf || !leaf->value || leaf->literal || leaf->value->fill_literal || !leaf->value->scalar)
-        return nullptr;
-    return &*leaf->value;
+    if (!leaf || leaf->literal || leaf->value.fill_literal || !leaf->value.scalar) return nullptr;
+    return &leaf->value;
 }
 
 std::optional<BitVectorValue> SharedContext::constantValue(size_t i) {
     const Type& W = type();
     const auto* leaf = rootLeaf(state_->roots.at(i));
-    if (!leaf || !leaf->value) return std::nullopt;
-    if (leaf->value->fill_literal) {
+    if (!leaf) {
+        // A constant `/ % **` compares like a literal.
+        const auto& r = state_->roots.at(i);
+        if (!r.chain || !r.expr) return std::nullopt;
+        const auto kind = stripParens(r.expr)->kind;
+        if (kind != SyntaxKind::DivideExpression && kind != SyntaxKind::ModExpression &&
+            kind != SyntaxKind::PowerExpression) {
+            return std::nullopt;
+        }
+        const DFGNode* node = emit(i);
+        if (node->kind() != DFGOp::CONST) return std::nullopt;
+        return node->constValue().resized(W.packedElementWidth(), isSigned(W));
+    }
+    if (leaf->value.fill_literal) {
         const bool zero = leaf->literal->isZero();
         return zero ? BitVectorValue::zero(W.packedElementWidth(), isSigned(W))
                     : BitVectorValue::ones(W.packedElementWidth(), isSigned(W));
     }
     if (leaf->literal) return leaf->literal->resized(W.packedElementWidth(), isSigned(W));
-    if (leaf->folded) return foldedLeafValue(stripParens(state_->roots.at(i).expr), *state_->roots.at(i).chain);
-    if (leaf->value->scalar && leaf->value->scalar->kind() == DFGOp::CONST) {
-        return leaf->value->scalar->constValue().resized(W.packedElementWidth(), isSigned(W));
+    if (leaf->value.scalar && leaf->value.scalar->kind() == DFGOp::CONST) {
+        return leaf->value.scalar->constValue().resized(W.packedElementWidth(), isSigned(W));
     }
     return std::nullopt;
 }
@@ -3200,16 +3236,6 @@ ExprValue buildExprScalarImpl(
         }
 
         // Unary operations
-        case SyntaxKind::UnaryPlusExpression: {
-            auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
-            auto loc = resolveSourceLoc(*expr, ctx.sm);
-            ExprValue operand = buildScalarExprValue(unary.operand, ctx);
-            // IEEE types `+e` as the operand's base integral type (an enum operand included);
-            // the node is the operand's own.
-            const Type type = ieee::selfUnary("+", operand.type, loc);
-            return sharedScalarValue(type, operand.scalar);
-        }
-
         case SyntaxKind::UnaryBitwiseAndExpression: {
             auto& unary = expr->as<PrefixUnaryExpressionSyntax>();
             auto* node = ctx.graph.reductionAnd(buildExprDFG(unary.operand, ctx));
@@ -3264,6 +3290,7 @@ ExprValue buildExprScalarImpl(
         case SyntaxKind::AddExpression:
         case SyntaxKind::SubtractExpression:
         case SyntaxKind::MultiplyExpression:
+        case SyntaxKind::UnaryPlusExpression:
         case SyntaxKind::UnaryMinusExpression:
         case SyntaxKind::UnaryBitwiseNotExpression:
         case SyntaxKind::BinaryAndExpression:
@@ -3274,10 +3301,9 @@ ExprValue buildExprScalarImpl(
         case SyntaxKind::ArithmeticShiftLeftExpression:
         case SyntaxKind::LogicalShiftRightExpression:
         case SyntaxKind::ArithmeticShiftRightExpression:
-            return buildSelfDeterminedChain(expr, ctx);
-
         case SyntaxKind::DivideExpression:
         case SyntaxKind::ModExpression:
+        case SyntaxKind::PowerExpression:
             return buildSelfDeterminedChain(expr, ctx);
 
         case SyntaxKind::EqualityExpression:
@@ -3312,11 +3338,6 @@ ExprValue buildExprScalarImpl(
             }
             return scalarValue(ieee::selfOneBit(), emitComparison(sc, kind, li, ri, ctx, loc));
         }
-
-        case SyntaxKind::PowerExpression:
-            // Constant only: a folded chain leaf at its self type (a non-constant operand is a
-            // located error).
-            return buildSelfDeterminedChain(expr, ctx);
 
         case SyntaxKind::LogicalAndExpression: {
             auto& binary = expr->as<BinaryExpressionSyntax>();

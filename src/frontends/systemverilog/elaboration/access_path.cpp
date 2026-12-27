@@ -1,5 +1,6 @@
 #include "frontends/systemverilog/elaboration/access_path.h"
 
+#include "frontends/systemverilog/elaboration/constant_eval.h"
 #include "frontends/systemverilog/elaboration/elaboration_internal.h"
 #include "frontends/systemverilog/syntax_helpers.h"
 #include "util/source_loc_resolve.h"
@@ -7,6 +8,7 @@
 #include "slang/syntax/AllSyntax.h"
 
 #include <algorithm>
+#include <format>
 
 using namespace slang::syntax;
 
@@ -113,6 +115,44 @@ AccessPath parseAccessPath(const ExpressionSyntax& expr, const slang::SourceMana
     return path;
 }
 
+bool joinInterfaceArrayParameter(AccessPath& path, const ParameterContext& params,
+                                 const PackageRegistry* packages, const ConstScope& scope,
+                                 const slang::SourceManager* sm) {
+    auto& root = path.root;
+    const auto member = std::ranges::find(path.steps, AccessStep::Kind::Member, &AccessStep::kind);
+    if (member == path.steps.begin() || member == path.steps.end()) return false;
+    if (std::any_of(path.steps.begin(), member, [](const AccessStep& step) {
+            return step.kind != AccessStep::Kind::Index;
+        })) return false;
+    const std::string qualified = root.name + "." + member->member;
+    const Symbol* param = scope.symbols->lookup(scope.scope, qualified, member->loc);
+    if (!param || (param->kind != SymKind::Param && param->kind != SymKind::Localparam)) return false;
+    if (!param->interfaceDims) {
+        throw CompilerError(std::format("'{}' is read before the dimensions of '{}' are resolved",
+                                        qualified, root.name), member->loc);
+    }
+    const auto& dims = *param->interfaceDims;
+    const auto indices = static_cast<size_t>(member - path.steps.begin());
+    if (indices != dims.size()) {
+        throw CompilerError(std::format(
+            "'{}' is read with {} indices of '{}', which has {} instance array dimensions",
+            qualified, indices, root.name, dims.size()), member->loc);
+    }
+    for (size_t i = 0; i < indices; ++i) {
+        const auto& step = path.steps[i];
+        const int64_t index = evaluateConstantExpr(step.first, params, packages, scope, sm);
+        if (index < std::min(dims[i].left, dims[i].right) ||
+            index > std::max(dims[i].left, dims[i].right)) {
+            throw CompilerError(std::format("Interface array index {} out of bounds [{}:{}]",
+                                            index, dims[i].left, dims[i].right), step.loc);
+        }
+    }
+    root.name = qualified;
+    root.loc = member->loc;
+    path.steps.erase(path.steps.begin(), member + 1);
+    return true;
+}
+
 AccessPath parseAccessPath(const ExpressionSyntax& expr, ResolutionContext& ctx) {
     auto path = parseAccessPath(expr, ctx.sm);
     auto& root = path.root;
@@ -130,7 +170,12 @@ AccessPath parseAccessPath(const ExpressionSyntax& expr, ResolutionContext& ctx)
     root.interfaceBase = root.name;
     root.interfaceMember = member->member;
     root.loc = resolveSourceLoc(*member->owner, ctx.sm);
-    root.name = resolveIfaceMemberName(ctx, root.interfaceBase, root.interfaceMember, root.loc);
+    const std::string qualified =
+        resolveIfaceMemberName(ctx, root.interfaceBase, root.interfaceMember, root.loc);
+    if (joinInterfaceArrayParameter(path, ctx.params, &ctx.pkgRegistry, ctx.constScope(), &ctx.sm)) {
+        return path;
+    }
+    root.name = qualified;
     for (auto it = path.steps.begin(); it != member; ++it) it->owner = member->owner;
     path.steps.erase(member);
     return path;

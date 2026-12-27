@@ -44,6 +44,7 @@ struct FormalArg {
     slang::parsing::TokenKind direction;
     Type type;
     SourceLoc loc;
+    std::optional<SourceLoc> defaultLoc;
 };
 
 const Symbol& lookupSubroutineSymbol(const slang::syntax::ExpressionSyntax* nameExpr,
@@ -58,7 +59,7 @@ std::vector<FormalArg> resolveFunctionFormals(const slang::syntax::FunctionDecla
 std::vector<const slang::syntax::ExpressionSyntax*> matchFunctionArguments(
     const slang::syntax::InvocationExpressionSyntax& invoc,
     const slang::syntax::FunctionDeclarationSyntax& decl, const std::vector<FormalArg>& formals,
-    const std::string& funcName, const slang::SourceManager& sm, bool constant);
+    const std::string& funcName, const slang::SourceManager& sm);
 
 std::optional<slang::syntax::SyntaxKind> constantCompoundOperation(slang::syntax::SyntaxKind kind);
 ConstantValue evaluateConstantCompoundAssignment(const slang::syntax::BinaryExpressionSyntax& assign,
@@ -70,6 +71,10 @@ const slang::syntax::SyntaxNode* selectConstantCaseClause(
 
 Type constantFunctionType(const slang::syntax::InvocationExpressionSyntax& invocation,
     const PackageRegistry* registry, const ConstScope& scope, const slang::SourceManager* sm);
+std::vector<FormalArg> functionArgumentTypes(const Symbol& function,
+    const PackageRegistry& registry, SymbolTable& symbols, const slang::SourceManager& sm,
+    const SourceLoc& callLoc);
+bool constantSystemFunction(std::string_view name);
 ConstantValue evaluateConstantFunction(const slang::syntax::InvocationExpressionSyntax& invocation,
     const ParameterContext& params, const PackageRegistry* registry, const ConstScope& scope,
     const slang::SourceManager* sm);

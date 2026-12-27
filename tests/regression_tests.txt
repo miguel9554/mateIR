@@ -318,7 +318,21 @@ unnamed_struct_formal_dims_fail FAIL unnamed_struct_formal_dims_fail.sv:3: && pa
 unnamed_union_return_dims_fail FAIL unnamed_union_return_dims_fail.sv:5: && packed dimensions on an unnamed union in a return type are not supported
 unnamed_struct_type_param_dims_fail FAIL unnamed_struct_type_param_dims_fail.sv:2: && packed dimensions on an unnamed struct in a type parameter default are not supported
 const_function_foreach_fail FAIL const_function_foreach_fail.sv:4: && Unsupported constant function statement: ForeachLoopStatement && in call to f at rtl/const_function_foreach_fail.sv:7:
-const_function_named_fail FAIL const_function_named_fail.sv:5: && Named arguments in constant functions are not supported && in call to f at rtl/const_function_named_fail.sv:5:
+const_function_named PASS
+constant_hardware_calls PASS
+interface_array_param_index_fail FAIL interface_array_param_index_fail.sv:7: && Interface array index 2 out of bounds [0:1]
+interface_array_param_constant_index_fail FAIL interface_array_param_constant_index_fail.sv:8: && Interface array index 2 out of bounds [0:1]
+constant_analysis PASS
+constant_size_cast_unpacked_fail FAIL constant_size_cast_unpacked_fail.sv:3: && Size cast requires an integral operand
+constant_mixed_signal_division_fail FAIL constant_mixed_signal_division_fail.sv:3: && Runtime division and modulo require a positive power-of-two divisor
+function_static_local_partial_fail FAIL function_static_local_partial_fail.sv:5: && read
+function_static_counter_fail FAIL function_static_counter_fail.sv:4: && read before it is assigned
+constant_bits_unpacked_operand_fail FAIL constant_bits_unpacked_operand_fail.sv:3: && requires an integral operand
+constant_bits_undeclared_fail FAIL constant_bits_undeclared_fail.sv:2: && 'undecl' not found
+constant_unused_undeclared_fail FAIL constant_unused_undeclared_fail.sv:2: && 'undecl' not found
+constant_unused_later_name_fail FAIL constant_unused_later_name_fail.sv:4: && SHADOW
+constant_unused_signal_fail FAIL constant_unused_signal_fail.sv:2: && 's' is not a constant
+const_function_duplicate_named_fail FAIL const_function_duplicate_named_fail.sv:5:33: && Duplicate named function argument: a
 const_function_default_argument_fail FAIL const_function_default_argument_fail.sv:2: && Default arguments in constant functions are not supported && in call to f at rtl/const_function_default_argument_fail.sv:5:
 const_function_real_fail FAIL const_function_real_fail.sv:3: && Unsupported type: RealType && in call to f at rtl/const_function_real_fail.sv:6:
 const_function_string_fail FAIL const_function_string_fail.sv:3: && Unsupported type: StringType && in call to f at rtl/const_function_string_fail.sv:6:
@@ -481,7 +495,7 @@ wildcard_local_localparam_sizes_typedef_pass PASS
 const_misspelled_param_fail FAIL const_misspelled_param_fail.sv:10:12: Parameter 'WIDHT' not found
 include_localparam_order PASS
 include_wildcard_hidden_by_included_decl PASS
-bits_signal_wildcard_located_fail FAIL bits_signal_wildcard_located_fail.sv:13:24: $bits argument is not a known type
+bits_signal_wildcard_constant PASS
 dfg_inline_struct_dq_port PASS
 gen_localparam_typedef_order PASS
 gen_nested_order PASS
@@ -973,8 +987,8 @@ type_d_cond_matrix PASS
 type_d_cond_enum_or_fail FAIL type_d_cond_enum_or_fail.sv:6: && without cast
 type_d_cond_enum_not_fail FAIL type_d_cond_enum_not_fail.sv:6: && without cast
 type_d_const_shared PASS
-gen_shadow_variable_const_fail FAIL gen_shadow_variable_const_fail.sv:9:28: $bits argument is not a known type
-gen_shadow_net_const_fail FAIL gen_shadow_net_const_fail.sv:9:32: $bits argument is not a known type
+gen_shadow_variable_const PASS
+gen_shadow_net_const PASS
 gen_nested_selector PASS
 gen_nonansi_selected_flop PASS
 gen_task_guard_fail FAIL gen_task_guard_fail.sv:6:24: $error: DEPTH must be at least 1, got 0

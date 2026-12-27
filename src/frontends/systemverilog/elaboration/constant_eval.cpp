@@ -12,16 +12,21 @@
 
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxKind.h"
+#include "slang/syntax/SyntaxVisitor.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <exception>
 #include <format>
+#include <functional>
 #include <limits>
+#include <list>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 using namespace slang::syntax;
@@ -279,38 +284,6 @@ ConstName resolveConstName(const ConstScope& scope, const ParameterContext* ctx,
     throwConstantError("resolveConstName: unhandled symbol kind", loc);
 }
 
-int64_t multipleConcatenationRepeatCount(const MultipleConcatenationExpressionSyntax& multiConcat,
-                                         const ParameterContext& ctx,
-                                         const PackageRegistry* pkgRegistry,
-                                         const ConstScope& scope,
-                                         const slang::SourceManager* sm) {
-    const auto countScope = scope.withoutInlineValues();
-    const int64_t repeatCount = evaluateConstantExpr(
-        multiConcat.expression, ctx, pkgRegistry,
-        scope.frame ? countScope.withoutFunctionCalls() : countScope, sm);
-    if (repeatCount < 0) {
-        throwConstantError(
-            "Constant multiple concatenation repeat count cannot be negative",
-            constantExprLoc(&multiConcat, sm));
-    }
-    return repeatCount;
-}
-
-// IEEE 1800-2023 11.4.12.1: a zero-multiplier replication has size zero and is ignored inside a
-// concatenation (mirrors expr_build's isZeroReplication). Evaluates only the multiplier.
-bool isZeroReplicationItem(const ExpressionSyntax* item,
-                           const ParameterContext* ctx,
-                           const PackageRegistry* pkgRegistry,
-                           const ConstScope& scope,
-                           const slang::SourceManager* sm) {
-    // Without a parameter context the multiplier cannot be evaluated; the item's own width /
-    // value evaluation reports that limitation.
-    if (!item || !ctx || item->kind != SyntaxKind::MultipleConcatenationExpression) return false;
-    return multipleConcatenationRepeatCount(
-               item->as<MultipleConcatenationExpressionSyntax>(), *ctx, pkgRegistry,
-               scope, sm) == 0;
-}
-
 // A zero replication that stands alone (not inside a concatenation) has no legal size.
 void requirePositiveStandaloneRepeat(int64_t repeatCount,
                                      const MultipleConcatenationExpressionSyntax& multiConcat,
@@ -522,14 +495,13 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
                                      const PackageRegistry* pkgRegistry,
                                      const ConstScope& scope,
                                      const slang::SourceManager* sm,
-                                     const ExpressionSyntax* at, bool typeOnly = false) {
+                                     const ExpressionSyntax* at,
+                                     const std::unordered_map<const ExpressionSyntax*, int64_t>* quantities = nullptr) {
     const std::optional<SourceLoc> loc = constantExprLoc(at, sm);
     if (!selector) throwConstantError("Empty selector in constant expression", loc);
     if (selector->kind == SyntaxKind::BitSelect) {
         const auto& bit = selector->as<BitSelectSyntax>();
-        const int64_t index = typeOnly
-            ? (!type.hasUnpackedDimensions() && !type.hasPackedDimensions() ? 0 : indexRange(type).right)
-            : evaluateConstantExpr(bit.expr, ctx, pkgRegistry, scope, sm);
+        const int64_t index = evaluateConstantExpr(bit.expr, ctx, pkgRegistry, scope, sm);
         if (type.usesElementLeaves()) {
             const auto dim = indexRange(type);
             if (index < std::min(dim.left, dim.right) || index > std::max(dim.left, dim.right)) {
@@ -553,13 +525,18 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
                              std::string(toString(selector->kind)), loc);
     }
     const auto& range = selector->as<RangeSelectSyntax>();
+    const auto read = [&](const ExpressionSyntax* expr, const ConstScope& evalScope) {
+        if (quantities) {
+            if (auto it = quantities->find(expr); it != quantities->end()) return it->second;
+        }
+        return evaluateConstantExpr(expr, ctx, pkgRegistry, evalScope, sm);
+    };
     const auto constantScope = scope.withoutInlineValues();
     const auto widthScope = scope.frame ? constantScope.withoutFunctionCalls() : constantScope;
     const auto& baseScope = kind == ConstSelectKind::Range ? widthScope : scope;
     if (type.usesElementLeaves() && type.hasUnpackedDimensions()) {
-        const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry,
-            kind == ConstSelectKind::Range ? constantScope : scope, sm);
-        const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, constantScope, sm);
+        const int64_t a = read(range.left, kind == ConstSelectKind::Range ? constantScope : scope);
+        const int64_t b = read(range.right, constantScope);
         const AccessStep access{
             kind == ConstSelectKind::Range ? AccessStep::Kind::Range
                 : kind == ConstSelectKind::IndexedUp ? AccessStep::Kind::IndexedUp
@@ -576,8 +553,8 @@ static ConstantPathStep constantSelectStep(const Type& type, const SelectorSynta
                              static_cast<size_t>(place->lowBit) / stride;
         return {place->type, std::nullopt, 0, first, count};
     }
-    const int64_t a = evaluateConstantExpr(range.left, ctx, pkgRegistry, baseScope, sm);
-    const int64_t b = evaluateConstantExpr(range.right, ctx, pkgRegistry, widthScope, sm);
+    const int64_t a = read(range.left, baseScope);
+    const int64_t b = read(range.right, widthScope);
     const auto step = packedStepFromConstant(type, kind, a, b, loc);
     return {step.after, std::nullopt, static_cast<int>(step.lowOffset)};
 }
@@ -698,41 +675,6 @@ const ExpressionSyntax* singleOrderedSystemFunctionArg(
     }
     return extractPortExpr(
         *invocation.arguments->parameters[0]->as<OrderedArgumentSyntax>().expr);
-}
-
-std::optional<Type> staticSystemOperandType(
-    const ExpressionSyntax* expr,
-    const ParameterContext& ctx,
-    const PackageRegistry* pkgRegistry,
-    const ConstScope& scope,
-    const slang::SourceManager* sm) {
-    if (!expr) throwConstantError("$bits argument cannot be null");
-    if (expr->kind == SyntaxKind::IdentifierName) {
-        std::string name(expr->as<IdentifierNameSyntax>().identifier.valueText());
-        const ConstName resolved =
-            resolveConstName(scope, &ctx, pkgRegistry, name, constantExprLoc(expr, sm), false);
-        if (resolved.type) return *resolved.type;
-        if (resolved.value()) return resolved.value()->type();
-        return std::nullopt;
-    }
-    if (expr->kind == SyntaxKind::ScopedName) {
-        const auto& scoped = expr->as<ScopedNameSyntax>();
-        if (!isPackageScopedName(scoped) ||
-            scoped.left->kind != SyntaxKind::IdentifierName ||
-            scoped.right->kind != SyntaxKind::IdentifierName) return std::nullopt;
-        if (!pkgRegistry) return std::nullopt;
-        std::string pkgName(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
-        std::string itemName(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
-        auto pkgIt = pkgRegistry->find(pkgName);
-        if (pkgIt == pkgRegistry->end()) return std::nullopt;
-        auto typeIt = pkgIt->second.namedTypes.find(itemName);
-        if (typeIt != pkgIt->second.namedTypes.end()) return typeIt->second;
-        auto constantIt = pkgIt->second.constants.find(itemName);
-        if (constantIt != pkgIt->second.constants.end()) return constantIt->second.type();
-        auto enumIt = pkgIt->second.enumMembers.find(itemName);
-        if (enumIt != pkgIt->second.enumMembers.end()) return enumIt->second.type();
-    }
-    return std::nullopt;
 }
 
 std::optional<int> staticBitsWidth(
@@ -1010,8 +952,230 @@ bool isNegativeValue(const BitVectorValue& value) {
     return value.isSigned() && value.width() > 0 && value.getBit(value.width() - 1);
 }
 
+struct ExpressionFacts {
+    std::optional<Type> type;
+    std::exception_ptr typeError;
+    bool fill = false;
+    bool constant = true;
+    std::exception_ptr nonconstantOperand;
+    const Symbol* symbol = nullptr;
+    std::optional<int64_t> repeatCount;
+    std::optional<Type> castOperandTarget;
+
+    const Type& requireType() const {
+        if (typeError) std::rethrow_exception(typeError);
+        if (!type) throw std::logic_error("Expression analysis did not record a type or error");
+        return *type;
+    }
+
+    void readOperand(const ExpressionFacts& operand) {
+        constant &= operand.constant;
+        if (!nonconstantOperand) nonconstantOperand = operand.nonconstantOperand;
+    }
+};
+
+struct NestedExpressions : SyntaxVisitor<NestedExpressions> {
+    std::function<void(const ExpressionSyntax&)> operand;
+    void handle(const ExpressionSyntax& expression) { operand(expression); }
+};
+
+static bool needsExpressionTarget(const ExpressionSyntax& expression) {
+    switch (expression.kind) {
+        case SyntaxKind::ParenthesizedExpression:
+            return needsExpressionTarget(*expression.as<ParenthesizedExpressionSyntax>().expression);
+        case SyntaxKind::ConditionalExpression: {
+            const auto& value = expression.as<ConditionalExpressionSyntax>();
+            return needsExpressionTarget(*value.left) || needsExpressionTarget(*value.right);
+        }
+        case SyntaxKind::AssignmentPatternExpression:
+            return !expression.as<AssignmentPatternExpressionSyntax>().type;
+        case SyntaxKind::ConcatenationExpression:
+            return true;
+        default:
+            return false;
+    }
+}
+
+class ExpressionAnalysis {
+public:
+    const ExpressionFacts* find(const ExpressionSyntax* expr, const Type* target) const {
+        const auto it = entries_.find(expr);
+        if (it == entries_.end()) return nullptr;
+        for (const auto& entry : it->second) {
+            if (target ? entry.target && sameType(*target, *entry.target) : !entry.target) {
+                return &entry.facts;
+            }
+        }
+        return nullptr;
+    }
+
+    const ExpressionFacts& insert(const ExpressionSyntax* expr, const Type* target,
+                                  ExpressionFacts facts) {
+        auto& entries = entries_[expr];
+        entries.push_back({target ? std::optional<Type>(*target) : std::nullopt, std::move(facts)});
+        return entries.back().facts;
+    }
+
+private:
+    struct Entry {
+        std::optional<Type> target;
+        ExpressionFacts facts;
+    };
+    // A default pattern item can be analyzed against several different member types.
+    std::unordered_map<const ExpressionSyntax*, std::list<Entry>> entries_;
+};
+
+struct ExpressionBinding {
+    const Symbol* symbol = nullptr;
+    std::optional<Type> type;
+    bool constant = false;
+    std::exception_ptr missingValue;
+};
+
+// The frame and module bindings use the same lexical lookup. Only local values
+// come from different storage (interpreter frame or current hardware bindings).
+class ExpressionEnv {
+public:
+    ExpressionEnv(const ParameterContext& params, const PackageRegistry* packages,
+                  const ConstScope& scope, const slang::SourceManager* sm)
+        : params(params), packages(packages), scope(scope), sm(sm) {}
+
+    ExpressionBinding lookup(const AccessRoot& root) const;
+
+    const ParameterContext& params;
+    const PackageRegistry* packages;
+    ConstScope scope;
+    const slang::SourceManager* sm;
+};
+
+static const ConstantValue* findPackageValue(const PackageEntry& package, const std::string& name) {
+    if (auto member = package.enumMembers.find(name); member != package.enumMembers.end()) {
+        return &member->second;
+    }
+    if (auto constant = package.constants.find(name); constant != package.constants.end()) {
+        return &constant->second;
+    }
+    return nullptr;
+}
+
+// An interface member is declared as "base.member"; the indices of an interface array stay as
+// steps of that name, or are dropped for a parameter, as in the builder's parseAccessPath.
+static AccessPath constantAccessPath(const ExpressionSyntax& expr, const ParameterContext& params,
+                                     const PackageRegistry* packages, const ConstScope& scope,
+                                     const slang::SourceManager* sm) {
+    AccessPath path = parseAccessPath(expr, sm);
+    auto& root = path.root;
+    if (!root.package.empty() || root.name.empty()) return path;
+    const auto member = std::ranges::find(path.steps, AccessStep::Kind::Member, &AccessStep::kind);
+    if (member == path.steps.end() || scope.symbols->lookup(scope.scope, root.name, root.loc)) return path;
+    if (joinInterfaceArrayParameter(path, params, packages, scope, sm)) return path;
+    std::string qualified = root.name + "." + member->member;
+    if ((member == path.steps.begin() && params.values.contains(qualified)) ||
+        scope.symbols->lookup(scope.scope, qualified, member->loc)) {
+        root.name = std::move(qualified);
+        root.loc = member->loc;
+        path.steps.erase(member);
+    }
+    return path;
+}
+
+ExpressionBinding ExpressionEnv::lookup(const AccessRoot& root) const {
+    ExpressionBinding binding;
+    if (!root.package.empty()) {
+        if (!packages) {
+            binding.missingValue = std::make_exception_ptr(
+                NotConstant("Package-qualified constant requires package registry", root.loc));
+            return binding;
+        }
+        const auto package = packages->find(root.package);
+        if (package == packages->end()) {
+            throwConstantError("Unknown package: " + root.package, root.loc);
+        }
+        binding.symbol = scope.symbols->findPackageDeclaration(root.package, root.name);
+        if (const auto* value = findPackageValue(package->second, root.name)) {
+            binding.type = value->type();
+            binding.constant = true;
+        } else if (const auto type = package->second.namedTypes.find(root.name);
+                   type != package->second.namedTypes.end()) {
+            binding.type = type->second;
+            binding.constant = true;
+        } else if (binding.symbol) {
+            binding.type = binding.symbol->type;
+            binding.missingValue = std::make_exception_ptr(CompilerError(
+                "Package constant " + root.package + "::" + root.name +
+                    " must be defined before the constant function call", root.loc));
+        } else {
+            throwConstantError("Unknown package member: " + root.package + "::" + root.name, root.loc);
+        }
+        return binding;
+    }
+
+    const auto* symbol = scope.symbols->lookup(scope.scope, root.name, root.loc);
+    if (!symbol) {
+        if (auto value = params.values.find(root.name);
+            root.name.find('.') != std::string::npos && value != params.values.end()) {
+            binding.type = value->second.type();
+            binding.constant = true;
+            return binding;
+        }
+        throwConstantError("Parameter '" + root.name + "' not found in context", root.loc);
+    }
+    binding.symbol = symbol;
+    binding.type = symbol->type;
+    const auto& declaring = scope.symbols->scope(symbol->scope);
+    const ConstantValue* value = nullptr;
+    switch (symbol->kind) {
+        case SymKind::Param:
+        case SymKind::Localparam:
+        case SymKind::Genvar:
+        case SymKind::EnumMember:
+        case SymKind::LoopVar:
+            binding.constant = true;
+            if (declaring.kind == ScopeKind::Package && packages) {
+                value = findPackageValue(packages->at(declaring.package), root.name);
+            } else if (auto it = params.values.find(root.name); it != params.values.end()) {
+                value = &it->second;
+            }
+            break;
+        case SymKind::SubroutineLocal:
+            if (scope.frame) {
+                const auto it = scope.frame->locals.find(symbol->id);
+                if (it == scope.frame->locals.end()) {
+                    throwConstantError("Local '" + root.name + "' is used before its declaration", root.loc);
+                }
+                binding.constant = true;
+                value = &it->second;
+            }
+            break;
+        case SymKind::Typedef:
+            if (declaring.kind == ScopeKind::Package && packages) {
+                const auto& types = packages->at(declaring.package).namedTypes;
+                if (auto it = types.find(root.name); it != types.end()) binding.type = it->second;
+            }
+            binding.constant = true;
+            return binding;
+        case SymKind::Net:
+        case SymKind::Var:
+        case SymKind::Port:
+        case SymKind::Flop:
+        case SymKind::Function:
+        case SymKind::Task:
+            break;
+    }
+    if (value) {
+        binding.type = value->type();
+    } else if (scope.moduleConstantCall) {
+        binding.missingValue = std::make_exception_ptr(CompilerError(
+            "'" + root.name + "' is not a parameter, function or local (13.4.3)", root.loc));
+    } else {
+        binding.missingValue = std::make_exception_ptr(
+            NotConstant("'" + root.name + "' is not a constant", root.loc));
+    }
+    return binding;
+}
+
 // IEEE 1800-2023 §11.6 / §11.8 constant evaluation over the syntax tree, in the two phases of
-// the DFG builder's context chains: selfType() is an expression's self-determined type, bottom-up
+// the DFG builder's context chains: analyze() gives an expression's self-determined type, bottom-up
 // from ieee::self*; at() evaluates it at a propagated (width, sign), which passes unchanged to
 // the context-determined operands (ieee::operatorForm) and converts each primary to it, extending
 // by the propagated sign (§11.8.2). Self-determined operands restart at their own type. Op
@@ -1024,20 +1188,24 @@ public:
         if (!scope_.budget) scope_.budget = &budget_;
     }
 
-    Type selfType(const ExpressionSyntax* expr) const;
-    BitVectorValue at(const ExpressionSyntax* expr, int width, bool isSigned) const;
+    const ExpressionFacts& analyze(const ExpressionSyntax* expr, const Type* target = nullptr) const;
+    const Type& typeOf(const ExpressionSyntax* expr, const Type* target = nullptr) const;
+    void requireConstant(const ExpressionSyntax* expr, const Type* target = nullptr) const;
+    BitVectorValue at(const ExpressionSyntax* expr, int width, bool isSigned,
+                      const Type* target = nullptr) const;
+    bool insideItemMatches(const ExpressionSyntax& item, const Type& selectorType,
+                           const BitVectorValue& selector,
+                           const std::optional<CasezItemPattern>& pattern,
+                           const std::optional<SourceLoc>& at) const;
     BitVectorValue selfValue(const ExpressionSyntax* expr) const {
-        const Type type = selfType(expr);
+        const Type type = typeOf(expr);
         return at(expr, type.packedElementWidth(), isSigned(type));
     }
-    // The type and the value of an expression of unpacked struct (or unpacked array) type: a name,
-    // a cast to an unpacked struct, or a `?:` of those; nullopt for any other expression.
-    std::optional<Type> aggregateType(const ExpressionSyntax* expr,
-                                      const Type* patternType = nullptr) const;
+    // The value of an expression of unpacked struct (or unpacked array) type: a name, a cast, a
+    // call, a pattern, or a `?:` of those; nullopt for any other expression.
     std::optional<ConstantValue> aggregateValue(const ExpressionSyntax* expr,
                                                 const Type* patternType = nullptr) const;
-    ConstantValue namedConstant(const ExpressionSyntax* expr, std::string& what,
-                                bool typeOnly = false) const;
+    ConstantValue namedConstant(const ExpressionSyntax* expr, std::string& what) const;
 
 private:
     const ParameterContext& ctx_;
@@ -1045,6 +1213,17 @@ private:
     mutable ConstantBudget budget_;
     ConstScope scope_;
     const slang::SourceManager* sm_;
+    mutable ExpressionAnalysis analysis_;
+    mutable std::unordered_map<const ExpressionSyntax*, int64_t> widths_;
+
+    int64_t typeQuantity(const ExpressionSyntax* expr, bool allowCalls) const {
+        if (const auto it = widths_.find(expr); it != widths_.end()) return it->second;
+        const auto base = scope_.withoutInlineValues();
+        const auto scope = allowCalls ? base : base.withoutFunctionCalls();
+        const int64_t value = evaluateRequiredConstantExpr(expr, ctx_, pkgRegistry_, scope, sm_);
+        widths_.emplace(expr, value);
+        return value;
+    }
 
     std::optional<SourceLoc> loc(const SyntaxNode* node) const { return constantExprLoc(node, sm_); }
     static const ExpressionSyntax* strip(const ExpressionSyntax* expr) {
@@ -1054,16 +1233,14 @@ private:
         return expr;
     }
 
-    // Primaries (not operators): their self type, and their value at that type.
-    Type primaryType(const ExpressionSyntax* expr) const;
-    BitVectorValue primaryValue(const ExpressionSyntax* expr) const;
+    // Primaries (not operators): their value at their self type.
+    BitVectorValue primaryValue(const ExpressionSyntax* expr, const Type* target = nullptr) const;
+    BitVectorValue insideValue(const InsideExpressionSyntax& inside) const;
 
     const ExpressionSyntax* conditionOf(const ConditionalExpressionSyntax& cond) const;
     ConstantValue typedPatternValue(const ExpressionSyntax* expr, const Type& type) const;
-    Type arrayCastSourceType(const ExpressionSyntax* operand, const Type& target) const;
-    int concatWidth(const ExpressionSyntax* expr) const;
     BitVectorValue concatValue(const ExpressionSyntax* expr) const;
-    ConstantValue memberBase(const ExpressionSyntax* expr, bool typeOnly) const;
+    ConstantValue memberBase(const ExpressionSyntax* expr) const;
     // An unpacked struct as a bit stream, first member in the MSBs (§6.24.3), and back.
     static BitVectorValue unpackedStructBits(const ConstantValue& value,
                                              const std::optional<SourceLoc>& at);
@@ -1073,7 +1250,6 @@ private:
     std::optional<bool> aggregateEquality(const ExpressionSyntax* expr) const;
     // A cast's target as a flat integer type (`sizeCast`: an N'(x) cast), and its value.
     BitVectorValue castValue(const CastExpressionSyntax& cast, const Type& target) const;
-    Type castTargetType(const CastExpressionSyntax& cast, bool& sizeCast) const;
     BitVectorValue systemCallValue(const InvocationExpressionSyntax& invocation) const;
 };
 
@@ -1089,67 +1265,636 @@ const ExpressionSyntax* ConstEvaluator::conditionOf(const ConditionalExpressionS
     return cond.predicate->conditions[0]->expr;
 }
 
-Type ConstEvaluator::selfType(const ExpressionSyntax* expr) const {
+const ExpressionFacts& ConstEvaluator::analyze(const ExpressionSyntax* expr, const Type* target) const {
     if (!expr) throwConstantError("Cannot evaluate null constant expression");
-    expr = strip(expr);
-    const auto form = ieee::operatorForm(expr->kind);
-    if (!form) return primaryType(expr);
-    const std::string op(toString(expr->kind));
-    switch (*form) {
-        case ieee::OperatorForm::Arithmetic: {
-            const auto& binary = expr->as<BinaryExpressionSyntax>();
-            return ieee::selfArithmetic(op, selfType(binary.left), selfType(binary.right),
-                                        loc(expr));
+    if (expr->kind != SyntaxKind::ParenthesizedExpression &&
+        expr->kind != SyntaxKind::ConditionalExpression &&
+        expr->kind != SyntaxKind::AssignmentPatternExpression &&
+        expr->kind != SyntaxKind::TaggedUnionExpression &&
+        expr->kind != SyntaxKind::ConcatenationExpression) {
+        target = nullptr;
+    }
+    if (const auto* existing = analysis_.find(expr, target)) return *existing;
+
+    ExpressionFacts facts;
+    const auto operand = [&](const ExpressionSyntax* child, const Type* childTarget = nullptr)
+        -> const ExpressionFacts& {
+        const auto& childFacts = analyze(child, childTarget);
+        facts.readOperand(childFacts);
+        return childFacts;
+    };
+    const auto requireType = [&](auto&& determine) {
+        try {
+            facts.type = determine();
+        } catch (const CompilerError&) {
+            facts.typeError = std::current_exception();
         }
-        case ieee::OperatorForm::Unary:
-            return ieee::selfUnary(op, selfType(expr->as<PrefixUnaryExpressionSyntax>().operand),
-                                   loc(expr));
-        case ieee::OperatorForm::Shift:
-            if (scope_.checkSelfDeterminedOperands) {
-                (void)selfType(expr->as<BinaryExpressionSyntax>().right);
+    };
+    const auto op = toString(expr->kind);
+    // Resolved only for an error: it is too costly to compute for every node evaluated.
+    const auto at = [&] { return loc(expr); };
+    NestedExpressions nested;
+    nested.operand = [&](const ExpressionSyntax& child) { operand(&child); };
+    const auto unsupported = [&]() -> Type {
+        throwUnsupported("Unsupported expression kind in constant evaluation: " + std::string(op), at());
+    };
+
+    if (const auto form = ieee::operatorForm(expr->kind); form && *form != ieee::OperatorForm::Concat) {
+        switch (*form) {
+            case ieee::OperatorForm::Arithmetic: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                const auto& left = operand(binary.left);
+                const auto& right = operand(binary.right);
+                requireType([&] { return ieee::selfArithmetic(op, left.requireType(), right.requireType(), at()); });
+                break;
             }
-            return ieee::selfShift(op, selfType(expr->as<BinaryExpressionSyntax>().left),
-                                   loc(expr));
-        case ieee::OperatorForm::Power:
-            if (scope_.checkSelfDeterminedOperands) {
-                (void)selfType(expr->as<BinaryExpressionSyntax>().right);
+            case ieee::OperatorForm::Unary: {
+                const auto& argument = operand(expr->as<PrefixUnaryExpressionSyntax>().operand);
+                requireType([&] { return ieee::selfUnary(op, argument.requireType(), at()); });
+                break;
             }
-            return ieee::selfPower(op, selfType(expr->as<BinaryExpressionSyntax>().left),
-                                   loc(expr));
-        case ieee::OperatorForm::Conditional: {
-            const auto& cond = expr->as<ConditionalExpressionSyntax>();
-            const auto* predicate = conditionOf(cond);
-            if (scope_.checkSelfDeterminedOperands) (void)selfType(predicate);
-            const Type left = selfType(cond.left);
-            const Type right = selfType(cond.right);
-            if (left.isEnum() && right.isEnum() &&
-                sameType(left, right)) return left;
-            return ieee::selfArithmetic(op, left, right, loc(expr));
+            case ieee::OperatorForm::Shift:
+            case ieee::OperatorForm::Power: {
+                const auto& binary = expr->as<BinaryExpressionSyntax>();
+                const auto& left = operand(binary.left);
+                operand(binary.right);
+                requireType([&] {
+                    return *form == ieee::OperatorForm::Power
+                        ? ieee::selfPower(op, left.requireType(), at())
+                        : ieee::selfShift(op, left.requireType(), at());
+                });
+                break;
+            }
+            case ieee::OperatorForm::Conditional: {
+                const auto& conditional = expr->as<ConditionalExpressionSyntax>();
+                for (const auto* condition : conditional.predicate->conditions) {
+                    operand(condition->expr);
+                    if (condition->matchesClause) nested.visitDefault(*condition->matchesClause);
+                }
+                const auto& left = operand(conditional.left, target);
+                const auto& right = operand(conditional.right, target);
+                requireType([&] {
+                    const Type& a = left.requireType();
+                    const Type& b = right.requireType();
+                    if (a.isEnum() && sameType(a, b)) return a;
+                    if (!a.packed() || !b.packed()) {
+                        if (equivalent(a, b)) return a;
+                        throwConstantError("the arms of ?: are not values of the same unpacked type", at());
+                    }
+                    return ieee::selfArithmetic(op, a, b, at());
+                });
+                break;
+            }
+            case ieee::OperatorForm::Logical:
+            case ieee::OperatorForm::Compare: {
+                const auto check = [&](const ExpressionSyntax* child) {
+                    operand(child);
+                };
+                switch (expr->kind) {
+                    case SyntaxKind::UnaryLogicalNotExpression:
+                    case SyntaxKind::UnaryBitwiseAndExpression:
+                    case SyntaxKind::UnaryBitwiseNandExpression:
+                    case SyntaxKind::UnaryBitwiseOrExpression:
+                    case SyntaxKind::UnaryBitwiseNorExpression:
+                    case SyntaxKind::UnaryBitwiseXorExpression:
+                    case SyntaxKind::UnaryBitwiseXnorExpression:
+                        check(expr->as<PrefixUnaryExpressionSyntax>().operand);
+                        break;
+                    default: {
+                        const auto& binary = expr->as<BinaryExpressionSyntax>();
+                        check(binary.left);
+                        check(binary.right);
+                        break;
+                    }
+                }
+                facts.type = ieee::selfOneBit();
+                break;
+            }
+            case ieee::OperatorForm::Concat:
+                throw std::logic_error("Concatenation in operator analysis");
         }
-        case ieee::OperatorForm::Compare:
-        case ieee::OperatorForm::Logical: {
-            if (scope_.checkSelfDeterminedOperands) {
-                if (expr->kind == SyntaxKind::UnaryLogicalNotExpression ||
-                    expr->kind == SyntaxKind::UnaryBitwiseAndExpression ||
-                    expr->kind == SyntaxKind::UnaryBitwiseNandExpression ||
-                    expr->kind == SyntaxKind::UnaryBitwiseOrExpression ||
-                    expr->kind == SyntaxKind::UnaryBitwiseNorExpression ||
-                    expr->kind == SyntaxKind::UnaryBitwiseXorExpression ||
-                    expr->kind == SyntaxKind::UnaryBitwiseXnorExpression) {
-                    (void)selfType(expr->as<PrefixUnaryExpressionSyntax>().operand);
-                } else {
-                    const auto& binary = expr->as<BinaryExpressionSyntax>();
-                    (void)selfType(binary.left);
-                    (void)selfType(binary.right);
+        // A shift count, exponent, condition or logical operand is integral. The operator's type
+        // does not come from it, so an operand without a type stays accepted.
+        const auto integral = [&](const ExpressionSyntax* child) {
+            const auto& type = analyze(child).type;
+            if (!type || type->packed()) return;
+            facts.type.reset();
+            facts.typeError = std::make_exception_ptr(CompilerError(
+                std::string(op) + " requires an integral operand", loc(child)));
+        };
+        if (*form == ieee::OperatorForm::Shift || *form == ieee::OperatorForm::Power) {
+            integral(expr->as<BinaryExpressionSyntax>().right);
+        } else if (*form == ieee::OperatorForm::Conditional) {
+            for (const auto* condition : expr->as<ConditionalExpressionSyntax>().predicate->conditions) {
+                integral(condition->expr);
+            }
+        } else if (*form == ieee::OperatorForm::Logical) {
+            if (PrefixUnaryExpressionSyntax::isKind(expr->kind)) {
+                integral(expr->as<PrefixUnaryExpressionSyntax>().operand);
+            } else {
+                integral(expr->as<BinaryExpressionSyntax>().left);
+                integral(expr->as<BinaryExpressionSyntax>().right);
+            }
+        }
+        return analysis_.insert(expr, target, std::move(facts));
+    }
+
+    switch (expr->kind) {
+        case SyntaxKind::ParenthesizedExpression:
+            facts = operand(expr->as<ParenthesizedExpressionSyntax>().expression, target);
+            break;
+        case SyntaxKind::IdentifierName:
+        case SyntaxKind::IdentifierSelectName:
+        case SyntaxKind::ScopedName:
+        case SyntaxKind::ElementSelectExpression:
+        case SyntaxKind::MemberAccessExpression: {
+            const auto path = constantAccessPath(*expr, ctx_, pkgRegistry_, scope_, sm_);
+            const auto& root = path.root;
+            std::optional<Type> base;
+            if (root.name.empty()) {
+                const auto& source = operand(root.expression);
+                facts.symbol = source.symbol;
+                base = source.type;
+                facts.typeError = source.typeError;
+            } else {
+                const auto binding = ExpressionEnv(ctx_, pkgRegistry_, scope_, sm_).lookup(root);
+                facts.symbol = binding.symbol;
+                facts.constant = binding.constant;
+                if (!binding.constant) facts.nonconstantOperand = binding.missingValue;
+                base = binding.type;
+            }
+            std::vector<std::pair<const ExpressionFacts*, const ExpressionSyntax*>> indices;
+            for (const auto& step : path.steps) {
+                if (step.first) indices.emplace_back(&operand(step.first), step.first);
+                if (step.second) indices.emplace_back(&operand(step.second), step.second);
+            }
+            requireType([&] {
+                if (facts.typeError) std::rethrow_exception(facts.typeError);
+                if (!base) {
+                    if (facts.nonconstantOperand) std::rethrow_exception(facts.nonconstantOperand);
+                    throwUnsupported("Cannot determine a type for this name", at());
+                }
+                for (const auto& [index, child] : indices) {
+                    if (index->type && !index->type->packed()) {
+                        throwConstantError("Select index requires an integral operand", loc(child));
+                    }
+                }
+                Type result = *base;
+                for (const auto& step : path.steps) {
+                    switch (step.kind) {
+                        case AccessStep::Kind::Member:
+                            result = result.isStructType()
+                                ? constantMemberStep(result, step.member, loc(step.owner)).type
+                                : fieldType(result, step.member, loc(step.owner));
+                            break;
+                        case AccessStep::Kind::Index:
+                            result = indexedType(result, step.loc);
+                            break;
+                        case AccessStep::Kind::Range:
+                        {
+                            const auto a = typeQuantity(step.first, !scope_.frame);
+                            const auto b = typeQuantity(step.second, !scope_.frame);
+                            validateRangeDirection(indexRange(result, step.loc), a, b, step.loc);
+                            if (a < std::numeric_limits<int>::min() || a > std::numeric_limits<int>::max() ||
+                                b < std::numeric_limits<int>::min() || b > std::numeric_limits<int>::max()) {
+                                throwConstantError("Range select bound is out of range", step.loc);
+                            }
+                            result = slicedType(result, {static_cast<int>(a), static_cast<int>(b)}, false, step.loc);
+                            break;
+                        }
+                        case AccessStep::Kind::IndexedUp:
+                        case AccessStep::Kind::IndexedDown: {
+                            const auto count = typeQuantity(step.second, !scope_.frame);
+                            if (count <= 0 || count > std::numeric_limits<int>::max()) {
+                                throwConstantError("Indexed part-select width must be positive and in range", step.loc);
+                            }
+                            const auto range = indexRange(result, step.loc);
+                            const int last = static_cast<int>(count - 1);
+                            Dimension selected = range.left <= range.right ? Dimension{0, last}
+                                                                           : Dimension{last, 0};
+                            if (result.hasUnpackedDimensions() && analyze(step.first).constant) {
+                                const auto start = typeQuantity(step.first, true);
+                                const int64_t delta = step.kind == AccessStep::Kind::IndexedUp ? last : -last;
+                                int64_t end;
+                                if (__builtin_add_overflow(start, delta, &end) ||
+                                    std::min(start, end) < std::numeric_limits<int>::min() ||
+                                    std::max(start, end) > std::numeric_limits<int>::max()) {
+                                    throwConstantError("Indexed part-select endpoint out of bounds", step.loc);
+                                }
+                                const int low = static_cast<int>(std::min(start, end));
+                                const int high = static_cast<int>(std::max(start, end));
+                                selected = range.left <= range.right ? Dimension{low, high} : Dimension{high, low};
+                            }
+                            result = slicedType(result, selected, true, step.loc);
+                            break;
+                        }
+                    }
+                }
+                return result;
+            });
+            break;
+        }
+        case SyntaxKind::UnbasedUnsizedLiteralExpression:
+            facts.fill = true;
+            facts.type = Type::makeInteger(1, false);
+            break;
+        case SyntaxKind::IntegerLiteralExpression:
+            requireType([&] { return parseIntegerLiteral(*expr, sm_).type(); });
+            break;
+        case SyntaxKind::IntegerVectorExpression:
+            requireType([&] {
+                const auto& literal = expr->as<IntegerVectorExpressionSyntax>();
+                const auto digits = literal.value.rawText();
+                if (digits.find_first_of("xXzZ?") == std::string_view::npos) {
+                    return parseIntegerLiteral(*expr, sm_).type();
+                }
+                const auto size = literal.size.rawText();
+                const auto baseText = literal.base.rawText();
+                const bool sign = baseText.find_first_of("sS") != std::string_view::npos;
+                if (!size.empty()) return Type::makeVector(parseLiteralSize(size, at()), sign);
+                const int base = literalBaseRadix(baseText, at());
+                const int stride = base == 16 ? 4 : base == 8 ? 3 : 1;
+                const auto count = std::ranges::count_if(digits, [](char digit) { return digit != '_'; });
+                if (count > std::numeric_limits<int>::max() / stride) {
+                    throwUnsupported("Literal exceeds supported width", at());
+                }
+                return Type::makeVector(base == 10 ? 32 : std::max(32, static_cast<int>(count) * stride), sign);
+            });
+            break;
+        case SyntaxKind::StringLiteralExpression:
+            requireType([&] {
+                const auto bytes = decodeFrontendStringLiteral(expr->as<LiteralExpressionSyntax>().literal.rawText());
+                const auto count = std::max<size_t>(bytes.size(), 1);
+                if (count > static_cast<size_t>(std::numeric_limits<int>::max() / 8)) {
+                    throwUnsupported("String literal width exceeds supported range", at());
+                }
+                return Type::makeInteger(static_cast<int>(count * 8), false);
+            });
+            break;
+        case SyntaxKind::InsideExpression: {
+            const auto& inside = expr->as<InsideExpressionSyntax>();
+            operand(inside.expr);
+            for (const auto* range : inside.ranges->valueRanges) operand(range);
+            facts.type = ieee::selfOneBit();
+            break;
+        }
+        case SyntaxKind::ValueRangeExpression: {
+            const auto& range = expr->as<ValueRangeExpressionSyntax>();
+            const auto& left = operand(range.left);
+            const auto& right = operand(range.right);
+            requireType([&] { return ieee::compareContext(op, left.requireType(), right.requireType(), at()); });
+            break;
+        }
+        case SyntaxKind::MinTypMaxExpression: {
+            const auto& delay = expr->as<MinTypMaxExpressionSyntax>();
+            operand(delay.min);
+            const auto& typical = operand(delay.typ);
+            operand(delay.max);
+            requireType([&] { return typical.requireType(); });
+            break;
+        }
+        case SyntaxKind::AssignmentExpression:
+        case SyntaxKind::AddAssignmentExpression:
+        case SyntaxKind::SubtractAssignmentExpression:
+        case SyntaxKind::MultiplyAssignmentExpression:
+        case SyntaxKind::DivideAssignmentExpression:
+        case SyntaxKind::ModAssignmentExpression:
+        case SyntaxKind::AndAssignmentExpression:
+        case SyntaxKind::OrAssignmentExpression:
+        case SyntaxKind::XorAssignmentExpression:
+        case SyntaxKind::LogicalLeftShiftAssignmentExpression:
+        case SyntaxKind::LogicalRightShiftAssignmentExpression:
+        case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
+        case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
+        case SyntaxKind::NonblockingAssignmentExpression: {
+            const auto& assignment = expr->as<BinaryExpressionSyntax>();
+            const auto& left = operand(assignment.left);
+            operand(assignment.right, left.type ? &*left.type : nullptr);
+            requireType([&] { return left.requireType(); });
+            break;
+        }
+        case SyntaxKind::UnaryPreincrementExpression:
+        case SyntaxKind::UnaryPredecrementExpression: {
+            const auto& value = operand(expr->as<PrefixUnaryExpressionSyntax>().operand);
+            requireType([&] { return value.requireType(); });
+            break;
+        }
+        case SyntaxKind::PostincrementExpression:
+        case SyntaxKind::PostdecrementExpression: {
+            const auto& value = operand(expr->as<PostfixUnaryExpressionSyntax>().operand);
+            requireType([&] { return value.requireType(); });
+            break;
+        }
+        case SyntaxKind::TaggedUnionExpression: {
+            const auto& tagged = expr->as<TaggedUnionExpressionSyntax>();
+            if (tagged.expr) operand(tagged.expr);
+            requireType([&] {
+                if (target) return *target;
+                return unsupported();
+            });
+            break;
+        }
+        case SyntaxKind::SignedCastExpression: {
+            const auto& cast = expr->as<SignedCastExpressionSyntax>();
+            const auto& source = operand(cast.inner);
+            requireType([&] {
+                return ieee::selfSignCast(cast.signing.valueText() == "signed", source.requireType(), at());
+            });
+            break;
+        }
+        case SyntaxKind::CastExpression: {
+            const auto& cast = expr->as<CastExpressionSyntax>();
+            operand(cast.left);
+            std::optional<CastTargetResolution> destination;
+            try {
+                destination = resolveCastTarget(*cast.left, ctx_, pkgRegistry_, scope_, sm_);
+            } catch (const CompilerError&) {
+                facts.typeError = std::current_exception();
+            }
+            const bool sizeCast = destination && destination->kind == CastTargetResolution::Kind::Width;
+            const auto* inner = strip(cast.right->expression);
+            const bool arrayBitstream = destination && destination->type.hasUnpackedDimensions() &&
+                (inner->kind == SyntaxKind::ConcatenationExpression ||
+                 inner->kind == SyntaxKind::MultipleConcatenationExpression);
+            if (destination && !sizeCast && !arrayBitstream) facts.castOperandTarget = destination->type;
+            const auto& source = operand(cast.right, facts.castOperandTarget ? &*facts.castOperandTarget : nullptr);
+            requireType([&] {
+                if (facts.typeError) std::rethrow_exception(facts.typeError);
+                if (sizeCast) {
+                    if (!source.requireType().packed()) {
+                        throwConstantError("Size cast requires an integral operand", loc(inner));
+                    }
+                    return ieee::selfSizeCast(destination->width, source.requireType());
+                }
+                const auto& castType = destination->type;
+                if (arrayBitstream) {
+                    const auto message = "cast with array concatenation requires one exact-width item per element";
+                    if (inner->kind != SyntaxKind::ConcatenationExpression) throwConstantError(message, loc(inner));
+                    const auto& items = inner->as<ConcatenationExpressionSyntax>().expressions;
+                    if (items.size() != static_cast<size_t>(indexRange(castType).size())) {
+                        throwConstantError(message, loc(inner));
+                    }
+                    const auto width = bitstreamWidth(castType.arrayElementType(), at());
+                    for (const auto* item : items) {
+                        const auto& argument = analyze(item);
+                        if (argument.fill || !argument.requireType().packed() ||
+                            bitstreamWidth(argument.requireType(), loc(item)) != width) {
+                            throwConstantError(message, loc(item));
+                        }
+                    }
+                } else if (!castType.packed() || (source.type && !source.type->packed())) {
+                    const auto& sourceType = source.requireType();
+                    requireBitstreamCastSize(sourceType, bitstreamWidth(sourceType, loc(inner)),
+                                             castType, bitstreamWidth(castType, at()), at());
+                }
+                return destination->type;
+            });
+            break;
+        }
+        case SyntaxKind::ConcatenationExpression:
+        case SyntaxKind::MultipleConcatenationExpression: {
+            const MultipleConcatenationExpressionSyntax* multi = nullptr;
+            if (expr->kind == SyntaxKind::MultipleConcatenationExpression) {
+                multi = &expr->as<MultipleConcatenationExpressionSyntax>();
+                operand(multi->expression);
+                operand(multi->concatenation);
+            } else {
+                for (const auto* item : expr->as<ConcatenationExpressionSyntax>().expressions) operand(item);
+            }
+            requireType([&] {
+                if (multi) {
+                    const auto repeat = typeQuantity(multi->expression, !scope_.frame);
+                    facts.repeatCount = repeat;
+                    if (repeat < 0) throwConstantError("Constant multiple concatenation repeat count cannot be negative", at());
+                    requirePositiveStandaloneRepeat(repeat, *multi, sm_);
+                    const int itemWidth = typeOf(multi->concatenation).packedElementWidth();
+                    if (itemWidth <= 0) throwConstantError("Replicated concatenation has no positive-size operands", at());
+                    if (repeat > std::numeric_limits<int>::max() / itemWidth) {
+                        throwUnsupported("Constant multiple concatenation width exceeds supported range", at());
+                    }
+                    return ieee::selfConcat(static_cast<int>(repeat * itemWidth), at());
+                }
+                if (target && target->hasUnpackedDimensions()) return *target;
+                int64_t bits = 0;
+                for (const auto* item : expr->as<ConcatenationExpressionSyntax>().expressions) {
+                    const auto& child = analyze(item);
+                    if (child.repeatCount == 0) continue;
+                    const auto& type = child.requireType();
+                    if (type.hasUnpackedDimensions()) throwConstantError("Cannot concatenate an unpacked array constant", loc(item));
+                    if (type.isUnpackedStruct()) throwConstantError("Cannot concatenate an unpacked struct constant", loc(item));
+                    bits += type.packedElementWidth();
+                    if (bits > std::numeric_limits<int>::max()) {
+                        throwUnsupported("Constant concatenation width exceeds supported range", at());
+                    }
+                }
+                if (bits == 0) throwConstantError("Concatenation has no positive-size operands (all operands are zero replications)", at());
+                return ieee::selfConcat(static_cast<int>(bits), at());
+            });
+            break;
+        }
+        case SyntaxKind::AssignmentPatternExpression: {
+            const auto& assignment = expr->as<AssignmentPatternExpressionSyntax>();
+            requireType([&] {
+                if (assignment.type) return operand(assignment.type).requireType();
+                if (target) return *target;
+                throwUnsupported("Assignment pattern requires an integral type in this context", at());
+            });
+            std::optional<Type> element;
+            std::optional<TypeFields> fields;
+            if (facts.type) {
+                if (facts.type->isStructType()) fields = facts.type->structInfo().fields;
+                else if (facts.type->hasUnpackedDimensions() || facts.type->hasPackedDimensions()) {
+                    element = facts.type->arrayElementType();
                 }
             }
-            return ieee::selfOneBit();
+            switch (assignment.pattern->kind) {
+                case SyntaxKind::SimpleAssignmentPattern: {
+                    size_t index = 0;
+                    for (const auto* item : assignment.pattern->as<SimpleAssignmentPatternSyntax>().items) {
+                        auto itemType = element;
+                        if (fields && index < fields->size()) itemType = (*fields)[index].type;
+                        operand(item, itemType ? &*itemType : nullptr);
+                        ++index;
+                    }
+                    break;
+                }
+                case SyntaxKind::ReplicatedAssignmentPattern: {
+                    const auto& replicated = assignment.pattern->as<ReplicatedAssignmentPatternSyntax>();
+                    operand(replicated.countExpr);
+                    for (const auto* item : replicated.items) operand(item, element ? &*element : nullptr);
+                    break;
+                }
+                case SyntaxKind::StructuredAssignmentPattern:
+                    for (const auto* item : assignment.pattern->as<StructuredAssignmentPatternSyntax>().items) {
+                        if (fields && item->key->kind == SyntaxKind::DefaultPatternKeyExpression &&
+                            fields->size() != 0) {
+                            for (const auto& field : fields->values()) operand(item->expr, &field.type);
+                            continue;
+                        }
+                        auto itemType = element;
+                        if (fields && item->key->kind == SyntaxKind::IdentifierName) {
+                            const auto key = item->key->as<IdentifierNameSyntax>().identifier.valueText();
+                            if (const auto index = findField(*fields, key)) itemType = (*fields)[*index].type;
+                        } else if (item->key->kind != SyntaxKind::DefaultPatternKeyExpression &&
+                                   (element || item->key->kind != SyntaxKind::IdentifierName)) {
+                            // Without an array type, an identifier key may name a member.
+                            operand(item->key);
+                        }
+                        operand(item->expr, itemType ? &*itemType : nullptr);
+                    }
+                    break;
+                default:
+                    throw std::logic_error("Unhandled assignment pattern in expression analysis");
+            }
+            break;
         }
-        case ieee::OperatorForm::Concat:
-            return ieee::selfConcat(concatWidth(expr), loc(expr));
+        case SyntaxKind::InvocationExpression: {
+            const auto& call = expr->as<InvocationExpressionSyntax>();
+            const bool system = call.left->kind == SyntaxKind::SystemName;
+            if (!system && pkgRegistry_ && sm_) {
+                facts.symbol = &lookupSubroutineSymbol(call.left, *at(), *scope_.symbols,
+                                                       scope_.scope, *pkgRegistry_, scope_.frame);
+            }
+            std::vector<const ExpressionFacts*> arguments;
+            std::vector<const ExpressionSyntax*> actualExpressions;
+            if (call.arguments) {
+                for (const auto* argument : call.arguments->parameters) {
+                    const ExpressionSyntax* value = nullptr;
+                    if (argument->kind == SyntaxKind::OrderedArgument) {
+                        value = extractPortExpr(*argument->as<OrderedArgumentSyntax>().expr);
+                    } else if (argument->kind == SyntaxKind::NamedArgument &&
+                               argument->as<NamedArgumentSyntax>().expr) {
+                        value = extractPortExpr(*argument->as<NamedArgumentSyntax>().expr);
+                    }
+                    if (value) actualExpressions.push_back(value);
+                }
+            }
+            std::vector<FormalArg> formalTypes;
+            std::vector<const ExpressionSyntax*> bindings;
+            if (facts.symbol && std::ranges::any_of(actualExpressions, [](const auto* arg) {
+                    return needsExpressionTarget(*arg);
+                })) {
+                try {
+                    formalTypes = functionArgumentTypes(*facts.symbol, *pkgRegistry_, *scope_.symbols, *sm_, *at());
+                    const auto& declaration = *std::get<FunctionRef>(facts.symbol->target).decl;
+                    bindings = matchFunctionArguments(call, declaration, formalTypes, facts.symbol->name, *sm_);
+                } catch (const CompilerError&) {
+                    // Actual binding does not determine the call's result type.
+                }
+            }
+            for (const auto* actual : actualExpressions) {
+                const auto binding = std::ranges::find(bindings, actual);
+                const Type* formal = binding == bindings.end() ? nullptr : &formalTypes[binding - bindings.begin()].type;
+                arguments.push_back(&operand(actual, formal));
+            }
+            if (!system) {
+                requireType([&] { return constantFunctionType(call, pkgRegistry_, scope_, sm_); });
+                break;
+            }
+            const auto name = call.left->as<SystemNameSyntax>().systemIdentifier.valueText();
+            if (name == "$bits" || name == "$high") {
+                const bool fixedType = arguments.size() == 1 && arguments.front()->type.has_value();
+                facts.constant = fixedType;
+                // Without a type, the reason is the operand's own error.
+                facts.nonconstantOperand = !fixedType && arguments.size() == 1
+                    ? arguments.front()->typeError : nullptr;
+                facts.type = Type::makeInteger(32, true);
+            } else if (name == "$signed" || name == "$unsigned") {
+                requireType([&] {
+                    if (arguments.size() != 1) singleOrderedSystemFunctionArg(call, name, at());
+                    return ieee::selfSignCast(name == "$signed", arguments.at(0)->requireType(), at());
+                });
+            } else if (name == "$clog2") {
+                facts.type = Type::makeInteger(32, true);
+            } else {
+                facts.constant = facts.constant && constantSystemFunction(name);
+                requireType([&]() -> Type {
+                    throwUnsupported("Only $clog2 and $bits are supported in constant system-function calls", at());
+                });
+            }
+            break;
+        }
+        case SyntaxKind::StreamingConcatenationExpression: {
+            const auto& stream = expr->as<StreamingConcatenationExpressionSyntax>();
+            if (stream.sliceSize) operand(stream.sliceSize);
+            int64_t bits = 0;
+            std::exception_ptr firstError;
+            for (const auto* item : stream.expressions) {
+                const auto& value = operand(item->expression);
+                if (item->withRange && item->withRange->range->selector) {
+                    const auto* selector = item->withRange->range->selector;
+                    if (selector->kind == SyntaxKind::BitSelect) {
+                        operand(selector->as<BitSelectSyntax>().expr);
+                    } else {
+                        const auto& range = selector->as<RangeSelectSyntax>();
+                        operand(range.left);
+                        operand(range.right);
+                    }
+                }
+                try {
+                    bits += bitstreamWidth(value.requireType(), loc(item));
+                } catch (const CompilerError&) {
+                    if (!firstError) firstError = std::current_exception();
+                }
+            }
+            requireType([&] {
+                if (firstError) std::rethrow_exception(firstError);
+                if (bits <= 0 || bits > std::numeric_limits<int>::max()) {
+                    throwConstantError("Streaming concatenation width is out of range", at());
+                }
+                return ieee::selfConcat(static_cast<int>(bits), at());
+            });
+            break;
+        }
+        case SyntaxKind::RealLiteralExpression:
+        case SyntaxKind::TimeLiteralExpression:
+        case SyntaxKind::NullLiteralExpression:
+        case SyntaxKind::WildcardLiteralExpression:
+        case SyntaxKind::DefaultPatternKeyExpression:
+        case SyntaxKind::EmptyQueueExpression:
+        case SyntaxKind::SystemName:
+        case SyntaxKind::EmptyIdentifierName:
+        case SyntaxKind::LocalScope:
+        case SyntaxKind::UnitScope:
+        case SyntaxKind::RootScope:
+        case SyntaxKind::ThisHandle:
+        case SyntaxKind::SuperHandle:
+        case SyntaxKind::ArrayUniqueMethod:
+        case SyntaxKind::ArrayAndMethod:
+        case SyntaxKind::ArrayOrMethod:
+        case SyntaxKind::ArrayXorMethod:
+        case SyntaxKind::ConstructorName:
+            requireType(unsupported);
+            break;
+        case SyntaxKind::ClassName:
+        case SyntaxKind::NewArrayExpression:
+        case SyntaxKind::NewClassExpression:
+        case SyntaxKind::CopyClassExpression:
+        case SyntaxKind::SuperNewDefaultedArgsExpression:
+        case SyntaxKind::TimingControlExpression:
+        case SyntaxKind::ExpressionOrDist:
+        case SyntaxKind::ArrayOrRandomizeMethodExpression:
+            nested.visitDefault(*expr);
+            requireType(unsupported);
+            break;
+        default: {
+            if (const auto* data = expressionDataType(*expr)) {
+                if (data->kind != SyntaxKind::NamedType) nested.visitDefault(*data);
+                requireType([&] { return resolveType(*data, ctx_, scope_, pkgRegistry_, sm_); });
+                break;
+            }
+            throw std::logic_error("Unhandled expression kind in analysis: " + std::string(op));
+        }
     }
-    throwConstantError("selfType: unhandled operator form", loc(expr));
+    return analysis_.insert(expr, target, std::move(facts));
 }
+
+const Type& ConstEvaluator::typeOf(const ExpressionSyntax* expr, const Type* target) const {
+    const auto& facts = analyze(expr, target);
+    return facts.requireType();
+}
+
+}  // namespace
 
 BitVectorValue arithmeticValue(SyntaxKind kind, const BitVectorValue& a,
         const BitVectorValue& b, int width, bool isSigned, const std::optional<SourceLoc>& where) {
@@ -1171,12 +1916,20 @@ BitVectorValue arithmeticValue(SyntaxKind kind, const BitVectorValue& a,
         case SyntaxKind::BinaryOrExpression: return a.bitwiseOr(b);
         case SyntaxKind::BinaryXorExpression: return a.bitwiseXor(b);
         case SyntaxKind::BinaryXnorExpression: return a.bitwiseXnor(b);
+        case SyntaxKind::PowerExpression:
+            if (a.isZero() && isNegativeValue(b)) {
+                throwUnsupported("Constant 0 ** (negative exponent) is x (constants are 2-state)", where);
+            }
+            return a.pow(b);
         default: break;
     }
     throwConstantError("[BUG] Unsupported constant arithmetic operator", where);
 }
 
-BitVectorValue ConstEvaluator::at(const ExpressionSyntax* expr, int width, bool isSigned) const {
+namespace {
+
+BitVectorValue ConstEvaluator::at(const ExpressionSyntax* expr, int width, bool isSigned,
+                                   const Type* target) const {
     if (!expr) throwConstantError("Cannot evaluate null constant expression");
     expr = strip(expr);
     const auto form = ieee::operatorForm(expr->kind);
@@ -1187,7 +1940,7 @@ BitVectorValue ConstEvaluator::at(const ExpressionSyntax* expr, int width, bool 
             return own.isZero() ? BitVectorValue::zero(width, isSigned)
                                 : BitVectorValue::ones(width, isSigned);
         }
-        return primaryValue(expr).resized(width, isSigned);
+        return primaryValue(expr, target).resized(width, isSigned);
     }
     const auto truth = [](const BitVectorValue& value) { return !value.isZero(); };
     const auto bit = [&](bool value) {
@@ -1224,22 +1977,18 @@ BitVectorValue ConstEvaluator::at(const ExpressionSyntax* expr, int width, bool 
             const auto& binary = expr->as<BinaryExpressionSyntax>();
             const BitVectorValue base = at(binary.left, width, isSigned);
             const BitVectorValue exponent = selfValue(binary.right);
-            if (base.isZero() && isNegativeValue(exponent)) {
-                throwUnsupported("Constant 0 ** (negative exponent) is x (constants are 2-state)",
-                                 loc(expr));
-            }
-            return base.pow(exponent);
+            return arithmeticValue(expr->kind, base, exponent, width, isSigned, loc(expr));
         }
         case ieee::OperatorForm::Conditional: {
             const auto& cond = expr->as<ConditionalExpressionSyntax>();
             return at(truth(selfValue(conditionOf(cond))) ? cond.left : cond.right, width,
-                      isSigned);
+                      isSigned, target);
         }
         case ieee::OperatorForm::Compare: {
             const auto& binary = expr->as<BinaryExpressionSyntax>();
             if (const auto same = aggregateEquality(expr)) return bit(*same);
-            const Type shared = ieee::compareContext(toString(expr->kind), selfType(binary.left),
-                                                     selfType(binary.right), loc(expr));
+            const Type shared = ieee::compareContext(toString(expr->kind), typeOf(binary.left),
+                                                     typeOf(binary.right), loc(expr));
             const bool comparisonSigned = mate::isSigned(shared);
             const BitVectorValue a = at(binary.left, shared.packedElementWidth(), comparisonSigned);
             const BitVectorValue b = at(binary.right, shared.packedElementWidth(), comparisonSigned);
@@ -1304,62 +2053,21 @@ BitVectorValue ConstEvaluator::at(const ExpressionSyntax* expr, int width, bool 
                        loc(expr));
 }
 
-int ConstEvaluator::concatWidth(const ExpressionSyntax* expr) const {
-    const auto itemsWidth = [&](const auto& items, const char* emptyMessage) {
-        int64_t total = 0;
-        bool sawPositiveItem = false;
-        for (const auto* item : items) {
-            if (isZeroReplicationItem(item, &ctx_, pkgRegistry_, scope_, sm_)) continue;
-            sawPositiveItem = true;
-            if (const auto* bare = strip(item); bare->kind == SyntaxKind::IdentifierName ||
-                                                 bare->kind == SyntaxKind::ScopedName ||
-                                                 bare->kind == SyntaxKind::MemberAccessExpression) {
-                std::string what;
-                if (namedConstant(bare, what, true).type().hasUnpackedDimensions()) {
-                    throwConstantError("Cannot concatenate an unpacked array constant", loc(item));
-                }
-            }
-            total += selfType(item).packedElementWidth();
-            if (total > std::numeric_limits<int>::max()) {
-                throwUnsupported("Constant concatenation width exceeds supported range", loc(expr));
-            }
-        }
-        if (!sawPositiveItem) throwConstantError(emptyMessage, loc(expr));
-        return total;
-    };
-    if (expr->kind == SyntaxKind::ConcatenationExpression) {
-        return static_cast<int>(itemsWidth(
-            expr->as<ConcatenationExpressionSyntax>().expressions,
-            "Concatenation has no positive-size operands (all operands are zero replications)"));
-    }
-    const auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
-    const int64_t repeatCount =
-        multipleConcatenationRepeatCount(multiConcat, ctx_, pkgRegistry_, scope_, sm_);
-    requirePositiveStandaloneRepeat(repeatCount, multiConcat, sm_);
-    const int64_t itemWidth = itemsWidth(multiConcat.concatenation->expressions,
-                                         "Replicated concatenation has no positive-size operands");
-    if (repeatCount > std::numeric_limits<int>::max() / itemWidth) {
-        throwUnsupported("Constant multiple concatenation width exceeds supported range",
-                         loc(expr));
-    }
-    return static_cast<int>(repeatCount * itemWidth);
-}
-
 BitVectorValue ConstEvaluator::concatValue(const ExpressionSyntax* expr) const {
     const auto itemValues = [&](const auto& items, std::vector<BitVectorValue>& parts) {
         for (const auto* item : items) {
-            if (isZeroReplicationItem(item, &ctx_, pkgRegistry_, scope_, sm_)) continue;
+            if (analyze(item).repeatCount == 0) continue;
             parts.push_back(selfValue(item));
         }
     };
-    const int width = concatWidth(expr);  // validates sizes and zero replications
+    const auto& facts = analyze(expr);
+    const int width = facts.requireType().packedElementWidth();
     std::vector<BitVectorValue> parts;
     if (expr->kind == SyntaxKind::ConcatenationExpression) {
         itemValues(expr->as<ConcatenationExpressionSyntax>().expressions, parts);
     } else {
         const auto& multiConcat = expr->as<MultipleConcatenationExpressionSyntax>();
-        const int64_t repeatCount =
-            multipleConcatenationRepeatCount(multiConcat, ctx_, pkgRegistry_, scope_, sm_);
+        const int64_t repeatCount = facts.repeatCount.value();
         std::vector<BitVectorValue> once;
         itemValues(multiConcat.concatenation->expressions, once);
         const BitVectorValue item = BitVectorValue::concat(once);
@@ -1381,70 +2089,12 @@ bool concatElementCompatible(const Type& given, const Type& target) {
     return !given.isUnpackedStruct();
 }
 
-std::optional<Type> ConstEvaluator::aggregateType(const ExpressionSyntax* expr,
-                                                 const Type* patternType) const {
-    expr = strip(expr);
-    switch (expr->kind) {
-        case SyntaxKind::InvocationExpression: {
-            const auto& invocation = expr->as<InvocationExpressionSyntax>();
-            if (invocation.left->kind == SyntaxKind::SystemName) return std::nullopt;
-            const Type type = constantFunctionType(invocation, pkgRegistry_, scope_, sm_);
-            return type.isUnpackedStruct() || type.hasUnpackedDimensions()
-                ? std::optional<Type>(type) : std::nullopt;
-        }
-        case SyntaxKind::IdentifierName:
-        case SyntaxKind::IdentifierSelectName:
-        case SyntaxKind::ElementSelectExpression:
-        case SyntaxKind::MemberAccessExpression:
-        case SyntaxKind::ScopedName: {
-            std::string what;
-            Type type = namedConstant(expr, what, true).type();
-            if (!type.isUnpackedStruct() && !type.hasUnpackedDimensions()) return std::nullopt;
-            return type;
-        }
-        case SyntaxKind::ConditionalExpression: {
-            const auto& cond = expr->as<ConditionalExpressionSyntax>();
-            const auto left = aggregateType(cond.left, patternType);
-            const auto right = aggregateType(cond.right, patternType);
-            if (!left && !right) return std::nullopt;
-            // Rejects an arm that is not a constant (NotConstant) before calling it integral.
-            if (!left) (void)selfType(cond.left);
-            if (!right) (void)selfType(cond.right);
-            if (!left || !right || !equivalent(*left, *right)) {
-                throwConstantError("the arms of ?: are not values of the same unpacked type",
-                                   loc(expr));
-            }
-            return left;
-        }
-        case SyntaxKind::CastExpression: {
-            const Type type = resolveCastTarget(*expr->as<CastExpressionSyntax>().left, ctx_,
-                                                pkgRegistry_, scope_, sm_).type;
-            if (type.hasUnpackedDimensions()) {
-                const ExpressionSyntax* operand = expr->as<CastExpressionSyntax>().right->expression;
-                const Type source = arrayCastSourceType(operand, type);
-                requireBitstreamCastSize(source, bitstreamWidth(source, loc(operand)), type,
-                                         bitstreamWidth(type, loc(expr)), loc(expr));
-                return type;
-            }
-            return type.isUnpackedStruct() ? std::optional<Type>(type) : std::nullopt;
-        }
-        case SyntaxKind::AssignmentPatternExpression: {
-            const auto* prefix = expr->as<AssignmentPatternExpressionSyntax>().type;
-            if (!prefix) return patternType ? std::optional<Type>(*patternType) : std::nullopt;
-            const Type type = resolveType(*prefix, ctx_, scope_, pkgRegistry_, sm_);
-            if (type.hasUnpackedDimensions() || type.isUnpackedStruct()) return type;
-            return std::nullopt;
-        }
-        default:
-            return std::nullopt;
-    }
-}
-
 std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSyntax* expr,
                                                            const Type* patternType) const {
     expr = strip(expr);
-    const auto type = aggregateType(expr, patternType);
-    if (!type) return std::nullopt;
+    const auto& facts = analyze(expr, patternType);
+    const auto& type = facts.type;
+    if (!type || (!type->isUnpackedStruct() && !type->hasUnpackedDimensions())) return std::nullopt;
     if (expr->kind == SyntaxKind::InvocationExpression) {
         return evaluateConstantFunction(expr->as<InvocationExpressionSyntax>(), ctx_,
                                         pkgRegistry_, scope_, sm_);
@@ -1458,7 +2108,7 @@ std::optional<ConstantValue> ConstEvaluator::aggregateValue(const ExpressionSynt
     if (expr->kind == SyntaxKind::AssignmentPatternExpression) return typedPatternValue(expr, *type);
     if (expr->kind == SyntaxKind::CastExpression) {
         const ExpressionSyntax* operand = expr->as<CastExpressionSyntax>().right->expression;
-        const auto inner = aggregateValue(operand);
+        const auto inner = aggregateValue(operand, facts.castOperandTarget ? &*facts.castOperandTarget : nullptr);
         if (inner && type->isUnpackedStruct() && !inner->type().hasUnpackedDimensions() &&
             sameType(inner->type(), *type)) return inner;
         if (inner && type->isUnpackedStruct() && inner->type().hasUnpackedDimensions()) {
@@ -1478,29 +2128,6 @@ ConstantValue ConstEvaluator::typedPatternValue(const ExpressionSyntax* expr, co
     if (!sm_) throwUnsupported("Typed assignment pattern requires source context", loc(expr));
     static const PackageRegistry emptyRegistry;
     return evaluateConstantValue(expr, type, ctx_, pkgRegistry_ ? *pkgRegistry_ : emptyRegistry, scope_, *sm_);
-}
-
-Type ConstEvaluator::arrayCastSourceType(const ExpressionSyntax* operand, const Type& target) const {
-    operand = strip(operand);
-    if (operand->kind == SyntaxKind::ConcatenationExpression ||
-        operand->kind == SyntaxKind::MultipleConcatenationExpression) {
-        const auto message = "cast with array concatenation requires one exact-width item per element";
-        if (operand->kind != SyntaxKind::ConcatenationExpression) throwConstantError(message, loc(operand));
-        const auto& items = operand->as<ConcatenationExpressionSyntax>().expressions;
-        if (items.size() != static_cast<size_t>(indexRange(target).size())) {
-            throwConstantError(message, loc(operand));
-        }
-        const int width = bitstreamWidth(target.arrayElementType(), loc(operand));
-        for (const auto* item : items) {
-            if (aggregateType(item) || strip(item)->kind == SyntaxKind::UnbasedUnsizedLiteralExpression ||
-                bitstreamWidth(selfType(item), loc(item)) != width) {
-                throwConstantError(message, loc(item));
-            }
-        }
-        return Type::makeInteger(bitstreamWidth(target, loc(operand)), false);
-    }
-    if (auto type = aggregateType(operand)) return *type;
-    return selfType(operand);
 }
 
 BitVectorValue ConstEvaluator::unpackedStructBits(const ConstantValue& value,
@@ -1550,8 +2177,8 @@ std::optional<bool> ConstEvaluator::aggregateEquality(const ExpressionSyntax* ex
     const auto rhs = aggregateValue(binary.right);
     if (!lhs && !rhs) return std::nullopt;
     // Rejects an operand that is not a constant (NotConstant) before calling it integral.
-    if (!lhs) (void)selfType(binary.left);
-    if (!rhs) (void)selfType(binary.right);
+    if (!lhs) (void)typeOf(binary.left);
+    if (!rhs) (void)typeOf(binary.right);
     if ((lhs && lhs->type().hasUnpackedDimensions()) ||
         (rhs && rhs->type().hasUnpackedDimensions())) {
         if (!lhs || !rhs || !equivalent(lhs->type(), rhs->type())) {
@@ -1575,7 +2202,7 @@ std::optional<bool> ConstEvaluator::aggregateEquality(const ExpressionSyntax* ex
 }
 
 
-ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool typeOnly) const {
+ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr) const {
     expr = strip(expr);
     std::string what;
     switch (expr->kind) {
@@ -1584,19 +2211,16 @@ ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool type
         case SyntaxKind::MemberAccessExpression:
         case SyntaxKind::ElementSelectExpression:
         case SyntaxKind::ScopedName:
-            return namedConstant(expr, what, typeOnly);
+            return namedConstant(expr, what);
         case SyntaxKind::InvocationExpression: {
             const auto& invocation = expr->as<InvocationExpressionSyntax>();
             if (invocation.left->kind == SyntaxKind::SystemName) break;
-            if (typeOnly) {
-                return zeroConstant(constantFunctionType(invocation, pkgRegistry_, scope_, sm_));
-            }
             return evaluateConstantFunction(invocation, ctx_, pkgRegistry_, scope_, sm_);
         }
         case SyntaxKind::CastExpression: {
             if (auto value = aggregateValue(expr)) return *value;
             const auto& cast = expr->as<CastExpressionSyntax>();
-            const Type type = resolveCastTarget(*cast.left, ctx_, pkgRegistry_, scope_, sm_).type;
+            const Type type = typeOf(expr);
             if (type.hasPackedStructBase()) {
                 const auto bits = castValue(cast, type);
                 return ConstantValue::bitWords(type, {bits.words().begin(), bits.words().end()});
@@ -1609,7 +2233,7 @@ ConstantValue ConstEvaluator::memberBase(const ExpressionSyntax* expr, bool type
         default:
             break;
     }
-    const Type type = selfType(expr);
+    const Type type = typeOf(expr);
     const auto bits = at(expr, type.packedElementWidth(), isSigned(type));
     return ConstantValue::bitWords(type,
                                    {bits.words().begin(), bits.words().end()});
@@ -1653,9 +2277,8 @@ static std::optional<ConstantValue> readInlineValue(const ResolutionContext& ctx
     return std::nullopt;
 }
 
-ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::string& what,
-                                          bool typeOnly) const {
-    const auto access = parseAccessPath(*expr, sm_);
+ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::string& what) const {
+    const auto access = constantAccessPath(*expr, ctx_, pkgRegistry_, scope_, sm_);
     const auto& root = access.root;
     size_t firstStep = 0;
     ConstantValue value;
@@ -1683,7 +2306,7 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
         }
     } else if (root.name.empty()) {
         if (access.steps.empty()) throwConstantError("[BUG] namedConstant on a non-name expression", loc(expr));
-        value = memberBase(root.expression, typeOnly);
+        value = memberBase(root.expression);
     } else if (const auto* symbol = scope_.inlineContext
                    ? scope_.symbols->lookup(scope_.scope, root.name, root.loc) : nullptr;
                symbol && scope_.inlineContext->inlineFormals->formalIds.contains(symbol->id)) {
@@ -1700,22 +2323,12 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
         what = "Inlined formal '" + root.name + leaf + "'";
         value = std::move(*current);
     } else {
-        const auto* first = access.steps.empty() ? nullptr : &access.steps.front();
-        if (first && first->kind == AccessStep::Kind::Member &&
-            root.expression->kind == SyntaxKind::IdentifierName) {
-            const auto resolved = resolveConstName(scope_, &ctx_, pkgRegistry_,
-                                                   root.name, loc(first->owner), false);
-            if (!resolved.value()) {
-                const auto param = ctx_.values.find(root.name + "." + first->member);
-                if (param != ctx_.values.end()) {
-                    what = "Constant member '" + first->member + "'";
-                    value = param->second;
-                    firstStep = 1;
-                }
-            }
-        }
-        if (firstStep == 0) {
-            what = "Parameter '" + root.name + "'";
+        what = "Parameter '" + root.name + "'";
+        // Interface parameters are qualified names without a symbol.
+        const auto param = ctx_.values.find(root.name);
+        if (root.name.find('.') != std::string::npos && param != ctx_.values.end()) {
+            value = param->second;
+        } else {
             const auto resolved = resolveConstName(scope_, &ctx_, pkgRegistry_, root.name, root.loc, true);
             if (resolved.type) {
                 throwConstantError("Type name '" + root.name + "' cannot be used as an integer constant",
@@ -1735,25 +2348,11 @@ ConstantValue ConstEvaluator::namedConstant(const ExpressionSyntax* expr, std::s
         } else {
             if (step.owner->kind == SyntaxKind::ElementSelectExpression) what = "Selected constant";
             value = constantSelectStep(value.type(), step.selector, ctx_, pkgRegistry_,
-                                       scope_, sm_, step.owner, typeOnly).read(value);
+                                       scope_, sm_, step.owner, &widths_).read(value);
         }
     }
     return value;
 }
-Type ConstEvaluator::castTargetType(const CastExpressionSyntax& cast, bool& sizeCast) const {
-    const auto target = resolveCastTarget(*cast.left, ctx_, pkgRegistry_, scope_, sm_);
-    sizeCast = target.kind == CastTargetResolution::Kind::Width;
-    if (sizeCast) {
-        return ieee::selfSizeCast(target.width, selfType(cast.right->expression));
-    }
-    const Type& type = target.type;
-    if (type.hasUnpackedDimensions() || type.isUnpackedStruct()) {
-        throwUnsupported("Constant cast to an unpacked aggregate type is not supported",
-                         loc(&cast));
-    }
-    return type;
-}
-
 BitVectorValue ConstEvaluator::castValue(const CastExpressionSyntax& cast,
                                          const Type& target) const {
     // The operand converts as an assignment to the target would (§6.24.1): it is evaluated at
@@ -1761,13 +2360,15 @@ BitVectorValue ConstEvaluator::castValue(const CastExpressionSyntax& cast,
     // operand's sign; a type cast takes the type's.
     const ExpressionSyntax* inner = cast.right->expression;
     if (const auto aggregate = aggregateValue(inner)) {
-        // A bit-stream cast (§6.24.3); a size cast was rejected by castTargetType.
+        // A bit-stream cast (§6.24.3); a size cast of an aggregate was rejected by analyze().
         const BitVectorValue bits = unpackedStructBits(*aggregate, loc(&cast));
         requireBitstreamCastSize(aggregate->type(), bits.width(), target, target.packedElementWidth(), loc(&cast));
         return bits.resized(target.packedElementWidth(), isSigned(target));
     }
-    const Type own = selfType(inner);
-    return at(inner, std::max(target.packedElementWidth(), own.packedElementWidth()), isSigned(own))
+    const auto& context = analyze(&cast).castOperandTarget;
+    const Type* operandTarget = context ? &*context : nullptr;
+    const Type own = typeOf(inner, operandTarget);
+    return at(inner, std::max(target.packedElementWidth(), own.packedElementWidth()), isSigned(own), operandTarget)
         .resized(target.packedElementWidth(), isSigned(target));
 }
 
@@ -1781,18 +2382,19 @@ BitVectorValue ConstEvaluator::systemCallValue(const InvocationExpressionSyntax&
         }
         return BitVectorValue::fromI64(value, 32, true);
     };
+    if (systemName == "$high") {
+        const auto* argument = singleOrderedSystemFunctionArg(invocation, "$high");
+        const auto& type = analyze(argument).requireType();
+        if ((type.isUnpackedStruct() || type.packedElementWidth() <= 0) &&
+            !type.hasUnpackedDimensions()) {
+            throwConstantError("$high requires an integral or array argument", loc(&invocation));
+        }
+        const auto range = indexRange(type, loc(&invocation));
+        return BitVectorValue::fromI64(std::max(range.left, range.right), 32, true);
+    }
     if (systemName == "$bits") {
         const auto* argument = singleOrderedSystemFunctionArg(invocation, "$bits");
-        if (auto width = staticBitsWidth(argument, ctx_, pkgRegistry_, scope_, sm_)) {
-            return result(*width);
-        }
-        const auto* stripped = strip(argument);
-        if (stripped->kind == SyntaxKind::IdentifierName) {
-            throwUnsupported("$bits argument is not a known type or constant expression",
-                             loc(&invocation));
-        }
-        if (const auto aggregate = aggregateType(argument)) return result(bitstreamWidth(*aggregate, loc(argument)));
-        return result(selfType(argument).packedElementWidth());
+        return result(bitstreamWidth(typeOf(argument), loc(argument)));
     }
     if (systemName == "$signed" || systemName == "$unsigned") {
         const auto bits = selfValue(singleOrderedSystemFunctionArg(invocation, systemName));
@@ -1811,90 +2413,10 @@ BitVectorValue ConstEvaluator::systemCallValue(const InvocationExpressionSyntax&
     return result(top + 1);
 }
 
-Type ConstEvaluator::primaryType(const ExpressionSyntax* expr) const {
+BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr, const Type* target) const {
     switch (expr->kind) {
-        case SyntaxKind::IntegerLiteralExpression:
-        case SyntaxKind::IntegerVectorExpression:
-            return parseIntegerLiteral(*expr, sm_).type();
-        case SyntaxKind::UnbasedUnsizedLiteralExpression:
-            // Self-determined, '0 / '1 are one bit (§5.7.1); in a context they fill it.
-            (void)primaryValue(expr);  // rejects 'x / 'z
-            return Type::makeInteger(1, false);
-        case SyntaxKind::StringLiteralExpression: {
-            const auto bytes = decodeFrontendStringLiteral(
-                expr->as<LiteralExpressionSyntax>().literal.rawText());
-            // "" is one NUL byte (§5.9).
-            const size_t count = std::max<size_t>(bytes.size(), 1);
-            if (count > static_cast<size_t>(std::numeric_limits<int>::max() / 8)) {
-                throwUnsupported("String literal width exceeds supported range", loc(expr));
-            }
-            return Type::makeInteger(static_cast<int>(count * 8), false);
-        }
-        case SyntaxKind::IdentifierName:
-        case SyntaxKind::IdentifierSelectName:
-        case SyntaxKind::ElementSelectExpression:
-        case SyntaxKind::MemberAccessExpression:
-        case SyntaxKind::ScopedName: {
-            std::string what;
-            const ConstantValue value = namedConstant(expr, what, true);
-            return scalarConstantType(value, what, loc(expr));
-        }
-        case SyntaxKind::CastExpression: {
-            bool sizeCast = false;
-            const auto& cast = expr->as<CastExpressionSyntax>();
-            const Type target = castTargetType(cast, sizeCast);
-            if (!sizeCast) {
-                if (const auto source = aggregateType(cast.right->expression);
-                    source && source->hasUnpackedDimensions()) {
-                    requireBitstreamCastSize(*source, bitstreamWidth(*source, loc(expr)), target,
-                                             bitstreamWidth(target, loc(expr)), loc(expr));
-                }
-            }
-            return target;
-        }
-        case SyntaxKind::AssignmentPatternExpression: {
-            const auto* prefix = expr->as<AssignmentPatternExpressionSyntax>().type;
-            if (prefix) {
-                const Type type = resolveType(*prefix, ctx_, scope_, pkgRegistry_, sm_);
-                if (!type.hasUnpackedDimensions() && !type.isUnpackedStruct()) return type;
-            }
-            throwUnsupported("Assignment pattern requires an integral type in this context", loc(expr));
-        }
-        case SyntaxKind::SignedCastExpression: {
-            const auto& cast = expr->as<SignedCastExpressionSyntax>();
-            return ieee::selfSignCast(cast.signing.valueText() == "signed",
-                                      selfType(cast.inner->expression), loc(expr));
-        }
-        case SyntaxKind::InvocationExpression: {
-            const auto& invocation = expr->as<InvocationExpressionSyntax>();
-            if (invocation.left->kind != SyntaxKind::SystemName) {
-                return constantFunctionType(invocation, pkgRegistry_, scope_, sm_);
-            }
-            const std::string systemName(
-                invocation.left->as<SystemNameSyntax>().systemIdentifier.valueText());
-            if (systemName == "$signed" || systemName == "$unsigned") {
-                return ieee::selfSignCast(systemName == "$signed",
-                    selfType(singleOrderedSystemFunctionArg(invocation, systemName)), loc(expr));
-            }
-            if (systemName != "$clog2" && systemName != "$bits") {
-                throwUnsupported(
-                    "Only $clog2 and $bits are supported in constant system-function calls",
-                    loc(expr));
-            }
-            if (scope_.checkSelfDeterminedOperands && systemName == "$clog2") {
-                (void)selfType(singleOrderedSystemFunctionArg(invocation, systemName));
-            }
-            return Type::makeInteger(32, true);  // both return an integer
-        }
-        default:
-            throwUnsupported("Unsupported expression kind in constant evaluation: " +
-                                 std::string(toString(expr->kind)),
-                             loc(expr));
-    }
-}
-
-BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr) const {
-    switch (expr->kind) {
+        case SyntaxKind::InsideExpression:
+            return insideValue(expr->as<InsideExpressionSyntax>());
         case SyntaxKind::IntegerLiteralExpression:
         case SyntaxKind::IntegerVectorExpression:
             return parseIntegerLiteral(*expr, sm_).toBitVectorValue();
@@ -1908,7 +2430,7 @@ BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr) const 
                 loc(expr));
         }
         case SyntaxKind::StringLiteralExpression: {
-            const Type type = primaryType(expr);
+            const Type type = typeOf(expr);
             return lowerStringLiteralConstant(
                        expr->as<LiteralExpressionSyntax>().literal.rawText(), type)
                 .toBitVectorValue();
@@ -1924,12 +2446,10 @@ BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr) const 
         }
         case SyntaxKind::CastExpression: {
             const auto& cast = expr->as<CastExpressionSyntax>();
-            bool sizeCast = false;
-            const Type target = castTargetType(cast, sizeCast);
-            return castValue(cast, target);
+            return castValue(cast, typeOf(expr));
         }
         case SyntaxKind::AssignmentPatternExpression:
-            return typedPatternValue(expr, primaryType(expr)).toBitVectorValue();
+            return typedPatternValue(expr, typeOf(expr, target)).toBitVectorValue();
         case SyntaxKind::SignedCastExpression: {
             const auto& cast = expr->as<SignedCastExpressionSyntax>();
             const BitVectorValue inner = selfValue(cast.inner->expression);
@@ -1941,12 +2461,14 @@ BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr) const 
                 return evaluateConstantFunction(invocation, ctx_, pkgRegistry_, scope_, sm_)
                     .flattenToBits().toBitVectorValue();
             }
-            (void)primaryType(expr);
+            const auto name = invocation.left->as<SystemNameSyntax>().systemIdentifier.valueText();
+            if (name != "$bits" && name != "$high" && name != "$signed" && name != "$unsigned" && name != "$clog2") {
+                throwUnsupported("Only $clog2 and $bits are supported in constant system-function calls", loc(expr));
+            }
             return systemCallValue(invocation);
         }
         default:
-            (void)primaryType(expr);
-            throwConstantError("[BUG] primaryValue: unhandled primary " +
+            throwUnsupported("Unsupported expression kind in constant evaluation: " +
                                    std::string(toString(expr->kind)),
                                loc(expr));
     }
@@ -1954,7 +2476,8 @@ BitVectorValue ConstEvaluator::primaryValue(const ExpressionSyntax* expr) const 
 
 BitVectorValue evaluateBits(const ExpressionSyntax* expr, const std::optional<Type>& context,
                             const ConstEvaluator& evaluator, const slang::SourceManager* sm) {
-    const Type self = evaluator.selfType(expr);
+    const Type* target = context ? &*context : nullptr;
+    const Type self = evaluator.typeOf(expr, target);
     if (!context) return evaluator.at(expr, self.packedElementWidth(), isSigned(self));
     if (context->packedElementWidth() <= 0 || context->usesAggregateStorage()) {
         throwConstantError("[BUG] constant evaluation context must be a flat integral type",
@@ -1963,7 +2486,7 @@ BitVectorValue evaluateBits(const ExpressionSyntax* expr, const std::optional<Ty
     // Assignment context (§11.6.1): evaluated at max(context, self) with the expression's own
     // sign (§11.8.1), then truncated to the context and given its type.
     const bool contextSigned = context->integralSigned();
-    return evaluator.at(expr, std::max(context->packedElementWidth(), self.packedElementWidth()), isSigned(self))
+    return evaluator.at(expr, std::max(context->packedElementWidth(), self.packedElementWidth()), isSigned(self), target)
         .resized(context->packedElementWidth(), contextSigned);
 }
 
@@ -2004,7 +2527,7 @@ ConstantValue evaluateConstantCompoundAssignment(const BinaryExpressionSyntax& a
     const bool shift = form == ieee::OperatorForm::Shift;
     const Type type = shift ? ieee::selfShift(toString(operation), left, where)
                             : ieee::selfArithmetic(toString(operation), left,
-                                                   eval.selfType(assign.right), where);
+                                                   eval.typeOf(assign.right), where);
     const int width = std::max(type.packedElementWidth(), target.packedElementWidth());
     const bool sign = isSigned(type);
     const auto a = current.toBitVectorValue().resized(width, sign);
@@ -2023,7 +2546,7 @@ ConstantValue evaluateConstantCompoundAssignment(const BinaryExpressionSyntax& a
 
 static std::optional<CasezItemPattern> constantCasePattern(
         const ExpressionSyntax& item, slang::parsing::TokenKind keyword, bool inside,
-        const SourceLoc& loc) {
+        const std::optional<SourceLoc>& loc) {
     using slang::parsing::TokenKind;
     if (!inside && keyword == TokenKind::CaseKeyword) return std::nullopt;
     if (item.kind != SyntaxKind::IntegerVectorExpression) return std::nullopt;
@@ -2040,6 +2563,57 @@ static std::optional<CasezItemPattern> constantCasePattern(
         size.empty() ? std::nullopt : std::optional(parseLiteralSize(size, loc)), loc);
 }
 
+static BitVectorValue caseKeyAt(const BitVectorValue& selector, const Type& context) {
+    return selector.resized(selector.width(), isSigned(context))
+                   .resized(context.packedElementWidth(), isSigned(context));
+}
+
+static bool matchesCasePattern(const BitVectorValue& selector, const CasezItemPattern& pattern) {
+    const int width = std::max(selector.width(), pattern.width);
+    auto mask = pattern.wildcard_mask.resized(width, false);
+    for (int i = pattern.fill_from; i > 0 && i < width; ++i) mask.setBit(i, true);
+    const auto key = caseKeyAt(selector, Type::makeInteger(width, false));
+    return key.bitwiseXor(pattern.value.resized(width, false))
+              .bitwiseAnd(mask.bitwiseNot()).isZero();
+}
+
+bool ConstEvaluator::insideItemMatches(const ExpressionSyntax& item, const Type& selectorType,
+                                       const BitVectorValue& selector,
+                                       const std::optional<CasezItemPattern>& pattern,
+                                       const std::optional<SourceLoc>& where) const {
+    using slang::parsing::TokenKind;
+    if (item.kind == SyntaxKind::ValueRangeExpression) {
+        const auto& range = item.as<ValueRangeExpressionSyntax>();
+        if (range.op.kind != TokenKind::Colon) {
+            throw CompilerError("Unsupported constant function case inside range", loc(&range));
+        }
+        const auto context = ieee::compareContext("case inside", selectorType,
+            ieee::compareContext("case inside", typeOf(range.left), typeOf(range.right), where), where);
+        const bool sign = isSigned(context);
+        const auto key = caseKeyAt(selector, context);
+        const auto low = at(range.left, context.packedElementWidth(), sign);
+        const auto high = at(range.right, context.packedElementWidth(), sign);
+        return sign ? !key.signedLt(low) && !high.signedLt(key)
+                    : !key.unsignedLt(low) && !high.unsignedLt(key);
+    }
+    if (pattern) return matchesCasePattern(selector, *pattern);
+    const auto context = ieee::compareContext("case inside", selectorType, typeOf(&item), where);
+    return caseKeyAt(selector, context).eq(at(&item, context.packedElementWidth(), isSigned(context)));
+}
+
+BitVectorValue ConstEvaluator::insideValue(const InsideExpressionSyntax& inside) const {
+    const Type type = typeOf(inside.expr);
+    const auto selector = at(inside.expr, type.packedElementWidth(), isSigned(type));
+    for (const auto* item : inside.ranges->valueRanges) {
+        const auto pattern = constantCasePattern(*item, slang::parsing::TokenKind::CaseKeyword,
+                                                 true, loc(item));
+        if (insideItemMatches(*item, type, selector, pattern, loc(&inside))) {
+            return BitVectorValue::fromU64(1, 1, false);
+        }
+    }
+    return BitVectorValue::zero(1, false);
+}
+
 const SyntaxNode* selectConstantCaseClause(const CaseStatementSyntax& node,
         const ParameterContext& params, const PackageRegistry& registry, const ConstScope& scope,
         const slang::SourceManager& sm) {
@@ -2053,7 +2627,7 @@ const SyntaxNode* selectConstantCaseClause(const CaseStatementSyntax& node,
     const bool inside = modifier == TokenKind::InsideKeyword;
     const ConstEvaluator eval(params, &registry, scope, &sm);
     const auto at = resolveSourceLoc(node, sm);
-    const Type selectorType = eval.selfType(node.expr);
+    const Type selectorType = eval.typeOf(node.expr);
     Type shared = selectorType;
 
     struct Item {
@@ -2073,11 +2647,10 @@ const SyntaxNode* selectConstantCaseClause(const CaseStatementSyntax& node,
         }
         const auto& arm = item->as<StandardCaseItemSyntax>();
         for (const auto* expr : arm.expressions) {
-            auto pattern = constantCasePattern(*expr, node.caseKeyword.kind, inside,
-                                              resolveSourceLoc(*expr, sm));
+            auto pattern = constantCasePattern(*expr, node.caseKeyword.kind, inside, resolveSourceLoc(*expr, sm));
             if (!inside) {
                 const Type itemType = pattern ? Type::makeInteger(pattern->width, false)
-                                              : eval.selfType(expr);
+                                              : eval.typeOf(expr);
                 shared = ieee::compareContext("case", shared, itemType, at);
             }
             items.push_back({expr, arm.clause, std::move(pattern)});
@@ -2085,41 +2658,13 @@ const SyntaxNode* selectConstantCaseClause(const CaseStatementSyntax& node,
     }
 
     const auto selector = eval.at(node.expr, shared.packedElementWidth(), isSigned(shared));
-    const auto keyAt = [&](const Type& context) {
-        return selector.resized(selector.width(), isSigned(context))
-                       .resized(context.packedElementWidth(), isSigned(context));
-    };
     for (const auto& item : items) {
-        if (inside && item.expr->kind == SyntaxKind::ValueRangeExpression) {
-            const auto& range = item.expr->as<ValueRangeExpressionSyntax>();
-            if (range.op.kind != TokenKind::Colon) {
-                throw CompilerError("Unsupported constant function case inside range",
-                                    resolveSourceLoc(range, sm));
-            }
-            const auto context = ieee::compareContext("case inside", selectorType,
-                ieee::compareContext("case inside", eval.selfType(range.left),
-                                     eval.selfType(range.right), at), at);
-            const bool sign = isSigned(context);
-            const auto key = keyAt(context);
-            const auto low = eval.at(range.left, context.packedElementWidth(), sign);
-            const auto high = eval.at(range.right, context.packedElementWidth(), sign);
-            if (sign ? !key.signedLt(low) && !high.signedLt(key)
-                     : !key.unsignedLt(low) && !high.unsignedLt(key)) return item.clause;
+        if (inside) {
+            if (eval.insideItemMatches(*item.expr, selectorType, selector, item.pattern, at)) return item.clause;
         } else if (item.pattern) {
-            const auto& pattern = *item.pattern;
-            const int width = std::max(selector.width(), pattern.width);
-            auto mask = pattern.wildcard_mask.resized(width, false);
-            for (int i = pattern.fill_from; i > 0 && i < width; ++i) mask.setBit(i, true);
-            const auto key = keyAt(Type::makeInteger(width, false));
-            if (key.bitwiseXor(pattern.value.resized(width, false))
-                   .bitwiseAnd(mask.bitwiseNot()).isZero()) return item.clause;
-        } else {
-            const auto context = inside ? ieee::compareContext("case inside", selectorType,
-                                                              eval.selfType(item.expr), at)
-                                        : shared;
-            if (keyAt(context).eq(eval.at(item.expr, context.packedElementWidth(), isSigned(context)))) {
-                return item.clause;
-            }
+            if (matchesCasePattern(selector, *item.pattern)) return item.clause;
+        } else if (selector.eq(eval.at(item.expr, shared.packedElementWidth(), isSigned(shared)))) {
+            return item.clause;
         }
     }
     return fallback;
@@ -2128,7 +2673,39 @@ const SyntaxNode* selectConstantCaseClause(const CaseStatementSyntax& node,
 Type constantSelfType(const ExpressionSyntax* expr, const ParameterContext& ctx,
                       const PackageRegistry* pkgRegistry, const ConstScope& scope,
                       const slang::SourceManager* sm) {
-    return ConstEvaluator(ctx, pkgRegistry, scope, sm).selfType(expr);
+    return ConstEvaluator(ctx, pkgRegistry, scope, sm).typeOf(expr);
+}
+
+std::optional<Type> staticSystemOperandType(
+    const ExpressionSyntax* expr, const ParameterContext& ctx, const PackageRegistry* registry,
+    const ConstScope& scope, const slang::SourceManager* sm) {
+    if (!expr) throwConstantError("$bits argument cannot be null");
+    if (expr->kind == SyntaxKind::ScopedName) {
+        const auto& name = expr->as<ScopedNameSyntax>();
+        if (!registry || !isPackageScopedName(name) || name.left->kind != SyntaxKind::IdentifierName ||
+            name.right->kind != SyntaxKind::IdentifierName) return std::nullopt;
+    } else if (expr->kind != SyntaxKind::IdentifierName) {
+        return std::nullopt;
+    }
+    const ConstEvaluator evaluator(ctx, registry, scope, sm);
+    const auto& facts = evaluator.analyze(expr);
+    // The builder still lowers runtime operands in this migration step.
+    if (!facts.constant) return std::nullopt;
+    return facts.type;
+}
+
+void requireConstantExpression(const ExpressionSyntax* expr, const ParameterContext& ctx,
+        const PackageRegistry* registry, const ConstScope& scope, const slang::SourceManager* sm,
+        const Type* target) {
+    ConstEvaluator(ctx, registry, scope, sm).requireConstant(expr, target);
+}
+
+void ConstEvaluator::requireConstant(const ExpressionSyntax* expr, const Type* target) const {
+    const auto& facts = analyze(expr, target);
+    if (facts.constant) return;
+    if (facts.nonconstantOperand) std::rethrow_exception(facts.nonconstantOperand);
+    if (facts.typeError) std::rethrow_exception(facts.typeError);
+    throwUnsupported("Expression is not a constant", loc(expr));
 }
 
 std::optional<ConstantValue> evaluateUnpackedConstant(const ExpressionSyntax* expr,
@@ -2155,7 +2732,7 @@ BitVectorValue evaluateConstantAt(const ExpressionSyntax* expr, int width, bool 
                            constantExprLoc(expr, sm));
     }
     const ConstEvaluator evaluator(ctx, pkgRegistry, scope, sm);
-    const Type self = evaluator.selfType(expr);
+    const Type self = evaluator.typeOf(expr);
     return evaluator.at(expr, std::max(width, self.packedElementWidth()), isSigned).resized(width, isSigned);
 }
 
@@ -2163,9 +2740,8 @@ BitVectorValue evaluateConstantAt(const ExpressionSyntax* expr, int width, bool 
 // value's bits above 63 must be zero, and its low 64 bits are returned as a two's-complement
 // pattern (64'hFFFF_FFFF_0000_0000 round-trips). Anything else is a located CompilerError, not
 // NotConstant: the value is a constant, so a probe site must not take it as a dynamic one.
-int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContext& ctx,
-                             const PackageRegistry* pkgRegistry, const ConstScope& scope,
-                             const slang::SourceManager* sm, std::source_location caller) {
+static int64_t evaluateInt64(const ExpressionSyntax* expr, const ConstEvaluator& evaluator,
+                            const slang::SourceManager* sm, std::source_location caller) {
     if (!expr) {
         throwConstantError(
             std::string("Cannot evaluate null expression (called from ") +
@@ -2183,7 +2759,6 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         if (ch == '0') return 0;
         if (ch == '1') return -1;
     }
-    const ConstEvaluator evaluator(ctx, pkgRegistry, scope, sm);
     const BitVectorValue bits = evaluateBits(expr, std::nullopt, evaluator, sm);
     const int width = bits.width();
     if (bits.isSigned()) {
@@ -2207,6 +2782,19 @@ int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContex
         }
     }
     return static_cast<int64_t>(bits.lowU64());
+}
+
+int64_t evaluateConstantExpr(const ExpressionSyntax* expr, const ParameterContext& ctx,
+        const PackageRegistry* registry, const ConstScope& scope, const slang::SourceManager* sm,
+        std::source_location caller) {
+    return evaluateInt64(expr, ConstEvaluator(ctx, registry, scope, sm), sm, caller);
+}
+
+int64_t evaluateRequiredConstantExpr(const ExpressionSyntax* expr, const ParameterContext& ctx,
+        const PackageRegistry* registry, const ConstScope& scope, const slang::SourceManager* sm) {
+    const ConstEvaluator evaluator(ctx, registry, scope, sm);
+    evaluator.requireConstant(expr);
+    return evaluateInt64(expr, evaluator, sm, std::source_location::current());
 }
 
 // Overload with source location: reports where the null/bad expression came from.
@@ -2369,9 +2957,9 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
     if (expectedType.isUnpackedStruct() && expr->kind != SyntaxKind::ParenthesizedExpression &&
         expr->kind != SyntaxKind::AssignmentPatternExpression) {
         const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
-        auto value = evaluator.aggregateValue(expr);
+        auto value = evaluator.aggregateValue(expr, &expectedType);
         if (value && equivalent(value->type(), expectedType)) return *value;
-        if (!value) (void)evaluator.selfType(expr);  // rejects what is not a constant
+        if (!value) (void)evaluator.typeOf(expr, &expectedType);
         throwConstantError((value ? "a value of another type" : "an integral value") +
                                std::string(" cannot initialize ") +
                                describeOperandType(&expectedType) + " (IEEE 1800-2023 7.2.1)",
@@ -2381,7 +2969,7 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
         expr->kind != SyntaxKind::AssignmentPatternExpression &&
         expr->kind != SyntaxKind::ParenthesizedExpression) {
         const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
-        checkAssign(expectedType, evaluator.selfType(expr), resolveSourceLoc(*expr, sm));
+        checkAssign(expectedType, evaluator.typeOf(expr, &expectedType), resolveSourceLoc(*expr, sm));
     }
     switch (expr->kind) {
         case SyntaxKind::IdentifierName:
@@ -2421,7 +3009,7 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
                     const auto itemLoc = resolveSourceLoc(*item, sm);
                     const auto aggregate = evaluator.aggregateValue(item);
                     if (!aggregate) {
-                        const Type type = evaluator.selfType(item);
+                        const Type type = evaluator.typeOf(item);
                         if (!elementType.hasUnpackedDimensions() && !elementType.isUnpackedStruct()) {
                             elements.push_back(convertConstantToType(
                                 bitsToConstant(evaluator.at(item, type.packedElementWidth(), isSigned(type)), type),
@@ -2705,6 +3293,9 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
             }
             return convertConstantToType(*value, expectedType, loc);
         }
+        if (expr->kind == SyntaxKind::ConditionalExpression || expr->kind == SyntaxKind::CastExpression) {
+            (void)evaluator.typeOf(expr, &expectedType);
+        }
         throwConstantError(
             "Unsupported aggregate package constant expression: " +
             std::string(toString(expr->kind)),
@@ -2714,14 +3305,12 @@ static ConstantValue evaluateConstantValueImpl(const ExpressionSyntax* expr,
         throwConstantError("Integral constant type must have a positive width");
     }
     const ConstEvaluator evaluator(ctx, &pkgRegistry, scope, &sm);
-    if (const auto actual = evaluator.aggregateType(expr)) {
-        checkAssign(expectedType, *actual, resolveSourceLoc(*expr, sm));
-    }
-    // Assignment context: the declared type (IEEE 1800-2023 §11.6.1).
-    const ConstantValue flat = evaluateConstant(
-        expr, Type::makeInteger(expectedType.packedElementWidth(), expectedType.integralSigned()), ctx,
-        &pkgRegistry, scope, &sm);
-    return ConstantValue::bitWords(expectedType, flat.asBits().words);
+    const Type& actual = evaluator.typeOf(expr, &expectedType);
+    if (!actual.packed()) checkAssign(expectedType, actual, resolveSourceLoc(*expr, sm));
+    const int width = expectedType.packedElementWidth();
+    const auto bits = evaluator.at(expr, std::max(width, actual.packedElementWidth()), isSigned(actual), &expectedType)
+        .resized(width, isSigned(expectedType));
+    return ConstantValue::bitWords(expectedType, {bits.words().begin(), bits.words().end()});
 }
 
 

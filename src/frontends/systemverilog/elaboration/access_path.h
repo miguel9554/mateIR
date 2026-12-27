@@ -2,6 +2,8 @@
 
 #include "util/source_loc.h"
 
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,10 @@ struct SelectorSyntax;
 namespace mate {
 
 struct ResolutionContext;
+struct ParameterContext;
+struct ConstScope;
+struct PackageEntry;
+using PackageRegistry = std::map<std::string, PackageEntry>;
 
 struct AccessStep {
     enum class Kind { Member, Index, Range, IndexedUp, IndexedDown };
@@ -50,5 +56,13 @@ inline AccessPath parseAccessPath(const slang::syntax::ExpressionSyntax& expr,
     return parseAccessPath(expr, &sm);
 }
 AccessPath parseAccessPath(const slang::syntax::ExpressionSyntax& expr, ResolutionContext& ctx);
+
+// `base[i].param`: every element of an interface array has the same parameters, so the index
+// selects nothing. If the first member step of `path` follows indices and names a parameter of
+// the interface `base`, checks them against the array's range, makes "base.param" the root and
+// drops those steps; a select after the member stays. Returns whether it did.
+bool joinInterfaceArrayParameter(AccessPath& path, const ParameterContext& params,
+                                 const PackageRegistry* packages, const ConstScope& scope,
+                                 const slang::SourceManager* sm);
 
 }  // namespace mate
